@@ -192,6 +192,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         TextEditorCore.LanguageDetectionRequested += OnLanguageDetectionRequested;
         TextEditorCore.SyntaxStatusChanged += OnSyntaxStatusChanged;
         TextEditorCore.IndentationChanged += OnIndentationChanged;
+        TextEditorCore.IndentationOverrideChanged += OnIndentationOverrideChanged;
         TextEditorCore.ModificationStateChanged += TextEditorCore_OnModificationStateChanged;
         TextEditorCore.SelectionChanged += TextEditorCore_OnSelectionChanged;
         TextEditorCore.SizeChanged += TextEditorCore_OnSizeChanged;
@@ -276,6 +277,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         TextEditorCore.LanguageDetectionRequested -= OnLanguageDetectionRequested;
         TextEditorCore.SyntaxStatusChanged -= OnSyntaxStatusChanged;
         TextEditorCore.IndentationChanged -= OnIndentationChanged;
+        TextEditorCore.IndentationOverrideChanged -= OnIndentationOverrideChanged;
         TextEditorCore.ModificationStateChanged -= TextEditorCore_OnModificationStateChanged;
         TextEditorCore.SelectionChanged -= TextEditorCore_OnSelectionChanged;
         TextEditorCore.SizeChanged -= TextEditorCore_OnSizeChanged;

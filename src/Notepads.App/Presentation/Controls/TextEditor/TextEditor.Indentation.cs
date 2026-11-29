@@ -23,23 +23,14 @@ public sealed partial class TextEditor
         RestoreIndentationOverride(value);
     }
 
-    private void RestoreIndentationOverride(int value)
-    {
-        if (IndentationOverride == value) return;
-        TextEditorCore.SetIndentationOverride(value);
-        IndentationOverrideChanged?.Invoke(this, EventArgs.Empty);
-    }
+    private void RestoreIndentationOverride(int value) => TextEditorCore.SetIndentationOverride(value);
 
     public Task ConvertIndentationAsync(bool useTabs) => RunDocumentOperationAsync(async cancellation =>
     {
         if (!CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return;
-        var effective = EffectiveIndentation;
-        var spaces = effective > 0 ? effective : 4;
         await TextEditorCore.ConvertIndentationAsync(useTabs, DocumentOwnerId, cancellation);
-        // Keep automatic detection for a 3/5/6/7-space document rather than
-        // silently replacing its unit with one of the menu's explicit presets.
-        SetIndentationOverride(useTabs ? -1 : spaces is 2 or 4 or 8 ? spaces : 0);
     });
 
     private void OnIndentationChanged(object sender, EventArgs args) => IndentationChanged?.Invoke(this, EventArgs.Empty);
+    private void OnIndentationOverrideChanged(object sender, EventArgs args) => IndentationOverrideChanged?.Invoke(this, EventArgs.Empty);
 }

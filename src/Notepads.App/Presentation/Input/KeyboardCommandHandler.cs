@@ -23,7 +23,9 @@ internal sealed class KeyboardCommandHandler
     /// Runs the first command that matches the key and the current Ctrl, Alt and Shift state.
     /// Returns whether the caller should mark the key handled.
     /// </summary>
-    public bool Handle(KeyRoutedEventArgs args)
+    public bool Handle(KeyRoutedEventArgs args) => Handle(args.Key, GetCurrentModifiers());
+
+    internal static VirtualKeyModifiers GetCurrentModifiers()
     {
         var window = Window.Current.CoreWindow;
         var modifiers = VirtualKeyModifiers.None;
@@ -31,7 +33,7 @@ internal sealed class KeyboardCommandHandler
         if (window.GetKeyState(VirtualKey.Menu).HasFlag(CoreVirtualKeyStates.Down)) modifiers |= VirtualKeyModifiers.Menu;
         if (window.GetKeyState(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down)) modifiers |= VirtualKeyModifiers.Shift;
 
-        return Handle(args.Key, modifiers);
+        return modifiers;
     }
 
     internal bool Handle(VirtualKey key, VirtualKeyModifiers modifiers)

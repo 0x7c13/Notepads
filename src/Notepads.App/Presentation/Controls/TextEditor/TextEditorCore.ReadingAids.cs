@@ -33,7 +33,7 @@ public sealed partial class TextEditorCore
         var aids = _diffPreview
             ? (_diffWhitespaceVisible ? ReadingAids.Whitespace : ReadingAids.None)
             : ApplicationPreferences.EditorReadingAids;
-        Native.ModEventMask = TextModifications |
+        Native.ModEventMask = TextModifications | IndentationUndoNotifications |
             (aids.HasFlag(ReadingAids.Braces) ? ModificationFlags.ChangeStyle : ModificationFlags.None);
         Native.ViewWS = aids.HasFlag(ReadingAids.Whitespace) ? WhiteSpace.VisibleAlways : WhiteSpace.Invisible;
         Native.IndentationGuides = aids.HasFlag(ReadingAids.IndentGuides) ? IndentView.LookBoth : IndentView.None;

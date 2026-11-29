@@ -849,6 +849,17 @@ internal static partial class EditorSuite
         // this fixture makes no engine size/performance claim.
         var fixture = new WinUIEditor.EditorBaseControl();
         var editor = fixture.Editor;
+        editor.CodePage = (int)WinUIEditor.EditorConstants.ScCpUtf8;
+        var emptyRevision = editor.DocumentRevision;
+        using (var stream = new InMemoryRandomAccessStream())
+        using (var input = stream.GetInputStreamAt(0))
+        {
+            var rejected = false;
+            try { await editor.LoadUtf8WithUndoTokenAsync(input, 0, 1); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected && editor.DocumentRevision == emptyRevision && !editor.CanUndo() && !editor.Modify,
+                "An empty token-bearing load cannot create an action or dirty an empty document.");
+        }
         var canonical = new string('a', 65535) + "😀\0tail\r中文";
         var bytes = Encoding.UTF8.GetBytes(canonical);
         using (var stream = await CreateUtf8StreamAsync(bytes))

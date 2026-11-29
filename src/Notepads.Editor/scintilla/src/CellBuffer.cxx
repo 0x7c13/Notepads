@@ -363,7 +363,7 @@ CellBuffer::~CellBuffer() noexcept = default;
 
 size_t CellBuffer::UndoMemoryUsage() const noexcept { return uh->MemoryUsage(); }
 
-void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check) {
+void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check, Sci::Position undoToken) {
 	for (const auto index : { LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32 }) {
 		while (plv->IndexReferences(index) < previous.plv->IndexReferences(index))
 			AllocateLineCharacterIndex(index);
@@ -395,6 +395,8 @@ void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std:
 	};
 	append(oldText, ActionType::remove);
 	append(newText, ActionType::insert);
+	if (undoToken)
+		prepared->AppendAction(ActionType::container, undoToken, nullptr, 0, startSequence);
 	prepared->EndUndoAction();
 	uh = std::move(prepared);
 	collectingUndo = true;

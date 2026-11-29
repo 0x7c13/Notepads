@@ -119,6 +119,19 @@ namespace winrt::WinUIEditor::implementation
 	Windows::Foundation::IAsyncActionWithProgress<uint64_t> Editor::LoadUtf8Async(
 		Windows::Storage::Streams::IInputStream stream, uint64_t byteLength, bool preserveUndo)
 	{
+		return StartUtf8LoadAsync(std::move(stream), byteLength, preserveUndo, 0);
+	}
+
+	Windows::Foundation::IAsyncActionWithProgress<uint64_t> Editor::LoadUtf8WithUndoTokenAsync(
+		Windows::Storage::Streams::IInputStream stream, uint64_t byteLength, int32_t undoToken)
+	{
+		if (undoToken <= 0) throw hresult_invalid_argument();
+		return StartUtf8LoadAsync(std::move(stream), byteLength, true, undoToken);
+	}
+
+	Windows::Foundation::IAsyncActionWithProgress<uint64_t> Editor::StartUtf8LoadAsync(
+		Windows::Storage::Streams::IInputStream stream, uint64_t byteLength, bool preserveUndo, int32_t undoToken)
+	{
 		auto lifetime = get_strong();
 		auto view = _editor.get();
 		if (!view || view->IsFinalized())
@@ -137,13 +150,13 @@ namespace winrt::WinUIEditor::implementation
 		cancellation.callback([state]() noexcept { state->canceled.store(true); });
 		cancellation.enable_propagation(false);
 		_textLoadState = state;
-		auto operation = LoadUtf8OperationAsync(std::move(stream), byteLength, preserveUndo, std::move(state));
+		auto operation = LoadUtf8OperationAsync(std::move(stream), byteLength, preserveUndo, std::move(state), nullptr, undoToken);
 		operation.Progress([progress](auto const &, uint64_t consumed) { progress(consumed); });
 		co_await operation;
 	}
 
 	Windows::Foundation::IAsyncActionWithProgress<uint64_t> Editor::LoadUtf8OperationAsync(Windows::Storage::Streams::IInputStream stream,
-		uint64_t byteLength, bool preserveUndo, std::shared_ptr<TextLoadState> state, WinUIEditor::EditorJournalCheckpoint checkpoint)
+		uint64_t byteLength, bool preserveUndo, std::shared_ptr<TextLoadState> state, WinUIEditor::EditorJournalCheckpoint checkpoint, int32_t undoToken)
 	{
 		auto lifetime = get_strong();
 		auto view = _editor.get();
@@ -279,7 +292,7 @@ namespace winrt::WinUIEditor::implementation
 			throw hresult_canceled();
 		if (preserveUndo)
 		{
-			view->ReplaceDocumentWithUndo(*nativeDocument);
+			view->ReplaceDocumentWithUndo(*nativeDocument, undoToken);
 			view->PublicWndProc(Scintilla::Message::SetEOLMode, static_cast<Scintilla::uptr_t>(Scintilla::EndOfLine::Cr), 0);
 		}
 		else

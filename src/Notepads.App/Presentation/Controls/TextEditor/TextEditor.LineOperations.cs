@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents.Text;
 using Notepads.Infrastructure.Diagnostics;
@@ -15,6 +16,8 @@ public sealed partial class TextEditor
 {
     internal async Task TransformSelectedLinesAsync(SelectedLineOperation operation)
     {
+        using var request = new CancellationTokenSource();
+        if (!CanChangeIndentation || !TextEditorCore.TryBeginLineTransformation(request)) return;
         try
         {
             await RunDocumentOperationAsync(async cancellation =>
@@ -22,7 +25,7 @@ public sealed partial class TextEditor
                 if (!CanChangeIndentation) return;
                 if (!await TextEditorCore.TransformSelectedLinesAsync(operation, cancellation))
                     NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_LineLimit"), 3000);
-            });
+            }, request.Token);
         }
         catch (OperationCanceledException) { }
         catch (Exception error)
@@ -30,5 +33,6 @@ public sealed partial class TextEditor
             LoggingService.LogError($"[{nameof(TextEditor)}] Line operation failed: {error.Message}");
             if (!_disposed) NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_OperationFailed"), 3000);
         }
+        finally { TextEditorCore.EndLineTransformation(); }
     }
 }

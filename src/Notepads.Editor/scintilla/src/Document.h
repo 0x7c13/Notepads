@@ -599,7 +599,7 @@ public:
 	void Allocate(Sci::Position newSize) { cb.Allocate(newSize); }
 	void SetStyleStorage(bool enabled);
 	bool StyleStorageFailed() const noexcept { return cb.StyleStorageFailed(); }
-	void PrepareWholeDocumentReplacement(Document &replacement) const;
+	void PrepareWholeDocumentReplacement(Document &replacement, Sci::Position undoToken = 0) const;
 	void SetReadLease(bool value) noexcept { cb.SetReadLease(value); }
 	void PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check) const;
 	SplitView AllView() const noexcept { return cb.AllView(); }

@@ -172,7 +172,10 @@ namespace winrt::WinUIEditor::implementation
 	void EditorBaseControl::AcquireReadLease() { _scintilla->AcquireReadLease(); }
 
 	void EditorBaseControl::ReleaseReadLease() noexcept { _scintilla->ReleaseReadLease(); }
-	void EditorBaseControl::ReplaceDocumentWithUndo(Scintilla::Internal::Document &replacement) { _scintilla->ReplaceDocumentWithUndo(replacement); }
+	void EditorBaseControl::ReplaceDocumentWithUndo(Scintilla::Internal::Document &replacement, int32_t undoToken)
+	{
+		_scintilla->ReplaceDocumentWithUndo(replacement, undoToken);
+	}
 	void EditorBaseControl::SetLoadedDocument(Scintilla::Internal::Document &replacement)
 	{
 		// Loading replaces content, while the editor's indentation preferences

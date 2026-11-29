@@ -198,7 +198,10 @@ internal static class WindowMoveFeatureTests
             encoding.GetPreamble().Concat(encoding.GetBytes(saved)).ToArray());
         var file = editor.EditingFile;
         editor.TestNativeCore.TestFeatureNative.SetEmptySelection(editor.TestNativeCore.TestFeatureNative.Length);
-        editor.TypeText("\r\nchanged");
+        editor.TypeText("\r\n    changed");
+        var beforeConversion = editor.GetText();
+        editor.SetIndentationOverride(4);
+        await editor.ConvertIndentationAsync(true);
         var expected = editor.GetText();
         var original = source.Core.GetSelectedTab();
         var remaining = await source.Core.CreateNewTextEditorAsync("remaining source tab");
@@ -234,9 +237,15 @@ internal static class WindowMoveFeatureTests
             Check(received.EditingFile.IsEqual(file) && received.GetText() == expected && received.IsModified,
                 "A dirty saved file retains its exact file association and dirty contents.");
             received.TestNativeCore.TestFeatureNative.Undo();
+            Check(received.GetText() == beforeConversion && received.IndentationOverride == 4,
+                "A moved indentation conversion undoes its text and mode together.");
+            received.TestNativeCore.TestFeatureNative.Undo();
             Check(received.GetText() == saved.Replace("\r\n", "\r") && !received.IsModified,
                 "Undo reaches the transferred saved baseline/save point.");
             received.TestNativeCore.TestFeatureNative.Redo();
+            received.TestNativeCore.TestFeatureNative.Redo();
+            Check(received.GetText() == expected && received.IndentationOverride == -1,
+                "A moved indentation conversion redoes its text and mode together.");
             if (closeButton != null)
             {
                 // The receiving process starts with snapshots enabled, but skips session restoration.

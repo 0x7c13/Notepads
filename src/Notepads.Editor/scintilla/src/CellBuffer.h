@@ -142,7 +142,7 @@ public:
 	CellBuffer &operator=(const CellBuffer &) = delete;
 	CellBuffer &operator=(CellBuffer &&) = delete;
 	~CellBuffer() noexcept;
-	void PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check = {});
+	void PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check = {}, Sci::Position undoToken = 0);
 	size_t UndoMemoryUsage() const noexcept;
 	void SwapContents(CellBuffer &other) noexcept;
 

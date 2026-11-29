@@ -17,6 +17,7 @@
 		WinUIEditor::EditorSyntaxPauseReason SyntaxHighlightingPauseReason();
 		void PasteText(hstring const &text);
 		Windows::Foundation::IAsyncActionWithProgress<uint64_t> LoadUtf8Async(Windows::Storage::Streams::IInputStream stream, uint64_t byteLength, bool preserveUndo);
+		Windows::Foundation::IAsyncActionWithProgress<uint64_t> LoadUtf8WithUndoTokenAsync(Windows::Storage::Streams::IInputStream stream, uint64_t byteLength, int32_t undoToken);
 		Windows::Storage::Streams::IBuffer ReadUtf8Range(int64_t offset, int32_t maxBytes);
 		WinUIEditor::EditorUtf8Reader AcquireUtf8Reader(bool forSave = false);
 		WinUIEditor::EditorStateReader AcquireStateReader();

@@ -86,8 +86,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public bool IsDocumentEmpty => Native.Length == 0;
     public long DocumentLength => Native.Length;
     public bool IsDocumentModified => Native.Modify;
-    public bool CanUndo => Native.CanUndo();
-    public bool CanRedo => Native.CanRedo();
+    public bool CanUndo => HasCurrentLineTransformation || Native.CanUndo();
+    public bool CanRedo => !HasCurrentLineTransformation && Native.CanRedo();
     public long ContentVersion { get; private set; }
     internal long LeadingTextVersion { get; private set; }
     internal ulong DocumentSequence => Native.DocumentSequence;
@@ -200,7 +200,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         // One CR is also the old RichEdit/session representation. Import/export
         // converts CRLF/LF at the boundary, never on the typing path.
         Native.EOLMode = EndOfLine.Cr;
-        Native.ModEventMask = TextModifications;
+        Native.ModEventMask = TextModifications | IndentationUndoNotifications;
         Native.TabWidth = 4;
         Native.MultiPaste = MultiPaste.Each;
         // Scintilla defaults to a 2000-pixel document width, which displays a
@@ -444,8 +444,10 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private void OnNativeModified(Editor sender, ModifiedEventArgs args)
     {
         if ((args.ModificationType & (int)ModificationFlags.ChangeStyle) != 0) InvalidateBraceStyles();
-        if ((args.ModificationType & (int)TextModifications) == 0) return;
-        ContentVersion++;
+        var textChanged = (args.ModificationType & (int)TextModifications) != 0;
+        if (textChanged) ContentVersion++;
+        if ((args.ModificationType & (int)IndentationUndoNotifications) != 0) OnIndentationUndoNotification(args);
+        if (!textChanged) return;
         ClearMarkdownSearchMatch();
         if (args.Position <= DocumentTitle.SampleBytes) LeadingTextVersion++;
         _lastInsertionStart = (args.ModificationType & (int)ModificationFlags.InsertText) != 0 ? args.Position : -1;
@@ -607,8 +609,14 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     public string GetSelectedText() => Native.GetSelText();
     public void SelectAll() => Native.SelectAll();
-    public void Undo() { if (CanEdit && Native.CanUndo()) Native.Undo(); }
-    public void Redo() { if (CanEdit && Native.CanRedo()) Native.Redo(); }
+    public void Undo()
+    {
+        if (!CanEdit) return;
+        // Undoing a command that hasn't published yet cancels that command.
+        if (!TryCancelLineTransformation() && Native.CanUndo()) Native.Undo();
+    }
+
+    public void Redo() { if (CanEdit && CanRedo) Native.Redo(); }
     public void ClearUndoQueue()
     {
         var modified = Native.Modify;
@@ -794,12 +802,21 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         // snapshots its insertion range. Editing between KeyDown and TextUpdating
         // can otherwise cancel that key's pending text update.
         if (_typedIndentationQueued) FlushTypedIndentation();
+        if (args.Handled) return;
+        // Handle only pending line work here. Outside that case these aliases
+        // retain Scintilla's native key routing, including its text-store queue.
+        if ((args.Key is VirtualKey.Back or VirtualKey.Y) && _lineTransformation != null &&
+            TryHandleLineTransformationAlias(args.Key, KeyboardCommandHandler.GetCurrentModifiers()))
+        {
+            args.Handled = true;
+            return;
+        }
         // A lock covers one TSF update, while composition spans multiple
         // updates. Keep indentation keys on the native input path in both
         // cases, including its queue for keys received during a lock.
         if (args.Key is VirtualKey.Back or VirtualKey.Tab or VirtualKey.Enter
             && (_view.IsComposing || _view.HasTextStoreLock)) return;
-        if (!args.Handled && _keyboardCommandHandler.Handle(args)) args.Handled = true;
+        if (_keyboardCommandHandler.Handle(args)) args.Handled = true;
     }
 
     private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs args)

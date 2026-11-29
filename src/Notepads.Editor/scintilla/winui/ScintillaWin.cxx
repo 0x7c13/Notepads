@@ -4820,10 +4820,12 @@ namespace Scintilla::Internal {
 		}
 	}
 
-	void ScintillaWinUI::ReplaceDocumentWithUndo(Document &replacement)
+	void ScintillaWinUI::ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken)
 	{
 		if (_readLeases || pdoc->IsReadOnly()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
-		pdoc->PrepareWholeDocumentReplacement(replacement);
+		if (undoToken && pdoc->LengthNoExcept() == 0 && replacement.LengthNoExcept() == 0)
+			throw winrt::hresult_invalid_argument();
+		pdoc->PrepareWholeDocumentReplacement(replacement, undoToken);
 		const auto previousLines = pdoc->LinesTotal();
 		auto preparedContraction = ContractionStateCreate(pdoc->IsLarge());
 		preparedContraction->InsertLines(0, previousLines - 1);

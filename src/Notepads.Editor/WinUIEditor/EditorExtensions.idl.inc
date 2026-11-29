@@ -36,3 +36,5 @@
 		// The active journal's writer failed; rotate to a fresh baseline to resume recovery.
 		Boolean JournalFaulted { get; };
 		Windows.Foundation.IAsyncActionWithProgress<UInt64> RestoreUtf8Async(Windows.Storage.Streams.IInputStream baselineStream, UInt64 baselineLength, EditorJournalCheckpoint checkpoint);
+		// Adds a container action to the same undo group as the publication. At least one document must contain text.
+		Windows.Foundation.IAsyncActionWithProgress<UInt64> LoadUtf8WithUndoTokenAsync(Windows.Storage.Streams.IInputStream stream, UInt64 byteLength, Int32 undoToken);

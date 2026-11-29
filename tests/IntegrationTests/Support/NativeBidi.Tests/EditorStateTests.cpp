@@ -74,8 +74,11 @@ void Reject(const std::vector<uint8_t> &bytes, uint64_t length, size_t &checks) 
     catch (const std::runtime_error &) { rejected = true; }
     Require(rejected, checks);
 }
+void WordAt(std::vector<uint8_t> &bytes, size_t offset, uint64_t value) {
+    for (size_t i = 0; i < 8; ++i) bytes[offset + i] = static_cast<uint8_t>(value >> (i * 8));
+}
 void Word(std::vector<uint8_t> &bytes, size_t word, uint64_t value) {
-    for (size_t i = 0; i < 8; ++i) bytes[word * 8 + i] = static_cast<uint8_t>(value >> (i * 8));
+    WordAt(bytes, word * 8, value);
 }
 }
 
@@ -95,13 +98,23 @@ size_t CheckEditorStateTransfer() {
     source.BeginUndoAction();
     source.DeleteChars(0, 3); source.InsertString(0, "XYZ");
     source.EndUndoAction(); source.SetSavePoint();
-    source.BeginUndoAction(); source.InsertString(3, "!"); source.EndUndoAction();
+    const auto redoStart = source.UndoCurrent();
+    constexpr Sci::Position containerToken = 0x4e504910;
+    source.BeginUndoAction();
+    source.AddUndoAction(containerToken, true);
+    source.InsertString(3, "!");
+    source.AddUndoAction(containerToken + 1, true);
+    source.EndUndoAction();
     source.Undo(); // Retain a redo tail and a reachable save point.
     const auto bytes = Encode(source, view, 13, checks);
     for (const size_t chunk : {size_t(1), size_t(7), size_t(65536)}) {
         auto state = Decode(bytes, static_cast<uint64_t>(source.Length()), chunk);
         Require(state.view == view, checks); // Includes affinity, unlike SelectionPosition::operator==.
         Require(state.undo->Current() == source.UndoCurrent() && state.undo->SavePoint() == source.UndoSavePoint(), checks);
+        Require(state.undo->Type(redoStart) == 0x102 && state.undo->Position(redoStart) == containerToken &&
+            state.undo->Length(redoStart) == 0, checks);
+        Require(state.undo->Type(redoStart + 2) == 2 && state.undo->Position(redoStart + 2) == containerToken + 1 &&
+            state.undo->Length(redoStart + 2) == 0, checks);
         Document target(DocumentOption::Default);
         target.SetDBCSCodePage(CpUtf8); target.InsertString(0, Text(source));
         target.ReplaceUndoHistory(std::move(state.undo), state.collectingUndo);
@@ -122,9 +135,16 @@ size_t CheckEditorStateTransfer() {
     // The first action follows the header and two selections. Reject unknown action
     // kinds, negative positions, and histories whose delete exceeds the real extent.
     for (const auto [word, value] : std::array<std::pair<size_t, uint64_t>, 3>{{
-        {39, 2}, {40, UINT64_MAX}, {40, static_cast<uint64_t>(source.Length() + 1)}}}) {
+        {39, 3}, {40, UINT64_MAX}, {40, static_cast<uint64_t>(source.Length() + 1)}}}) {
         auto invalid = bytes; Word(invalid, word, value); Reject(invalid, source.Length(), checks);
     }
+    auto invalidToken = bytes;
+    WordAt(invalidToken, invalidToken.size() - 16, uint64_t{INT32_MAX} + 1);
+    Reject(invalidToken, source.Length(), checks);
+    auto attributedText = bytes;
+    WordAt(attributedText, attributedText.size() - 8, 1);
+    attributedText.push_back('x');
+    Reject(attributedText, source.Length(), checks);
     auto extra = bytes; extra.push_back(0); Reject(extra, source.Length(), checks);
 
     source.Redo(); source.SetSavePoint(); source.Undo();

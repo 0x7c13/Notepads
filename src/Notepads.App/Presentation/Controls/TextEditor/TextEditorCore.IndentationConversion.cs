@@ -12,14 +12,57 @@ using Notepads.Features.Documents.IO;
 using Notepads.Features.Documents.Storage;
 using Notepads.Features.Documents.Text;
 using Notepads.Infrastructure.Threading;
+using WinUIEditor;
 
 namespace Notepads.Presentation.Controls.TextEditor;
 
 public sealed partial class TextEditorCore
 {
+    // Keep both overrides in the container token so live tab transfers can
+    // carry the action without a separate managed history.
+    private const int IndentationUndoToken = 0x4e504900;
+    private const ModificationFlags IndentationUndoNotifications = ModificationFlags.Container | ModificationFlags.LastStepInUndoRedo;
+    private int? _pendingIndentationUndoOverride;
+
+    private void ApplyConvertedIndentation(int value)
+    {
+        if (value != 0 || IndentationOverride == 0) ResetDetectedIndentation();
+        if (IndentationOverride != value) SetIndentationOverride(value);
+        else IndentationChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnIndentationUndoNotification(ModifiedEventArgs args)
+    {
+        var flags = (ModificationFlags)args.ModificationType;
+        if ((flags & ModificationFlags.Container) != 0 && (args.Token & ~0xff) == IndentationUndoToken)
+        {
+            var before = ((args.Token >> 4) & 0xf) - 1;
+            var after = (args.Token & 0xf) - 1;
+            if (IsIndentationOverride(before) && IsIndentationOverride(after))
+            {
+                // A conversion that leaves the mode alone must not overwrite
+                // a later manual choice, but still refresh automatic detection.
+                _pendingIndentationUndoOverride = before == after ? IndentationOverride :
+                    (flags & ModificationFlags.Undo) != 0 ? before : after;
+            }
+        }
+        // Undo can encounter the token before the text steps. Wait for the
+        // completed group so automatic indentation sees the restored text.
+        if ((flags & ModificationFlags.LastStepInUndoRedo) != 0 && _pendingIndentationUndoOverride is int value)
+        {
+            _pendingIndentationUndoOverride = null;
+            ApplyConvertedIndentation(value);
+        }
+    }
+
     internal async Task ConvertIndentationAsync(bool useTabs, Guid ownerId, CancellationToken cancellation = default)
     {
         if (!CanConvertIndentation || useTabs && _language.Id == "yaml") return;
+        var effective = EffectiveIndentation;
+        var spaces = effective > 0 ? effective : 4;
+        // Keep automatic detection for units outside the explicit menu presets.
+        var targetOverride = useTabs ? -1 : spaces is 2 or 4 or 8 ? spaces : 0;
+        var undoToken = IndentationUndoToken | ((IndentationOverride + 1) << 4) | (targetOverride + 1);
         var selectionMode = Native.SelectionMode;
         var rectangle = selectionMode == WinUIEditor.SelectionMode.Rectangle;
         var rectangularBounds = rectangle || selectionMode == WinUIEditor.SelectionMode.Thin;
@@ -52,11 +95,17 @@ public sealed partial class TextEditorCore
                     ownerId, cancellation);
             }
             cancellation.ThrowIfCancellationRequested();
-            if (!changed || _disposed) return;
+            if (_disposed) return;
+            if (!changed)
+            {
+                SetIndentationOverride(targetOverride);
+                return;
+            }
             using var source = await candidate.OpenReadStreamAsync(cancellation);
             using var stream = source.AsInputStream();
-            await Native.LoadUtf8Async(stream, (ulong)candidate.ByteLength, preserveUndo: true).AsCompletionTask(cancellation);
+            await Native.LoadUtf8WithUndoTokenAsync(stream, (ulong)candidate.ByteLength, undoToken).AsCompletionTask(cancellation);
             if (_disposed) return;
+            ApplyConvertedIndentation(targetOverride);
             if (rectangularBounds)
             {
                 Native.RectangularSelectionAnchor = Native.FindColumn(rectangleAnchor.Line, rectangleAnchor.Column);
@@ -114,8 +163,6 @@ public sealed partial class TextEditorCore
             // Thin mode also retains its independent rectangular bounds above.
             if (!rectangle) Native.ChangeSelectionMode(selectionMode);
             Native.MoveExtendsSelection = moveExtends;
-            ResetDetectedIndentation();
-            IndentationChanged?.Invoke(this, EventArgs.Empty);
             SetScrollViewerInitPosition(horizontal, vertical, documentLine, subLine, preservePreferredColumn: true, rowOffset: rowOffset);
             Native.ChooseCaretX();
         }

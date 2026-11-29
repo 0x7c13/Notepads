@@ -53,8 +53,38 @@ internal static class IndentationFeatureTests
             }
             finally { await host.Core.DiscardUnattachedEditorAsync(restored); }
         }
+        editor.SetIndentationOverride(2);
         editor.TestNativeCore.Undo();
-        Check(editor.GetText() == original, "One undo reverses the complete conversion through the real editor.");
+        Check(editor.GetText() == original && editor.IndentationOverride == 2,
+            "Undo preserves a later manual override when the conversion only changed text.");
+        editor.TestNativeCore.Redo();
+        var spaces = editor.GetText();
+        Check(spaces == "    中文\r     x\r" && editor.IndentationOverride == 2,
+            "Redo restores the converted text without overwriting the later manual override.");
+        editor.SetIndentationOverride(0);
+        var detected = editor.EffectiveIndentation;
+        var originalLabel = label.Text;
+        var originalAccessibleName = AutomationProperties.GetName(label);
+        var overrideChanges = 0;
+        editor.IndentationOverrideChanged += (_, _) => overrideChanges++;
+        await editor.ConvertIndentationAsync(true);
+        var tabs = editor.GetText();
+        var convertedLabel = label.Text;
+        Check(tabs == "\t中文\r\t x\r" && editor.IndentationOverride == -1 && editor.EffectiveIndentation == -1,
+            "Changing the indentation bytes to tabs also selects tab mode.");
+        Check(convertedLabel != originalLabel && overrideChanges == 1, "Conversion updates the status and publishes the override change.");
+        editor.TestNativeCore.Undo();
+        Check(editor.GetText() == spaces && editor.IndentationOverride == 0 && editor.EffectiveIndentation == detected,
+            "One undo restores the space bytes and automatic mode, detected against the restored text.");
+        Check(label.Text == originalLabel && AutomationProperties.GetName(label) == originalAccessibleName && overrideChanges == 2,
+            "Undo restores the visible and accessible status and publishes the override change.");
+        editor.TestNativeCore.Redo();
+        Check(editor.GetText() == tabs && editor.IndentationOverride == -1 && editor.EffectiveIndentation == -1,
+            "One redo reapplies the tab bytes and mode.");
+        Check(label.Text == convertedLabel && overrideChanges == 3, "Redo also publishes and displays the restored override.");
+        editor.TestNativeCore.Undo();
+        editor.TestNativeCore.Undo();
+        Check(editor.GetText() == original, "The conversion's policy action does not add an undo step.");
 
         var second = await NewTabAsync(host.Page);
         var other = (TextEditor)second.ReadyEditor;

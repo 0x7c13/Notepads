@@ -122,7 +122,7 @@ namespace Scintilla::Internal {
 		void ReleaseReadLease() noexcept;
 		std::unique_ptr<WinUIEditor::EditorStateWriter> CaptureEditorState();
 		void PublishEditorState(WinUIEditor::EditorState state);
-		void ReplaceDocumentWithUndo(Document &replacement);
+		void ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken);
 		void PublishPreparedReplacement(Document &replacement, const char *previousText, std::unique_ptr<IContractionState> contraction, bool leased = false);
 		const Document &LeasedDocument() const;
 		Document &DocumentForSaveSnapshot() const;

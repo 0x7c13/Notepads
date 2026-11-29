@@ -239,10 +239,10 @@ void Document::Init() {
 	}
 }
 
-void Document::PrepareWholeDocumentReplacement(Document &replacement) const {
+void Document::PrepareWholeDocumentReplacement(Document &replacement, Sci::Position undoToken) const {
 	if (cb.IsReadOnly() || enteredModification || cb.UndoSequenceDepth())
 		throw Failure(Status::Failure);
-	replacement.cb.PrepareWholeDocumentUndo(cb);
+	replacement.cb.PrepareWholeDocumentUndo(cb, {}, undoToken);
 }
 
 void Document::PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check) const {

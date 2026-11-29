@@ -69,7 +69,7 @@ namespace winrt::WinUIEditor::implementation
 		void ReleaseReadLease() noexcept;
 		std::unique_ptr<::WinUIEditor::EditorStateWriter> CaptureEditorState() { return _scintilla->CaptureEditorState(); }
 		void PublishEditorState(::WinUIEditor::EditorState state) { _scintilla->PublishEditorState(std::move(state)); }
-		void ReplaceDocumentWithUndo(Scintilla::Internal::Document &replacement);
+		void ReplaceDocumentWithUndo(Scintilla::Internal::Document &replacement, int32_t undoToken);
 		void SetLoadedDocument(Scintilla::Internal::Document &replacement);
 		void SetDisplayLineMap(std::vector<Scintilla::Internal::DisplayGap> gaps, std::vector<Scintilla::Internal::TintedLineRange> tints);
 		void SetDisplayColours(unsigned int line, unsigned int gap, unsigned int hatch);

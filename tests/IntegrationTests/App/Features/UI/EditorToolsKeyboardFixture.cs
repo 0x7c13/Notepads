@@ -5,10 +5,12 @@
 
 using System;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
+using Windows.ApplicationModel.Resources;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation;
 using Windows.UI.Xaml.Controls;
@@ -18,8 +20,8 @@ using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
 namespace NotepadsIntegrationTests;
 
-// Supplies a real workspace and observations only. The desktop client opens
-// Find All and dismisses it using physical keys through the XAML event route.
+// Supplies a real workspace and observations only. The desktop client uses
+// physical input for the Find All and selected-line menu commands.
 internal sealed class EditorToolsKeyboardFixture : IAsyncDisposable
 {
     private readonly FeatureTestHost _host;
@@ -46,6 +48,16 @@ internal sealed class EditorToolsKeyboardFixture : IAsyncDisposable
             editor.TestNativeCore.TestFeatureNative.SetSel(0, 0);
             var view = (EditorBaseControl)((Grid)editor.TestNativeCore.Content).Children[0];
             AutomationProperties.SetAutomationId(view, "EditorToolsEditor");
+            var resources = ResourceLoader.GetForCurrentView();
+            var menu = (TextEditorContextFlyout)view.ContextFlyout;
+            var lineTools = menu.Items.OfType<MenuFlyoutSubItem>()
+                .Single(item => item.Text == resources.GetString("EditorTools_SelectedLines"));
+            AutomationProperties.SetAutomationId(lineTools, "EditorTools_SelectedLines");
+            foreach (var key in new[] { "EditorTools_SortAscending", "EditorTools_SortDescending", "EditorTools_RemoveDuplicates" })
+            {
+                var item = lineTools.Items.OfType<MenuFlyoutItem>().Single(action => action.Text == resources.GetString(key));
+                AutomationProperties.SetAutomationId(item, key);
+            }
             editor.ShowFindAndReplaceControl(false);
             var query = Named<FindAndReplaceControl>(editor, "FindAndReplaceControl").TestFindInput;
             query.Text = "cat";

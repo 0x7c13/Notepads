@@ -510,6 +510,11 @@ bool UndoHistory::Validate(intptr_t lengthDocument) const noexcept {
 	intptr_t lengthCurrent = lengthOriginal;
 	for (int act = 0; act < actions.SSize(); act++) {
 		const intptr_t lengthChange = actions.Length(act);
+		if (actions.types[act].at == ActionType::container) {
+			if (lengthChange != 0)
+				return false;
+			continue;
+		}
 		if (actions.Position(act) > lengthCurrent) {
 			// Change outside document.
 			return false;

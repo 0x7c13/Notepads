@@ -21,6 +21,7 @@ using Windows.UI.Xaml.Documents;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation;
 using Windows.UI.Xaml.Automation.Peers;
+using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
 using WinUIEditor;
 using WinRT;
@@ -86,6 +87,51 @@ internal static class EditorToolsFeatureTests
             Check(editor.GetText() == "(中文😀) 中文😀\r  b\r  a\rtail", "Dedup preserves the following line and its separator.");
             core.Undo();
             Check(editor.GetText() == before, "Dedup is a single undo step.");
+
+            host.Page.ShowHideStatusBar(true);
+            var indentationButton = Named<Button>(host.Page, "IndentationIndicatorButton");
+            Check(core.Focus(FocusState.Programmatic), "Line tools start with focus on the document.");
+            native.SetSel(native.PositionFromLine(1), native.PositionFromLine(4));
+            await RunQueuedLineTransformationAsync(editor, SelectedLineOperation.SortDescending, () =>
+                Check(indentationButton.Focus(FocusState.Programmatic), "The user can move focus away while sorting is pending."));
+            Check(editor.GetText() == "(中文😀) 中文😀\r  b\r  b\r  a\rtail" &&
+                ReferenceEquals(FocusManager.GetFocusedElement(), indentationButton),
+                "Completing the sort retains focus on the user's new target.");
+            core.Undo();
+            Check(editor.GetText() == before, "Descending sort is a single undo step.");
+
+            native.SetSel(native.PositionFromLine(1), native.PositionFromLine(4));
+            var undoPosition = native.UndoCurrent;
+            await RunQueuedLineTransformationAsync(editor, SelectedLineOperation.SortDescending, () =>
+            {
+                core.Undo();
+                Check(native.UndoCurrent == undoPosition, "Undo while a sort is queued leaves earlier edits alone.");
+            });
+            Check(editor.GetText() == before && native.UndoCurrent == undoPosition,
+                "The canceled sort never publishes or leaves an undo action.");
+
+            Check(!core.TryHandleLineTransformationAlias(VirtualKey.Back, VirtualKeyModifiers.Menu) &&
+                !core.TryHandleLineTransformationAlias(VirtualKey.Y, VirtualKeyModifiers.Control),
+                "Regular undo and redo aliases continue through the native keyboard path.");
+            native.SetSel(native.PositionFromLine(1), native.PositionFromLine(4));
+            await RunQueuedLineTransformationAsync(editor, SelectedLineOperation.SortDescending, () =>
+            {
+                Check(core.TryHandleLineTransformationAlias(VirtualKey.Y, VirtualKeyModifiers.Control),
+                    "Ctrl+Y does not redo earlier history during a pending sort.");
+                Check(core.TryHandleLineTransformationAlias(VirtualKey.Back, VirtualKeyModifiers.Menu),
+                    "Alt+Backspace cancels a pending sort.");
+            });
+            Check(editor.GetText() == before && native.UndoCurrent == undoPosition,
+                "The aliases leave the prior history alone and the canceled sort never publishes.");
+
+            native.SetSel(native.PositionFromLine(1), native.PositionFromLine(4));
+            await RunQueuedLineTransformationAsync(editor, SelectedLineOperation.SortDescending, () =>
+            {
+                native.SetSel(native.PositionFromLine(2), native.PositionFromLine(4));
+                Check(!core.CanTransformSelectedLines, "A pending command keeps a second transform from being queued.");
+            });
+            Check(editor.GetText() == before && native.UndoCurrent == undoPosition,
+                "A queued transform does not apply to a subsequently selected range.");
 
             var selection = native.SelectionRevision;
             var found = await core.FindAllAsync(new SearchContext("中文😀", true), CancellationToken.None);
@@ -267,6 +313,23 @@ internal static class EditorToolsFeatureTests
                 target.TestFindAllList.SelectedIndex == 0 &&
                 target.TestFindAllList.ContainerFromIndex(0) is ListViewItem first && first.FocusState == FocusState.Pointer,
                 "The result panel finishes opening before the next sizing action.");
+        }
+    }
+
+    private static async Task RunQueuedLineTransformationAsync(TextEditor editor, SelectedLineOperation operation, Action whileQueued)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holder = editor.TestHoldDocumentOperationAsync(() => release.Task);
+        var transform = editor.TransformSelectedLinesAsync(operation);
+        try
+        {
+            Check(!transform.IsCompleted, "The operation waits for the document gate.");
+            whileQueued();
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Task.WhenAll(holder, transform);
         }
     }
 

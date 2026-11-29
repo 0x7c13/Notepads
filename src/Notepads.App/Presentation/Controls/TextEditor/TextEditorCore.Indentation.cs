@@ -35,6 +35,7 @@ public sealed partial class TextEditorCore
     private int _indentationOverride;
     private DispatcherTimer _indentationStatusTimer;
     internal event EventHandler IndentationChanged;
+    internal event EventHandler IndentationOverrideChanged;
     internal int IndentationOverride => _indentationOverride;
     internal int EffectiveIndentation
     {
@@ -46,13 +47,16 @@ public sealed partial class TextEditorCore
     }
     internal bool CanConvertIndentation => CanEdit && !_view.IsComposing && !_view.HasTextStoreLock;
 
+    private static bool IsIndentationOverride(int value) => value is 0 or -1 or 2 or 4 or 8;
+
     internal void SetIndentationOverride(int value)
     {
-        if (value is not (0 or -1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(value));
+        if (!IsIndentationOverride(value)) throw new ArgumentOutOfRangeException(nameof(value));
         if (_indentationOverride == value) return;
         _indentationOverride = value;
         if (value == 0) ResetDetectedIndentation();
         IndentationChanged?.Invoke(this, EventArgs.Empty);
+        IndentationOverrideChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void QueueIndentationStatus()

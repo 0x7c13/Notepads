@@ -81,8 +81,12 @@ EditorStateRange GetRange(std::span<const uint8_t> bytes, size_t word) {
     return {{Get(bytes, word), Get(bytes, word + 1), Boolean(Get(bytes, word + 2))},
         {Get(bytes, word + 3), Get(bytes, word + 4), Boolean(Get(bytes, word + 5))}};
 }
+bool IsContainerAction(int type) {
+    return (type & ~0x100) == static_cast<int>(ActionType::container);
+}
 void ValidateAction(int type, uint64_t position, uint64_t length) {
-    Require((type & ~0x101) == 0 && position <= INT32_MAX && length <= MaximumEditorStateBytes);
+    Require(position <= INT32_MAX &&
+        (IsContainerAction(type) ? length == 0 : (type & ~0x101) == 0 && length <= MaximumEditorStateBytes));
 }
 void CheckReplay(const UndoHistory &undo, int current, uint64_t documentLength) {
     // Check each actual deletion extent, not just the resulting document length.
@@ -92,13 +96,17 @@ void CheckReplay(const UndoHistory &undo, int current, uint64_t documentLength) 
         else { Require(count <= length - position); length -= count; }
     };
     uint64_t length = documentLength;
-    for (int i = current; i-- > 0;)
-        step(length, static_cast<uint64_t>(undo.Position(i)), static_cast<uint64_t>(undo.Length(i)),
-            (undo.Type(i) & 1) != 0);
+    for (int i = current; i-- > 0;) {
+        if (!IsContainerAction(undo.Type(i)))
+            step(length, static_cast<uint64_t>(undo.Position(i)), static_cast<uint64_t>(undo.Length(i)),
+                (undo.Type(i) & 1) != 0);
+    }
     length = documentLength;
-    for (int i = current; i < undo.Actions(); ++i)
-        step(length, static_cast<uint64_t>(undo.Position(i)), static_cast<uint64_t>(undo.Length(i)),
-            (undo.Type(i) & 1) == 0);
+    for (int i = current; i < undo.Actions(); ++i) {
+        if (!IsContainerAction(undo.Type(i)))
+            step(length, static_cast<uint64_t>(undo.Position(i)), static_cast<uint64_t>(undo.Length(i)),
+                (undo.Type(i) & 1) == 0);
+    }
 }
 }
 
@@ -217,7 +225,7 @@ void EditorStateReader::ReadRecord() {
         _state.view.selections.push_back(range);
         if (_state.view.selections.size() == _selections) NextAction();
     } else {
-        const auto type = Bounded(Get(_record, 0), 0x101);
+        const auto type = Bounded(Get(_record, 0), 0x102);
         const auto position = Get(_record, 1);
         _textRemaining = Get(_record, 2);
         ValidateAction(static_cast<int>(type), position, _textRemaining);

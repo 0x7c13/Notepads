@@ -265,6 +265,51 @@ function Wait-EditorText([string] $Expected, [string] $Label) {
     return $state
 }
 
+function Find-ToolsControl([string] $Id, [switch] $Optional) {
+    $condition = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int] $session.ProcessId),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $Id))
+    $control = [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+    if (!$control -and !$Optional) { throw "The editor tools control is unavailable: $Id" }
+    return $control
+}
+
+function Wait-ToolsState([scriptblock] $Condition, [string] $Label) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $state = Invoke-EditorTestCommand $session 'editor-tools-state'
+        if (& $Condition $state) { $script:checks++; return $state }
+        Start-Sleep -Milliseconds 25
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "${Label}: $($state | ConvertTo-Json -Compress)"
+}
+
+function Wait-ToolsText([string] $Expected, [string] $Label) {
+    $expectedBytes = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Expected))
+    $null = Wait-ToolsState { param($state) $state.toolsText64 -ceq $expectedBytes } $Label
+}
+
+function Activate-ToolsMenuItem([string] $Id) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        Assert-EditorTestAlive $session
+        $item = Find-ToolsControl $Id -Optional
+        if ($item -and $item.Current.IsEnabled -and !$item.Current.IsOffscreen) {
+            # Cascading XAML menus can have a separate popup HWND. Keep the
+            # mouse input guard intact and activate the owned UIA item by key.
+            if (![PackagedAppDriver]::IsForeground([uint32] $session.ProcessId)) {
+                throw 'The isolated editor lost the foreground before menu activation.'
+            }
+            [EditorAutomationInput]::RequireIdle()
+            $item.SetFocus()
+            Send-EditorKey 0x0d -Target $item
+            return
+        }
+        Start-Sleep -Milliseconds 25
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The owned editor menu item did not become available: $Id"
+}
+
 function Assert-EditorForeground {
     Assert-EditorTestAlive $session
     $current = $element.Current
@@ -1883,24 +1928,49 @@ try {
         }
     }
 
+    Test-Case 'Selected lines context menu restores focus for physical Ctrl+Z' {
+        try {
+            $null = Invoke-EditorTestCommand $session 'editor-tools-start'
+            $query = Find-ToolsControl 'EditorToolsQuery'
+            Send-EditorKey 0x1b -Target $query
+            $null = Wait-ToolsState { param($state) $state.toolsQueryVisible -eq 'False' } 'Escape closes the query'
+            $body = Find-ToolsControl 'EditorToolsEditor'
+            Send-EditorKey 0x44 -Control $true -Target $body
+            $original = [string]::Join([char]13, @('cat one', 'cat one', 'cat two', 'cat three'))
+            Wait-ToolsText $original 'Duplicate line prepares the selected-lines fixture'
+
+            foreach ($command in @(
+                @{ Id = 'EditorTools_SortAscending'; Lines = @('cat one', 'cat one', 'cat three', 'cat two') },
+                @{ Id = 'EditorTools_SortDescending'; Lines = @('cat two', 'cat three', 'cat one', 'cat one') },
+                @{ Id = 'EditorTools_RemoveDuplicates'; Lines = @('cat one', 'cat two', 'cat three') }
+            )) {
+                Send-EditorKey 0x41 -Control $true -Target $body
+                $textPattern = $body.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+                $range = $textPattern.DocumentRange
+                $range.MoveEndpointByRange($endEndpoint, $range, $startEndpoint)
+                $range.ExpandToEnclosingUnit($characterUnit)
+                $glyph = $range.GetBoundingRectangles()[0]
+                [EditorAutomationInput]::RightClick([uint32] $session.ProcessId,
+                    [int] [Math]::Round($glyph.Left + $glyph.Width / 2), [int] [Math]::Round($glyph.Top + $glyph.Height / 2))
+                Activate-ToolsMenuItem 'EditorTools_SelectedLines'
+                Activate-ToolsMenuItem $command.Id
+                $transformed = [string]::Join([char]13, $command.Lines)
+                Wait-ToolsText $transformed "Actual menu activation applies $($command.Id)"
+                # Text can publish before the cascading menu finishes closing.
+                # Observe focus return without clicking or setting focus.
+                $null = Wait-ToolsState { $body.Current.HasKeyboardFocus } "The menu returns focus after $($command.Id)"
+                Send-EditorKey 0x5a -Control $true -Target $body
+                Wait-ToolsText $original "One physical Ctrl+Z restores the original lines after $($command.Id)"
+                Send-EditorKey 0x59 -Control $true -Target $body
+                Wait-ToolsText $transformed "Native Ctrl+Y redoes $($command.Id)"
+                Send-EditorKey 0x08 -Alt $true -Target $body
+                Wait-ToolsText $original "Native Alt+Backspace undoes $($command.Id)"
+            }
+        }
+        finally { $null = Invoke-EditorTestCommand $session 'editor-tools-stop' }
+    }
+
     Test-Case 'Find All resizing, runtime height and physical Escape' {
-        function Find-ToolsControl([string] $Id, [switch] $Optional) {
-            $condition = [Windows.Automation.AndCondition]::new(
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int] $session.ProcessId),
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $Id))
-            $control = [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
-            if (!$control -and !$Optional) { throw "The editor tools control is unavailable: $Id" }
-            return $control
-        }
-        function Wait-ToolsState([scriptblock] $Condition, [string] $Label) {
-            $deadline = [DateTime]::UtcNow.AddSeconds(5)
-            do {
-                $state = Invoke-EditorTestCommand $session 'editor-tools-state'
-                if (& $Condition $state) { $script:checks++; return $state }
-                Start-Sleep -Milliseconds 25
-            } while ([DateTime]::UtcNow -lt $deadline)
-            throw "$Label`: $($state | ConvertTo-Json -Compress)"
-        }
         function Send-ToolsKey($Target, [int] $Key, [bool] $Control = $false, [bool] $Alt = $false) {
             Send-EditorKey -Key $Key -Control $Control -Alt $Alt -Target $Target
         }
