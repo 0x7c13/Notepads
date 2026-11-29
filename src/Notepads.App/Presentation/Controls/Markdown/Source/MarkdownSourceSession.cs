@@ -183,7 +183,7 @@ internal sealed partial class MarkdownSourceSession : IDisposable
         RequestFullSync();
     }
 
-    private static MarkdownExtensions ExtensionsFor(MarkdownFrontMatterStyle style) =>
+    internal static MarkdownExtensions ExtensionsFor(MarkdownFrontMatterStyle style) =>
         MarkdownExtensions.Math | MarkdownExtensions.Mermaid | MarkdownExtensions.HtmlBlocks | MarkdownExtensions.HtmlInline |
         MarkdownExtensions.HeadingIds |
         MarkdownExtensions.Footnotes |

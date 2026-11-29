@@ -225,6 +225,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Lề ngang (đơn vị：％)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Phần trăm chiều rộng hoặc chiều cao của giấy</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Lỗi in:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Định dạng in Markdown</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Bản xem trước đã định dạng</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Văn bản Markdown gốc</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>Không in được</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Thiết bị này không hỗ trợ tính năng in</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Lề dọc (đơn vị：％)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

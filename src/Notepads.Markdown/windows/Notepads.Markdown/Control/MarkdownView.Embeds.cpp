@@ -43,6 +43,12 @@ namespace winrt::Notepads::Markdown::implementation
     Windows::Foundation::Collections::IVectorView<Markdown::MarkdownNoteEmbedSlot> MarkdownView::GetVisibleNoteEmbeds()
     {
         CheckUiThread();
+        return CollectNoteEmbeds(std::nullopt, false);
+    }
+
+    Windows::Foundation::Collections::IVectorView<Markdown::MarkdownNoteEmbedSlot> MarkdownView::CollectNoteEmbeds(
+        std::optional<Rect> const &clip, bool mountedOnly)
+    {
         auto slots = single_threaded_vector<Markdown::MarkdownNoteEmbedSlot>();
         if (_presented.inspection || !ReadingAvailable() || !_viewportOverlay || !_presented.frame || !_presented.frame->measuredBlocks ||
             _presented.frame->measuredBlocks->empty())
@@ -56,9 +62,16 @@ namespace winrt::Notepads::Markdown::implementation
             [](auto const &object, auto offset) { return object.text.end <= offset; });
         for (auto it = first; it != objects.end() && it->text.start < end && slots.Size() < _noteEmbeds.size(); ++it)
         {
-            if (it->kind == ReadingObjectKind::NoteEmbed)
-                if (auto bounds = NoteEmbedBounds(it->text))
-                    slots.Append({it->object, hstring{std::wstring_view(it->input.data(), it->input.size())}, *bounds});
+            if (it->kind != ReadingObjectKind::NoteEmbed)
+                continue;
+            if (mountedOnly && std::none_of(_noteEmbeds.begin(), _noteEmbeds.end(), [&](auto const &slot)
+                { return slot.child && slot.object == it->object && slot.textGeneration == snapshot->token; }))
+                continue;
+            auto bounds = NoteEmbedBounds(it->text);
+            if (!bounds || (clip && (bounds->X >= clip->X + clip->Width || bounds->X + bounds->Width <= clip->X ||
+                bounds->Y >= clip->Y + clip->Height || bounds->Y + bounds->Height <= clip->Y)))
+                continue;
+            slots.Append({it->object, hstring{std::wstring_view(it->input.data(), it->input.size())}, *bounds});
         }
         return slots.GetView();
     }
@@ -105,12 +118,30 @@ namespace winrt::Notepads::Markdown::implementation
                 return std::lower_bound(entries.begin(), entries.end(), slot->object,
                     [](auto const &entry, uint32_t object) { return entry.object < object; });
             };
+            size_t fittedDescendants{};
+            if (_printLayout && implementation->_noteEmbedExtents)
+                for (auto const &extent : *implementation->_noteEmbedExtents)
+                    fittedDescendants += 1 + extent.fittedDescendants;
             if (_noteEmbedExtents)
             {
                 auto prior = find(*_noteEmbedExtents);
-                if (prior != _noteEmbedExtents->end() && prior->object == slot->object && prior->height == height)
-                    return;
+                if (prior != _noteEmbedExtents->end() && prior->object == slot->object)
+                {
+                    // A rewind can recreate a child before its off-paper descendants are fitted.
+                    // Keep the committed extent until the reconstructed subtree can be measured.
+                    if (slot->restoringPrintExtent && fittedDescendants < prior->fittedDescendants &&
+                        frame->descriptors && std::ranges::any_of(frame->descriptors->objects,
+                            [](auto const &object) { return object.kind == ReadingObjectKind::NoteEmbed; }))
+                    {
+                        slot->fittedHeight = prior->height;
+                        return;
+                    }
+                    slot->restoringPrintExtent = false;
+                    if (prior->height == height && prior->fittedDescendants == fittedDescendants)
+                        return;
+                }
             }
+            slot->restoringPrintExtent = false;
             // The owning reading budget funds retained geometry. Keep it when
             // a child leaves the viewport so scrolling does not resize the source.
             auto memory = main->Memory();
@@ -120,10 +151,11 @@ namespace winrt::Notepads::Markdown::implementation
             if (_noteEmbedExtents)
                 *extents = *_noteEmbedExtents;
             auto at = find(*extents);
+            const Extent fit{slot->object, height, fittedDescendants};
             if (at != extents->end() && at->object == slot->object)
-                at->height = height;
+                *at = fit;
             else
-                extents->insert(at, {slot->object, height});
+                extents->insert(at, fit);
             CaptureImageAnchorBeforeChange();
             _noteEmbedExtents = std::move(extents);
             StartPreviewLayout();
@@ -172,7 +204,7 @@ namespace winrt::Notepads::Markdown::implementation
             RaiseNoteEmbedStructureChanged();
             return true;
         }
-        if (!ReadingAvailable() || !_viewportOverlay)
+        if (!ReadingAvailable() || !_viewportOverlay || (_printLayout && !PrintNoteBranchVisible()))
             return false;
         auto snapshot = AutomationSnapshot();
         if (snapshot->document != document || snapshot->revision != revision || snapshot->token != textGeneration ||
@@ -215,6 +247,7 @@ namespace winrt::Notepads::Markdown::implementation
             throw;
         }
         *free = {objectId, textGeneration, child};
+        free->restoringPrintExtent = _printLayout;
         // A unique, exact authored export can be followed through the byte
         // edit stream without treating transient parse IDs as stable identity.
         try
@@ -289,6 +322,25 @@ namespace winrt::Notepads::Markdown::implementation
         _noteSectionTitle = title;
     }
 
+    bool MarkdownView::PrintNoteBranchVisible()
+    {
+        if (Visibility() != Visibility::Visible)
+            return false;
+        if (!_isEmbeddedChild)
+            return true;
+        auto parent = _noteParentView.get();
+        return parent && parent->PrintNoteBranchVisible();
+    }
+
+    void MarkdownView::CompleteHiddenPrintNoteUpdates() noexcept
+    {
+        if (_previewUpdate)
+            _previewUpdate->Complete(Markdown::DocumentUpdateStatus::NotLoaded);
+        for (auto const &slot : _noteEmbeds)
+            if (slot.child)
+                winrt::get_self<MarkdownView>(slot.child)->CompleteHiddenPrintNoteUpdates();
+    }
+
     void MarkdownView::UpdateNoteEmbeds()
     {
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
@@ -297,7 +349,9 @@ namespace winrt::Notepads::Markdown::implementation
 #endif
         if (std::none_of(_noteEmbeds.begin(), _noteEmbeds.end(), [](auto const &slot) { return !!slot.child; }))
             return;
-        auto visible = GetVisibleNoteEmbeds();
+        // Print admission selects paper-visible notes. Earlier viewport rows
+        // must not displace a mounted note on a clamped final paper page.
+        auto visible = CollectNoteEmbeds(std::nullopt, _printLayout);
         bool changed{};
         for (auto const &slot : _noteEmbeds)
         {
@@ -314,7 +368,15 @@ namespace winrt::Notepads::Markdown::implementation
                         break;
                     }
             if (!found)
+            {
+                if (_printLayout)
+                {
+                    // A reflow can hide a whole branch while the print caller
+                    // is waiting for a descendant's first viewport.
+                    winrt::get_self<MarkdownView>(slot.child)->CompleteHiddenPrintNoteUpdates();
+                }
                 slot.child.Visibility(Visibility::Collapsed);
+            }
             changed |= prior != slot.child.Visibility();
         }
         if (changed)

@@ -19,6 +19,7 @@ internal static class MarkdownCoreReadingTests
     {
         string[] expected =
         [
+            "reading_print_note_line_boundary",
             "reading_snapshot_inline_main", "reading_snapshot_cr_lf_crlf", "reading_snapshot_table_task_image",
             "reading_snapshot_empty_main", "reading_snapshot_scalar_batch_boundary",
             "reading_snapshot_faults_and_owners", "reading_snapshot_math_source_export",

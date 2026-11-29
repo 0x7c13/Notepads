@@ -280,6 +280,7 @@ namespace Notepads::Markdown::Native
         void Desire(uint32_t object, notepads_markdown_image_target const &target);
         std::shared_ptr<NativeImageRequest> Start(uint32_t object, uint32_t kind = NOTEPADS_MARKDOWN_IMAGE_AUTO);
         uint64_t StateGeneration() const;
+        bool RetryEligible(uint32_t object) const;
         NativeImageSnapshot Snapshot() const;
         void Evict(uint32_t object);
         void ReplaceSource(uint32_t object);

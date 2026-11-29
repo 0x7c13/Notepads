@@ -6,7 +6,9 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d"
-    Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    Background="White"
+    FlowDirection="LeftToRight"
+    HighContrastAdjustment="None">
 
     <Grid x:Name="PrintableArea">
         <Grid.RowDefinitions>
@@ -20,8 +22,9 @@
             <TextBlock x:Name="HeaderTextBlock" Foreground="Black" TextAlignment="Center" TextWrapping="Wrap"/>
         </StackPanel>
 
-        <RichTextBlock Foreground="Black" x:Name="TextContent" Grid.Row="1" OverflowContentTarget="{Binding ElementName=ContinuationPageLinkedContainer}"
-            IsTextSelectionEnabled="True" TextAlignment="Left" VerticalAlignment="Top" HorizontalAlignment="Left">
+        <RichTextBlock Foreground="Black" x:Name="TextContent" Grid.Row="1"
+            IsTextSelectionEnabled="True" TextWrapping="Wrap" TextAlignment="Left"
+            VerticalAlignment="Top" HorizontalAlignment="Left">
             <Paragraph x:Name="TextEditorContent"></Paragraph>
         </RichTextBlock>
         

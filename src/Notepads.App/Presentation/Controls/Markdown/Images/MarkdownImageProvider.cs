@@ -21,7 +21,7 @@ using Windows.Storage.Streams;
 namespace Notepads.Presentation.Controls.Markdown;
 
 [WinRT.GeneratedWinRTExposedType]
-internal sealed partial class MarkdownImageProvider : IMarkdownImageProvider, IDisposable
+internal sealed partial class MarkdownImageProvider : IMarkdownImageProvider, IDisposable, IAsyncDisposable
 {
     // Host buffering is separately bounded; it is not part of the engine's ledger.
     private const ulong MaximumHostEncodedBytes = MarkdownDataImage.MaximumEncodedBytes;
@@ -402,6 +402,12 @@ internal sealed partial class MarkdownImageProvider : IMarkdownImageProvider, ID
             }
             CompleteIfRetired();
         }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try { Dispose(); }
+        finally { await Completion.ConfigureAwait(false); }
     }
 
     private void RetireOperation()

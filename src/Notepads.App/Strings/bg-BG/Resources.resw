@@ -224,6 +224,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Хоризонтален марж (в %)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Процент от ширината или височината на хартията</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Грешка при печат:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Формат за печат на Markdown</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Форматиран преглед</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Оригинален текст на Markdown</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>Отпечатването не беше успешно</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Печатът не се поддържа на това устройство</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Вертикален марж (в %)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

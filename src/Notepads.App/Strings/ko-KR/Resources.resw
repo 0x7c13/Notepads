@@ -225,6 +225,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>가로 여백 (%)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>용지 너비 또는 높이의 백분율</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>출력 중 오류:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Markdown 인쇄 형식</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>서식이 적용된 미리보기</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Markdown 원문</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>출력에 실패했습니다</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>이 장치에서 인쇄가 지원되지 않습니다</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>수직 여백 (%)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

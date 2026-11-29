@@ -225,6 +225,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Margine orizzontale (in %)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Percentuale della larghezza o dell’altezza del foglio</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Errore di stampa:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Formato di stampa Markdown</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Anteprima formattata</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Testo Markdown originale</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>Stampa fallita</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Stampa non supportata dal dispositivo</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Margine verticale (in %)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

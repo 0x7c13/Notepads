@@ -278,6 +278,16 @@ namespace Notepads.Markdown
     runtimeclass MarkdownView : Windows.UI.Xaml.Controls.Control
     {
         MarkdownView();
+        void ConfigureForPrinting();
+        // Returns when the requested print viewport is current, or the document has ended.
+        Boolean PreparePrintViewport(Double top, Double height);
+        Windows.Foundation.Collections.IVectorView<MarkdownNoteEmbedSlot> GetPrintNoteEmbeds(Double top, Double height, out Double bottom);
+        // Null with unchanged nextTop means the page is still settling.
+        // Null with -1 ends the document, and -2 requests re-pagination after a changed page break.
+        // After -2, PrintRestartTop identifies the earliest affected position in the laid-out document.
+        Windows.UI.Xaml.Media.Imaging.WriteableBitmap RenderPrintPage(
+            Double top, Double height, out Double nextTop);
+        Double PrintRestartTop{ get; };
         Windows.Foundation.IAsyncOperation<DocumentUpdateResult> SetDocumentAsync(
             Guid documentId, UInt64 revision, UInt8[] utf8);
         Windows.Foundation.IAsyncOperation<DocumentUpdateResult> SetDocumentWithExtensionsAsync(

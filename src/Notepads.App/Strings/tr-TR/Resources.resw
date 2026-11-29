@@ -225,6 +225,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Yatay Kenar Boşluğu (yüzde olarak)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Kağıt genişliğinin veya yüksekliğinin yüzdesi</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Yazdırma hatası:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Markdown yazdırma biçimi</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Biçimlendirilmiş önizleme</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Özgün Markdown metni</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>Yazdırılamadı</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Bu cihazda yazdırma desteklenmiyor</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Dikey Kenar Boşluğu (yüzde olarak)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

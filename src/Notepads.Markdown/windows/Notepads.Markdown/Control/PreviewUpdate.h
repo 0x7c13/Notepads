@@ -21,7 +21,7 @@ namespace winrt::Notepads::Markdown::implementation
         // edit channel after a lifecycle or input synchronization failure.
         bool fullSynchronization{};
         bool incrementalEdit{};
-        bool waitForEmbeddedViewport{};
+        bool waitForViewport{};
         bool surfaceRecovery{};
         winrt::handle completed{::CreateEventExW(nullptr, nullptr, CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS)};
         // Pending -> publishing or completing -> done. Publication and Cancel compete once.
@@ -62,7 +62,7 @@ namespace winrt::Notepads::Markdown::implementation
         }
         void CompleteViewportWait() noexcept
         {
-            if (!waitForEmbeddedViewport)
+            if (!waitForViewport)
                 Complete(Markdown::DocumentUpdateStatus::NotLoaded);
         }
         bool Claim() noexcept

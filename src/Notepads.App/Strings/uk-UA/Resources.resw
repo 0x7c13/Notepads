@@ -225,6 +225,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Горизонтальний відступ (%)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Відсоток ширини або висоти паперу</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Помилка друку:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Формат друку Markdown</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Попередній перегляд із форматуванням</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Початковий текст Markdown</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>Не вдалося виконати друк</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Друк не підтримується на цьому пристрої</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Вертикальний відступ (%)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

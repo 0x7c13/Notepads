@@ -1420,6 +1420,15 @@ namespace Notepads::Markdown::Native
         return generation;
     }
 
+    bool NativeImagePolicy::RetryEligible(uint32_t object) const
+    {
+        std::lock_guard guard(_mutex);
+        uint32_t eligible{};
+        auto error = CorePod<notepads_markdown_core_error>();
+        Check(notepads_markdown_image_policy_retry(_policy, object, &eligible, &error));
+        return eligible != 0;
+    }
+
     NativeImageSnapshot NativeImagePolicy::Snapshot() const
     {
         std::lock_guard guard(_mutex);

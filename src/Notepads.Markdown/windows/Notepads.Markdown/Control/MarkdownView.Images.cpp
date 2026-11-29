@@ -105,6 +105,40 @@ namespace winrt::Notepads::Markdown::implementation
             }
             return count;
         }
+
+        size_t PrintImageAdmissions(Native::PreviewFrame const &frame, Native::SemanticDescriptors const &descriptors,
+                                    double top, double bottom,
+                                    std::array<ImageAdmission, NOTEPADS_MARKDOWN_IMAGE_MAX_ENTRIES> &selected)
+        {
+            size_t count{};
+            const auto &objects = descriptors.objects;
+            for (const auto &visual : frame.Blocks())
+            {
+                if (visual.block.y >= bottom || visual.block.y + visual.measuredHeight <= top)
+                    continue;
+                for (const auto &text : visual.texts)
+                {
+                    for (const auto &image : text.images)
+                    {
+                        const auto y = visual.block.y + text.y + image.y;
+                        // A limited image can have no placeholder height. Its
+                        // inline position can still belong to the current page.
+                        if (image.note || y >= bottom || (y < top && y + image.height <= top))
+                            continue;
+                        const auto position = text.logicalStart + image.offset;
+                        auto descriptor = std::lower_bound(objects.begin(), objects.end(), position,
+                            [](auto const &object, auto offset) { return object.text.start < offset; });
+                        if (descriptor == objects.end() || descriptor->text.start != position ||
+                            descriptor->kind != Native::ReadingObjectKind::Image || descriptor->object != image.object)
+                            throw hresult_error(E_UNEXPECTED);
+                        selected[count++] = {&*descriptor, 0, true};
+                        if (count == selected.size())
+                            return count;
+                    }
+                }
+            }
+            return count;
+        }
     }
 
     // One paid block; neither its intrusive references nor its TP context keep
@@ -1308,6 +1342,9 @@ namespace winrt::Notepads::Markdown::implementation
 
     bool MarkdownView::ImageAnimationVisible() const
     {
+        // Every paper slice of an animated image uses the same first frame.
+        if (_printLayout)
+            return false;
         auto window = Windows::UI::Core::CoreWindow::GetForCurrentThread();
         using Windows::UI::Xaml::Visibility;
         if (!_loaded || this->Visibility() != Visibility::Visible || (window && !window.Visible()))
@@ -1593,7 +1630,10 @@ namespace winrt::Notepads::Markdown::implementation
             coordinator->PrepareIntrinsics(source->memory, *descriptors);
             auto snapshot = coordinator->policy->Snapshot();
             std::array<ImageAdmission, NOTEPADS_MARKDOWN_IMAGE_MAX_ENTRIES> selected;
-            auto selectedCount = ImageAdmissions(*_presented.frame, *descriptors, selected);
+            auto selectedCount = _printImageRange
+                ? PrintImageAdmissions(*_presented.frame, *descriptors, _printImageRange->first,
+                    _printImageRange->second, selected)
+                : ImageAdmissions(*_presented.frame, *descriptors, selected);
             auto admitted = [&](uint32_t object)
             {
                 return std::find_if(selected.begin(), selected.begin() + selectedCount,
@@ -2695,6 +2735,60 @@ namespace winrt::Notepads::Markdown::implementation
             presentY != _presented.frame->viewportY)
             CancelViewportRestore(y);
     }
+    bool MarkdownView::PageAssetsPending(Native::PreviewFrame const &frame, double top, double bottom)
+    {
+        if (_imageProvider)
+        {
+            const auto range = std::pair{top, bottom};
+            if (_printImageRange != range)
+            {
+                _printImageRange = range;
+                QueueResourceRendering();
+            }
+            auto descriptors = _readingSource->Descriptors();
+            if (!descriptors)
+                return true;
+            std::array<ImageAdmission, NOTEPADS_MARKDOWN_IMAGE_MAX_ENTRIES> selected;
+            const auto count = PrintImageAdmissions(frame, *descriptors, top, bottom, selected);
+            for (size_t i = 0; i < count; ++i)
+            {
+                const auto entry = frame.images ? frame.images->Find(selected[i].descriptor->object) : nullptr;
+                if (!entry)
+                    return true; // A full table may still need to retire off-paper images.
+                const auto &state = entry->state;
+                if (state.state == NOTEPADS_MARKDOWN_IMAGE_PENDING || state.pending_request)
+                    return true;
+                if (state.status_flags & NOTEPADS_MARKDOWN_IMAGE_CAPACITY_WAIT)
+                {
+                    // Other views can release or claim capacity without changing this frame's policy generation.
+                    if (_images->policy->RetryEligible(state.object))
+                        return true;
+                }
+                else if (state.state == NOTEPADS_MARKDOWN_IMAGE_UNREQUESTED ||
+                         (state.status_flags & NOTEPADS_MARKDOWN_IMAGE_NEEDS_RENDER))
+                    return true;
+            }
+        }
+        for (const auto &visual : frame.Blocks())
+        {
+            if (visual.block.y >= bottom || visual.block.y + visual.measuredHeight <= top)
+                continue;
+            for (const auto &text : visual.texts)
+            {
+                const auto y = visual.block.y + text.y;
+                const auto intersects = [&](auto const &object)
+                { return y + object.y < bottom && y + object.y + object.height > top; };
+                for (const auto &math : text.math)
+                    if (math.state == Native::NativeMathState::Pending && intersects(math))
+                        return true;
+                for (const auto &diagram : text.diagrams)
+                    if (diagram.state == Native::NativeDiagramState::Pending && intersects(diagram))
+                        return true;
+            }
+        }
+        return false;
+    }
+
     bool MarkdownView::CurrentImageFrame(Native::PreviewFrame const &frame) const noexcept
     {
         try

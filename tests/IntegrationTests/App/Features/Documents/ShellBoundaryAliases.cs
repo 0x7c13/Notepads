@@ -74,7 +74,9 @@ internal sealed class TestPrintManager
     private TypedEventHandler<TestPrintManager, PrintTaskRequestedEventArgs> _requested;
     internal static bool Supported { get; set; } = true;
     internal static int ShowCount { get; private set; }
+    internal static bool ShowResult { get; set; }
     internal static Exception ShowFailure { get; set; }
+    internal static IReadOnlyList<Notepads.Presentation.Controls.Print.PrintArgs.Document> LastPrepared { get; private set; } = [];
     internal static int SubscriptionCount => Current._requested?.GetInvocationList().Length ?? 0;
     public event TypedEventHandler<TestPrintManager, PrintTaskRequestedEventArgs> PrintTaskRequested
     {
@@ -86,8 +88,9 @@ internal sealed class TestPrintManager
     public static Task<bool> ShowPrintUIAsync()
     {
         ShowCount++;
-        return ShowFailure == null ? Task.FromResult(true) : Task.FromException<bool>(ShowFailure);
+        LastPrepared = Notepads.Presentation.Controls.Print.PrintArgs.PreparedDocuments;
+        return ShowFailure == null ? Task.FromResult(ShowResult) : Task.FromException<bool>(ShowFailure);
     }
     // Do not reset subscriptions: that would conceal production lifetime leaks.
-    internal static void ResetRequests() { ShowCount = 0; ShowFailure = null; Supported = true; }
+    internal static void ResetRequests() { ShowCount = 0; ShowResult = false; ShowFailure = null; Supported = true; LastPrepared = []; }
 }

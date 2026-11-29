@@ -7,6 +7,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Notepads.Infrastructure.Diagnostics;
 using Windows.Foundation;
 
 namespace Notepads.Infrastructure.Threading;
@@ -58,6 +59,9 @@ internal static class WinRtAsyncExtensions
             // cannot accept Cancel, but its completion still owns the resources.
             catch (COMException error) when (error.HResult is unchecked((int)0x80010108) or
                 unchecked((int)0x800706BA) or unchecked((int)0x89020001)) { }
+            // Already-canceled tokens invoke this inline, and timeouts invoke it
+            // on a timer thread. Only native completion may end the wait.
+            catch (Exception error) { LoggingService.LogException(error); }
         }, operation);
     }
 }

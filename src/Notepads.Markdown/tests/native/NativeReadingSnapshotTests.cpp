@@ -27,6 +27,7 @@
 #include "Control/MarkdownOutline.h"
 #include "Control/MarkdownView.h"
 #include "Control/PreviewUpdate.h"
+#include "Control/PrintPagination.h"
 #include "Automation/TextRangeProvider.h"
 #include "Automation/ReadingObjectProvider.h"
 #include <algorithm>
@@ -2539,9 +2540,27 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
         }
     } // namespace
 
+    static CoreValidation::CheckResult PrintNoteLineBoundary()
+    {
+        constexpr double scale = 1.5;
+        constexpr double lineHeight = 23.25;
+        constexpr double childOrigin = 1000;
+        // A block containing an image is rounded to physical pixels. Lines in
+        // the next paragraph inherit that fractional document coordinate.
+        const auto textTop = std::ceil(lineHeight * scale) / scale + 12;
+        const auto lineEnd = textTop + 6 * lineHeight;
+        const auto parentEnd = childOrigin + lineEnd;
+        const auto earlierEnd = std::nextafter(parentEnd, -std::numeric_limits<double>::infinity());
+        const bool passed = parentEnd - childOrigin < lineEnd &&
+            PrintEndInChild(parentEnd, childOrigin) >= lineEnd &&
+            PrintEndInChild(earlierEnd, childOrigin) < lineEnd;
+        return {L"reading_print_note_line_boundary", passed, passed ? S_OK : E_FAIL,
+                L"A note line projected into its parent at 150% stays on the same line boundary when projected back."};
+    }
+
     uint32_t CheckCount() noexcept
     {
-        return static_cast<uint32_t>(Cases.size()) + 2;
+        return static_cast<uint32_t>(Cases.size()) + 3;
     }
 
     winrt::Windows::Foundation::IAsyncAction RunAsync(winrt::Windows::UI::Core::CoreDispatcher const &dispatcher,
@@ -2554,6 +2573,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
         auto output = results;
         auto owner = context;
         output->checks.reserve(output->checks.size() + CheckCount());
+        output->checks.push_back(PrintNoteLineBoundary());
         co_await RunLivePublicationCase(ui, output, owner, false);
         co_await RunLivePublicationCase(ui, output, owner, true);
         for (auto kind : Cases)

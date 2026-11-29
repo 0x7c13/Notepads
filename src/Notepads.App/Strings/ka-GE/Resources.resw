@@ -224,6 +224,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>ჰორიზონტალური დაშორება (in %)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>ქაღალდის სიგანის ან სიმაღლის პროცენტი</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>ბეჭდვის შეცდომა:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Markdown-ის ბეჭდვის ფორმატი</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>ფორმატირებული წინაჩვენება</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Markdown-ის საწყისი ტექსტი</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>ბეჭდვა ვერ მოხერხდა</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>ბეჭდვა არ არის მხარდაჭერილი ამ მოწყობილობაზე</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>ვერტიკალური დაშორება (%-ში)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

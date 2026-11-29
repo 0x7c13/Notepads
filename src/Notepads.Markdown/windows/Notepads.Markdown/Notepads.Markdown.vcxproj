@@ -118,6 +118,7 @@
         <ClInclude Include="Text\NativeScriptTextRenderer.h" />
         <ClInclude Include="Core\CoreController.h" />
         <ClInclude Include="Control\MarkdownView.h" />
+        <ClInclude Include="Control\PrintPagination.h" />
         <ClInclude Include="Control\ViewportPresentation.h" />
         <ClInclude Include="Control\ViewportRasterBand.h" />
         <ClInclude Include="Control\PreviewUpdate.h" />
@@ -133,6 +134,7 @@
         <ClCompile Include="Control\MarkdownOutline.cpp" />
         <ClCompile Include="Control\MarkdownTaskToggleRequestedEventArgs.cpp" />
         <ClCompile Include="Control\MarkdownView.Tasks.cpp" />
+        <ClCompile Include="Control\MarkdownView.Printing.cpp" />
         <ClCompile Include="Reading\NativeReadingOutline.cpp" />
         <ClCompile Include="Control\MarkdownView.ReadingNavigation.cpp" />
         <ClCompile Include="Control\MarkdownView.Embeds.cpp" />

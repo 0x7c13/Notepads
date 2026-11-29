@@ -223,6 +223,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>क्षैतिज मार्जिन (% में)</value><comment>Print: PrintManager custom option "LeftMargin" title</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>कागज़ की चौड़ाई या ऊँचाई का प्रतिशत</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>प्रिंट में त्रुटि:</value><comment>Print: Notification message when error occurs while showing print ui</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Markdown प्रिंट प्रारूप</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>स्वरूपित पूर्वावलोकन</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>मूल Markdown पाठ</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>प्रिंट करने में विफल</value><comment>Print: Notification message on print failure</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>इस डिवाइस पर प्रिंटिंग सपोर्ट नहीं है</value><comment>Print: Notification message when printing attempted in a non-supported device</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>लंबवत मार्जिन (% में)</value><comment>Print: PrintManager custom option "TopMargin" title</comment></data>

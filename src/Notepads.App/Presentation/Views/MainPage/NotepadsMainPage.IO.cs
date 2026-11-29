@@ -443,35 +443,23 @@ public sealed partial class NotepadsMainPage
     {
         if (textEditors == null || textEditors.Length == 0) return;
 
-        var printable = Array.FindAll(textEditors, textEditor => textEditor.DocumentLength <= PrintDocumentLengthLimit);
-        if (printable.Length != textEditors.Length)
+        try
         {
-            NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("Print_NotificationMsg_DocumentTooLarge"), 2500);
-            if (printable.Length == 0) return;
-        }
+            var printable = Array.FindAll(textEditors, editor => editor.DocumentLength <= PrintDocumentLengthLimit);
+            if (printable.Length != textEditors.Length)
+            {
+                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("Print_NotificationMsg_DocumentTooLarge"), 2500);
+                if (printable.Length == 0) return;
+            }
 
-        // Initialize print content
-        PrintArgs.PreparePrintContent(printable);
-
-        if (PrintManager.IsSupported() && HaveNonemptyTextEditor(printable))
-        {
-            // Show print UI
-            await PrintArgs.ShowPrintUIAsync();
+            if (!PrintManager.IsSupported())
+            {
+                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("Print_NotificationMsg_PrintNotSupported"), 1500);
+                return;
+            }
+            if (PrintArgs.PreparePrintContent(printable))
+                await PrintArgs.ShowPrintUIAsync();
         }
-        else if (!PrintManager.IsSupported())
-        {
-            // Printing is not supported on this device
-            NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("Print_NotificationMsg_PrintNotSupported"), 1500);
-        }
-    }
-
-    private static bool HaveNonemptyTextEditor(ITextEditor[] textEditors)
-    {
-        foreach (ITextEditor textEditor in textEditors)
-        {
-            if (textEditor.IsDocumentEmpty) continue;
-            return true;
-        }
-        return false;
+        catch (Exception error) { PrintArgs.ReportFailure(error); }
     }
 }

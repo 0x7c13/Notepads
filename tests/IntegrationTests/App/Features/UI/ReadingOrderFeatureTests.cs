@@ -598,7 +598,8 @@ internal static class ReadingOrderFeatureTests
     {
         ltr.TypeText("LTR print text");
         await host.Page.PrintAllAsync(new[] { host.Core.GetTab(rtl), host.Core.GetTab(ltr) });
-        var pages = host.Page.TestPrintCanvas.Children.Cast<PrintPageFormat>().ToArray();
+        var pages = TestPrintManager.LastPrepared
+            .Select(document => PrintArgs.CreateTextPage(document, string.Empty, string.Empty)).ToArray();
         Check(pages.Length == 2, "Print All prepares both nonempty documents.");
         for (var index = 0; index < pages.Length; index++)
         {

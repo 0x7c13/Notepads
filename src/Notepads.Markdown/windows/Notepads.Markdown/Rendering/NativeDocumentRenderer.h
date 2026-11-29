@@ -569,6 +569,7 @@ namespace Notepads::Markdown::Native
     {
         uint32_t object{};
         float height{};
+        size_t fittedDescendants{};
     };
     using PreviewNoteEmbedExtents = ReadingVector<PreviewNoteEmbedExtent>;
 

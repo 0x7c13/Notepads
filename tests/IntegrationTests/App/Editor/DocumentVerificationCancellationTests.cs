@@ -97,7 +97,8 @@ internal static partial class DocumentVerificationCancellationTests
         for (var mode = 0; mode < 3; mode++) await CodecReadCancellationAsync(mode);
         await LeasedCopyCancellationAsync();
         for (var mode = 0; mode < 3; mode++) await CodecWriteCancellationAsync(mode);
-        await CancellationCallbackFailureAsync();
+        // On the pool, the hash registers cancellation before returning its pending task.
+        await Task.Run(CancellationCallbackFailureAsync);
         log.AppendLine("PASS: canceled verification drains its pending native read before buffer release; short/different returned buffers preserve exact SHA-256 with one 256 KiB input buffer.");
         log.AppendLine("PASS: canceled decode, encode, line-count and canonical-baseline writes retain pooled I/O buffers until the current native chunk completes.");
     }

@@ -105,7 +105,7 @@ namespace winrt::Notepads::Markdown::implementation
         };
         channels(style.foreground, _foreground);
         channels(style.background, _background);
-        bool highContrast = _accessibility && _accessibility.HighContrast();
+        bool highContrast = !_printLayout && _accessibility && _accessibility.HighContrast();
         channels(style.border, highContrast ? _foreground : _readingTheme.borderColor);
         channels(style.panel, highContrast ? _background : _readingTheme.panelBackground);
         channels(style.link, highContrast ? _foreground : _readingTheme.linkForeground);

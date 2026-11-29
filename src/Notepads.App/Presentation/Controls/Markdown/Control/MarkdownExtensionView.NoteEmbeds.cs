@@ -9,18 +9,13 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Notepads.Features.Documents;
-using Notepads.Features.Documents.Contracts;
-using Notepads.Features.Documents.FileTypes;
-using Notepads.Features.Documents.IO;
 using Notepads.Infrastructure.Diagnostics;
-using Notepads.Infrastructure.DocumentAssets;
-using Notepads.Infrastructure.Storage;
 using Notepads.Infrastructure.Threading;
 using Notepads.Markdown;
-using Windows.Storage;
 using Windows.UI.Core;
 using Windows.UI.Xaml;
+using NoteOrigin = Notepads.Presentation.Controls.Markdown.MarkdownNoteSource.NoteOrigin;
+using static Notepads.Presentation.Controls.Markdown.MarkdownNoteSource;
 
 namespace Notepads.Presentation.Controls.Markdown;
 
@@ -36,20 +31,6 @@ public sealed partial class MarkdownExtensionView
     private long _retainedNoteBytes;
     private bool _noteRefillScheduled;
     private ulong _noteCacheClock;
-
-    // For a brokered note, Grant stays the original StorageFile and RelativePath identifies the child.
-    private readonly record struct NoteOrigin(StorageFile Grant, string RelativePath = null)
-    {
-        public string DocumentPath
-        {
-            get
-            {
-                var path = Grant?.Path;
-                return string.IsNullOrEmpty(path) || RelativePath == null ? path :
-                    Path.Combine(Path.GetDirectoryName(path), RelativePath);
-            }
-        }
-    }
 
     private sealed class MountedNote(MarkdownView owner, MountedNote parent, Guid document, ulong revision,
         ulong textGeneration, MarkdownNoteEmbedSlot slot)
@@ -387,63 +368,6 @@ public sealed partial class MarkdownExtensionView
         }
     }
 
-    private static string GetRelativeNotePath(string originPath, string target)
-    {
-        if (Path.IsPathRooted(target) || target.Contains(':')) return null;
-        var parts = target.Replace('/', '\\').Split('\\');
-        if (parts[^1] == "." ||
-            parts.Any(part => part != "." && (part.Length == 0 || part.EndsWith('.') || part.EndsWith(' '))))
-            return null;
-        var relative = string.Join('\\', parts.Where(part => part != "."));
-        if (DocumentLanguages.Detect(relative, default).Id != "markdown") relative += ".md";
-        return originPath == null ? relative : Path.Combine(Path.GetDirectoryName(originPath), relative);
-    }
-
-    private static async Task<(NoteOrigin Origin, DocumentSnapshot Snapshot)> DecodeNoteAsync(
-        NoteOrigin target, CancellationToken cancellation)
-    {
-        var options = new DocumentLoadOptions(decodingMode: DocumentDecodingMode.AutoDetect);
-        const long maximumBytes = MarkdownSourceSession.MaximumSourceBytes;
-        if (target.RelativePath is string relative)
-        {
-            if (!string.IsNullOrEmpty(target.Grant.Path))
-            {
-                using var asset = await DocumentAssetClient.ReadDocumentAssetAsync(
-                    target.Grant, relative, (ulong)maximumBytes, cancellation);
-                if (asset != null)
-                {
-                    using var stream = asset.AsStream();
-                    var decoded = await DocumentTextPipeline.DecodeSnapshotAsync(stream, options, Guid.NewGuid(),
-                        cancellationToken: cancellation, maximumInputBytes: maximumBytes);
-                    return (target, decoded);
-                }
-            }
-            var file = await ResolveNoteFileAsync(target.Grant, relative, cancellation);
-            if (file == null) return default;
-            target = new NoteOrigin(file);
-        }
-
-        return (target, await DocumentTextPipeline.DecodeFileAsync(target.Grant, options, Guid.NewGuid(),
-            cancellationToken: cancellation, maximumInputBytes: maximumBytes));
-    }
-
-    private static async Task<StorageFile> ResolveNoteFileAsync(StorageFile origin, string relative, CancellationToken cancellation)
-    {
-        try
-        {
-            var parent = await FileStorage.GetParentAsync(origin, cancellation);
-            if (parent != null) return await parent.GetFileAsync(relative).AsCompletionTask(cancellation);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // The app can read package-local paths even when no parent grant was supplied.
-            cancellation.ThrowIfCancellationRequested();
-        }
-        var directory = string.IsNullOrEmpty(origin.Path) ? null : Path.GetDirectoryName(origin.Path);
-        return directory == null ? null :
-            await StorageFile.GetFileFromPathAsync(Path.Combine(directory, relative)).AsCompletionTask(cancellation);
-    }
-
     private bool IsNoteCycle(MountedNote note, NoteOrigin origin, NoteOrigin file, string heading)
     {
         var isLocalSection = heading != null && SameNoteFile(file, origin);
@@ -455,17 +379,6 @@ public sealed partial class MarkdownExtensionView
                 return true;
         }
         return false;
-    }
-
-    private static bool SameNoteFile(NoteOrigin left, NoteOrigin right)
-    {
-        if (left.Grant == null || right.Grant == null) return left.Grant == null && right.Grant == null;
-        if (left.RelativePath == null && right.RelativePath == null) return left.Grant.IsEqual(right.Grant);
-        if (left.Grant.IsEqual(right.Grant) &&
-            string.Equals(left.RelativePath, right.RelativePath, StringComparison.OrdinalIgnoreCase))
-            return true;
-        var path = left.DocumentPath;
-        return !string.IsNullOrEmpty(path) && string.Equals(path, right.DocumentPath, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsNoteBranchVisible(MountedNote note)

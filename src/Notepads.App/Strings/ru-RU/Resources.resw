@@ -225,6 +225,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Горизонтальный отступ (в %)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Процент от ширины или высоты бумаги</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Ошибка печати:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Формат печати Markdown</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Предпросмотр с форматированием</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Исходный текст Markdown</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>При печати произошла ошибка</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Это устройство не поддерживает печать</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Вертикальный отступ (в %)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

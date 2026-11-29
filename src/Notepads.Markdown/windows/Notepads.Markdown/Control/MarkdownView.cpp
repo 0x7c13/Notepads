@@ -604,7 +604,7 @@ namespace winrt::Notepads::Markdown::implementation
         update->revision = revision;
         update->generation = _generation;
         update->fullSynchronization = true;
-        update->waitForEmbeddedViewport = _embedBudgetParent && _noteParentView.get() && !_documentAccepted;
+        update->waitForViewport = _printLayout || (_embedBudgetParent && _noteParentView.get() && !_documentAccepted);
         constexpr auto supportedExtensions =
             static_cast<uint32_t>(Markdown::MarkdownExtensions::Math) |
             static_cast<uint32_t>(Markdown::MarkdownExtensions::Mermaid) |
@@ -685,7 +685,7 @@ namespace winrt::Notepads::Markdown::implementation
             if (_previewUpdate != update || !update->Pending())
                 return AwaitPreview(std::move(update));
             if (_previewScroll)
-                _previewScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Visible);
+                _previewScroll.VerticalScrollBarVisibility(_printLayout ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Visible);
             if (_previewUpdate != update || !update->Pending())
                 return AwaitPreview(std::move(update));
         }
@@ -1514,8 +1514,8 @@ namespace winrt::Notepads::Markdown::implementation
             request->theme = _readingTheme;
             request->sectionTitle = _noteSectionTitle;
             request->theme.physicalScale = _viewportGeometry.scale;
-            request->theme.highContrast = _accessibility && _accessibility.HighContrast();
-            if (_accessibility && _accessibility.HighContrast() && _systemColors)
+            request->theme.highContrast = !_printLayout && _accessibility && _accessibility.HighContrast();
+            if (request->theme.highContrast && _systemColors)
             {
                 using Element = Windows::UI::ViewManagement::UIElementType;
                 request->theme.foreground = _systemColors.UIElementColor(Element::WindowText);
@@ -2042,8 +2042,9 @@ namespace winrt::Notepads::Markdown::implementation
         {
             if (_previewScroll.VerticalScrollMode() != ScrollMode::Enabled)
                 _previewScroll.VerticalScrollMode(ScrollMode::Enabled);
-            if (_previewScroll.VerticalScrollBarVisibility() != ScrollBarVisibility::Visible)
-                _previewScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Visible);
+            const auto scrollBar = _printLayout ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Visible;
+            if (_previewScroll.VerticalScrollBarVisibility() != scrollBar)
+                _previewScroll.VerticalScrollBarVisibility(scrollBar);
         }
         if (request->token != _previewToken->load(std::memory_order_acquire) || request->update != _previewUpdate)
             return;
@@ -3537,7 +3538,7 @@ namespace winrt::Notepads::Markdown::implementation
 
     void MarkdownView::ApplyEffectiveColors()
     {
-        if (_accessibility && _accessibility.HighContrast() && _systemColors)
+        if (!_printLayout && _accessibility && _accessibility.HighContrast() && _systemColors)
         {
             using Element = Windows::UI::ViewManagement::UIElementType;
             _foreground = _systemColors.UIElementColor(Element::WindowText);
@@ -3817,6 +3818,7 @@ namespace winrt::Notepads::Markdown::implementation
     void MarkdownView::Cancel()
     {
         CheckUiThread();
+        _printBoundary.reset();
         if (_presented.hoveredLink && ReadingAvailable())
         {
             // Cancel keeps the last frame visible. Remove its transient hover decoration first.
@@ -4288,7 +4290,7 @@ namespace winrt::Notepads::Markdown::implementation
             else
             {
                 _previewScroll.VerticalScrollMode(ScrollMode::Enabled);
-                _previewScroll.VerticalScrollBarVisibility(ScrollBarVisibility::Visible);
+                _previewScroll.VerticalScrollBarVisibility(_printLayout ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Visible);
             }
         }
         _surfaceTarget = GetTemplateChild(L"SurfaceTarget").try_as<Border>();

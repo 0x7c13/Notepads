@@ -219,6 +219,13 @@ namespace winrt::Notepads::Markdown::implementation
             return _initialViewportChanged.add(handler);
         }
         void InitialViewportChanged(event_token const &token) noexcept { _initialViewportChanged.remove(token); }
+        void ConfigureForPrinting();
+        bool PreparePrintViewport(double top, double height);
+        Windows::Foundation::Collections::IVectorView<Markdown::MarkdownNoteEmbedSlot> GetPrintNoteEmbeds(
+            double top, double height, double &bottom);
+        Windows::UI::Xaml::Media::Imaging::WriteableBitmap RenderPrintPage(
+            double top, double height, double &nextTop);
+        double PrintRestartTop() const noexcept { return _printRestartTop; }
         double MeasuredWidth() const
         {
             CheckUiThread();
@@ -560,6 +567,10 @@ namespace winrt::Notepads::Markdown::implementation
         Markdown::MarkdownFragmentResult NavigateToHeadingTarget(guid document, uint64_t revision, uint64_t textGeneration,
                                                                   uint32_t node, std::wstring_view title);
         std::optional<Windows::Foundation::Rect> NoteEmbedBounds(::Notepads::Markdown::Native::ReadingSpan span) const;
+        Windows::Foundation::Collections::IVectorView<Markdown::MarkdownNoteEmbedSlot> CollectNoteEmbeds(
+            std::optional<Windows::Foundation::Rect> const &clip, bool mountedOnly);
+        bool PrintNoteBranchVisible();
+        void CompleteHiddenPrintNoteUpdates() noexcept;
         void PositionNoteEmbed(Markdown::MarkdownView const &child, Windows::Foundation::Rect const &bounds);
         void UpdateNoteEmbedExtent(Markdown::MarkdownView const &child) noexcept;
         void UpdateNoteEmbeds();
@@ -839,6 +850,7 @@ namespace winrt::Notepads::Markdown::implementation
             float fittedHeight{};
             uint32_t previousObject{};
             uint64_t previousTextGeneration{};
+            bool restoringPrintExtent{};
         };
         void ClearNoteEmbed(MountedNoteEmbed &slot) noexcept;
         std::array<MountedNoteEmbed, 8> _noteEmbeds;
@@ -872,6 +884,22 @@ namespace winrt::Notepads::Markdown::implementation
         }
         std::shared_ptr<::Notepads::Markdown::Native::PreviewCancellation> _previewCancel;
         std::shared_ptr<::Notepads::Markdown::Native::NativeDocumentRenderer> _previewRenderer;
+        struct PrintNote
+        {
+            MarkdownView *child{};
+            Windows::Foundation::Rect bounds{};
+            uint32_t object{};
+        };
+        std::array<PrintNote, 8> PrintNotes(double originX, double originY, D2D1_RECT_F const &clip);
+        double PrintPageEnd(double top, double end);
+        bool PageAssetsPending(::Notepads::Markdown::Native::PreviewFrame const &frame, double top, double bottom);
+        std::optional<std::pair<double, double>> _printImageRange;
+        bool PrintResourcesPending(double originX, double originY, D2D1_RECT_F const &clip);
+        void DrawPrintContent(ID2D1DeviceContext *context, double originX, double originY, D2D1_RECT_F const &clip);
+        std::shared_ptr<::Notepads::Markdown::Native::ReadingNavigationIndex const> _printBoundary;
+        double _printRestartTop{};
+        bool _printLayout{};
+        bool _printDeviceRetry{};
         PresentedViewport _presented;
         ::Notepads::Markdown::Native::ViewportGeometry _viewportGeometry;
         std::optional<::Notepads::Markdown::Native::ViewportTarget> _viewportDesired;

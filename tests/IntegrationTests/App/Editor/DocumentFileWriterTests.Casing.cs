@@ -68,19 +68,8 @@ internal static partial class DocumentFileWriterTests
         log.AppendLine("PASS: case-variant saves verify exact bytes, retain one lease, reject stale edits and reuse persisted versions.");
 
         var sensitive = await folder.CreateFolderAsync("case-sensitive");
-        using (var handle = OpenCaseTestDirectory(sensitive.Path, 0x100 /* FILE_WRITE_ATTRIBUTES */,
-            FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, FileMode.Open, 0x02000000 /* BACKUP_SEMANTICS */, IntPtr.Zero))
-        {
-            uint enabled = 1;
-            if (handle.IsInvalid || !SetCaseTestInformation(handle, 23 /* FileCaseSensitiveInfo */, in enabled, sizeof(uint)))
-            {
-                int error = Marshal.GetLastPInvokeError();
-                if (error is not (1 or 5 or 50 or 87 or 1314))
-                    throw new InvalidOperationException("Setting directory case sensitivity failed with Win32 error " + error);
-                log.AppendLine("SKIP: this test process cannot enable directory case sensitivity (Win32 " + error + ").");
-                return;
-            }
-        }
+        if (!TryEnableCaseSensitivity(sensitive, log))
+            return;
         var lowerPath = Path.Combine(sensitive.Path, "draft.txt");
         var upperPath = Path.Combine(sensitive.Path, "DRAFT.TXT");
         File.WriteAllBytes(lowerPath, saved);
@@ -99,6 +88,20 @@ internal static partial class DocumentFileWriterTests
         await AssertBytesAsync(lower, next, "exact-spelling case-sensitive save");
         await AssertBytesAsync(upper, saved, "untouched case-sensitive sibling");
         log.AppendLine("PASS: equal-byte case-sensitive siblings remain distinct across version checks and saves.");
+    }
+
+    internal static bool TryEnableCaseSensitivity(StorageFolder folder, StringBuilder log)
+    {
+        using var handle = OpenCaseTestDirectory(folder.Path, 0x100 /* FILE_WRITE_ATTRIBUTES */,
+            FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, FileMode.Open, 0x02000000 /* BACKUP_SEMANTICS */, IntPtr.Zero);
+        uint enabled = 1;
+        if (!handle.IsInvalid && SetCaseTestInformation(handle, 23 /* FileCaseSensitiveInfo */, in enabled, sizeof(uint)))
+            return true;
+        int error = Marshal.GetLastPInvokeError();
+        if (error is not (1 or 5 or 50 or 87 or 1314))
+            throw new InvalidOperationException("Setting directory case sensitivity failed with Win32 error " + error);
+        log.AppendLine("SKIP: this test process cannot enable directory case sensitivity (Win32 " + error + ").");
+        return false;
     }
 
     private static async Task VerifyCaseProofThreadAsync(StorageFolder folder, StringBuilder log)

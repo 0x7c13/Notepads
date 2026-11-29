@@ -224,6 +224,9 @@
   <data name="Print_LeftMarginEntry_Title" xml:space="preserve"><value>Horizontale marge (in %)</value><comment>Print: PrintManager custom option "LeftMargin" title.</comment></data>
   <data name="Print_MarginEntry_Description" xml:space="preserve"><value>Percentage van de papierbreedte of -hoogte</value><comment>Print: PrintManager custom option "LeftMargin" and "TopMargin" description.</comment></data>
   <data name="Print_NotificationMsg_PrintError" xml:space="preserve"><value>Fout bij afdrukken:</value><comment>Print: Notification message when error occurs while showing print ui.</comment></data>
+  <data name="Print_MarkdownFormat_Title" xml:space="preserve"><value>Markdown-afdrukformaat</value></data>
+  <data name="Print_MarkdownFormat_Preview" xml:space="preserve"><value>Opgemaakt voorbeeld</value></data>
+  <data name="Print_MarkdownFormat_Source" xml:space="preserve"><value>Oorspronkelijke Markdown-tekst</value></data>
   <data name="Print_NotificationMsg_PrintFailed" xml:space="preserve"><value>Afdruk mislukt</value><comment>Print: Notification message on print failure.</comment></data>
   <data name="Print_NotificationMsg_PrintNotSupported" xml:space="preserve"><value>Afdrukken is niet ondersteund op dit apparaat</value><comment>Print: Notification message when printing attempted in a non-supported device.</comment></data>
   <data name="Print_TopMarginEntry_Title" xml:space="preserve"><value>Verticale marge (in %)</value><comment>Print: PrintManager custom option "TopMargin" title.</comment></data>

@@ -7,6 +7,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Notepads.Infrastructure.Diagnostics;
 using Windows.Storage;
@@ -263,10 +265,21 @@ internal static partial class DocumentSaveTarget
             (!hasAnchor || pins.HasCaseParentSpelling(anchor, anchor));
     }
 
+    internal static Task<bool> IsCaseSensitiveDirectoryAsync(string path, CancellationToken cancellation) =>
+        Task.Run(() =>
+        {
+            using var handle = OpenMetadataByName(ExtendedPath(path), NamespacePins.OpenReparsePoint | NamespacePins.BackupSemantics);
+            return !handle.IsInvalid &&
+                GetFileInformationByHandleEx(handle, 9 /* FileAttributeTagInfo */, out var attributes, 8) &&
+                (attributes.FileAttributes & 0x410 /* DIRECTORY | REPARSE_POINT */) == 0x10 &&
+                GetCaseSensitivity(handle, 23 /* FileCaseSensitiveInfo */, out uint flags, sizeof(uint)) &&
+                (flags & 1u /* FILE_CS_FLAG_CASE_SENSITIVE_DIR */) != 0;
+        }, cancellation);
+
     private sealed partial class NamespacePins : IDisposable
     {
         internal const uint OpenReparsePoint = 0x00200000;
-        private const uint BackupSemantics = 0x02000000;
+        internal const uint BackupSemantics = 0x02000000;
         private const uint Traverse = 0x20;
         private const uint ReadData = 1;
         private const uint NameSurrogate = 0x20000000;

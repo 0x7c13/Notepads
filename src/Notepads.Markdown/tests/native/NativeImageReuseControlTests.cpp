@@ -101,8 +101,10 @@ namespace winrt::Notepads::Markdown::implementation
         control->CheckUiThread();
         if (!control->_loaded || !control->_previewScroll || control->_documentAccepted)
             throw hresult_error{E_FAIL, L"Initial image viewport requires a loaded empty view"};
-        control->_previewScroll.VerticalScrollMode(Windows::UI::Xaml::Controls::ScrollMode::Enabled);
-        control->_previewScroll.VerticalScrollBarVisibility(Windows::UI::Xaml::Controls::ScrollBarVisibility::Visible);
+        using namespace Windows::UI::Xaml::Controls;
+        control->_previewScroll.VerticalScrollMode(ScrollMode::Enabled);
+        control->_previewScroll.VerticalScrollBarVisibility(
+            control->_printLayout ? ScrollBarVisibility::Hidden : ScrollBarVisibility::Visible);
         view.UpdateLayout();
     }
     bool ImageReuseControlTestAccess::InitialViewportReady(Markdown::MarkdownView const &view)
@@ -116,12 +118,17 @@ namespace winrt::Notepads::Markdown::implementation
         auto viewportWidth = scroll.ViewportWidth();
         auto viewportHeight = scroll.ViewportHeight();
         auto zoom = scroll.ZoomFactor();
-        return scroll.VerticalScrollMode() == Windows::UI::Xaml::Controls::ScrollMode::Enabled &&
-            scroll.VerticalScrollBarVisibility() == Windows::UI::Xaml::Controls::ScrollBarVisibility::Visible &&
+        using namespace Windows::UI::Xaml::Controls;
+        if (scroll.VerticalScrollMode() != ScrollMode::Enabled || !std::isfinite(actualWidth) ||
+            !std::isfinite(viewportWidth) || !std::isfinite(viewportHeight) || !std::isfinite(zoom) ||
+            actualWidth <= 0 || viewportWidth <= 0 || viewportHeight <= 0 || zoom <= 0)
+            return false;
+        if (control->_printLayout)
+            return scroll.VerticalScrollBarVisibility() == ScrollBarVisibility::Hidden &&
+                std::abs(viewportWidth - actualWidth) <= 0.25;
+        return scroll.VerticalScrollBarVisibility() == ScrollBarVisibility::Visible &&
             scroll.ComputedVerticalScrollBarVisibility() == Windows::UI::Xaml::Visibility::Visible &&
-            std::isfinite(actualWidth) && std::isfinite(viewportWidth) && std::isfinite(viewportHeight) &&
-            std::isfinite(zoom) && actualWidth > 0 && viewportWidth > 0 && viewportWidth < actualWidth &&
-            viewportHeight > 0 && zoom > 0;
+            viewportWidth < actualWidth;
     }
     bool ImageReuseControlTestAccess::ReplacesPendingWheelAtTop(Markdown::MarkdownView const &view)
     {
@@ -602,6 +609,7 @@ namespace Notepads::Markdown::Native::ImageReuseControlTests
         {
             using namespace winrt::Windows::UI::Xaml::Controls;
             constexpr uint64_t peerBytes = 7300854, fifthBytes = 6291510;
+            constexpr double paperHeight = 90;
             constexpr uint64_t paddingBlockBytes = 16ull * 1024 * 1024;
             constexpr uint64_t paddingBytes = 6 * paddingBlockBytes;
             static_assert(paddingBytes + 32ull * 1024 * 1024 == ImageProcessMaximumEncodedBytes);
@@ -634,6 +642,8 @@ namespace Notepads::Markdown::Native::ImageReuseControlTests
                     auto &view = views[index];
                     view = winrt::make<winrt::Notepads::Markdown::implementation::MarkdownView>();
                     view.Width(160); view.Height(240); view.CacheDocumentOnUnload(hiddenPeer && index == 0);
+                    if (index == 4)
+                        view.ConfigureForPrinting();
                     Grid::SetColumn(view, static_cast<int>(index)); host.Children().Append(view);
                     counts[index] = std::make_shared<Counts>();
                     GUID document{}; check_hresult(CoCreateGuid(&document));
@@ -721,7 +731,8 @@ namespace Notepads::Markdown::Native::ImageReuseControlTests
                     auto fifth = Access::Observe(views[4]);
                     if (!fifth.found || fifth.row.state != NOTEPADS_MARKDOWN_IMAGE_LIMITED ||
                         !(fifth.row.status_flags & NOTEPADS_MARKDOWN_IMAGE_CAPACITY_WAIT) ||
-                        fifth.usage.active_requests || counts[4]->closes != 1) return false;
+                        fifth.usage.active_requests || !counts[4]->closes ||
+                        counts[4]->closes != counts[4]->opens) return false;
                     for (size_t index = 0; index < 4; ++index)
                     {
                         auto peer = Access::Observe(views[index]);
@@ -733,7 +744,7 @@ namespace Notepads::Markdown::Native::ImageReuseControlTests
                 });
                 auto cleared = PhysicalCapacity();
                 Require(cleared.encoded_bytes == charged.encoded_bytes && cleared.generation == charged.generation);
-                Require(!Access::Pixels(views[4]) && counts[4]->opens == 1 && counts[4]->reads == 0);
+                Require(!Access::Pixels(views[4]) && counts[4]->reads == 0);
                 auto unchangedPeers = [&]
                 {
                     if (hiddenPeer)
@@ -756,17 +767,31 @@ namespace Notepads::Markdown::Native::ImageReuseControlTests
                     }
                 };
                 unchangedPeers();
+                stage = L"paper uses a placeholder while capacity is still held";
+                co_await WaitUi(dispatcher, context, deadline, [&]
+                    { return views[4].PreparePrintViewport(0, paperHeight); });
+                double nextTop{};
+                Require(views[4].RenderPrintPage(0, paperHeight, nextTop) != nullptr && nextTop > 0);
+                const auto previousOpens = counts[4]->opens.load();
+
                 stage = L"actual last encoded owner returns capacity and fifth retries fresh";
                 held[0] = {};
                 auto returned = PhysicalCapacity();
                 Require(returned.encoded_bytes == paddingBytes + 3 * peerBytes && returned.generation > cleared.generation);
+                stage = L"paper waits for eligible retry before the dispatcher can start it";
+                auto eligible = Access::Observe(views[4]);
+                Require((eligible.row.status_flags & NOTEPADS_MARKDOWN_IMAGE_NEEDS_RENDER) && counts[4]->opens == previousOpens);
+                Require(views[4].PreparePrintViewport(0, paperHeight));
+                Require(views[4].RenderPrintPage(0, paperHeight, nextTop) == nullptr && nextTop == 0);
+                stage = L"eligible image reaches the paper after retry";
                 co_await WaitUi(dispatcher, context, deadline, [&]
                 {
                     return Ready(views[4], 1, 1) && !Access::Observe(views[4]).usage.active_requests &&
-                        counts[4]->closes == 2;
+                        counts[4]->closes == previousOpens + 1 &&
+                        views[4].RenderPrintPage(0, paperHeight, nextTop) != nullptr && nextTop > 0;
                 });
                 Require(PhysicalCapacity().encoded_bytes == paddingBytes + 3 * peerBytes + fifthBytes);
-                Require(counts[4]->opens == 2 && counts[4]->returned == 2 && counts[4]->reads >= 2 &&
+                Require(counts[4]->opens == previousOpens + 1 && counts[4]->returned == previousOpens + 1 && counts[4]->reads >= 2 &&
                     !counts[4]->badClose && !counts[4]->wrongRequest && Access::Observe(views[4]).cacheCount == 1);
                 unchangedPeers();
                 if (hiddenPeer)

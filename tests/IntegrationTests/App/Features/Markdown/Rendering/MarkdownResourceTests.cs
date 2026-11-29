@@ -32,12 +32,13 @@ namespace NotepadsIntegrationTests;
 
 internal static partial class MarkdownFeatureTests
 {
+    internal const string TwoFrameGif = "R0lGODlhBAADAIEAAAAAANZLMyGofyZk1yH/C05FVFNDQVBFMi4wAwEAAAAh+QQEMgAAACwAAAAABAADAAACCgzDMAzDMAzDMAUAIfkEBDIAAAAsAAAAAAQAAwAAAgoURVEURVEURVEFADs=";
+
     private static async Task AnimatedGifAsync(StringBuilder log)
     {
         await using var host = await FeatureTestHost.CreateAsync();
-        const string frames = "R0lGODlhBAADAIEAAAAAANZLMyGofyZk1yH/C05FVFNDQVBFMi4wAwEAAAAh+QQEMgAAACwAAAAABAADAAACCgzDMAzDMAzDMAUAIfkEBDIAAAAsAAAAAAQAAwAAAgoURVEURVEURVEFADs=";
         var gif = await host.Folder.CreateFileAsync("two-frames.gif", CreationCollisionOption.FailIfExists);
-        await FileIO.WriteBytesAsync(gif, Convert.FromBase64String(frames));
+        await FileIO.WriteBytesAsync(gif, Convert.FromBase64String(TwoFrameGif));
         const string markdown = "# GIF\n\n<img src=\"two-frames.gif\" alt=\"alternating GIF\" width=\"72\" height=\"54\">\n\nAfter image.";
         var editor = await OpenAsync(host, "animation.md", Encoding.UTF8.GetBytes(markdown));
         editor.ShowHideContentPreview();
