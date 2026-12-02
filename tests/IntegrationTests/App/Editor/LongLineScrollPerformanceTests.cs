@@ -66,6 +66,7 @@ internal static partial class LongLineScrollPerformanceTests
             await RunFixtureAsync(log, "dense", prefix + string.Join('\n', Enumerable.Repeat(longLine, 80)) + "\n", 64, true);
             await RunFixtureAsync(log, "unique", prefix + MakeDistinctLines(80, 324379), 64, false);
             await RunFixtureAsync(log, "short", string.Concat(Enumerable.Repeat(new string('x', 300) + "\n", 160)), 64, false);
+            await RunFollowupBenchmarksAsync(log, original, longLine, prefix);
         }
         finally
         {
@@ -1330,8 +1331,7 @@ internal static partial class LongLineScrollPerformanceTests
                     foreach (var line in new[] { 64, 66 })
                     {
                         var state = NativeMethods.LeadingPaintState(editor.DirectPointer, line);
-                        Check(decoration == "change-history" ? state == 0 :
-                            multipleCarets ? (state & 1) != 0 : state == 3,
+                        Check(decoration == "change-history" ? state == 0 : state == 3,
                             "Only the decorated physical row should lose its preview; global change-history indicators keep the existing all-exact fallback.");
                     }
                     Check(NativeMethods.CompareGeometry(editor.DirectPointer, 65) == 0,

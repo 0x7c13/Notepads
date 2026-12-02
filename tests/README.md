@@ -111,6 +111,13 @@ External files must have at least 484 LF-separated lines and the specified long
 line at row 446. Reports identify generated/external input and its SHA-256;
 generated samples are not measurements of the private reproduction. See
 [the layout contract and coverage limits](../docs/v2-long-line-layout.md).
+The performance group also emits three `FOLLOWUP` trials per fixture and mode
+(five fixtures, four modes, 60 samples) for saved nonzero-X restoration and
+covered/cold multi-stream selections. It records
+first correct native paint, layout/pump settlement, rebuild/adoption counts,
+process and stage CPU, GC pause and sampled private memory before reference
+verification. The default correctness group covers their saved-anchor,
+caret/selection, EOF, UTF-8 and multi-phase invariants without timing thresholds.
 Markdown UI tests are grouped into `Core`, `Rendering`, `Host`,
 `Synchronization`, `Performance` and `Support` directories.
 

@@ -734,10 +734,8 @@ std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &mod
 	// completion diagnostics still identify this synchronous promotion.
 	if (!CanDeferLeadingLayout(model, vs, layout.LineNumber()))
 		return {};
-	// Additional carets need exact geometry only on their own rows. Other
-	// rows may remain pending, after the decoration guards above have run.
-	if (model.sel.Count() != 1)
-		return {};
+	// Caret rows were handled above. BreakFinder splits a covering stream
+	// prefix at every selection boundary, including additional ranges.
 
 	const XYPOSITION right = viewportWidth + model.xOffset;
 	const auto coversPixels = [right](const auto &preview) {

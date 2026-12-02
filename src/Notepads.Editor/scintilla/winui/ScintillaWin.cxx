@@ -3961,12 +3961,30 @@ namespace Scintilla::Internal {
 		PrepareBidiCanvas();
 		if (BidirectionalR2L() && !Wrapping() && bidiWidthsInvalid) return false;
 		if (trackLineWidth && !Wrapping()) {
-			// A new document follows caret zero. Other implicit caret restores
-			// may require horizontal geometry before publishing their viewport.
-			const bool atLeadingEdge = request.horizontalOffset == 0 &&
-				(request.documentLine >= 0 || sel.MainCaret() == 0);
+			const auto multipleLongRows = [this] {
+				const auto [first, end] = VisibleDisplayRows(GetTextRectangle(), vs.lineHeight);
+				Sci::Line previous = -1;
+				unsigned candidates = 0;
+				for (auto row = first; row < end; ++row) {
+					if (pcs->IsDisplayGap(row)) continue;
+					const auto candidate = pcs->DocFromDisplay(row);
+					if (candidate == previous || row != pcs->DisplayFromDoc(candidate)) continue;
+					previous = candidate; // Count physical text rows, not annotation subrows.
+					if (pdoc->LineEnd(candidate) - pdoc->LineStart(candidate) >= 64 * 1024 &&
+						view.CanDeferLeadingLayout(*this, vs, candidate) && ++candidates >= 2)
+						return true;
+				}
+				return false;
+			};
+			// Keep the existing zero-X path. For nonzero explicit LTR anchors,
+			// amortize snapshot/dispatch overhead across multiple long candidates.
+			// A single long row and implicit interior carets stay exact. Recompute
+			// on every retry because scrollbar layout can remove a candidate.
+			const bool allowLeading = (request.horizontalOffset == 0 &&
+				(request.documentLine >= 0 || sel.MainCaret() == 0)) ||
+				(request.documentLine >= 0 && !BidirectionalR2L() && view.enableBackgroundLayout && multipleLongRows());
 			const auto measured = BidirectionalR2L() ? std::max(bidiContentWidth, view.lineWidthMaxSeen) :
-				MeasureVisibleLineWidth(atLeadingEdge);
+				MeasureVisibleLineWidth(allowLeading);
 			if (measured < 0) return false;
 			scrollWidth = std::max(scrollWidth, measured);
 		}

@@ -38,12 +38,24 @@ Job targets are frozen at submission, using the intended saved LTR origin or
 the diff pane's actual projection. A scrollbar visibility change can delay
 projection until a later XAML layout turn. Retained deep logical diff intent
 can advance beyond a prefix's safe coverage when its measured width grows.
+An explicit anchored LTR restore with at least two visible long-row candidates
+can publish nonzero saved X without exact width preflight for every visible row.
+Single-long-row nonzero restores retain exact preflight to avoid dispatch overhead.
+Candidate counting excludes gaps, annotation-only subrows and exact-caret rows,
+and is repeated after scrollbar layout. Full background eligibility is still
+validated separately. The absolute saved offset remains valid even
+beyond the eventual line end, matching the existing restore contract. Implicit
+interior-caret restores, RTL and wrapping retain their exact geometry paths.
 
 An uncovered pending row paints its base/mark background and annotations; text,
 selection highlighting and caret geometry are deferred. This can last multiple
 frames, especially at deep X, until a covering verified prefix or Full exists.
-The logical selection is retained. Covered stream-selection prefixes remain
-drawable; rectangular and relevant interior/block caret geometry stays exact.
+The logical selection is retained. All stream-selection ranges can share a
+covering verified prefix; their complete boundary list keys the paint index.
+With multiple carets, each caret's own row stays exact, as do rectangular and
+relevant interior/block geometries. A lone insertion caret at a confirmed LTR
+line start can wait with its row. Adding an offscreen caret does not discard
+covered text.
 Do not synchronously materialize every selected row just to fill a placeholder.
 The cold-selection tests observe pending/deferred frame state and final exact
 coordinates; they are not pixel/color screenshot assertions.
@@ -90,9 +102,18 @@ Use the unified preserving runner in a clean checkout:
 `LongLines` is default correctness: generated 48-row working-set assertions
 with two warm scroll steps, cold selected rows, qualification/tail cases,
 exact queries, failure/phase interleavings, cancellation, epoch/range changes
-and width/visibility repair. No timing percentile is a pass threshold.
+and width/visibility repair. Saved nonzero-X cases include changed origins,
+scrollbar appearance, EOF, offsets beyond line ends and visible caret fallback.
+Cold and covered multi-stream cases include combining/emoji UTF-8 in both paint
+phase modes. No timing percentile is a pass threshold.
 `LongLinePerformance` is opt-in: 24-step warm scroll samples, single-line,
-repeated/distinct 48-row and short controls plus DirectWrite trials.
+repeated/distinct 48-row and short controls plus DirectWrite trials. It also runs
+three trials per fixture and mode: five fixtures (including two-row threshold
+controls) across shallow/deep saved-X restore, adding an offscreen caret to
+covered text, and cold multi-caret scrolling, for 60 `FOLLOWUP` samples. These
+trials calibrate exactly 48 physical rows with the horizontal scrollbar visible;
+scrollbar appearance is exercised separately by correctness tests. The covered
+case pauses Full until after observing the mutation's first paint.
 
 The default performance input is deterministic generated SVG-in-HTML, version 1,
 with a 324,379-byte UTF-8 line at zero-based row 446 and enough short trailing
@@ -119,6 +140,15 @@ source text. Compare input hashes and idle desktop conditions before timing A/B.
   entered, often after correct-preview waiting. Use absolute request/adoption
   QPC records for request-to-Full latency. Completed worker scopes can overlap;
   their summed wall time is not exclusive CPU or continuous UI blocking.
+- `FOLLOWUP` samples freeze `firstPaintRows` in the accepted paint event.
+  `fullSettledMs` observes no pending layouts or layout timer; it does not wait
+  for compositor presentation. `workerSettledMs` additionally observes the
+  active-pump counter at zero, rather than joining OS callback return.
+  Process CPU includes trace/sampling overhead and all process threads, while
+  stage CPU names its narrower native scopes. CPU and sampled private-memory
+  values stop before text-copy and exact-reference verification. A blocked
+  baseline provides fewer sampling opportunities, so sampled peaks are not
+  allocation maxima. Compare repeated frozen builds without concurrent builds.
 - Deep-X jobs can remain background-only while Full is pending. Async preview
   of one isolated long line can be slower than a short synchronous layout.
   The historical 1.16 s hot-scroll wait was not reproduced or explained.

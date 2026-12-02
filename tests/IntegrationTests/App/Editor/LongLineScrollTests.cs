@@ -36,6 +36,8 @@ internal static partial class LongLineScrollPerformanceTests
             // Full 24-step sampling and DirectWrite trials remain opt-in.
             await RunFixtureAsync(log, "unique", prefix + MakeDistinctLines(80, 96 * 1024), 64, false, frames: 2);
             await CheckColdSelectedRowsAsync(log, prefix);
+            await CheckNonzeroSavedOffsetsAsync(log, prefix);
+            await CheckMultipleStreamPreviewsAsync(log, prefix);
             await CheckRestoredPreviewRangeAsync(log, prefix);
             await CheckOffscreenWidthRepairAsync(log, prefix);
             await CheckIndentedPreviewAndVisibilityAsync(log, prefix);

@@ -600,6 +600,65 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         checkPaintBreaks();
         paintRow.RestoreBracesHighlight(ForwardRange(0, length), braces, false);
         checkPaintBreaks();
+        selection.SetSelection(SelectionRange(2209, 2009));
+        selection.AddSelection(SelectionRange(5181, 4283));
+        selection.AddSelection(SelectionRange(7990, 7867));
+        checkPaintBreaks();
+        // Changing the complete multi-range break list must replace the paint
+        // index even when two ranges share old selection/brace boundaries.
+        selection.AddSelectionWithoutTrim(SelectionRange(5161, 4318));
+        checkPaintBreaks();
+        selection.SetSelection(SelectionRange(123, 5181));
+        checkPaintBreaks();
+
+        std::string body(8000, 'x');
+        for (size_t index = 0; index < body.size(); index += 13) body[index] = ' ';
+        for (size_t index = 128; index + 7 < body.size(); index += 511)
+            body.replace(index, 7, "a\xCC\x81\xF0\x9F\x99\x82", 7);
+        Document streamDocument(DocumentOption::Default);
+        streamDocument.SetDBCSCodePage(CpUtf8);
+        const std::string streamSource = "short\n" + body + "\ntail";
+        streamDocument.InsertString(0, streamSource.data(), streamSource.size());
+        const Sci::Position streamStart = 6;
+        LineLayout complete(1, 8000);
+        LineLayout prefix(1, 5000);
+        const auto fillStreamRow = [&](LineLayout &row, int bytes) {
+            row.numCharsInLine = row.numCharsBeforeEOL = bytes;
+            std::copy_n(body.data(), bytes, row.chars.get());
+            std::fill_n(row.styles.get(), bytes + 1, static_cast<unsigned char>(0));
+            row.chars[bytes] = 0;
+            for (int byte = 0; byte < bytes; ++byte) {
+                const auto ch = static_cast<unsigned char>(row.chars[byte]);
+                // Monotonic cluster geometry with real zero-width UTF-8 bytes.
+                row.SetValue(byte, (ch & 0xC0) == 0x80 || ch == 0xCC ? 0.0f : ch == 0xF0 ? 16.0f : 8.0f);
+            }
+            row.CalculatePositions(1, tabs, style, false);
+        };
+        fillStreamRow(complete, 8000);
+        fillStreamRow(prefix, 5000);
+        SpecialRepresentations noRepresentations;
+        Selection streams;
+        const auto clippedStreamSegments = [&](LineLayout &row, Interval clip, bool indexed) {
+            BreakFinder finder(&row, &streams, ForwardRange(0, row.numCharsBeforeEOL), streamStart,
+                clip.left, BreakFinder::BreakFor::ForegroundAndSelection, &streamDocument,
+                &noRepresentations, &style, indexed ? std::optional<Interval>(clip) : std::nullopt);
+            std::vector<std::array<int, 2>> segments;
+            while (finder.More()) {
+                const auto segment = finder.Next();
+                if (clip.Intersects(row.Span(segment.start, segment.end())))
+                    segments.push_back({segment.start, segment.end()});
+            }
+            return segments;
+        };
+        for (const int anchor : {2150, 2280, 4990, 5010, 7999}) {
+            streams.SetSelection(SelectionRange(0, streamStart + 2099));
+            streams.AddSelection(SelectionRange(streamDocument.Length(), streamStart + anchor));
+            for (const int left : {1800, 2090, 2300}) {
+                const Interval clip(complete.GetPosition(left) + 0.25, complete.GetPosition(left + 90) - 0.25);
+                require(clippedStreamSegments(prefix, clip, true) == clippedStreamSegments(complete, clip, false),
+                    "UTF-8 prefixes with off-row carets preserve all full-line stream-selection paint breaks");
+            }
+        }
     }
 
     // The real repeated-measure/paint workload: retain long rows from the
