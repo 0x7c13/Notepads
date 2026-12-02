@@ -12,7 +12,8 @@ param(
     [ValidateSet('Debug', 'Release')] [string] $Configuration = 'Release',
     [ValidateSet('x86', 'x64', 'ARM64')] [string] $Platform = 'ARM64',
     [int] $TimeoutSeconds = 180,
-    [string] $PackagePath = ''
+    [string] $PackagePath = '',
+    [string] $LongLineInputPath = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TestBuildIdentity.ps1')
@@ -32,6 +33,8 @@ $groups = [ordered]@{
     NativeBidi = @{ Profile = 'NativeBidi'; Default = $true }
     RegexText = @{ Profile = 'RegexText'; Default = $true }
     Editor = @{ Profile = 'App'; Arguments = @('--editor'); Default = $true }
+    LongLines = @{ Profile = 'App'; Arguments = @('--long-lines'); Default = $true }
+    LongLinePerformance = @{ Profile = 'App'; Arguments = @('--long-line-scroll'); Default = $false; Performance = $true }
     Bidi = @{ Profile = 'App'; Arguments = @('--bidi'); Default = $true }
     BidiPerformance = @{ Profile = 'App'; Arguments = @('--bidi-performance'); Default = $false; Performance = $true }
     ReadingOrder = @{ Profile = 'App'; Arguments = @('--reading-order'); Default = $true }
@@ -138,6 +141,13 @@ if ($Suite -ne 'Unit') {
     }
 }
 if (('Package' -in $selected -or 'PackagedApp' -in $selected) -and !$PackagePath) { throw '-Group Package/PackagedApp requires -PackagePath pointing to the actual packaged product.' }
+if ($LongLineInputPath) {
+    if ($Suite -eq 'Unit' -or 'LongLinePerformance' -notin $selected) {
+        throw '-LongLineInputPath requires -Suite Integration/All and -Group LongLinePerformance.'
+    }
+    if (!(Test-Path -LiteralPath $LongLineInputPath -PathType Leaf)) { throw "Long-line input file is missing: $LongLineInputPath" }
+    $LongLineInputPath = (Resolve-Path -LiteralPath $LongLineInputPath).Path
+}
 $reportRoot = Join-Path $repo ('artifacts/test-runs/' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $reportRoot -Force | Out-Null
 $reports = [Collections.Generic.List[object]]::new()
@@ -247,6 +257,7 @@ try {
                     $appConfiguration = if ($spec.Configuration) { $spec.Configuration } else { $Configuration }
                     Ensure-TestBuild App $appConfiguration
                     $parameters = @{ Platform = $Platform; Configuration = $appConfiguration; TimeoutSeconds = $TimeoutSeconds }
+                    if ($name -eq 'LongLinePerformance' -and $LongLineInputPath) { $parameters.LongLineInputPath = $LongLineInputPath }
                     if ($spec.Lease) { $parameters.LeaseProbe = $true } else { $parameters.TestArguments = @($spec.Arguments) }
                     & (Join-Path $PSScriptRoot 'Test-IsolatedUwp.ps1') @parameters
                 }

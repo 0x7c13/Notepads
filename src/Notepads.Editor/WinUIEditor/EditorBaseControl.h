@@ -153,6 +153,7 @@ namespace winrt::WinUIEditor::implementation
 		std::vector<std::pair<winrt::weak_ref<DUX::UIElement>, int64_t>> _visibilityCallbacks;
 		void ObserveDrawingVisibility();
 		void StopObservingDrawingVisibility() noexcept;
+		void UpdateVisibleLayoutRetention() noexcept;
 		void UpdateDrawingVisibility(bool force = false);
 		event<Windows::Foundation::EventHandler<Windows::Foundation::IInspectable>> _viewportGeometryChanged;
 		event<Windows::Foundation::EventHandler<Windows::Foundation::IInspectable>> _scrollStarted;

@@ -31,6 +31,11 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+#include <atomic>
+#include <future>
+#include "NativeUiTrace.h"
+#endif
 
 // Want to use std::min and std::max so don't want Windows.h version of min and max
 #if !defined(NOMINMAX)
@@ -75,6 +80,7 @@
 #include "DirectWriteRenderer.h"
 #include "DirectWriteTextLayoutCache.h"
 #include "DirectWriteAsyncTextCache.h"
+#include "DirectWriteLineLayout.h"
 #include "Utf8PositionIndex.h"
 #endif
 
@@ -324,6 +330,7 @@ public:
 		return textPrefetch && textPrefetchSupported && DirectWriteAsyncTextCache::CanRequest();
 	}
 	SurfaceD2D() noexcept = default;
+	std::shared_ptr<IBackgroundLineService> CreateBackgroundLineService() override;
 	SurfaceD2D(ID2D1RenderTarget *pRenderTargetCompatible, int width, int height, SurfaceMode mode_, int logPixelsY_) noexcept;
 	// Deleted so SurfaceD2D objects can not be copied.
 	SurfaceD2D(const SurfaceD2D &) = delete;
@@ -1165,6 +1172,7 @@ UINT32 ScreenLineLayout::GetPositionInLayout(size_t position) const {
 }
 
 ScreenLineLayout::ScreenLineLayout(const IScreenLine *screenLine) {
+	NOTEPADS_EDITOR_TRACE(screenLayoutTrace, ScreenLineLayoutCreate);
 	// If the text is empty, then no need to go through this function
 	if (!screenLine || !screenLine->Length())
 		return;
@@ -1520,7 +1528,8 @@ void SurfaceD2D::DrawTextTransparent(PRectangle rc, const Font *font_, XYPOSITIO
 	}
 }
 
-HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteTextFormat *pTextFormat) {
+HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteTextFormat *pTextFormat,
+	IDWriteFactory *factory = pIDWriteFactory, IDWriteTypography *typography = nullptr, bool strict = false) {
 	if (!pTextFormat) {
 		// Unexpected failure like no access to DirectWrite so give up.
 		return E_FAIL;
@@ -1529,8 +1538,10 @@ HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteText
 	// Initialize poses for safety.
 	std::fill(poses.buffer, poses.buffer + tbuf.tlen, 0.0f);
 	// Create a layout
-	TextLayout pTextLayout = LayoutCreate(tbuf.AsView(), pTextFormat);
-	if (!pTextLayout) {
+	bool configured = false;
+	auto pTextLayout = CreateDrawingTextLayout(factory, pTextFormat, tbuf.AsView(), 10000.0f, 1000.0f,
+		&configured, typography);
+	if (!pTextLayout || (strict && !configured)) {
 		return E_FAIL;
 	}
 	VarBuffer<DWRITE_CLUSTER_METRICS, stackBufferLength> cm(tbuf.tlen);
@@ -1553,6 +1564,57 @@ HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteText
 	PLATFORM_ASSERT(ti == tbuf.tlen);
 	return S_OK;
 }
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+void BenchmarkTextWidthsImpl(const Font *font, const std::vector<std::string> &segments,
+	unsigned int threads, bool reuseTypography, uint64_t *results) {
+	using namespace ::Notepads::Editor::Diagnostics;
+	winrt::com_ptr<IDWriteFactory> factory;
+	factory.copy_from(pIDWriteFactory);
+	auto format = FontDirectWrite::Cast(font)->pTextFormat;
+	std::vector<double> checksums(segments.size());
+	std::atomic<size_t> next{};
+	std::atomic<uint64_t> cpu{}, cycles{};
+	uint64_t start{}, end{};
+	UiTrace::Tick(start);
+	std::vector<std::future<void>> futures;
+	for (unsigned int thread = 0; thread < threads; ++thread) {
+		futures.push_back(std::async(std::launch::async, [&] {
+			winrt::check_hresult(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+			try {
+				{
+					const auto cpuStart = UiTrace::ThreadCpu();
+					const auto cyclesStart = UiTrace::ThreadCycles();
+					auto typography = reuseTypography ? CreateTextTypography(factory.get()) : nullptr;
+					if (reuseTypography && !typography) winrt::throw_hresult(E_FAIL);
+					for (;;) {
+						const auto index = next.fetch_add(1);
+						if (index >= segments.size()) break;
+						const TextWide text(segments[index], CpUtf8);
+						TextPositions positions(text.tlen);
+						winrt::check_hresult(MeasurePositions(positions, text, format.get(), factory.get(), typography.Get()));
+						checksums[index] = positions.buffer[text.tlen - 1];
+					}
+					cpu.fetch_add(UiTrace::ThreadCpu() - cpuStart);
+					cycles.fetch_add(UiTrace::ThreadCycles() - cyclesStart);
+				}
+			} catch (...) {
+				CoUninitialize();
+				throw;
+			}
+			CoUninitialize();
+		}));
+	}
+	for (auto &future : futures) future.get();
+	UiTrace::Tick(end);
+	double checksum = 0;
+	for (const auto value : checksums) checksum += value;
+	results[0] = end - start;
+	results[1] = cpu.load();
+	results[2] = cycles.load();
+	std::memcpy(&results[3], &checksum, sizeof(checksum));
+}
+#endif
 
 void SurfaceD2D::MeasureWidths(const Font *font_, std::string_view text, XYPOSITION *positions) {
 	const FontDirectWrite *pfm = FontDirectWrite::Cast(font_);
@@ -1647,13 +1709,12 @@ void SurfaceD2D::DrawTextTransparentUTF8(PRectangle rc, const Font *font_, XYPOS
 	}
 }
 
-void SurfaceD2D::MeasureWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) {
-	const FontDirectWrite *pfm = FontDirectWrite::Cast(font_);
+HRESULT MeasureUtf8Widths(IDWriteFactory *factory, IDWriteTextFormat *format, IDWriteTypography *typography,
+	std::string_view text, XYPOSITION *positions, bool strict) {
 	const TextWide tbuf(text, CpUtf8);
 	TextPositions poses(tbuf.tlen);
-	if (FAILED(MeasurePositions(poses, tbuf, pfm->pTextFormat.get()))) {
-		return;
-	}
+	const auto measured = MeasurePositions(poses, tbuf, format, factory, typography, strict);
+	if (FAILED(measured)) return measured;
 	// Map the widths given for UTF-16 characters back onto the UTF-8 input string
 	size_t i = 0;
 	for (int ui = 0; ui < tbuf.tlen; ui++) {
@@ -1671,6 +1732,21 @@ void SurfaceD2D::MeasureWidthsUTF8(const Font *font_, std::string_view text, XYP
 	while (i < text.length()) {
 		positions[i++] = lastPos;
 	}
+	return S_OK;
+}
+
+void SurfaceD2D::MeasureWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) {
+	(void)MeasureUtf8Widths(pIDWriteFactory, FontDirectWrite::Cast(font_)->pTextFormat.get(), nullptr,
+		text, positions, false);
+}
+
+std::shared_ptr<IBackgroundLineService> SurfaceD2D::CreateBackgroundLineService() {
+	return std::make_shared<DirectWriteLineLayoutService>(pIDWriteFactory,
+		[](const Font *font) { return FontDirectWrite::Cast(font)->pTextFormat.get(); },
+		[](IDWriteFactory *factory, IDWriteTextFormat *format, IDWriteTypography *typography,
+			std::string_view text, XYPOSITION *positions) {
+			return MeasureUtf8Widths(factory, format, typography, text, positions, true);
+		});
 }
 
 XYPOSITION SurfaceD2D::WidthTextUTF8(const Font * font_, std::string_view text) {
@@ -1850,6 +1926,16 @@ std::shared_ptr<Font> Font::Allocate(const FontParameters &fp) {
 	return std::make_shared<FontDirectWrite>(fp);
 #endif
 }
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+void BenchmarkTextWidths(const Font *font, const std::vector<std::string> &segments,
+	unsigned int threads, bool reuseTypography, uint64_t *results) {
+	BenchmarkTextWidthsImpl(font, segments, threads, reuseTypography, results);
+}
+unsigned ActiveBackgroundLayoutWorkers() noexcept { return DirectWriteLineLayoutService::ActiveWorkers(); }
+void PauseBackgroundLayoutWorkers(bool pause) noexcept { DirectWriteLineLayoutService::PauseWorkers(pause); }
+void FailFullBackgroundLayouts(uint32_t count) noexcept { DirectWriteLineLayoutService::FailFull(count); }
+#endif
 
 std::unique_ptr<Surface> Surface::Allocate([[maybe_unused]] Technology technology) {
 #if defined(USE_D2D)

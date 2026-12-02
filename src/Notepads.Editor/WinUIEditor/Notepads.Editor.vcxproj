@@ -207,6 +207,7 @@
     <ClInclude Include="..\scintilla\winui\DirectWriteRunLayout.h" />
     <ClInclude Include="..\scintilla\winui\DirectWriteRenderer.h" />
     <ClInclude Include="..\scintilla\winui\DirectWriteTextLayoutCache.h" />
+    <ClInclude Include="..\scintilla\winui\DirectWriteLineLayout.h" />
     <ClInclude Include="..\scintilla\winui\DirectWriteAsyncTextCache.h" />
     <ClInclude Include="..\scintilla\src\TextPrefetchPlan.h" />
     <ClInclude Include="..\scintilla\winui\Utf8PositionIndex.h" />

@@ -283,6 +283,7 @@ namespace winrt::WinUIEditor::implementation
 
 		StopObservingDrawingVisibility();
 		_drawingVisible = false;
+		_scintilla->SetVisibleLayoutRetention(false);
 		_scintilla->StopTimers();
 		_wrapper->SetScrollStarted({});
 
@@ -346,8 +347,11 @@ namespace winrt::WinUIEditor::implementation
 		StopObservingDrawingVisibility();
 		const auto property = UIElement::VisibilityProperty();
 		const auto changed = [weak = get_weak()](DependencyObject const &, DependencyProperty const &) {
-			if (auto self = weak.get(); self && !self->IsFinalized())
+			if (auto self = weak.get(); self && !self->IsFinalized()) {
 				self->_drawingVisibilityDirty = true;
+				// Collapsed controls need not get another LayoutUpdated callback.
+				self->UpdateVisibleLayoutRetention();
+			}
 		};
 		for (DependencyObject object{ *this }; object; object = VisualTreeHelper::GetParent(object))
 		{
@@ -382,8 +386,25 @@ namespace winrt::WinUIEditor::implementation
 		_visibilityCallbacks.clear();
 	}
 
+	void EditorBaseControl::UpdateVisibleLayoutRetention() noexcept
+	{
+		bool retain = IsDrawingVisible();
+		if (retain && _hasXamlRoot) {
+			try {
+				if (const auto root = XamlRoot()) retain = root.IsHostVisible();
+			}
+			catch (winrt::hresult_error const &) {
+				retain = false;
+			}
+		}
+		if (_scintilla->SetVisibleLayoutRetention(retain) &&
+			_vsisNative && _wrapper->Width() > 0 && _wrapper->Height() > 0)
+			_vsisNative->Invalidate(RECT{ 0, 0, _wrapper->Width(), _wrapper->Height() });
+	}
+
 	void EditorBaseControl::UpdateDrawingVisibility(bool force)
 	{
+		UpdateVisibleLayoutRetention();
 		const bool visible = IsDrawingVisible();
 		if (!force && _drawingVisible == visible) return;
 		// Publish the transition before timer or invalidation callbacks can reenter.
@@ -410,6 +431,7 @@ namespace winrt::WinUIEditor::implementation
 	void EditorBaseControl::XamlRoot_Changed(DUX::XamlRoot const &sender, XamlRootChangedEventArgs const &/*args*/)
 	{
 		UpdateDpi(static_cast<float>(sender.RasterizationScale()));
+		UpdateVisibleLayoutRetention();
 	}
 
 	void EditorBaseControl::UpdateDpi(float dpiScale)

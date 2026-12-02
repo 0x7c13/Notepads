@@ -124,13 +124,30 @@
 #endif
 #include "ScintillaWin.h"
 
-#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 #include "NativeUiTrace.h"
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 // Explicit cdecl on every architecture. x86 aliases export only the stable
 // undecorated ABI names; x64/ARM64 C exports already have those names.
 #if defined(_M_IX86)
 #pragma comment(linker, "/export:NotepadsEditorUiTraceStart=_NotepadsEditorUiTraceStart")
 #pragma comment(linker, "/export:NotepadsEditorUiTraceStop=_NotepadsEditorUiTraceStop")
+#pragma comment(linker, "/export:NotepadsEditorUiTraceDrain=_NotepadsEditorUiTraceDrain")
+#pragma comment(linker, "/export:NotepadsEditorMeasureBenchmark=_NotepadsEditorMeasureBenchmark")
+#pragma comment(linker, "/export:NotepadsEditorLayoutStatus=_NotepadsEditorLayoutStatus")
+#pragma comment(linker, "/export:NotepadsEditorLeadingPaintState=_NotepadsEditorLeadingPaintState")
+#pragma comment(linker, "/export:NotepadsEditorLastCorrectLinePaint=_NotepadsEditorLastCorrectLinePaint")
+#pragma comment(linker, "/export:NotepadsEditorSnapshotCopyProgress=_NotepadsEditorSnapshotCopyProgress")
+#pragma comment(linker, "/export:NotepadsEditorFullLayoutStarted=_NotepadsEditorFullLayoutStarted")
+#pragma comment(linker, "/export:NotepadsEditorSnapshotCopyChunkLimit=_NotepadsEditorSnapshotCopyChunkLimit")
+#pragma comment(linker, "/export:NotepadsEditorLayoutActivityState=_NotepadsEditorLayoutActivityState")
+#pragma comment(linker, "/export:NotepadsEditorCompareBackgroundGeometry=_NotepadsEditorCompareBackgroundGeometry")
+#pragma comment(linker, "/export:NotepadsEditorReferenceLineWidth=_NotepadsEditorReferenceLineWidth")
+#pragma comment(linker, "/export:NotepadsEditorPauseLayoutWorkers=_NotepadsEditorPauseLayoutWorkers")
+#pragma comment(linker, "/export:NotepadsEditorFailFullLayouts=_NotepadsEditorFailFullLayouts")
+#pragma comment(linker, "/export:NotepadsEditorFailLayoutAdoptions=_NotepadsEditorFailLayoutAdoptions")
+#pragma comment(linker, "/export:NotepadsEditorFailBackgroundStages=_NotepadsEditorFailBackgroundStages")
+#pragma comment(linker, "/export:NotepadsEditorCompleteBetweenPaintPhases=_NotepadsEditorCompleteBetweenPaintPhases")
+#pragma comment(linker, "/export:NotepadsEditorRunLayoutTick=_NotepadsEditorRunLayoutTick")
 #define NOTEPADS_EDITOR_TRACE_EXPORT
 #else
 #define NOTEPADS_EDITOR_TRACE_EXPORT __declspec(dllexport)
@@ -144,12 +161,237 @@ extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorUiTraceSt
     uint32_t abi, uint64_t generation, uint64_t *words, uint32_t capacityWords,
     uint32_t *writtenWords, uint64_t *droppedScopes) noexcept
 {
-    return ::Notepads::Editor::Diagnostics::UiTrace::Stop(abi, generation, words, capacityWords, writtenWords, droppedScopes);
+    return ::Notepads::Editor::Diagnostics::UiTrace::Read(abi, generation, words, capacityWords, writtenWords, droppedScopes, true);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorUiTraceDrain(
+    uint32_t abi, uint64_t generation, uint64_t *words, uint32_t capacityWords,
+    uint32_t *writtenWords, uint64_t *droppedScopes) noexcept
+{
+    return ::Notepads::Editor::Diagnostics::UiTrace::Read(abi, generation, words, capacityWords, writtenWords, droppedScopes, false);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorMeasureBenchmark(
+	uint64_t editor, int64_t line, uint32_t threads, uint32_t reuseTypography, uint64_t *results) noexcept
+{
+	if (!editor || !results || threads < 1 || threads > 4) return ERROR_INVALID_PARAMETER;
+	try {
+		auto *instance = reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor);
+		instance->BenchmarkLeadingLayout(line, threads, reuseTypography != 0, results);
+		return ERROR_SUCCESS;
+	} catch (...) { return ERROR_GEN_FAILURE; }
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorLayoutStatus(uint64_t editor) noexcept
+{
+	const auto *instance = reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor);
+	const uint64_t pending = instance ? instance->PendingLeadingLayouts() : 0;
+	return pending | (static_cast<uint64_t>(Scintilla::Internal::ActiveBackgroundLayoutWorkers()) << 32);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorCompareBackgroundGeometry(
+	uint64_t editor, int64_t line) noexcept
+{
+	if (!editor) return ERROR_INVALID_PARAMETER;
+	try {
+		return reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->CompareBackgroundGeometry(line) ?
+			ERROR_SUCCESS : ERROR_INVALID_DATA;
+	} catch (...) { return ERROR_GEN_FAILURE; }
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorLeadingPaintState(
+	uint64_t editor, int64_t line) noexcept
+{
+	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->LeadingPaintState(line) : 0;
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorLastCorrectLinePaint(
+	uint64_t editor, int64_t line) noexcept
+{
+	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->LastCorrectLinePaint(line) : 0;
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorSnapshotCopyProgress(
+	uint64_t editor, int64_t line) noexcept
+{
+	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->SnapshotCopyProgress(line) : 0;
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorFullLayoutStarted(
+	uint64_t editor, int64_t line) noexcept
+{
+	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->FullLayoutStarted(line) : 0;
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT void __cdecl NotepadsEditorSnapshotCopyChunkLimit(
+	uint64_t editor, uint32_t limit) noexcept
+{
+	if (editor) reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->SnapshotCopyChunkLimit(limit);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorReferenceLineWidth(
+	uint64_t editor, int64_t line, uint32_t *width) noexcept
+{
+	if (!editor || !width) return ERROR_INVALID_PARAMETER;
+	*width = 0;
+	try {
+		*width = reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->ReferenceLineWidth(line);
+		return ERROR_SUCCESS;
+	} catch (...) { return ERROR_GEN_FAILURE; }
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorLayoutActivityState(uint64_t editor) noexcept
+{
+	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->LayoutActivityState() : 0;
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT void __cdecl NotepadsEditorPauseLayoutWorkers(uint32_t pause) noexcept
+{
+	Scintilla::Internal::PauseBackgroundLayoutWorkers(pause != 0);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT void __cdecl NotepadsEditorFailFullLayouts(uint32_t count) noexcept
+{
+	Scintilla::Internal::FailFullBackgroundLayouts(count);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT void __cdecl NotepadsEditorFailLayoutAdoptions(
+	uint64_t editor, uint32_t count) noexcept
+{
+	if (editor) reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->FailLayoutAdoptions(count);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT void __cdecl NotepadsEditorFailBackgroundStages(
+	uint64_t editor, uint32_t stages) noexcept
+{
+	if (editor) reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->FailBackgroundStages(stages);
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorCompleteBetweenPaintPhases(
+	uint64_t editor, int64_t line) noexcept
+{
+	try {
+		return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->CompleteBetweenPaintPhases(line) : 0;
+	} catch (...) { return 0x80000000U; }
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorRunLayoutTick(uint64_t editor) noexcept
+{
+	try {
+		if (!editor) return 1;
+		reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->RunLayoutTickForTest();
+		return 0;
+	} catch (...) { return 1; }
 }
 #undef NOTEPADS_EDITOR_TRACE_EXPORT
 #endif
 
 namespace Scintilla::Internal {
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	uint32_t ScintillaWinUI::PendingLeadingLayouts() const noexcept {
+		uint32_t pending = view.llc.HasDiscardedLeadingLayouts() ? 1U : 0U;
+		for (const auto &entry : view.llc.VisibleLayouts())
+			if (entry.second && entry.second->leadingLayout) ++pending;
+		return pending;
+	}
+	bool ScintillaWinUI::CompareBackgroundGeometry(int64_t line) {
+		if (line < 0 || line >= pdoc->LinesTotal()) return false;
+		RefreshStyleData();
+		auto current = view.RetrieveLineLayout(line, *this);
+		if (!current || current->leadingLayout || current->validity != LineLayout::ValidLevel::lines) return false;
+		if (current->PositionsCapacity() < static_cast<size_t>(current->maxLineLength) + 2) return false;
+		AutoSurface surface(this);
+		LineLayout reference(line, static_cast<int>(pdoc->LineStart(line + 1) - pdoc->LineStart(line)));
+		view.LayoutLine(*this, surface, vs, &reference, wrapWidth);
+		if (current->numCharsInLine != reference.numCharsInLine) return false;
+		for (int byte = 0; byte <= reference.numCharsInLine; ++byte)
+			if (current->GetPosition(byte) != reference.GetPosition(byte)) return false;
+		return true;
+	}
+	uint32_t ScintillaWinUI::ReferenceLineWidth(int64_t line) {
+		if (line < 0 || line >= pdoc->LinesTotal()) winrt::throw_hresult(E_INVALIDARG);
+		RefreshStyleData();
+		AutoSurface surface(this);
+		if (!surface) winrt::throw_hresult(E_FAIL);
+		struct RestoreWidth {
+			EditView &view;
+			int width;
+			~RestoreWidth() { view.lineWidthMaxSeen = width; }
+		} restore{view, view.lineWidthMaxSeen};
+		// A fresh layout exercises the exact synchronous path rather than
+		// querying whole-line DirectWrite caret-hit-test coordinates.
+		LineLayout reference(line, static_cast<int>(pdoc->LineStart(line + 1) - pdoc->LineStart(line)));
+		view.LayoutLine(*this, surface, vs, &reference, wrapWidth);
+		const auto width = reference.paragraph ? reference.paragraph->WidthIncludingPadding() :
+			reference.GetPosition(reference.numCharsInLine);
+		return static_cast<uint32_t>(std::ceil(std::clamp(width, 0.0, static_cast<double>(INT_MAX))));
+	}
+	uint32_t ScintillaWinUI::LeadingPaintState(int64_t line) const noexcept {
+		const auto &layouts = view.llc.VisibleLayouts();
+		const auto found = layouts.find(line);
+		if (found == layouts.end() || !found->second) return 0;
+		const auto &pending = found->second->leadingLayout;
+		return pending ? 1U | (pending->preview ? 2U : 0U) | (pending->lastPaintDeferred ? 4U : 0U) : 0U;
+	}
+	uint64_t ScintillaWinUI::LastCorrectLinePaint(int64_t line) const noexcept {
+		const auto &layouts = view.llc.VisibleLayouts();
+		const auto found = layouts.find(line);
+		return found != layouts.end() && found->second ? found->second->diagnosticCorrectPaintQpc : 0;
+	}
+	uint64_t ScintillaWinUI::SnapshotCopyProgress(int64_t line) const noexcept {
+		const auto &layouts = view.llc.VisibleLayouts();
+		const auto found = layouts.find(line);
+		if (found == layouts.end() || !found->second || !found->second->leadingLayout) return 0;
+		const auto &pending = *found->second->leadingLayout;
+		return (static_cast<uint64_t>(pending.sourceLength) << 32) | pending.copied;
+	}
+	void ScintillaWinUI::SnapshotCopyChunkLimit(uint32_t limit) noexcept {
+		view.snapshotCopyChunkLimit = limit;
+	}
+	void ScintillaWinUI::FailLayoutAdoptions(uint32_t count) noexcept {
+		view.failLayoutAdoptions = count;
+	}
+	void ScintillaWinUI::FailBackgroundStages(uint32_t stages) noexcept {
+		view.failBackgroundStages = stages;
+	}
+	uint32_t ScintillaWinUI::CompleteBetweenPaintPhases(int64_t line) {
+		if (line == -2) {
+			view.beforeTextPhaseForTest = {};
+			view.phaseCompletionLine = -1;
+		} else if (line >= 0) {
+			view.phaseCompletionLine = line;
+			view.phaseCompletionState = 0;
+			view.beforeTextPhaseForTest = [this, line] {
+				const auto found = view.llc.VisibleLayouts().find(line);
+				if (found == view.llc.VisibleLayouts().end() || !found->second || !found->second->leadingLayout) return;
+				const auto &pending = *found->second->leadingLayout;
+				if (pending.lastPaintDeferred) view.phaseCompletionState |= 1U;
+				PauseBackgroundLayoutWorkers(false);
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (pending.job && !pending.job->Ready() && !pending.job->Failed() && !pending.job->Ineligible() &&
+					std::chrono::steady_clock::now() < deadline)
+					::Sleep(1); // Diagnostic-only deterministic worker/UI interleaving.
+				if (pending.job && pending.job->Ready()) view.phaseCompletionState |= 2U;
+			};
+		}
+		return view.phaseCompletionState;
+	}
+	uint64_t ScintillaWinUI::FullLayoutStarted(int64_t line) const noexcept {
+		const auto &layouts = view.llc.VisibleLayouts();
+		const auto found = layouts.find(line);
+		if (found == layouts.end() || !found->second || !found->second->leadingLayout) return 0;
+		const auto &job = found->second->leadingLayout->job;
+		return job && !job->Ready() && !job->Failed() && !job->Ineligible() ? job->FullStartedQpc() : 0;
+	}
+	uint64_t ScintillaWinUI::LayoutActivityState() const noexcept {
+		return (view.backgroundLayoutGeneration << 32) | (view.RetainsVisibleLayouts() ? 1U : 0U) | (_idleSuspended ? 2U : 0U) | (_idleFinalized ? 4U : 0U) |
+			(pendingWidthMeasure == WidthMeasure::metrics ? 8U : 0U) | (pendingWidthMeasure == WidthMeasure::content ? 16U : 0U) |
+			(view.repaintLeadingLayouts ? 32U : 0U) | (_displayViewport ? 64U : 0U) | (_viewportRestore ? 128U : 0U) |
+			(view.llc.HasDiscardedLeadingLayouts() ? 256U : 0U) | (_layoutTimer.IsEnabled() ? 512U : 0U);
+	}
+	void ScintillaWinUI::BenchmarkLeadingLayout(int64_t line, unsigned int threads, bool reuseTypography, uint64_t *results) {
+		if (line < 0 || line >= pdoc->LinesTotal()) winrt::throw_hresult(E_INVALIDARG);
+		RefreshStyleData();
+		const auto start = pdoc->LineStart(line);
+		const auto length = pdoc->LineEnd(line) - start;
+		std::string text(static_cast<size_t>(length), '\0');
+		pdoc->GetCharRange(text.data(), start, length);
+		std::vector<std::string> segments;
+		for (int repeat = 0; repeat < 3; ++repeat) {
+			for (size_t offset = 0; offset < text.size();) {
+				const auto remaining = std::string_view(text).substr(offset);
+				const auto count = remaining.size() <= BreakFinder::lengthEachSubdivision ? remaining.size() :
+					pdoc->SafeSegment(remaining.substr(0, BreakFinder::lengthEachSubdivision));
+				segments.emplace_back(remaining.substr(0, count));
+				offset += count;
+			}
+		}
+		BenchmarkTextWidths(vs.styles[pdoc->StyleIndexAt(start)].font.get(), segments, threads, reuseTypography, results);
+	}
+#endif
 	void ScintillaWinUI::SetDisplayLineMap(std::vector<DisplayGap> gaps, std::vector<TintedLineRange> tints) {
 		if (!pdoc->IsReadOnly() || Wrapping() || pcs->HiddenLines())
 			throw winrt::hresult_invalid_argument();
@@ -542,6 +784,7 @@ namespace Scintilla::Internal {
 		commandEvents = false;
 
 		view.bufferedDraw = false;
+		view.enableBackgroundLayout = true;
 
 		// Hack to add a custom arrow type for folding (1989 chevron down, 1990 chevron right) to avoid modifying margin drawing source
 		// Todo: Place behind option
@@ -592,6 +835,8 @@ namespace Scintilla::Internal {
 		_dwellTickRevoker = _dwellTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnDwellTimerTick });
 		_idleTimer.Interval(std::chrono::milliseconds(16));
 		_idleTickRevoker = _idleTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnIdleTimerTick });
+		_layoutTimer.Interval(std::chrono::milliseconds(16));
+		_layoutTickRevoker = _layoutTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnLayoutTimerTick });
 
 		technology = Scintilla::Technology::DirectWrite; // Todo: This should be the default anyway
 		if (!LoadD2D())
@@ -992,6 +1237,10 @@ namespace Scintilla::Internal {
 		pdoc->SetStyleFor(pdoc->Length(), 0);
 		if (_syntaxState && _syntaxState->PauseReason() == EditorSyntaxPauseReason::None) pdoc->ModifiedAt(0);
 		else needIdleStyling = false;
+		// A syntax reset must publish an epoch even when all styles were already
+		// zero or style storage is disabled, so SetStyleFor sent no ChangeStyle.
+		// If it did send one, the extra epoch deliberately takes the cache's
+		// full revalidation path rather than acknowledging a single range change.
 		pdoc->IncrementStyleClock();
 		view.llc.Invalidate(LineLayout::ValidLevel::invalid);
 		Redraw();
@@ -1039,6 +1288,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::IdleWork()
 	{
+		NOTEPADS_EDITOR_TRACE(workTrace, IdleWork);
 		const auto items = workNeeded.items;
 		workNeeded.Reset();
 		if (FlagSet(items, WorkItems::style))
@@ -1053,8 +1303,93 @@ namespace Scintilla::Internal {
 #endif
 		if (_idleSuspended || _idleFinalized) return;
 		if (workNeeded.items != WorkItems::none) IdleWork();
-		const auto more = Idle();
+		const auto more = [this] {
+			NOTEPADS_EDITOR_TRACE(idleTrace, EditorIdle);
+			return Idle();
+		}();
+		if (view.HasPendingLeadingLayouts()) QueueLeadingLayoutWork();
 		if (!more && workNeeded.items == WorkItems::none) SetIdle(false);
+	}
+
+	void ScintillaWinUI::QueueLeadingLayoutWork()
+	{
+		if (_idleFinalized || _idleSuspended || !view.RetainsVisibleLayouts()) return;
+		const auto interval = std::chrono::milliseconds(view.HasPendingLeadingPreviewWork() ? 4 : 16);
+		if (_layoutTimer.Interval() != interval) _layoutTimer.Interval(interval);
+		if (!_layoutTimer.IsEnabled()) _layoutTimer.Start();
+	}
+
+	void ScintillaWinUI::OnLayoutTimerTick(winrt::Windows::Foundation::IInspectable const &,
+		winrt::Windows::Foundation::IInspectable const &)
+	{
+		NOTEPADS_EDITOR_TRACE(publishTrace, WorkerPublish);
+		if (_idleFinalized || _idleSuspended || !view.RetainsVisibleLayouts()) return;
+		try {
+			RefreshStyleData();
+			view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
+			const bool cacheRepair = view.llc.TakeDiscardedLeadingLayouts();
+			const bool viewRepair = std::exchange(view.repaintLeadingLayouts, false);
+			if (cacheRepair || viewRepair) Redraw();
+			AutoSurface surface = [this] {
+				NOTEPADS_EDITOR_TRACE(surfaceTrace, MeasurementSurface);
+				return AutoSurface(this);
+			}();
+			if (!surface) return;
+			XYPOSITION previewOriginX = static_cast<XYPOSITION>(xOffset);
+			if (!BidirectionalR2L() && _viewportRestore) {
+				// Scrollbar visibility can defer projection until the next XAML
+				// layout turn. Prepare the requested viewport even before X moves.
+				const double leading = _viewportRestore->documentLine >= 0 ? _viewportRestore->horizontalOffset : 0.0;
+				previewOriginX = static_cast<XYPOSITION>(std::min<double>(INT_MAX / 2,
+					std::round(leading * (_mainWrapper->LogicalDpi() / 96.0))));
+			} else if (!BidirectionalR2L() && _displayViewport) {
+				// A diff peer's retained intent may exceed this pane's extent.
+				// Preview the projected pixels, preserving that separate intent.
+				previewOriginX = static_cast<XYPOSITION>(ProjectHorizontalOffset(DisplayHorizontalOffset()));
+			}
+			(void)view.FinishLeadingLayoutsInIdle(*this, surface, vs, previewOriginX, GetTextRectangle().Width());
+			auto completed = std::move(view.completedLeadingLines);
+			const auto generation = view.backgroundLayoutGeneration;
+			if (trackLineWidth && view.lineWidthMaxSeen > scrollWidth) {
+				NOTEPADS_EDITOR_TRACE(widthTrace, WidthPublish);
+				scrollWidth = view.lineWidthMaxSeen;
+				SetScrollBars();
+			}
+			// Width publication may change the viewport. Drop newly hidden jobs
+			// even when their repair rectangle would be clipped to nothing.
+			view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
+			// Dropping the last offscreen job also releases its provisional width.
+			// Reconcile it before deciding that no more timer work remains.
+			if (!view.HasPendingLeadingLayouts() && pendingWidthMeasure != WidthMeasure::none)
+				OnWidenTimerTick({}, {});
+			if (generation != view.backgroundLayoutGeneration && !completed.empty()) Redraw();
+			for (const auto line : completed) {
+				if (generation != view.backgroundLayoutGeneration) break;
+				if (line < 0 || line >= pdoc->LinesTotal()) continue;
+				const auto row = pcs->DisplayFromDoc(line);
+				const auto y = DisplayRowY(row, vs.lineHeight);
+				PRectangle rectangle = GetTextRectangle();
+				const auto overlap = view.LinesOverlap() ? vs.lineOverlap : 0;
+				rectangle.top = static_cast<XYPOSITION>(y) - overlap;
+				rectangle.bottom = static_cast<XYPOSITION>(y) +
+					static_cast<XYPOSITION>(pcs->GetHeight(line)) * vs.lineHeight + overlap;
+				RedrawRect(rectangle);
+			}
+			const auto interval = std::chrono::milliseconds(view.HasPendingLeadingPreviewWork() ? 4 : 16);
+			if (_layoutTimer.Interval() != interval) _layoutTimer.Interval(interval);
+			if (!view.HasPendingLeadingLayouts() && !view.repaintLeadingLayouts) {
+				_layoutTimer.Stop();
+				if (generation == view.backgroundLayoutGeneration) {
+					NOTEPADS_EDITOR_TRACE(readyTrace, LeadingLayoutsReady);
+				}
+			}
+		} catch (...) {
+			// Preserve failure state so the repair paint takes the exact path,
+			// instead of recreating the same failing asynchronous request.
+			view.FailPendingLeadingLayouts();
+			_layoutTimer.Stop();
+			Redraw();
+		}
 	}
 
 	void ScintillaWinUI::ResumeIdleWork()
@@ -1062,16 +1397,21 @@ namespace Scintilla::Internal {
 		if (_idleFinalized) return;
 		_idleSuspended = false;
 		if (needIdleStyling || wrapPending.NeedsWrap() || workNeeded.items != WorkItems::none) SetIdle(true);
+		if (view.HasPendingLeadingLayouts() || pendingWidthMeasure != WidthMeasure::none) QueueLeadingLayoutWork();
 	}
 
 	void ScintillaWinUI::StopTimers()
 	{
 		CancelSmoothScroll();
+		view.CancelLeadingLayouts();
+		view.llc.ClearVisibleLines();
+		view.repaintLeadingLayouts = false;
+		_redrawPendingLeadingLayouts = false;
 		_idleSuspended = true;
 		// Pending drags belong to this attachment, even if it is reloaded
 		// before the other process finishes providing or accepting text.
 		++_dragGeneration;
-		for (const auto &dispatcherTimer : { _caretTimer, _scrollTimer, _widenTimer, _dwellTimer, _idleTimer })
+		for (const auto &dispatcherTimer : { _caretTimer, _scrollTimer, _widenTimer, _dwellTimer, _idleTimer, _layoutTimer })
 		{
 			try
 			{
@@ -1084,6 +1424,24 @@ namespace Scintilla::Internal {
 				if (!::WinUIEditor::IsApartmentDisconnected(error.code())) throw;
 			}
 		}
+	}
+
+	bool ScintillaWinUI::SetVisibleLayoutRetention(bool enabled) noexcept
+	{
+		if (!enabled && (view.HasPendingLeadingLayouts() || view.repaintLeadingLayouts ||
+			!view.completedLeadingLines.empty() || pendingWidthMeasure != WidthMeasure::none))
+			_redrawPendingLeadingLayouts = true;
+		if (!enabled) {
+			try { _layoutTimer.Stop(); } catch (winrt::hresult_error const &) {}
+		}
+		view.SetVisibleLayoutRetention(enabled);
+		if (enabled && pendingWidthMeasure != WidthMeasure::none) {
+			try { QueueLeadingLayoutWork(); }
+			catch (winrt::hresult_error const &) { _redrawPendingLeadingLayouts = true; }
+		}
+		// The virtual surface can retain its last paint while only host
+		// visibility changes. Schedule paint to restart discarded idle work.
+		return enabled && std::exchange(_redrawPendingLeadingLayouts, false);
 	}
 
 	// Todo: conflated with the incorrectly spelled version
@@ -1107,6 +1465,10 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::FinalizeAfterApartmentClosed() noexcept
 	{
+		view.CancelLeadingLayouts();
+		view.llc.ClearVisibleLines();
+		view.repaintLeadingLayouts = false;
+		_redrawPendingLeadingLayouts = false;
 		CancelSmoothScroll();
 		_mainWrapper->SetScrollStarted({});
 		_viewportRestore.reset();
@@ -1132,6 +1494,7 @@ namespace Scintilla::Internal {
 		_widenTickRevoker.revoke();
 		_dwellTickRevoker.revoke();
 		_idleTickRevoker.revoke();
+		_layoutTickRevoker.revoke();
 		_textRequestedRevoker.revoke();
 		_selectionRequestedRevoker.revoke();
 		_focusRemovedRevoker.revoke();
@@ -1297,6 +1660,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::OnLayoutRequested(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextLayoutRequestedEventArgs const &args)
 	{
+		NOTEPADS_EDITOR_TRACE(tsfTrace, TsfLayoutRequested);
 		if (!TsfCoreLock(READONLY))
 		{
 			return;
@@ -1386,6 +1750,12 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::OnWidenTimerTick(winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::Windows::Foundation::IInspectable const &/*args*/)
 	{
+		if (_idleFinalized) return;
+		if (_idleSuspended || !view.RetainsVisibleLayouts()) {
+			_redrawPendingLeadingLayouts |= pendingWidthMeasure != WidthMeasure::none;
+			FineTickerCancel(TickReason::widen);
+			return;
+		}
 		if (_displayViewport || (BidirectionalR2L() && !Wrapping())) {
 			// RTL and diff viewports project retained intent after measuring. The
 			// ordinary width tick clamps first, which would look like user input.
@@ -3344,6 +3714,7 @@ namespace Scintilla::Internal {
 				~ResetPaintState() { state = PaintState::notPainting; allText = false; }
 			} reset{ paintState, paintingAllText };
 
+			view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
 			if (!PrepareViewportRestore()) return S_OK;
 			// Prepare before collecting dirty tiles: a later wide row must repaint
 			// untouched tiles containing shorter paragraphs at the previous edge.
@@ -3493,16 +3864,26 @@ namespace Scintilla::Internal {
 		_displayViewport = viewport;
 		scrollToAfterWrap.reset();
 		PrepareBidiCanvas();
+		bool waitForBackgroundWidth = false;
 		if (trackLineWidth) {
-			const int measured = BidirectionalR2L() ? std::max(bidiContentWidth, view.lineWidthMaxSeen) : MeasureVisibleLineWidth();
+			const int measured = BidirectionalR2L() ? std::max(bidiContentWidth, view.lineWidthMaxSeen) :
+				MeasureVisibleLineWidth(true);
 			if (measured < 0 || (BidirectionalR2L() && bidiWidthsInvalid)) return false;
 			// A font/DPI change replaces old measurements; edits retain the
 			// established extent. Clamp only when projecting below, after saving
 			// the logical viewport, so this is never interpreted as scrolling.
-			scrollWidth = pendingWidthMeasure == WidthMeasure::metrics ?
-				std::max({measured, view.lineWidthMaxSeen, 1}) : std::max(scrollWidth, measured);
+			waitForBackgroundWidth = pendingWidthMeasure == WidthMeasure::metrics && view.HasPendingLeadingLayouts();
+			if (waitForBackgroundWidth) {
+				const double extent = std::ceil(viewport.leadingOffset * (_mainWrapper->LogicalDpi() / 96.0) +
+					GetTextRectangle().Width());
+				scrollWidth = std::max({scrollWidth, measured,
+					static_cast<int>(std::clamp(extent, 1.0, static_cast<double>(INT_MAX)))});
+			} else {
+				scrollWidth = pendingWidthMeasure == WidthMeasure::metrics ?
+					std::max({measured, view.lineWidthMaxSeen, 1}) : std::max(scrollWidth, measured);
+			}
 		}
-		pendingWidthMeasure = WidthMeasure::none;
+		if (!waitForBackgroundWidth) pendingWidthMeasure = WidthMeasure::none;
 		SetScrollBars();
 		if (!_displayViewport || revision != _displayViewportRevision ||
 			_mainWrapper->ScrollBarVisibility() != _layoutScrollBars) return false;
@@ -3580,7 +3961,12 @@ namespace Scintilla::Internal {
 		PrepareBidiCanvas();
 		if (BidirectionalR2L() && !Wrapping() && bidiWidthsInvalid) return false;
 		if (trackLineWidth && !Wrapping()) {
-			const auto measured = BidirectionalR2L() ? std::max(bidiContentWidth, view.lineWidthMaxSeen) : MeasureVisibleLineWidth();
+			// A new document follows caret zero. Other implicit caret restores
+			// may require horizontal geometry before publishing their viewport.
+			const bool atLeadingEdge = request.horizontalOffset == 0 &&
+				(request.documentLine >= 0 || sel.MainCaret() == 0);
+			const auto measured = BidirectionalR2L() ? std::max(bidiContentWidth, view.lineWidthMaxSeen) :
+				MeasureVisibleLineWidth(atLeadingEdge);
 			if (measured < 0) return false;
 			scrollWidth = std::max(scrollWidth, measured);
 		}
@@ -3588,7 +3974,13 @@ namespace Scintilla::Internal {
 		int x = 0;
 		if (!Wrapping()) {
 			if (request.documentLine < 0) {
-				x = XYScrollToMakeVisible(SelectionRange(sel.CaretForDisplay()), XYScrollOptions::horizontal, caretPolicies).xOffset;
+				const auto &visibleLayouts = view.llc.VisibleLayouts();
+				const auto leading = visibleLayouts.find(0);
+				// Caret zero is exactly at the leading edge of a confirmed LTR
+				// row. A general caret query would finish its whole line here.
+				if (sel.MainCaret() != 0 || leading == visibleLayouts.end() ||
+					!leading->second || !leading->second->leadingLayout)
+					x = XYScrollToMakeVisible(SelectionRange(sel.CaretForDisplay()), XYScrollOptions::horizontal, caretPolicies).xOffset;
 			} else if (BidirectionalR2L()) {
 				// A fresh editor may have a much narrower canvas than the previous
 				// session. Project the saved leading offset onto the current text.
@@ -4132,6 +4524,7 @@ namespace Scintilla::Internal {
 			throw;
 		}
 		previous->ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
+		_redrawPendingLeadingLayouts = false;
 		_viewportRestore.reset();
 		_displayViewport.reset();
 		_horizontalViewport.reset();
@@ -4555,6 +4948,7 @@ namespace Scintilla::Internal {
 
 	std::vector<PRectangle> ScintillaWinUI::AutomationRangeRectangles(
 		Sci::Position start, Sci::Position end, bool *clipped) {
+		NOTEPADS_EDITOR_TRACE(automationTrace, AutomationRangeRectangles);
 		if (clipped) *clipped = false;
 		auto markClipped = [&] { if (clipped) *clipped = true; };
 		std::vector<PRectangle> rectangles;

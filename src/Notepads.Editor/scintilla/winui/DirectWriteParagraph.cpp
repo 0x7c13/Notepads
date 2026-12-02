@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "UniConversion.h"
+#include "NativeUiTrace.h"
 
 namespace Scintilla::Internal {
 namespace {
@@ -514,6 +515,7 @@ DirectWriteParagraph::DirectWriteParagraph(IDWriteFactory *factory, std::string_
 DirectWriteParagraph::~DirectWriteParagraph() = default;
 
 bool DirectWriteParagraph::NeedsLayout(std::string_view text) {
+	NOTEPADS_EDITOR_TRACE(paragraphEligibilityTrace, ParagraphEligibility);
 	std::array<wchar_t, 128> buffer{};
 	std::array<WORD, 128> types{};
 	size_t count = 0;

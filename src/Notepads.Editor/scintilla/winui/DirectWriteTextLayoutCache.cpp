@@ -14,13 +14,7 @@
 namespace Scintilla::Internal {
 using Microsoft::WRL::ComPtr;
 
-ComPtr<IDWriteTextLayout> CreateDrawingTextLayout(IDWriteFactory *factory, IDWriteTextFormat *format,
-	std::wstring_view text, float width, float height, bool *cacheable) noexcept {
-	if (cacheable) *cacheable = false;
-	ComPtr<IDWriteTextLayout> layout;
-	if (text.size() > std::numeric_limits<UINT32>::max() ||
-		FAILED(factory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()),
-			format, width, height, &layout))) return {};
+ComPtr<IDWriteTypography> CreateTextTypography(IDWriteFactory *factory) noexcept {
 	// Preserve the same WinUI typography used by the uncached drawing/measurement
 	// path. Do not attach device-dependent effects to a retained layout.
 	ComPtr<IDWriteTypography> typography;
@@ -29,8 +23,25 @@ ComPtr<IDWriteTextLayout> CreateDrawingTextLayout(IDWriteFactory *factory, IDWri
 		SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, 1})) &&
 		SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 1})) &&
 		SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_KERNING, 1})) &&
-		SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1}))) {
-		const HRESULT applied = layout->SetTypography(typography.Get(), {0, static_cast<UINT32>(text.size())});
+		SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1})))
+		return typography;
+	return {};
+}
+
+ComPtr<IDWriteTextLayout> CreateDrawingTextLayout(IDWriteFactory *factory, IDWriteTextFormat *format,
+	std::wstring_view text, float width, float height, bool *cacheable, IDWriteTypography *sharedTypography) noexcept {
+	if (cacheable) *cacheable = false;
+	ComPtr<IDWriteTextLayout> layout;
+	if (text.size() > std::numeric_limits<UINT32>::max() ||
+		FAILED(factory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()),
+			format, width, height, &layout))) return {};
+	ComPtr<IDWriteTypography> typography;
+	if (!sharedTypography) {
+		typography = CreateTextTypography(factory);
+		sharedTypography = typography.Get();
+	}
+	if (sharedTypography) {
+		const HRESULT applied = layout->SetTypography(sharedTypography, {0, static_cast<UINT32>(text.size())});
 		if (cacheable) *cacheable = SUCCEEDED(applied);
 	}
 	return layout;

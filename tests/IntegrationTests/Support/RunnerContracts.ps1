@@ -47,6 +47,32 @@ Assert-IsolatedTestRunOwnership $session
 Assert-IsolatedTestPreservation $session
 $checks.Add('Valid owned registration, sentinel and prior data are accepted')
 
+$listedGroups = @(& (Join-Path $repo 'scripts/Test.ps1') -Suite Integration -List)
+$longLines = @($listedGroups | Where-Object Group -eq 'LongLines')
+$longLinePerformance = @($listedGroups | Where-Object Group -eq 'LongLinePerformance')
+if ($longLines.Count -ne 1 -or !$longLines[0].Default -or $longLines[0].Performance -or $longLines[0].Phases -ne '--long-lines' -or
+    $longLinePerformance.Count -ne 1 -or $longLinePerformance[0].Default -or !$longLinePerformance[0].Performance -or
+    $longLinePerformance[0].Phases -ne '--long-line-scroll') {
+    throw 'Long-line correctness/performance groups are not reproducible through the unified runner.'
+}
+$checks.Add('Generated long-line correctness is default and performance is explicit')
+Expect-Rejection 'External long-line input cannot silently affect correctness groups' '*requires*LongLinePerformance*' {
+    & (Join-Path $repo 'scripts/Test.ps1') -Suite Integration -Group LongLines -LongLineInputPath $sentinel
+}
+$missingLongLineInput = Join-Path $fixtureRoot ([Guid]::NewGuid().ToString('N') + '-missing.html')
+Expect-Rejection 'Missing long-line input rejects before build/registration' '*Long-line input file is missing*' {
+    & (Join-Path $repo 'scripts/Test.ps1') -Suite Integration -Group LongLinePerformance -LongLineInputPath $missingLongLineInput
+}
+Expect-Rejection 'Isolated runner rejects input for unrelated phases before registration' '*requires the --long-line-scroll phase*' {
+    & (Join-Path $repo 'scripts/Test-IsolatedUwp.ps1') -TestArguments '--editor' -LongLineInputPath $sentinel
+}
+Expect-Rejection 'Isolated runner rejects missing input before registration' '*Long-line input file is missing*' {
+    & (Join-Path $repo 'scripts/Test-IsolatedUwp.ps1') -TestArguments '--long-line-scroll' -LongLineInputPath $missingLongLineInput
+}
+Expect-Rejection 'Raw external phase cannot consume an ambient package input' '*Use --long-line-scroll with -LongLineInputPath*' {
+    & (Join-Path $repo 'scripts/Test-IsolatedUwp.ps1') -TestArguments '--long-line-scroll-external'
+}
+
 & {
     # Exercise the real session initializer without registering a package. Its
     # retained hashes must distinguish real NTFS entries with case-only parents.

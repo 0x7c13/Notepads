@@ -12,6 +12,9 @@
 #define POSITIONCACHE_H
 
 #include <array>
+#include <map>
+#include <optional>
+#include <span>
 
 namespace Scintilla::Internal {
 
@@ -65,6 +68,7 @@ class XPositions {
 	// characters at one end and many representations at the other could have inadequate
 	// precision in middle, for example.
 	std::unique_ptr<XWidth[]> positions;
+	size_t positionsCapacity = 0;
 	XYPOSITION characterWidthMean = 0.0;
 protected:
 	void SetSize(size_t size);
@@ -73,6 +77,8 @@ protected:
 	[[nodiscard]] XWidth GetValue(Sci::Position index) const noexcept;
 	void SetPosition(int index, XYPOSITION position) noexcept;
 public:
+	void ExchangeComputedPositions(BackgroundLineGeometry &geometry) noexcept;
+	[[nodiscard]] size_t PositionsCapacity() const noexcept { return positionsCapacity; }
 	void SetValue(int index, XWidth width) const noexcept;	// Not logically const but required for use by BreakFinder
 	[[nodiscard]] XWidth *PositionsFor(int index) const noexcept;
 	[[nodiscard]] XYPOSITION GetPosition(Sci::Position index) const noexcept;
@@ -98,8 +104,21 @@ struct ScreenLineLayoutKey {
 	bool operator==(const ScreenLineLayoutKey &) const noexcept = default;
 };
 
+class Representation;
+
 class LineLayout : public XPositions {
 private:
+	friend class BreakFinder;
+	struct PaintSegmentCache {
+		std::vector<int> breaks;
+		std::vector<TextSegment> segments;
+		std::array<int, 2> braceOffsets;
+		unsigned char braceStyle;
+	};
+	// Foreground and background can have different selection/indicator breaks.
+	mutable std::array<std::unique_ptr<PaintSegmentCache>, 2> paintSegments;
+	std::array<int, 2> paintBraceOffsets{-1, -1};
+	unsigned char paintBraceStyle{};
 	struct ScreenLayoutEntry {
 		ScreenLineLayoutKey key;
 		std::shared_ptr<IScreenLineLayout> layout;
@@ -111,6 +130,7 @@ private:
 	int lenLineStarts = 0;
 	/// Drawing is only performed for @a maxLineLength characters on each line.
 	Sci::Line lineNumber;
+	bool storageDeferred = false;
 public:
 	static constexpr int wrapWidthInfinite = 0x7ffffff;
 
@@ -126,8 +146,9 @@ public:
 	int edgeColumn = 0;
 	std::unique_ptr<char[]> chars;
 	std::unique_ptr<unsigned char[]> styles;
+	std::shared_ptr<IBackgroundLineService> storageRetirement;
 
-	std::unique_ptr<BidiData> bidiData;
+	mutable std::unique_ptr<BidiData> bidiData;
 	std::shared_ptr<IParagraphLayout> paragraph;
 	XYPOSITION paragraphWidth = 0;
 	XYPOSITION paragraphLeadingPadding = 0;
@@ -135,15 +156,45 @@ public:
 	bool paragraphRightToLeft = false;
 	bool requiresParagraph = false;
 
+	// Pending measurements stay off the exact geometry path until all
+	// positions are ready. Only the text paint path can use their preview.
+	struct LeadingLayout {
+		std::shared_ptr<LineLayout> preview;
+		std::unique_ptr<IBackgroundLineJob> job;
+		uint64_t generation = 0;
+		int styleClock = 0;
+		Sci::Position sourceStart = 0;
+		int sourceLength = 0;
+		size_t copied = 0;
+		unsigned char style = 0;
+		unsigned char endStyle = 0;
+		bool backgroundFailed = false;
+		bool deferredPaint = false;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		bool lastPaintDeferred = false;
+#endif
+		int measured = 0;
+		XYPOSITION width = 0;
+	};
+	std::unique_ptr<LeadingLayout> leadingLayout;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	// Timestamp of the latest non-deferred text paint, not a compositor present.
+	uint64_t diagnosticCorrectPaintQpc = 0;
+#endif
+
 	// Wrapped line support
 	int widthLine = wrapWidthInfinite;
 	int lines = 1;
 	XYPOSITION wrapIndent = 0; // In pixels
 
-	LineLayout(Sci::Line lineNumber_, int maxLineLength_);
+	LineLayout(Sci::Line lineNumber_, int maxLineLength_, bool deferStorage = false);
+	~LineLayout() noexcept;
+	[[nodiscard]] bool StorageDeferred() const noexcept { return storageDeferred; }
+	void EnsureStorage();
+	void InstallStorage(BackgroundLineGeometry &geometry);
 	void Resize(int maxLineLength_);
 	void ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_);
-	void EnsureBidiData();
+	void EnsureBidiData() const;
 	void ClearPositions();
 	void Invalidate(ValidLevel validity_) noexcept;
 	void ClearScreenLayouts() const noexcept;
@@ -171,6 +222,7 @@ public:
 	void WrapLine(const Document *pdoc, Sci::Position posLineStart, Wrap wrapState, XYPOSITION wrapWidth);
 	void SetParagraphLines(const IParagraphLayout &candidate);
 	void CalculatePositions(Sci::Line line, const TabStopProvider &tsp, const ViewStyle &vstyle, bool hasTabRepresentation) noexcept;
+	void PrimePlainPaintSegments(std::vector<TextSegment> segments);
 };
 
 struct ScreenLine : public IScreenLine {
@@ -226,11 +278,14 @@ public:
 private:
 	Scintilla::LineCache level;
 	std::vector<std::shared_ptr<LineLayout>>cache;
+	// Page-mode layouts for the actual viewport. Non-visible queries use cache.
+	std::map<Sci::Line, std::shared_ptr<LineLayout>> visible;
 	LineLayout::ValidLevel maxValidity;
 	int styleClock;
+	bool leadingLayoutsDiscarded = false;
 	size_t EntryForLine(Sci::Line line) const noexcept;
 	void AllocateForLevel(Sci::Line linesOnScreen, Sci::Line linesInDoc);
-	void MakeRoomForPageLayout(size_t requestedSlot, int maxChars, Sci::Line lineNumber, Sci::Line lineCaret) noexcept;
+	void MakeRoomForPageLayout(size_t requestedSlot, uint64_t requestedCapacity, Sci::Line lineNumber, Sci::Line lineCaret) noexcept;
 public:
 	LineLayoutCache();
 	// Deleted so LineLayoutCache objects can not be copied.
@@ -240,11 +295,17 @@ public:
 	void operator=(LineLayoutCache &&) = delete;
 	virtual ~LineLayoutCache();
 	void Deallocate() noexcept;
+	void SetVisibleLines(std::span<const Sci::Line> lines);
+	void ClearVisibleLines() noexcept;
+	[[nodiscard]] const auto &VisibleLayouts() const noexcept { return visible; }
+	[[nodiscard]] bool HasDiscardedLeadingLayouts() const noexcept { return leadingLayoutsDiscarded; }
+	bool TakeDiscardedLeadingLayouts() noexcept;
 	void Invalidate(LineLayout::ValidLevel validity_) noexcept;
+	void InvalidateRange(Sci::Line first, Sci::Line last, std::optional<int> changedStyleClock = {}) noexcept;
 	void SetLevel(Scintilla::LineCache level_) noexcept;
 	Scintilla::LineCache GetLevel() const noexcept { return level; }
 	std::shared_ptr<LineLayout> Retrieve(Sci::Line lineNumber, Sci::Line lineCaret, int maxChars, int styleClock_,
-		Sci::Line linesOnScreen, Sci::Line linesInDoc);
+		Sci::Line linesOnScreen, Sci::Line linesInDoc, bool deferStorage = false);
 };
 
 class Representation {
@@ -271,6 +332,7 @@ class SpecialRepresentations {
 	unsigned int maxKey = 0;
 	bool crlf = false;
 public:
+	[[nodiscard]] std::shared_ptr<const std::vector<unsigned int>> SnapshotKeys() const;
 	void SetRepresentation(std::string_view charBytes, std::string_view value);
 	void SetRepresentationAppearance(std::string_view charBytes, RepresentationAppearance appearance);
 	void SetRepresentationColour(std::string_view charBytes, ColourRGBA colour);
@@ -285,18 +347,6 @@ public:
 	}
 	void Clear();
 	void SetDefaultRepresentations(int dbcsCodePage);
-};
-
-struct TextSegment {
-	int start;
-	int length;
-	const Representation *representation;
-	explicit TextSegment(int start_=0, int length_=0, const Representation *representation_=nullptr) noexcept :
-		start(start_), length(length_), representation(representation_) {
-	}
-	[[nodiscard]] int end() const noexcept {
-		return start + length;
-	}
 };
 
 using SingleByteWidths = XWidth[byteValues];
@@ -317,7 +367,9 @@ class BreakFinder {
 	const Document *pdoc;
 	const EncodingFamily encodingFamily;
 	const SpecialRepresentations *preprs;
+	std::optional<std::span<const TextSegment>> clippedSegments;
 	void Insert(Sci::Position val);
+	void UsePaintSegments(Interval clip);
 public:
 	// Try to make each subdivided run lengthEachSubdivision or shorter.
 	static constexpr int lengthEachSubdivision = 100;
@@ -328,7 +380,8 @@ public:
 		ForegroundAndSelection = 3,
 	};
 	BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRange lineRange_, Sci::Position posLineStart,
-		XYPOSITION xStart, BreakFor breakFor, const Document *pdoc_, const SpecialRepresentations *preprs_, const ViewStyle *pvsDraw);
+		XYPOSITION xStart, BreakFor breakFor, const Document *pdoc_, const SpecialRepresentations *preprs_, const ViewStyle *pvsDraw,
+		std::optional<Interval> paintClip = {});
 	// Deleted so BreakFinder objects can not be copied.
 	BreakFinder(const BreakFinder &) = delete;
 	BreakFinder(BreakFinder &&) = delete;

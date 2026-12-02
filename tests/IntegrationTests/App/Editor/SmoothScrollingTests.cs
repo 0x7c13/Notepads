@@ -58,10 +58,22 @@ internal static class SmoothScrollingTests
         };
         var view = (EditorBaseControl)((Grid)core.Content).Children[0];
         var native = view.Editor;
+        async Task WaitForZoomAsync(Func<bool> ready, string phase)
+        {
+            try { await UntilAsync(ready); }
+            catch (TimeoutException)
+            {
+                var v = Find<ScrollBar>(view, "VerticalScrollBar");
+                var h = Find<ScrollBar>(view, "HorizontalScrollBar");
+                log.AppendLine($"ZOOM-FAIL phase={phase} activity={LongLineScrollPerformanceTests.NativeMethods.ActivityState(native.DirectPointer)} width={native.ScrollWidth} top={native.FirstVisibleLine} x={native.XOffset} loaded={view.IsLoaded} host={view.XamlRoot?.IsHostVisible} v={v?.Visibility}/{v?.Value}/{v?.Maximum} h={h?.Visibility}/{h?.Value}/{h?.Maximum}");
+                throw;
+            }
+        }
         core.SetFontZoomFactor(100);
         core.SetText(string.Join('\r', Enumerable.Range(0, 60).Select(i => $"row{i:D2} " + new string('x', 120))));
         await AfterPaintAsync(native, () => Window.Current.Content = core);
-        await UntilAsync(() => !view.IsViewportRestorePending);
+        await EnsureWindowVisibleAsync(view);
+        await WaitForZoomAsync(() => !view.IsViewportRestorePending, "initial-restore");
         var vertical = Find<ScrollBar>(view, "VerticalScrollBar");
         var horizontal = Find<ScrollBar>(view, "HorizontalScrollBar");
         Check(vertical != null && horizontal != null && vertical.Maximum > 20 && horizontal.Maximum > 120,
@@ -74,7 +86,7 @@ internal static class SmoothScrollingTests
         });
         Check(vertical.Value == 20 && horizontal.Value == 120, "Both thumbs start away from the leading edge");
         await AfterPaintAsync(native, () => core.SetFontZoomFactor(10));
-        await UntilAsync(() => vertical.Visibility == Visibility.Collapsed && horizontal.Visibility == Visibility.Collapsed);
+        await WaitForZoomAsync(() => vertical.Visibility == Visibility.Collapsed && horizontal.Visibility == Visibility.Collapsed, "collapsed");
         Check(native.FirstVisibleLine == 0 && view.DisplayVerticalOffset == 0 && native.XOffset == 0,
             "Zooming out until the document fits clamps the actual viewport to the origin");
         foreach (var zoom in new[] { 40, 50, 100 })
@@ -87,7 +99,7 @@ internal static class SmoothScrollingTests
         }
         // Width tracking publishes the measured horizontal extent after paint;
         // the first paint notification alone is not the final XAML layout.
-        await UntilAsync(() => vertical.Visibility == Visibility.Visible && horizontal.Visibility == Visibility.Visible);
+        await WaitForZoomAsync(() => vertical.Visibility == Visibility.Visible && horizontal.Visibility == Visibility.Visible, "visible");
         Check(vertical.Value == 0 && horizontal.Value == 0 && native.FirstVisibleLine == 0 && native.XOffset == 0,
             "Both reappearing thumbs remain at the document origin after extent measurement");
         log.AppendLine("PASS: zoom through zero scroll range keeps both thumbs at the actual document origin.");

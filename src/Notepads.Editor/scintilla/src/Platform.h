@@ -152,6 +152,76 @@ public:
 };
 
 class IParagraphLayout;
+struct FontMeasurements;
+
+class Representation;
+struct TextSegment {
+	int start;
+	int length;
+	const Representation *representation;
+	explicit TextSegment(int start_ = 0, int length_ = 0, const Representation *representation_ = nullptr) noexcept :
+		start(start_), length(length_), representation(representation_) {}
+	[[nodiscard]] int end() const noexcept { return start + length; }
+};
+
+struct BackgroundLineGeometry {
+	std::unique_ptr<char[]> chars;
+	std::unique_ptr<unsigned char[]> styles;
+	std::unique_ptr<float[]> positions;
+	size_t capacity = 0;
+	int length = 0;
+	XYPOSITION mean = 0;
+	XYPOSITION width = 0;
+	std::vector<TextSegment> segments;
+};
+
+// All mutable document access stays on the UI thread. The worker prepares and
+// touches storage before exposing it for bounded snapshot copies, then owns it
+// exclusively after CommitSnapshot. Rules and typography are immutable inputs.
+struct BackgroundLineRequest {
+	size_t length = 0;
+	size_t capacity = 0;
+	unsigned char style = 0;
+	unsigned char endStyle = 0;
+	bool hasStyles = false;
+	bool bidirectional = false;
+	XYPOSITION previewRight = 0;
+	XYPOSITION previewTarget = 0;
+	std::shared_ptr<const std::vector<unsigned int>> representationKeys;
+};
+
+struct BackgroundLineInput {
+	char *chars = nullptr;
+	unsigned char *styles = nullptr;
+};
+
+class IBackgroundLineJob {
+public:
+	virtual ~IBackgroundLineJob() noexcept = default;
+	virtual BackgroundLineInput CopyBuffer() const noexcept = 0;
+	virtual void CommitSnapshot() = 0;
+	virtual bool Ineligible() const noexcept = 0;
+	virtual bool PreviewReady() const noexcept = 0;
+	virtual bool PendingPreview() const noexcept = 0;
+	virtual BackgroundLineGeometry TakePreview() = 0;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	virtual uint64_t FullStartedQpc() const noexcept = 0;
+#endif
+	virtual bool Failed() const noexcept = 0;
+	virtual bool Ready() const noexcept = 0;
+	virtual BackgroundLineGeometry Take() = 0;
+	// Return replaced numeric storage to the worker before retiring the job.
+	virtual void Retire(BackgroundLineGeometry geometry) noexcept = 0;
+};
+
+class IBackgroundLineService {
+public:
+	virtual ~IBackgroundLineService() noexcept = default;
+	virtual std::unique_ptr<IBackgroundLineJob> Create(const Font *font, BackgroundLineRequest request,
+		const FontMeasurements &measurements) = 0;
+	virtual void Retire(BackgroundLineGeometry geometry) noexcept = 0;
+	virtual void ClearCache() noexcept = 0;
+};
 
 class IScreenLine {
 public:
@@ -211,6 +281,7 @@ public:
 	Surface &operator=(Surface &&) = delete;
 	virtual ~Surface() noexcept = default;
 	static std::unique_ptr<Surface> Allocate(Scintilla::Technology technology);
+	virtual std::shared_ptr<IBackgroundLineService> CreateBackgroundLineService() { return {}; }
 
 	virtual void Init(WindowID wid)=0;	// For measuring text
 	virtual void Init(SurfaceID sid, WindowID wid)=0;	// For drawing

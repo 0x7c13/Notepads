@@ -12,6 +12,9 @@
 #define EDITVIEW_H
 
 #include "TextPrefetchPlan.h"
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+#include <functional>
+#endif
 
 namespace Scintilla::Internal {
 
@@ -102,6 +105,22 @@ public:
 
 	LineLayoutCache llc;
 	std::unique_ptr<IPositionCache> posCache;
+	bool enableBackgroundLayout = false;
+	uint64_t backgroundLayoutGeneration = 1;
+	std::shared_ptr<IBackgroundLineService> backgroundLineService;
+	std::vector<Sci::Line> completedLeadingLines;
+	bool repaintLeadingLayouts = false;
+	Sci::Line snapshotNextLine = 0;
+	uint64_t representationSnapshotGeneration = 0;
+	std::shared_ptr<const std::vector<unsigned int>> representationSnapshot;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	unsigned snapshotCopyChunkLimit = 0;
+	unsigned failLayoutAdoptions = 0;
+	unsigned failBackgroundStages = 0;
+	std::function<void()> beforeTextPhaseForTest;
+	Sci::Line phaseCompletionLine = -1;
+	unsigned phaseCompletionState = 0;
+#endif
 
 	unsigned int maxLayoutThreads;
 	static constexpr int bytesPerLayoutThread = 1000;
@@ -143,11 +162,26 @@ public:
 	// Initialize only on the owning thread, before starting layout workers.
 	void CalculateSingles(const EditModel &model, Surface *surface, const ViewStyle &vstyle);
 
-	std::shared_ptr<LineLayout> RetrieveLineLayout(Sci::Line lineNumber, const EditModel &model);
+	void SetVisibleLayoutRetention(bool enabled) noexcept;
+	[[nodiscard]] bool RetainsVisibleLayouts() const noexcept { return retainVisibleLayouts; }
+	void UpdateVisibleLineLayouts(const EditModel &model, int lineHeight, PRectangle viewport);
+	std::shared_ptr<LineLayout> RetrieveLineLayout(Sci::Line lineNumber, const EditModel &model, bool forPaint = false);
 	void LayoutLine(const EditModel &model, Surface *surface, const ViewStyle &vstyle,
 		LineLayout *ll, int width, bool callerMultiThreaded=false);
+	std::shared_ptr<LineLayout> LeadingLayoutForPaint(const EditModel &model, Surface *surface,
+		const ViewStyle &vs, LineLayout &layout, XYPOSITION viewportWidth, bool allowBackgroundAdoption = true);
+	[[nodiscard]] bool LineNeedsExactCaretGeometry(const EditModel &model, const ViewStyle &vs, Sci::Line line) const noexcept;
+	[[nodiscard]] bool CanDeferLeadingLayout(const EditModel &model, const ViewStyle &vs, Sci::Line line) const noexcept;
+	[[nodiscard]] bool HasPendingLeadingLayouts() const noexcept;
+	[[nodiscard]] bool HasPendingLeadingPreviewWork() const noexcept;
+	bool FinishLeadingLayoutsInIdle(const EditModel &model, Surface *surface, const ViewStyle &vs,
+		XYPOSITION previewOriginX, XYPOSITION viewportWidth);
+	void CancelPendingLeadingLayouts() noexcept;
+	void FailPendingLeadingLayouts() noexcept;
+	void CancelLeadingLayouts() noexcept;
+	bool AdoptBackgroundLayout(const EditModel &model, LineLayout &layout);
 
-	static void UpdateBidiData(const EditModel &model, const ViewStyle &vstyle, LineLayout *ll);
+	static void UpdateBidiData(const EditModel &model, const ViewStyle &vstyle, const LineLayout *ll);
 
 	Point LocationFromPosition(Surface *surface, const EditModel &model, SelectionPosition pos, Sci::Line topLine,
 		const ViewStyle &vs, PointEnd pe, const PRectangle rcClient);
@@ -163,12 +197,18 @@ public:
 	Sci::Position StartEndDisplayLine(Surface *surface, const EditModel &model, Sci::Position pos, bool start, const ViewStyle &vs);
 
 private:
+	void DiscardLeadingLayout(LineLayout &layout, bool repaint = true) noexcept;
+	bool retainVisibleLayouts = true;
+	std::vector<Sci::Line> visibleLayoutLines;
 	Sci::Line prefetchForward = -1;
 	Sci::Line prefetchBackward = -1;
 	TextPrefetchPlan expensivePrefetch;
 	uint64_t expensiveAttachment{}, expensiveRevision{};
 	unsigned expensiveNext = 0;
 	bool expensiveValid = false;
+	bool StartLeadingLayout(const EditModel &model, Surface *surface, const ViewStyle &vs, LineLayout &layout);
+	void MeasureLeadingSegments(const EditModel &model, Surface *surface, const ViewStyle &vs, LineLayout &layout,
+		int segmentLimit, XYPOSITION targetWidth, int minimumBytes = 300);
 	void PrefetchLine(Surface *surface, const EditModel &model, const ViewStyle &vsDraw,
 		Sci::Line line, int length, Sci::Line row, PRectangle rcClient, bool canonicalY, unsigned &remaining);
 	void DrawDisplayGap(Surface *surfaceWindow, Surface *surface, PRectangle rcGap,

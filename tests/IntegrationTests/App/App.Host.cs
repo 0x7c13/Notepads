@@ -162,6 +162,9 @@ public sealed partial class App : Application
         "--scroll-restoration" => ScrollRestorationTests.RunAsync(log),
         "--smooth-scroll-performance" => ScrollPerformanceTests.RunAsync(log),
         "--scroll-cadence" => ScrollCadenceTests.RunAsync(log),
+        "--long-line-scroll" => LongLineScrollPerformanceTests.RunAsync(log),
+        "--long-line-scroll-external" => LongLineScrollPerformanceTests.RunAsync(log, externalInput: true),
+        "--long-lines" => LongLineScrollPerformanceTests.RunCorrectnessAsync(log),
         "--persistence" or "--session-resilience" or "--syntax" or "--diff" or "--search" or
         "--automation-navigation" or "--native-storage" or "--window-move" or "--native-faults" or "--regex-memory" or "--performance" or
         "--preview" or "--bidi-preview" => EditorSuite.RunAsync(phase, log),

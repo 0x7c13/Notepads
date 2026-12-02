@@ -18,6 +18,13 @@ extern IDWriteFactory1 *pIDWriteFactory;
 // text dispatch then requests immutable offscreen pixels without painting.
 bool SetTextPrefetch(Surface *surface, bool enabled) noexcept;
 bool CanPrefetchSourceText() noexcept;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+void BenchmarkTextWidths(const Font *font, const std::vector<std::string> &segments,
+	unsigned int threads, bool reuseTypography, uint64_t *results);
+unsigned ActiveBackgroundLayoutWorkers() noexcept;
+void PauseBackgroundLayoutWorkers(bool pause) noexcept;
+void FailFullBackgroundLayouts(uint32_t count) noexcept;
+#endif
 
 using DCRenderTarget = winrt::com_ptr<ID2D1DCRenderTarget>;
 

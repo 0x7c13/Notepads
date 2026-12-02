@@ -332,7 +332,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void InvalidateStyleData() noexcept;
 	void InvalidateTrackedScrollWidth(bool metrics = false) noexcept;
 	void ResetTrackedScrollWidth() noexcept;
-	int MeasureVisibleLineWidth(); // -1 when a measurement surface is unavailable.
+	int MeasureVisibleLineWidth(bool allowLeadingLayout = false); // -1 when no measurement surface is available.
 	void PrepareBidiCanvas();
 	int PublishBidiCanvas(XYPOSITION previousWidth);
 	virtual void ReconcileHorizontalViewport() {}
@@ -625,6 +625,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	virtual void FineTickerStart(TickReason reason, int millis, int tolerance);
 	virtual void FineTickerCancel(TickReason reason);
 	virtual bool SetIdle(bool) { return false; }
+	virtual void QueueLeadingLayoutWork() { SetIdle(true); }
 	void ChangeMouseCapture(bool on);
 	virtual void SetMouseCapture(bool on) = 0;
 	virtual bool HaveMouseCapture() = 0;

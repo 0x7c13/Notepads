@@ -22,6 +22,12 @@ configuration, runner setup, Production package checks and hosted reproduction.
 ./scripts/Test.ps1 -Suite Integration -Group Documents -Platform ARM64 -NoBuild
 ./scripts/Test.ps1 -Suite All -Platform ARM64    # Default correctness matrix
 ./scripts/Test.ps1 -Suite Integration -Group NativeFaults -Platform ARM64
+./scripts/Test.ps1 -Suite Integration -Group LongLines -Platform ARM64
+# Opt-in 48-row performance samples; generated HTML needs no external files:
+./scripts/Test.ps1 -Suite Integration -Group LongLinePerformance -Platform ARM64 -TimeoutSeconds 600
+# Optional original reproduction (UTF-8, 324379-byte line at zero-based row 446):
+./scripts/Test.ps1 -Suite Integration -Group LongLinePerformance -Platform ARM64 -TimeoutSeconds 600 `
+    -LongLineInputPath 'C:\path\chrys-feature-atlas.html'
 ./scripts/Test.ps1 -Suite Integration -Group TabDragging -Platform ARM64
 # Explicit idle-desktop check; restores the original Windows display scale:
 ./scripts/Test-TabDragging.ps1 -Platform ARM64 -ShadowsOnly -ScalePercent 100,125,150
@@ -62,6 +68,7 @@ measurements on an idle desktop, with no concurrent builds during A/B.
 | Preferences (defaults, persisted values, Tab), grayscale defaults and internal ClearType, themes/accent, zoom/language, view modes and accessible actions | `Preferences*`, `Appearance`, `ZoomLanguage`, `ViewModes`, `EditingUI` |
 | Session restart/import, primary snapshot close, secondary Save/Discard/Cancel with snapshots on/off, transfer, persistence and recovery | `Workspace*`, `FileOpening`, `WindowMove`, `Persistence`, `Leases`, `SessionResilience` |
 | First-paint restore, two-axis pixel scrolling/animation, wrap, Diff sync and tab reattachment | `ScrollRestoration` |
+| Long physical-line retention, exact geometry, cold selected rows, background completion/failure/cancellation and width repair | `LongLines` (default, generated); `LongLinePerformance` (explicit samples, generated or explicit external input) |
 | RTL/LTR shaping, geometry, navigation, selection, undo and direction persistence | `NativeBidi`, `Bidi`, `ReadingOrder`, `AutomationNavigation` |
 | Real keys/clicks, TSF typing, UIA ranges, raster and cross-process dragging | `UIAutomation`, `DragDrop`; `TabDragging` for rail, modifier clicks, keyboard focus, release continuity/stacking, drag-back, cancellation, RTL/Equal overflow and actual workspace moves |
 | Native Markdown preview, incremental UTF-8 source updates, wrapped viewport mapping, images/math/flowcharts and disposal | `Markdown`, `MarkdownViewportRefresh`, `WorkspaceCommands`; Unit dirty-span differential tests; explicit `scripts/Test-Markdown.ps1 -Platform x64`, `x86` or `ARM64` for real input/clipboard and Light/Dark captures |
@@ -93,6 +100,17 @@ interleaving run through `Test.ps1 -Suite Integration -Group MarkdownCoreImages`
 Rust core, interop, SVG, math and diagram layers can be checked independently
 through `src/Notepads.Markdown/scripts/Test-Rust.ps1 -Layer <name>`; see the
 module README. App tests explicitly enable the diagnostic native variant.
+
+Long-line functional regressions use generated data and do not read any ambient
+`long-line-input.html`. The explicit performance group generates versioned HTML
+with a 324,379-byte physical line plus repeated/distinct 48-row fixtures. Only
+`-LongLineInputPath` selects an external input; the preserving runner copies it
+into its fresh run directory, verifies SHA-256 and records `long-line-input.json`
+beside its phase receipts. The source file is never modified or committed.
+External files must have at least 484 LF-separated lines and the specified long
+line at row 446. Reports identify generated/external input and its SHA-256;
+generated samples are not measurements of the private reproduction. See
+[the layout contract and coverage limits](../docs/v2-long-line-layout.md).
 Markdown UI tests are grouped into `Core`, `Rendering`, `Host`,
 `Synchronization`, `Performance` and `Support` directories.
 

@@ -113,6 +113,23 @@ namespace Scintilla::Internal {
 		void KeyDown(winrt::Windows::System::VirtualKey key, winrt::Windows::System::VirtualKeyModifiers modifiers, bool const isExtendedKey, bool *handled);
 		void StopTimers();
 		void ResumeIdleWork();
+		bool SetVisibleLayoutRetention(bool enabled) noexcept;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		void BenchmarkLeadingLayout(int64_t line, unsigned int threads, bool reuseTypography, uint64_t *results);
+		uint32_t PendingLeadingLayouts() const noexcept;
+		uint32_t LeadingPaintState(int64_t line) const noexcept;
+		uint64_t LastCorrectLinePaint(int64_t line) const noexcept;
+	uint64_t SnapshotCopyProgress(int64_t line) const noexcept;
+	uint64_t FullLayoutStarted(int64_t line) const noexcept;
+	void SnapshotCopyChunkLimit(uint32_t limit) noexcept;
+		void FailLayoutAdoptions(uint32_t count) noexcept;
+		void FailBackgroundStages(uint32_t stages) noexcept;
+		uint32_t CompleteBetweenPaintPhases(int64_t line);
+		uint64_t LayoutActivityState() const noexcept;
+		void RunLayoutTickForTest() { OnLayoutTimerTick({}, {}); }
+		bool CompareBackgroundGeometry(int64_t line);
+		uint32_t ReferenceLineWidth(int64_t line);
+#endif
 		void SetSyntaxLexer(winrt::hstring const &name, winrt::array_view<winrt::hstring const> keywords,
 			winrt::array_view<winrt::hstring const> propertyNames, winrt::array_view<winrt::hstring const> propertyValues);
 		winrt::WinUIEditor::EditorSyntaxPauseReason SyntaxHighlightingPauseReason() const noexcept;
@@ -347,8 +364,11 @@ namespace Scintilla::Internal {
 		winrt::DUX::DispatcherTimer _widenTimer{};
 		winrt::DUX::DispatcherTimer _dwellTimer{};
 		winrt::DUX::DispatcherTimer _idleTimer{};
+		winrt::DUX::DispatcherTimer _layoutTimer{};
+		winrt::DUX::DispatcherTimer::Tick_revoker _layoutTickRevoker{};
 		winrt::DUX::DispatcherTimer::Tick_revoker _idleTickRevoker{};
 		bool _idleSuspended{};
+		bool _redrawPendingLeadingLayouts{};
 		bool _textPrefetchInPaint{};
 		bool _textPrefetchRequested{};
 		struct ViewportRestore {
@@ -397,6 +417,8 @@ namespace Scintilla::Internal {
 		void ResetSyntaxStyles();
 		void NotifyStylingCompleted(Document *document, void *userData) override;
 		bool SetIdle(bool enabled) override;
+		void QueueLeadingLayoutWork() override;
+		void OnLayoutTimerTick(winrt::Windows::Foundation::IInspectable const &, winrt::Windows::Foundation::IInspectable const &);
 		void QueueIdleWork(WorkItems items, Sci::Position upTo = 0) override;
 		void IdleWork() override;
 		void OnIdleTimerTick(winrt::Windows::Foundation::IInspectable const &sender, winrt::Windows::Foundation::IInspectable const &args);

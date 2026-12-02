@@ -26,6 +26,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <limits>
 
 #include "ScintillaTypes.h"
 #include "ScintillaMessages.h"
@@ -59,6 +60,7 @@
 #include "Selection.h"
 #include "PositionCache.h"
 #include "ParagraphLayout.h"
+#include "../winui/NativeUiTrace.h"
 
 using namespace Scintilla;
 using namespace Scintilla::Internal;
@@ -69,9 +71,17 @@ void BidiData::Resize(size_t maxLineLength_) {
 
 void XPositions::SetSize(size_t size) {
 	positions = std::make_unique<XWidth[]>(size);
+	positionsCapacity = size;
+}
+
+void XPositions::ExchangeComputedPositions(BackgroundLineGeometry &geometry) noexcept {
+	positions.swap(geometry.positions);
+	std::swap(positionsCapacity, geometry.capacity);
+	std::swap(characterWidthMean, geometry.mean);
 }
 
 void XPositions::Clear(size_t size) {
+	PLATFORM_ASSERT(size <= positionsCapacity);
 	std::fill(&positions[0], &positions[size], 0.0f);
 }
 
@@ -120,14 +130,39 @@ Interval XPositions::SpanByte(int index) const noexcept {
 	return Span(index, index + 1);
 }
 
-LineLayout::LineLayout(Sci::Line lineNumber_, int maxLineLength_) :
+LineLayout::LineLayout(Sci::Line lineNumber_, int maxLineLength_, bool deferStorage) :
 	lineNumber(lineNumber_) {
-	Resize(maxLineLength_);
+	if (deferStorage) {
+		// Only a background colour hint is needed until a verified preview is
+		// published. maxLineLength remains the logical capacity of this row.
+		chars = std::make_unique<char[]>(1);
+		styles = std::make_unique<unsigned char[]>(1);
+		SetSize(2);
+		maxLineLength = maxLineLength_;
+		storageDeferred = true;
+	} else {
+		Resize(maxLineLength_);
+	}
+}
+
+LineLayout::~LineLayout() noexcept {
+	if (storageRetirement && !storageDeferred && maxLineLength >= 64 * 1024) {
+		BackgroundLineGeometry retired;
+		retired.chars = std::move(chars);
+		retired.styles = std::move(styles);
+		ExchangeComputedPositions(retired);
+		if (paintSegments[0]) retired.segments = std::move(paintSegments[0]->segments);
+		storageRetirement->Retire(std::move(retired));
+	}
 }
 
 void LineLayout::Resize(int maxLineLength_) {
-	if (maxLineLength_ > maxLineLength) {
+	if (storageDeferred || maxLineLength_ > maxLineLength) {
+		maxLineLength_ = std::max(maxLineLength_, maxLineLength);
+		NOTEPADS_EDITOR_TRACE(storageTrace, LayoutStorageAllocate);
 		ClearScreenLayouts();
+		paintSegments = {};
+		leadingLayout.reset();
 		const size_t lineAllocation = maxLineLength_ + 1;
 		chars = std::make_unique<char[]>(lineAllocation);
 		styles = std::make_unique<unsigned char []>(lineAllocation);
@@ -139,7 +174,36 @@ void LineLayout::Resize(int maxLineLength_) {
 		paragraph.reset();
 		lenLineStarts = 0;
 		maxLineLength = maxLineLength_;
+		storageDeferred = false;
 	}
+}
+
+void LineLayout::EnsureStorage() {
+	if (storageDeferred) Resize(maxLineLength);
+}
+
+void LineLayout::InstallStorage(BackgroundLineGeometry &geometry) {
+	if (!geometry.chars || !geometry.styles || !geometry.positions || geometry.length < 0 ||
+		geometry.capacity < static_cast<size_t>(geometry.length) + 2 ||
+		geometry.capacity - 2 > static_cast<size_t>(std::numeric_limits<int>::max()))
+		throw std::invalid_argument("Incomplete background line storage");
+	const auto capacity = geometry.capacity;
+	ClearScreenLayouts();
+	paintSegments = {};
+	bidiData.reset();
+	paragraph.reset();
+	chars.swap(geometry.chars);
+	styles.swap(geometry.styles);
+	ExchangeComputedPositions(geometry);
+	maxLineLength = static_cast<int>(capacity - 2);
+	storageDeferred = false;
+	numCharsInLine = numCharsBeforeEOL = geometry.length;
+	widthLine = wrapWidthInfinite;
+	lines = 1;
+	wrapIndent = 0;
+	edgeColumn = -1;
+	xHighlightGuide = 0;
+	requiresParagraph = false;
 }
 
 void LineLayout::ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_) {
@@ -149,19 +213,26 @@ void LineLayout::ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_) {
 	Invalidate(ValidLevel::invalid);
 }
 
-void LineLayout::EnsureBidiData() {
+void LineLayout::EnsureBidiData() const {
 	if (!bidiData) {
-		bidiData = std::make_unique<BidiData>();
-		bidiData->Resize(maxLineLength);
+		auto data = std::make_unique<BidiData>();
+		data->Resize(maxLineLength);
+		bidiData = std::move(data);
 	}
 }
 
 void LineLayout::ClearPositions() {
+	NOTEPADS_EDITOR_TRACE(clearTrace, PositionStorageClear);
 	ClearScreenLayouts();
-	Clear(maxLineLength + 2);
+	paintSegments = {};
+	leadingLayout.reset();
+	bidiData.reset();
+	if (!storageDeferred) Clear(maxLineLength + 2);
 }
 
 void LineLayout::Invalidate(ValidLevel validity_) noexcept {
+	if (validity_ < ValidLevel::lines)
+		leadingLayout.reset();
 	// A style-clock change asks LayoutLine to compare the cached bytes and
 	// styles. Keep an already validated paragraph until that comparison finds
 	// a real change; hard invalidation must still discard its geometry.
@@ -171,6 +242,7 @@ void LineLayout::Invalidate(ValidLevel validity_) noexcept {
 		validity = validity_;
 	if (validity_ < ValidLevel::lines && !checkParagraph) {
 		ClearScreenLayouts();
+		paintSegments = {};
 		paragraph.reset();
 	}
 }
@@ -280,14 +352,18 @@ void LineLayout::SetBracesHighlight(ForwardRange rangeLine, const Sci::Position 
 		ClearScreenLayouts();
 	if (!ignoreStyle && rangeLine.ContainsCharacter(braces[0])) {
 		const Sci::Position braceOffset = braces[0] - rangeLine.First();
+		paintBraceOffsets[0] = static_cast<int>(braceOffset);
 		bracePreviousStyles[0] = styles[braceOffset];
 		styles[braceOffset] = bracesMatchStyle;
 	}
 	if (!ignoreStyle && rangeLine.ContainsCharacter(braces[1])) {
 		const Sci::Position braceOffset = braces[1] - rangeLine.First();
+		paintBraceOffsets[1] = static_cast<int>(braceOffset);
 		bracePreviousStyles[1] = styles[braceOffset];
 		styles[braceOffset] = bracesMatchStyle;
 	}
+	if (paintBraceOffsets[0] != -1 || paintBraceOffsets[1] != -1)
+		paintBraceStyle = static_cast<unsigned char>(bracesMatchStyle);
 	if ((braces[0] >= rangeLine.First() && braces[1] <= rangeLine.Last()) ||
 	        (braces[1] >= rangeLine.First() && braces[0] <= rangeLine.Last())) {
 		xHighlightGuide = xHighlight;
@@ -306,6 +382,8 @@ void LineLayout::RestoreBracesHighlight(ForwardRange rangeLine, const Sci::Posit
 		styles[braceOffset] = bracePreviousStyles[1];
 	}
 	xHighlightGuide = 0;
+	paintBraceOffsets = {-1, -1};
+	paintBraceStyle = 0;
 }
 
 int LineLayout::FindBefore(XYPOSITION x, Range range) const noexcept {
@@ -602,6 +680,7 @@ constexpr size_t AlignUp(size_t value, size_t alignment) noexcept {
 }
 
 constexpr size_t alignmentLLC = 20;
+constexpr uint64_t pageSourceCapacityBudget = 256 * 1024;
 
 constexpr bool GraphicASCII(char ch) noexcept {
 	return ch >= ' ' && ch <= '~';
@@ -683,15 +762,66 @@ void LineLayoutCache::AllocateForLevel(Sci::Line linesOnScreen, Sci::Line linesI
 void LineLayoutCache::Deallocate() noexcept {
 	maxValidity = LineLayout::ValidLevel::invalid;
 	cache.clear();
+	ClearVisibleLines();
+}
+
+void LineLayoutCache::SetVisibleLines(std::span<const Sci::Line> lines) {
+	if (level != LineCache::Page ||
+		std::equal(visible.begin(), visible.end(), lines.begin(), lines.end(),
+			[](const auto &entry, Sci::Line line) { return entry.first == line; }))
+		return;
+
+	std::erase_if(visible, [lines](const auto &entry) {
+		const bool removed = !std::binary_search(lines.begin(), lines.end(), entry.first);
+		if (removed && entry.second) entry.second->leadingLayout.reset();
+		return removed;
+	});
+	for (Sci::Line line : lines) {
+		auto [entry, inserted] = visible.try_emplace(line);
+		if (!inserted || cache.empty())
+			continue;
+		const size_t slot = cache[0] && cache[0]->LineNumber() == line ? 0 : EntryForLine(line);
+		if (cache[slot] && cache[slot]->LineNumber() == line)
+			entry->second = std::move(cache[slot]);
+	}
+}
+
+void LineLayoutCache::ClearVisibleLines() noexcept {
+	NOTEPADS_EDITOR_TRACE(releaseTrace, LayoutRelease);
+	for (const auto &entry : visible)
+		if (entry.second) entry.second->leadingLayout.reset();
+	visible.clear();
+	leadingLayoutsDiscarded = false;
+}
+
+bool LineLayoutCache::TakeDiscardedLeadingLayouts() noexcept {
+	return std::exchange(leadingLayoutsDiscarded, false);
+}
+
+void LineLayout::PrimePlainPaintSegments(std::vector<TextSegment> segments) {
+	auto cache = std::make_unique<PaintSegmentCache>();
+	cache->breaks = {numCharsBeforeEOL};
+	cache->braceOffsets = {-1, -1};
+	cache->braceStyle = 0;
+	cache->segments = std::move(segments);
+	paintSegments[0] = std::move(cache);
 }
 
 void LineLayoutCache::Invalidate(LineLayout::ValidLevel validity_) noexcept {
 	if (maxValidity > validity_) {
+		// Capture before resetting legacy entries: they can share ownership
+		// with visible rows whose deferred pixels still need repair.
+		leadingLayoutsDiscarded |= std::any_of(visible.begin(), visible.end(),
+			[](const auto &entry) { return entry.second && entry.second->leadingLayout; });
 		maxValidity = validity_;
 		for (const std::shared_ptr<LineLayout> &ll : cache) {
 			if (ll) {
 				ll->Invalidate(validity_);
 			}
+		}
+		for (const auto &entry : visible) {
+			if (entry.second)
+				entry.second->Invalidate(validity_);
 		}
 	}
 }
@@ -699,25 +829,38 @@ void LineLayoutCache::Invalidate(LineLayout::ValidLevel validity_) noexcept {
 void LineLayoutCache::SetLevel(LineCache level_) noexcept {
 	if (level != level_) {
 		level = level_;
-		maxValidity = LineLayout::ValidLevel::invalid;
-		cache.clear();
+		Deallocate();
 	}
 }
 
-void LineLayoutCache::MakeRoomForPageLayout(size_t requestedSlot, int maxChars,
+void LineLayoutCache::InvalidateRange(Sci::Line first, Sci::Line last, std::optional<int> changedStyleClock) noexcept {
+	if (changedStyleClock && *changedStyleClock != styleClock) {
+		// Only an observed single ChangeStyle epoch can be acknowledged locally.
+		// Storage resets in a shared document may advance its clock without a
+		// range notification. Keep the full revalidation fallback for such gaps.
+		if (static_cast<unsigned int>(*changedStyleClock) - static_cast<unsigned int>(styleClock) != 1U)
+			Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
+		styleClock = *changedStyleClock;
+	}
+	const auto invalidate = [&](const std::shared_ptr<LineLayout> &layout) {
+		if (layout && layout->LineNumber() >= first && layout->LineNumber() <= last) {
+			leadingLayoutsDiscarded |= static_cast<bool>(layout->leadingLayout);
+			layout->Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
+		}
+	};
+	for (const auto &layout : cache) invalidate(layout);
+	for (const auto &entry : visible) invalidate(entry.second);
+}
+
+void LineLayoutCache::MakeRoomForPageLayout(size_t requestedSlot, uint64_t requestedCapacity,
 	Sci::Line lineNumber, Sci::Line lineCaret) noexcept {
-	// Bound retained source capacity, not the graphics backend's opaque heap.
-	// Existing page slots also bound per-line overhead. Allow one oversized
-	// current line, so every query does not rebuild that same paragraph.
-	constexpr uint64_t pageSourceCapacityBudget = 256 * 1024;
-	const uint64_t requestedCapacity = static_cast<uint64_t>(maxChars) + 1;
-	const uint64_t budget = std::max(pageSourceCapacityBudget, requestedCapacity);
+	// Budget the non-visible pool separately from the viewport.
 	uint64_t retainedCapacity = requestedCapacity;
 	for (size_t index = 0; index < cache.size(); ++index) {
 		if (index != requestedSlot && cache[index])
 			retainedCapacity += static_cast<uint64_t>(cache[index]->maxLineLength) + 1;
 	}
-	while (retainedCapacity > budget) {
+	while (retainedCapacity > pageSourceCapacityBudget) {
 		size_t victim = cache.size();
 		Sci::Line farthest = -1;
 		bool victimIsCaret = true;
@@ -743,7 +886,7 @@ void LineLayoutCache::MakeRoomForPageLayout(size_t requestedSlot, int maxChars,
 }
 
 std::shared_ptr<LineLayout> LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci::Line lineCaret, int maxChars, int styleClock_,
-                                      Sci::Line linesOnScreen, Sci::Line linesInDoc) {
+                                      Sci::Line linesOnScreen, Sci::Line linesInDoc, bool deferStorage) {
 	AllocateForLevel(linesOnScreen, linesInDoc);
 	if (styleClock != styleClock_) {
 		Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
@@ -751,7 +894,16 @@ std::shared_ptr<LineLayout> LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci:
 	}
 	maxValidity = LineLayout::ValidLevel::lines;
 	size_t pos = 0;
+	const uint64_t requestedCapacity = static_cast<uint64_t>(maxChars) + 1;
 	if (level == LineCache::Page) {
+		if (auto entry = visible.find(lineNumber); entry != visible.end()) {
+			auto &layout = entry->second;
+			if (!layout || !layout->CanHold(lineNumber, maxChars))
+				layout = std::make_shared<LineLayout>(lineNumber, maxChars, deferStorage);
+			return layout;
+		}
+		if (requestedCapacity > pageSourceCapacityBudget)
+			return std::make_shared<LineLayout>(lineNumber, maxChars);
 		// If first entry is this line then just reuse it.
 		if (!(cache[0] && (cache[0]->LineNumber() == lineNumber))) {
 			const size_t posForLine = EntryForLine(lineNumber);
@@ -785,7 +937,7 @@ std::shared_ptr<LineLayout> LineLayoutCache::Retrieve(Sci::Line lineNumber, Sci:
 		}
 		if (!cache[pos]) {
 			if (level == LineCache::Page)
-				MakeRoomForPageLayout(pos, maxChars, lineNumber, lineCaret);
+				MakeRoomForPageLayout(pos, requestedCapacity, lineNumber, lineCaret);
 			cache[pos] = std::make_shared<LineLayout>(lineNumber, maxChars);
 		}
 #ifdef CHECK_LLC
@@ -870,6 +1022,13 @@ void SpecialRepresentations::SetRepresentation(std::string_view charBytes, std::
 			}
 		}
 	}
+}
+
+std::shared_ptr<const std::vector<unsigned int>> SpecialRepresentations::SnapshotKeys() const {
+	auto keys = std::make_shared<std::vector<unsigned int>>();
+	keys->reserve(mapReprs.size());
+	for (const auto &entry : mapReprs) keys->push_back(entry.first);
+	return keys;
 }
 
 void SpecialRepresentations::SetRepresentationAppearance(std::string_view charBytes, RepresentationAppearance appearance) {
@@ -994,7 +1153,8 @@ void BreakFinder::Insert(Sci::Position val) {
 }
 
 BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRange lineRange_, Sci::Position posLineStart,
-	XYPOSITION xStart, BreakFor breakFor, const Document *pdoc_, const SpecialRepresentations *preprs_, const ViewStyle *pvsDraw) :
+	XYPOSITION xStart, BreakFor breakFor, const Document *pdoc_, const SpecialRepresentations *preprs_, const ViewStyle *pvsDraw,
+	std::optional<Interval> paintClip) :
 	ll(ll_),
 	lineRange(lineRange_),
 	nextBreak(static_cast<int>(lineRange_.First())),
@@ -1005,13 +1165,17 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 	encodingFamily(pdoc_->CodePageFamily()),
 	preprs(preprs_) {
 
-	// Search for first visible break
-	// First find the first visible character
-	if (xStart > 0.0f)
-		nextBreak = ll->FindBefore(xStart, Range(lineRange));
-	// Now back to a style break
-	while ((nextBreak > lineRange.First()) && (ll->styles[nextBreak] == ll->styles[nextBreak - 1])) {
-		nextBreak--;
+	// Only cache complete, unwrapped text rows. Wrapped rows already paint one
+	// display line at a time and have different subdivision boundaries.
+	const bool indexPaint = paintClip && ll->widthLine == LineLayout::wrapWidthInfinite &&
+		lineRange.First() == 0 && lineRange.Last() == ll->numCharsBeforeEOL &&
+		lineRange.Last() >= 2000;
+	if (!indexPaint) {
+		if (xStart > 0.0f)
+			nextBreak = ll->FindBefore(xStart, Range(lineRange));
+		while ((nextBreak > lineRange.First()) && (ll->styles[nextBreak] == ll->styles[nextBreak - 1])) {
+			nextBreak--;
+		}
 	}
 
 	if (FlagSet(breakFor, BreakFor::Selection)) {
@@ -1053,11 +1217,43 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 	Insert(ll->edgeColumn);
 	Insert(lineRange.Last());
 	saeNext = (!selAndEdge.empty()) ? selAndEdge[0] : -1;
+	if (indexPaint)
+		UsePaintSegments(*paintClip);
 }
 
 BreakFinder::~BreakFinder() noexcept = default;
 
+void BreakFinder::UsePaintSegments(Interval clip) {
+	auto &cache = ll->paintSegments;
+	if (cache[1] && cache[1]->breaks == selAndEdge && cache[1]->braceOffsets == ll->paintBraceOffsets &&
+		cache[1]->braceStyle == ll->paintBraceStyle)
+		std::swap(cache[0], cache[1]);
+	if (!cache[0] || cache[0]->breaks != selAndEdge || cache[0]->braceOffsets != ll->paintBraceOffsets ||
+		cache[0]->braceStyle != ll->paintBraceStyle) {
+		NOTEPADS_EDITOR_TRACE(indexTrace, PaintIndex);
+		auto candidate = std::make_unique<LineLayout::PaintSegmentCache>();
+		candidate->breaks = selAndEdge;
+		candidate->braceOffsets = ll->paintBraceOffsets;
+		candidate->braceStyle = ll->paintBraceStyle;
+		while (More())
+			candidate->segments.push_back(Next());
+		cache[1] = std::move(cache[0]);
+		cache[0] = std::move(candidate);
+	}
+	const std::span<const TextSegment> segments(cache[0]->segments);
+	const auto first = std::lower_bound(segments.begin(), segments.end(), clip.left,
+		[this](const TextSegment &segment, XYPOSITION x) { return ll->GetPosition(segment.end()) < x; });
+	const auto end = std::upper_bound(first, segments.end(), clip.right,
+		[this](XYPOSITION x, const TextSegment &segment) { return x < ll->GetPosition(segment.start); });
+	clippedSegments = segments.subspan(first - segments.begin(), end - first);
+}
+
 TextSegment BreakFinder::Next() {
+	if (clippedSegments) {
+		const TextSegment segment = clippedSegments->front();
+		*clippedSegments = clippedSegments->subspan(1);
+		return segment;
+	}
 	if (subBreak < 0) {
 		const int prev = nextBreak;
 		const Representation *repr = nullptr;
@@ -1139,6 +1335,8 @@ TextSegment BreakFinder::Next() {
 }
 
 bool BreakFinder::More() const noexcept {
+	if (clippedSegments)
+		return !clippedSegments->empty();
 	return (subBreak >= 0) || (nextBreak < lineRange.Last());
 }
 

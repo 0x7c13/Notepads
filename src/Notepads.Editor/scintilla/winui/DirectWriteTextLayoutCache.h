@@ -16,7 +16,9 @@
 namespace Scintilla::Internal {
 
 Microsoft::WRL::ComPtr<IDWriteTextLayout> CreateDrawingTextLayout(IDWriteFactory *factory,
-	IDWriteTextFormat *format, std::wstring_view text, float width, float height, bool *cacheable = nullptr) noexcept;
+	IDWriteTextFormat *format, std::wstring_view text, float width, float height, bool *cacheable = nullptr,
+	IDWriteTypography *sharedTypography = nullptr) noexcept;
+Microsoft::WRL::ComPtr<IDWriteTypography> CreateTextTypography(IDWriteFactory *factory) noexcept;
 
 // UI-thread drawing, owned by one realised, immutable font. Layouts retain
 // no brush, render target, selection or document positions. Callers must not

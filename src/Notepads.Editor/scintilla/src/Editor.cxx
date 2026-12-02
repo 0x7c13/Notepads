@@ -74,6 +74,7 @@
 #include "Editor.h"
 #include "ElapsedPeriod.h"
 #include "RunThreads.h"
+#include "../winui/NativeUiTrace.h"
 
 using namespace Scintilla;
 using namespace Scintilla::Internal;
@@ -303,24 +304,39 @@ void Editor::ResetTrackedScrollWidth() noexcept {
 	}
 }
 
-int Editor::MeasureVisibleLineWidth() {
+int Editor::MeasureVisibleLineWidth(bool allowLeadingLayout) {
 	// Measure as PaintText does: the laid-out width of each visible text row.
 	RefreshStyleData();
 	AutoSurface surface(this);
 	if (!surface)
 		return -1;
 	int width = 0;
-	const auto [first, end] = VisibleDisplayRows(GetTextRectangle(), vs.lineHeight);
+	const auto viewport = GetTextRectangle();
+	view.UpdateVisibleLineLayouts(*this, vs.lineHeight, viewport);
+	const auto [first, end] = VisibleDisplayRows(viewport, vs.lineHeight);
 	for (Sci::Line visible = first; visible < end; visible++) {
 		if (pcs->IsDisplayGap(visible))
 			continue;
-		std::shared_ptr<LineLayout> ll = view.RetrieveLineLayout(pcs->DocFromDisplay(visible), *this);
+		std::shared_ptr<LineLayout> ll = view.RetrieveLineLayout(pcs->DocFromDisplay(visible), *this, allowLeadingLayout);
 		if (!ll)
 			continue;
+		if (allowLeadingLayout) {
+			if (auto preview = view.LeadingLayoutForPaint(*this, surface, vs, *ll, viewport.Width())) {
+				width = std::max(width, static_cast<int>(std::ceil(preview->GetPosition(preview->numCharsInLine))));
+				continue;
+			}
+			if (view.enableBackgroundLayout && ll->leadingLayout && !ll->leadingLayout->backgroundFailed &&
+				view.CanDeferLeadingLayout(*this, vs, ll->LineNumber())) {
+				width = std::max(width, view.lineWidthMaxSeen);
+				continue;
+			}
+		}
 		view.LayoutLine(*this, surface, vs, ll.get(), wrapWidth);
 		const auto measured = ll->paragraph ? ll->paragraph->WidthIncludingPadding() : ll->GetPosition(ll->numCharsInLine);
 		width = std::max(width, static_cast<int>(std::ceil(measured)));
 	}
+	if (allowLeadingLayout && view.HasPendingLeadingLayouts())
+		QueueLeadingLayoutWork();
 	return width;
 }
 
@@ -373,6 +389,7 @@ int Editor::PublishBidiCanvas(XYPOSITION previousWidth) {
 }
 
 void Editor::InvalidateStyleData() noexcept {
+	view.CancelLeadingLayouts();
 	bidiVisibleDirty = true;
 	stylesValid = false;
 	vs.technology = technology;
@@ -2255,7 +2272,9 @@ void Editor::Paint(Surface *surfaceWindow, PRectangle rcArea) {
 	}
 
 	// Wrap the visible lines if needed.
+	view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
 	if (WrapLines(WrapScope::wsVisible)) {
+		view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
 		// The wrapping process has changed the height of some lines so
 		// abandon this paint for a complete repaint.
 		if (AbandonPaint()) {
@@ -2319,6 +2338,7 @@ void Editor::Paint(Surface *surfaceWindow, PRectangle rcArea) {
 	}
 
 	view.PaintText(surfaceWindow, *this, vs, rcArea, rcClient);
+	if (view.HasPendingLeadingLayouts()) QueueLeadingLayoutWork();
 
 	if (horizontalScrollBarVisible && trackLineWidth && (view.lineWidthMaxSeen > scrollWidth)) {
 		scrollWidth = view.lineWidthMaxSeen;
@@ -2406,6 +2426,7 @@ void Editor::ChangeScrollBars() {
 }
 
 void Editor::SetScrollBars() {
+	NOTEPADS_EDITOR_TRACE(scrollbarTrace, ScrollbarUpdate);
 	// Overridden on GTK to defer to idle
 	ChangeScrollBars();
 }
@@ -3162,8 +3183,15 @@ void Editor::NotifySavePoint(Document *, void *, bool atSavePoint) {
 
 void Editor::CheckModificationForWrap(DocModification mh) {
 	if (FlagSet(mh.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) {
-		view.llc.Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
 		const Sci::Line lineDoc = pdoc->SciLineFromPosition(mh.position);
+		// Joining/splitting a multi-byte line ending can change either neighbour
+		// while preserving the line count. CRLF half-deletion may place position
+		// at the next line start; splitting a Unicode ending may leave
+		// position in the preceding row while also changing the following row.
+		const auto firstChanged = std::max<Sci::Line>(0, lineDoc - 1);
+		const auto lastChanged = mh.linesAdded ? pdoc->LinesTotal() :
+			std::min(pdoc->LinesTotal() - 1, lineDoc + 1);
+		view.llc.InvalidateRange(firstChanged, lastChanged);
 		const Sci::Line lines = std::max(static_cast<Sci::Line>(0), mh.linesAdded);
 		if (Wrapping()) {
 			// Check if this modification crosses any of the wrap points
@@ -3206,6 +3234,17 @@ constexpr Sci::Position MovePositionForDeletion(Sci::Position position, Sci::Pos
 }
 
 void Editor::NotifyModified(Document *, DocModification mh, void *) {
+	if (FlagSet(mh.modificationType, ModificationFlags::ChangeTabStops)) {
+		view.CancelLeadingLayouts();
+		if (view.repaintLeadingLayouts) QueueLeadingLayoutWork();
+	} else if (FlagSet(mh.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText |
+		ModificationFlags::ChangeStyle)) {
+		// Ordinary edits still use the existing byte/style revalidation below.
+		// Cancel snapshots without discarding unrelated completed geometry or
+		// the worker's format-and-text keyed measurements.
+		view.CancelPendingLeadingLayouts();
+		if (view.repaintLeadingLayouts) QueueLeadingLayoutWork();
+	}
 	const bool inserted = FlagSet(mh.modificationType, ModificationFlags::InsertText);
 	if (inserted) bidiVisibleDirty = true;
 	// Restyling keeps widths while every style measures alike, as colour-only palettes do.
@@ -3248,9 +3287,6 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 		}
 	}
 	if (FlagSet(mh.modificationType, ModificationFlags::ChangeStyle | ModificationFlags::ChangeIndicator)) {
-		if (FlagSet(mh.modificationType, ModificationFlags::ChangeStyle)) {
-			pdoc->IncrementStyleClock();
-		}
 		if (paintState == PaintState::notPainting) {
 			const Sci::Line lineDocTop = pcs->DocFromDisplay(topLine);
 			if (mh.position < pdoc->LineStart(lineDocTop)) {
@@ -3261,7 +3297,8 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 			}
 		}
 		if (FlagSet(mh.modificationType, ModificationFlags::ChangeStyle)) {
-			view.llc.Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
+			view.llc.InvalidateRange(pdoc->SciLineFromPosition(mh.position),
+				pdoc->SciLineFromPosition(std::min(pdoc->Length(), mh.position + mh.length)), pdoc->GetStyleClock());
 		}
 	} else {
 		if (FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled) &&
@@ -5640,6 +5677,8 @@ bool Editor::PositionIsHotspot(Sci::Position position) const noexcept {
 }
 
 bool Editor::PointIsHotspot(Point pt) {
+	if (std::none_of(vs.styles.begin(), vs.styles.end(), [](const Style &style) { return style.hotspot; }))
+		return false;
 	const Sci::Position pos = PositionFromLocation(pt, true, true);
 	if (pos == Sci::invalidPosition)
 		return false;
@@ -5666,7 +5705,11 @@ void Editor::SetHoverIndicatorPosition(Sci::Position position) {
 }
 
 void Editor::SetHoverIndicatorPoint(Point pt) {
-	if (!vs.indicatorsDynamic) {
+	const auto &decorations = pdoc->decorations->View();
+	if (!vs.indicatorsDynamic ||
+		std::none_of(decorations.begin(), decorations.end(), [this](const IDecoration *decoration) {
+			return vs.indicators[decoration->Indicator()].IsDynamic();
+		})) {
 		SetHoverIndicatorPosition(Sci::invalidPosition);
 	} else {
 		SetHoverIndicatorPosition(PositionFromLocation(pt, true, true));
@@ -5705,12 +5748,15 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 		DwellEnd(true);
 	}
 
-	SelectionPosition movePos = SPositionFromLocation(pt, false, false,
-		AllowVirtualSpace(virtualSpaceOptions, sel.IsRectangular()));
-	movePos = MovePositionOutsideChar(movePos, sel.MainCaret() - movePos.Position());
+	const auto dragPosition = [&] {
+		const SelectionPosition pos = SPositionFromLocation(pt, false, false,
+			AllowVirtualSpace(virtualSpaceOptions, sel.IsRectangular()));
+		return MovePositionOutsideChar(pos, sel.MainCaret() - pos.Position());
+	};
 
 	if (dragDropEnabled && inDragDrop == DragDrop::initial) {
 		if (DragThreshold(ptMouseLast, pt)) {
+			const auto movePos = dragPosition();
 			ChangeMouseCapture(false);
 			SetDragPosition(movePos);
 			CopySelectionRange(&drag);
@@ -5735,6 +5781,7 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 			return;
 		autoScrollTimer.ticksToWait = autoScrollDelay;
 
+		const auto movePos = dragPosition();
 		// Adjust selection
 		if (posDrag.IsValid()) {
 			SetDragPosition(movePos);
@@ -5798,6 +5845,9 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 		}
 
 	} else {
+		// Passive hover can skip hit-testing, but still needs current margin
+		// metrics and dynamic-indicator flags before deciding what to inspect.
+		RefreshStyleData();
 		if (vs.fixedColumnWidth > 0) {	// There is a margin
 			if (PointInSelMargin(pt)) {
 				DisplayCursor(GetMarginCursor(pt));
@@ -5807,7 +5857,7 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 			}
 		}
 		// Display regular (drag) cursor over selection
-		if (dragDropEnabled && PointInSelection(pt) && !SelectionEmpty()) {
+		if (dragDropEnabled && !SelectionEmpty() && PointInSelection(pt)) {
 			DisplayCursor(Window::Cursor::arrow);
 			SetHoverIndicatorPosition(Sci::invalidPosition);
 		} else {
@@ -5932,18 +5982,24 @@ void Editor::TickFor(TickReason reason) {
 			if (pendingWidthMeasure != WidthMeasure::none) {
 				// Publish what the visible lines measure now; this may shrink the width.
 				const bool metrics = pendingWidthMeasure == WidthMeasure::metrics;
+				const int previousPublishedWidth = scrollWidth;
 				pendingWidthMeasure = WidthMeasure::none;
 				int measured = scrollWidth;
 				try {
 					const int visibleWidth = BidirectionalR2L() && !Wrapping() ?
-						std::max(bidiContentWidth, view.lineWidthMaxSeen) : MeasureVisibleLineWidth();
+						std::max(bidiContentWidth, view.lineWidthMaxSeen) : MeasureVisibleLineWidth(true);
 					if (visibleWidth >= 0) measured = visibleWidth;
 				} catch (...) {
 					// Keep the published width when layout fails.
 				}
 				scrollWidth = std::max({measured, view.lineWidthMaxSeen, 1});
 				const int textWidth = static_cast<int>(GetTextRectangle().Width());
-				if (metrics) {
+				if (view.HasPendingLeadingLayouts()) {
+					// A prefix cannot prove that a font or content change made
+					// the line narrower. Publish the extent after workers finish.
+					pendingWidthMeasure = metrics ? WidthMeasure::metrics : WidthMeasure::content;
+					scrollWidth = std::max({scrollWidth, previousPublishedWidth, xOffset + textWidth});
+				} else if (metrics) {
 					// A pixel offset from the previous font size can lie beyond the narrower text.
 					const int maxOffset = std::max(0, scrollWidth - textWidth);
 					if (xOffset > maxOffset)
@@ -6213,6 +6269,7 @@ void Editor::SetDocPointer(Document *document) {
 	//Platform::DebugPrintf("** %x setdoc to %x\n", pdoc, document);
 	if (document == pdoc)
 		return;
+	view.CancelLeadingLayouts();
 	std::unique_ptr<Document> createdDocument;
 	if (!document) {
 		createdDocument = std::make_unique<Document>(DocumentOption::Default);
@@ -7961,8 +8018,11 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return static_cast<sptr_t>(vs.wrap.indentMode);
 
 	case Message::SetLayoutCache:
-		if (static_cast<LineCache>(wParam) <= LineCache::Document) {
+		if (static_cast<LineCache>(wParam) <= LineCache::Document &&
+			view.llc.GetLevel() != static_cast<LineCache>(wParam)) {
+			view.CancelLeadingLayouts();
 			view.llc.SetLevel(static_cast<LineCache>(wParam));
+			if (view.repaintLeadingLayouts) QueueLeadingLayoutWork();
 		}
 		break;
 

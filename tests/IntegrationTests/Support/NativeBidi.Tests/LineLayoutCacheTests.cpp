@@ -62,6 +62,7 @@ public:
     unsigned calls{};
     Sci_PositionU start{};
     Sci_Position length{};
+    int lineEndTypes{};
     int SCI_METHOD Version() const override { return Scintilla::lvRelease5; }
     void SCI_METHOD Release() override { delete this; }
     const char *SCI_METHOD PropertyNames() override { return ""; }
@@ -77,7 +78,7 @@ public:
     }
     void SCI_METHOD Fold(Sci_PositionU, Sci_Position, int, Scintilla::IDocument *) override {}
     void *SCI_METHOD PrivateCall(int, void *) override { return nullptr; }
-    int SCI_METHOD LineEndTypesSupported() override { return 0; }
+    int SCI_METHOD LineEndTypesSupported() override { return lineEndTypes; }
     int SCI_METHOD AllocateSubStyles(int, int) override { return -1; }
     int SCI_METHOD SubStylesStart(int) override { return -1; }
     int SCI_METHOD SubStylesLength(int) override { return 0; }
@@ -113,6 +114,220 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
             if (const auto live = entry.lock()) total += static_cast<uint64_t>(live->maxLineLength) + 1;
         return total;
     };
+
+    {
+        Document document(DocumentOption::Default);
+        document.InsertString(0, "unchanged", 9);
+        const auto initial = document.GetStyleClock();
+        document.EnsureStyledTo(9);
+        document.EnsureStyledTo(9);
+        require(document.GetStyleClock() == initial,
+            "Unanswered styling requests do not invalidate unchanged geometry");
+        document.StartStyling(0);
+        document.SetStyleFor(9, 1);
+        require(document.GetStyleClock() != initial,
+            "An actual style write advances the epoch without an attached editor");
+        const auto styled = document.GetStyleClock();
+        document.StartStyling(0);
+        document.SetStyleFor(9, 1);
+        require(document.GetStyleClock() == styled, "Identical style bytes preserve the epoch");
+        document.StartStyling(0);
+        document.SetStyles(9, "222222222");
+        require(document.GetStyleClock() != styled, "Style-array writes advance the document epoch");
+    }
+
+    {
+        Document document(DocumentOption::Default);
+        std::string text;
+        for (int line = 0; line < 64; ++line) text += "short\n";
+        for (int line = 0; line < 3; ++line) text += std::string(80 * 1024, 'x') + '\n';
+        document.InsertString(0, text.data(), text.size());
+        LineLayoutCache cache;
+        cache.SetLevel(LineCache::Page);
+        const std::array<Sci::Line, 3> page{64, 65, 66};
+        cache.SetVisibleLines(page);
+        std::array<std::shared_ptr<LineLayout>, 3> rows;
+        std::array<const XWidth *, 3> positions;
+        const auto retrieve = [&](Sci::Line line) {
+            return cache.Retrieve(line, 0,
+                static_cast<int>(document.LineStart(line + 1) - document.LineStart(line)),
+                document.GetStyleClock(), 48, document.LinesTotal());
+        };
+        for (size_t index = 0; index < page.size(); ++index) {
+            rows[index] = retrieve(page[index]);
+            // Isolate the cache contract from the separate geometry/shaping tests.
+            rows[index]->validity = LineLayout::ValidLevel::lines;
+            positions[index] = rows[index]->PositionsFor(0);
+        }
+        document.InsertString(0, "y", 1);
+        cache.InvalidateRange(0, 0);
+        require(retrieve(64) == rows[0] && rows[0]->validity == LineLayout::ValidLevel::lines,
+            "An offscreen edit without line-count changes preserves completed visible long geometry");
+        const auto beforeStyle = document.GetStyleClock();
+        document.StartStyling(0);
+        document.SetStyleFor(1, 1);
+        require(static_cast<unsigned int>(document.GetStyleClock()) -
+            static_cast<unsigned int>(beforeStyle) == 1U,
+            "The range notification represents one observed document style epoch");
+        cache.InvalidateRange(0, 0, document.GetStyleClock());
+        for (size_t index = 0; index < page.size(); ++index) {
+            require(retrieve(page[index]) == rows[index] &&
+                rows[index]->validity == LineLayout::ValidLevel::lines &&
+                rows[index]->PositionsFor(0) == positions[index],
+                "An observed offscreen style write preserves every completed visible long allocation");
+        }
+        document.StartStyling(document.LineStart(65));
+        document.SetStyleFor(1, 2);
+        cache.InvalidateRange(65, 65, document.GetStyleClock());
+        require(rows[0]->validity == LineLayout::ValidLevel::lines &&
+            rows[1]->validity == LineLayout::ValidLevel::checkTextAndStyle &&
+            rows[2]->validity == LineLayout::ValidLevel::lines,
+            "An observed visible style write rechecks precisely the affected physical line");
+
+        for (const auto &row : rows) row->validity = LineLayout::ValidLevel::lines;
+        document.SetStyleStorage(false); // A shared document can advance its epoch without ChangeStyle.
+        document.InsertString(0, "z", 1);
+        cache.InvalidateRange(0, 0);
+        retrieve(64);
+        for (const auto &row : rows)
+            require(row->validity == LineLayout::ValidLevel::checkTextAndStyle,
+                "A text range notification cannot absorb an unobserved style-storage reset");
+
+        for (const auto &row : rows) row->validity = LineLayout::ValidLevel::lines;
+        const auto beforeReset = document.GetStyleClock();
+        document.SetStyleStorage(true);
+        document.StartStyling(0);
+        document.SetStyleFor(1, 3);
+        require(static_cast<unsigned int>(document.GetStyleClock()) -
+            static_cast<unsigned int>(beforeReset) == 2U,
+            "A silent storage reset followed by a style write produces a two-epoch gap");
+        cache.InvalidateRange(0, 0, document.GetStyleClock());
+        for (const auto &row : rows)
+            require(row->validity == LineLayout::ValidLevel::checkTextAndStyle,
+                "A later known style range cannot hide an earlier unknown style epoch");
+    }
+
+    {
+        Document document(DocumentOption::Default);
+        auto lexerInterface = std::make_unique<LexInterface>(&document);
+        auto lexer = new PrefetchRecordingLexer;
+        lexer->lineEndTypes = static_cast<int>(LineEndType::Unicode);
+        lexerInterface->SetInstance(lexer);
+        document.SetLexInterface(std::move(lexerInterface));
+        document.SetDBCSCodePage(CpUtf8);
+        document.SetLineEndTypesAllowed(LineEndType::Unicode);
+        require(document.GetLineEndTypesActive() == LineEndType::Unicode,
+            "The boundary regression uses real UTF-8 Unicode line endings");
+        const std::string original = "a\xC2\x85" "b";
+        document.InsertString(0, original.data(), original.size());
+        const auto lineText = [&](Sci::Line line) {
+            const auto first = document.LineStart(line);
+            const auto last = line + 1 < document.LinesTotal() ? document.LineStart(line + 1) : document.Length();
+            std::string result(static_cast<size_t>(last - first), '\0');
+            document.GetCharRange(result.data(), first, last - first);
+            return result;
+        };
+        require(document.LinesTotal() == 2 && lineText(0) == "a\xC2\x85" && lineText(1) == "b",
+            "The original UTF-8 NEL separates two real physical lines");
+        LineLayoutCache cache;
+        cache.SetLevel(LineCache::Page);
+        const std::array<Sci::Line, 2> page{0, 1};
+        cache.SetVisibleLines(page);
+        std::array<std::shared_ptr<LineLayout>, 2> rows;
+        for (size_t index = 0; index < rows.size(); ++index) {
+            const auto source = lineText(static_cast<Sci::Line>(index));
+            rows[index] = cache.Retrieve(static_cast<Sci::Line>(index), 0,
+                static_cast<int>(source.size()), document.GetStyleClock(), 48, document.LinesTotal());
+            std::memcpy(rows[index]->chars.get(), source.data(), source.size());
+            rows[index]->numCharsInLine = static_cast<int>(source.size());
+            rows[index]->validity = LineLayout::ValidLevel::lines;
+        }
+        require(document.InsertString(2, "X\nY", 3) == 3, "Inserting inside the UTF-8 NEL succeeds");
+        require(document.LinesTotal() == 2 && lineText(0) == "a\xC2" "X\n" &&
+            lineText(1) == "Y\x85" "b",
+            "Breaking a Unicode NEL while adding LF changes the next row without changing the line count");
+        require(document.SciLineFromPosition(2) == 0 &&
+            std::string_view(rows[1]->chars.get(), rows[1]->numCharsInLine) != lineText(1),
+            "The unchanged-count edit position belongs to the preceding row while the cached next row is stale");
+        // Document/cache contract only: the Editor owner must include the adjacent
+        // row in its notification; this helper does not instantiate its wiring.
+        cache.InvalidateRange(0, 1);
+        require(rows[0]->validity == LineLayout::ValidLevel::checkTextAndStyle &&
+            rows[1]->validity == LineLayout::ValidLevel::checkTextAndStyle,
+            "The expanded physical-line range rechecks both sides of the replaced Unicode EOL");
+    }
+
+    {
+        constexpr int longLength = 324379;
+        LineLayoutCache cache;
+        cache.SetLevel(LineCache::Page);
+        const std::array<Sci::Line, 1> page{7};
+        cache.SetVisibleLines(page);
+        const auto row = cache.Retrieve(7, 7, longLength, 1, 48, 200, true);
+        require(row->StorageDeferred() && row->CanHold(7, longLength) && row->PositionsCapacity() == 2,
+            "Deferred geometry reserves logical long-line capacity with only hint storage");
+        require(cache.Retrieve(7, 7, longLength, 1, 48, 200) == row && row->StorageDeferred(),
+            "Retrieving the same logical capacity preserves the existing deferred row");
+        row->ClearPositions();
+        row->EnsureStorage();
+        require(!row->StorageDeferred() && row->PositionsCapacity() == static_cast<size_t>(longLength) + 2,
+            "Synchronous fallback materializes deferred storage even without logical growth");
+        row->chars[longLength] = '\0';
+        row->styles[longLength] = 9;
+        row->SetValue(longLength + 1, 23);
+        row->numCharsInLine = longLength;
+        require(row->LastStyle() == 9 && row->PositionsFor(longLength + 1)[0] == 23,
+            "Materialized fallback storage includes terminal styles and the final position sentinel");
+    }
+
+    {
+        LineLayout row(7, 324379, true);
+        const auto oldChars = row.chars.get();
+        const auto oldStyles = row.styles.get();
+        const auto oldPositions = row.PositionsFor(0);
+        BackgroundLineGeometry geometry;
+        geometry.length = 4;
+        geometry.capacity = 6;
+        geometry.chars = std::make_unique<char[]>(5);
+        std::memcpy(geometry.chars.get(), "text", 5);
+        geometry.styles = std::make_unique<unsigned char[]>(5);
+        std::fill_n(geometry.styles.get(), 5, static_cast<unsigned char>(3));
+        geometry.positions = std::make_unique<float[]>(geometry.capacity);
+        geometry.mean = 2;
+        const auto incomingChars = geometry.chars.get();
+        const auto incomingStyles = geometry.styles.get();
+        const auto incomingPositions = geometry.positions.get();
+        row.InstallStorage(geometry);
+        require(!row.StorageDeferred() && row.maxLineLength == 4 && row.numCharsInLine == 4 &&
+            row.CanHold(7, 4) && !row.CanHold(7, 5),
+            "Installing worker storage replaces logical hint capacity with the actual adopted capacity");
+        require(row.chars.get() == incomingChars && row.styles.get() == incomingStyles &&
+            row.PositionsFor(0) == incomingPositions && std::string_view(row.chars.get(), 4) == "text" &&
+            row.chars[4] == '\0' && row.LastStyle() == 3 && row.GetPosition(4) == 8,
+            "Worker text, styles, residual positions and mean transfer together without copying");
+        require(geometry.chars.get() == oldChars && geometry.styles.get() == oldStyles &&
+            geometry.positions.get() == oldPositions && geometry.capacity == 2,
+            "The retirement payload owns exactly the old hint arrays and their physical capacity");
+    }
+
+    {
+        LineLayoutCache cache;
+        cache.SetLevel(LineCache::Page);
+        const std::array<Sci::Line, 1> page{0};
+        cache.SetVisibleLines(page);
+        const auto row = cache.Retrieve(0, 0, 80 * 1024, 1, 48, 200);
+        row->leadingLayout = std::make_unique<LineLayout::LeadingLayout>();
+        row->leadingLayout->deferredPaint = true;
+        cache.Retrieve(0, 0, 80 * 1024, 2, 48, 200);
+        require(!row->leadingLayout && cache.HasDiscardedLeadingLayouts(),
+            "Soft invalidation cancels pending geometry and retains its visible repair request");
+        require(cache.TakeDiscardedLeadingLayouts() && !cache.TakeDiscardedLeadingLayouts(),
+            "A visible repair request is consumed once");
+        row->leadingLayout = std::make_unique<LineLayout::LeadingLayout>();
+        cache.Invalidate(LineLayout::ValidLevel::invalid);
+        cache.ClearVisibleLines();
+        require(!cache.HasDiscardedLeadingLayouts(), "Hiding the viewport clears its old repair request");
+    }
 
     {
         const auto limit = static_cast<Sci::Position>(TextPrefetchPlan::MaximumBytes);
@@ -340,6 +555,51 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         style.tabDrawMode = TabDrawMode::ControlChar;
         tab.CalculatePositions(0, tabs, style, true);
         require(tab.GetPosition(1) == 7, "A control-symbol tab keeps its measured width");
+
+        const int length = 8000;
+        LineLayout paintRow(0, length);
+        paintRow.numCharsInLine = paintRow.numCharsBeforeEOL = length;
+        for (int i = 0; i < length; ++i) {
+            paintRow.chars[i] = i % 331 == 0 ? '\t' : i % 13 == 0 ? ' ' : 'a';
+            paintRow.styles[i] = i >= 4300 ? 1 : 0;
+            paintRow.SetValue(i, 8);
+        }
+        paintRow.chars[length] = 0;
+        paintRow.styles[length] = 1;
+        paintRow.CalculatePositions(0, tabs, style, true);
+        Document document(DocumentOption::Default);
+        document.InsertString(0, paintRow.chars.get(), length);
+        SpecialRepresentations representations;
+        representations.SetRepresentation("\t", "TAB");
+        Selection selection;
+        selection.SetSelection(SelectionRange(7350, 2009));
+        const auto spans = [&](Interval clip, bool indexed) {
+            BreakFinder finder(&paintRow, &selection, ForwardRange(0, length), 0, clip.left,
+                BreakFinder::BreakFor::Selection, &document, &representations, &style,
+                indexed ? std::optional<Interval>(clip) : std::nullopt);
+            std::vector<std::array<int, 3>> segments;
+            while (finder.More()) {
+                const auto segment = finder.Next();
+                if (clip.Intersects(paintRow.Span(segment.start, segment.end())))
+                    segments.push_back({segment.start, segment.end(), segment.representation != nullptr});
+            }
+            return segments;
+        };
+        const auto checkPaintBreaks = [&] {
+            for (const int left : {0, 2090, 4300, 5100, 7860}) {
+                const Interval clip(paintRow.GetPosition(left), paintRow.GetPosition(left + 90));
+                require(spans(clip, true) == spans(clip, false),
+                    "Clipped paint reuses canonical text, selection and tab boundaries");
+            }
+        };
+        checkPaintBreaks();
+        selection.SetSelection(SelectionRange(5181, 123));
+        checkPaintBreaks();
+        const Sci::Position braces[]{4318, 5161};
+        paintRow.SetBracesHighlight(ForwardRange(0, length), braces, 3, 0, false);
+        checkPaintBreaks();
+        paintRow.RestoreBracesHighlight(ForwardRange(0, length), braces, false);
+        checkPaintBreaks();
     }
 
     // The real repeated-measure/paint workload: retain long rows from the
@@ -406,25 +666,47 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
     {
         LineLayoutCache cache;
         cache.SetLevel(LineCache::Page);
-        std::array<std::weak_ptr<LineLayout>, 3> rows;
-        rows[0] = cache.Retrieve(0, 0, quarter, 1, 32, 200);
-        rows[1] = cache.Retrieve(1, 0, quarter, 1, 32, 200);
-        rows[2] = cache.Retrieve(2, 0, 400 * 1024, 1, 32, 200);
-        require(rows[0].expired() && rows[1].expired() && !rows[2].expired(),
-            "An oversized current line is the only retained layout, including eviction of the caret row");
-        const auto oversized = rows[2].lock();
-        require(cache.Retrieve(2, 0, 400 * 1024, 1, 32, 200) == oversized,
-            "An oversized current line is reusable instead of being reshaped on every query");
+        const auto promoted = cache.Retrieve(1, 0, quarter, 1, 48, 200);
+        std::array<Sci::Line, 48> page{};
+        for (size_t i = 0; i < page.size(); ++i)
+            page[i] = static_cast<Sci::Line>(i + 1);
+        cache.SetVisibleLines(page);
+        require(cache.Retrieve(1, 0, quarter, 1, 48, 200) == promoted,
+            "An existing layout can be promoted into the visible working set");
+        std::array<std::weak_ptr<LineLayout>, 48> retained;
+        for (size_t i = 0; i < page.size(); ++i) {
+            auto layout = cache.Retrieve(page[i], 0, 324380, 1, 48, 200);
+            layout->validity = LineLayout::ValidLevel::lines;
+            retained[i] = layout;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto offscreen = cache.Retrieve(120, 120, 400 * 1024, 1, 48, 200);
+            require(offscreen != cache.Retrieve(120, 120, 400 * 1024, 1, 48, 200),
+                "An oversized offscreen caret query uses temporary layout storage");
+            for (size_t i = 0; i < page.size(); ++i)
+                require(cache.Retrieve(page[i], 24, 324380, 1, 48, 200) == retained[i].lock(),
+                    "Long physical lines survive repeated paints, caret changes and offscreen queries");
+        }
+        for (auto &line : page) ++line;
+        cache.SetVisibleLines(page);
+        require(retained[0].expired(), "Scroll-out releases the departed visible row");
+        require(cache.Retrieve(page[0], 0, 324380, 2, 48, 200) == retained[1].lock() &&
+            retained[1].lock()->validity == LineLayout::ValidLevel::checkTextAndStyle,
+            "Scroll overlap is retained and receives style-clock revalidation");
+        cache.ClearVisibleLines();
+        require(retained[1].expired(), "Hiding the viewport releases its retained layouts");
     }
 
     {
         LineLayoutCache cache;
         cache.SetLevel(LineCache::Page);
+        const std::array<Sci::Line, 1> page{0};
+        cache.SetVisibleLines(page);
         auto active = cache.Retrieve(0, 0, 400 * 1024, 1, 32, 200);
         const std::weak_ptr<LineLayout> old = active;
         active->chars[0] = '!';
         auto next = cache.Retrieve(1, 0, 1024, 1, 32, 200);
-        auto replacement = cache.Retrieve(0, 0, 1024, 1, 32, 200);
+        auto replacement = cache.Retrieve(0, 0, 500 * 1024, 1, 32, 200);
         require(active != replacement && active->chars[0] == '!' && active->maxLineLength == 400 * 1024,
             "Eviction preserves an active paint owner's original object and buffers");
         active.reset();

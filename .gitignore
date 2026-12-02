@@ -362,7 +362,8 @@ _buildWinUI3/
 **/_buildWinUI3/
 
 # Local development plans and working notes
-/docs/
+/docs/*
+!/docs/v2-long-line-layout.md
 
 # iCode project folder
 /.chrys/

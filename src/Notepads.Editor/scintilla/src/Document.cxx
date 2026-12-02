@@ -1468,7 +1468,23 @@ bool Scintilla::Internal::DiscardLastCombinedCharacter(std::string_view &text) n
 //   3) Break before letter in UTF-8 to avoid breaking combining characters
 //   4) Break after whole character, this may break combining characters
 
+size_t Scintilla::Internal::SafeSegmentUtf8(std::string_view text) noexcept {
+	for (auto it = text.end() - 1; it != text.begin(); --it) {
+		if (IsBreakSpace(*it)) return it - text.begin();
+	}
+	DiscardEndFragment(text);
+	if (DiscardLastCombinedCharacter(text)) return text.length();
+	auto it = text.end() - 1;
+	const bool punctuation = IsPunctuation(*it);
+	do {
+		--it;
+		if (punctuation != IsPunctuation(*it)) return it - text.begin() + 1;
+	} while (it != text.begin());
+	return text.length() - 1;
+}
+
 size_t Document::SafeSegment(std::string_view text) const noexcept {
+	if (dbcsCodePage == CpUtf8) return SafeSegmentUtf8(text);
 	// check space first as most written language use spaces.
 	for (std::string_view::iterator it = text.end() - 1; it != text.begin(); --it) {
 		if (IsBreakSpace(*it)) {
@@ -1476,14 +1492,7 @@ size_t Document::SafeSegment(std::string_view text) const noexcept {
 		}
 	}
 
-	if (!dbcsCodePage || dbcsCodePage == CpUtf8) {
-		if (dbcsCodePage) {
-			// UTF-8
-			DiscardEndFragment(text);
-			if (DiscardLastCombinedCharacter(text)) {
-				return text.length();
-			}
-		}
+	if (!dbcsCodePage) {
 		// backward iterate for UTF-8 and single byte encoding to find word and punctuation boundary.
 		std::string_view::iterator it = text.end() - 1;
 		const bool punctuation = IsPunctuation(*it);
@@ -2738,7 +2747,6 @@ bool SCI_METHOD Document::SetStyles(Sci_Position length, const char *styles) {
 
 void Document::EnsureStyledTo(Sci::Position pos) {
 	if ((enteredStyling == 0) && (pos > GetEndStyled())) {
-		IncrementStyleClock();
 		if (pli && !pli->UseContainerLexing()) {
 			const Sci::Position endStyledTo = LineStartPosition(GetEndStyled());
 			pli->Colourise(endStyledTo, pos);
@@ -3020,6 +3028,10 @@ void Document::NotifyGroupCompleted() noexcept {
 }
 
 void Document::NotifyModified(DocModification mh) {
+	// The epoch belongs to actual style data, independent of the number of
+	// attached editors. A container styling request may make no changes.
+	if (FlagSet(mh.modificationType, ModificationFlags::ChangeStyle))
+		IncrementStyleClock();
 	if (!snapshotObservers.empty() && FlagSet(mh.modificationType,
 		ModificationFlags::BeforeDelete | ModificationFlags::DeleteText | ModificationFlags::InsertText)) {
 		std::erase_if(snapshotObservers, [&](const auto &weak) {
