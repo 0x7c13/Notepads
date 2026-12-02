@@ -3707,12 +3707,23 @@ namespace Scintilla::Internal {
 #endif
 		try {
 			if (_idleFinalized || !_mainWrapper->IsDrawingVisible()) return S_OK;
+			// This callback consumes the prior coalesced invalidation even when
+			// viewport preparation must wait before Editor::Paint can run.
+			redrawPendingText = redrawPendingMargin = false;
 			_textPrefetchInPaint = !std::exchange(_textPrefetchRequested, false);
 			struct ResetPaintState {
 				PaintState &state;
 				bool &allText;
-				~ResetPaintState() { state = PaintState::notPainting; allText = false; }
-			} reset{ paintState, paintingAllText };
+				bool &pendingText;
+				bool &pendingMargin;
+				~ResetPaintState() {
+					state = PaintState::notPainting;
+					allText = false;
+					// Preparation can request another invalidation before returning
+					// early. Keep future timer/edit repairs eligible to invalidate.
+					pendingText = pendingMargin = false;
+				}
+			} reset{ paintState, paintingAllText, redrawPendingText, redrawPendingMargin };
 
 			view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
 			if (!PrepareViewportRestore()) return S_OK;
@@ -3994,10 +4005,25 @@ namespace Scintilla::Internal {
 			if (request.documentLine < 0) {
 				const auto &visibleLayouts = view.llc.VisibleLayouts();
 				const auto leading = visibleLayouts.find(0);
-				// Caret zero is exactly at the leading edge of a confirmed LTR
-				// row. A general caret query would finish its whole line here.
-				if (sel.MainCaret() != 0 || leading == visibleLayouts.end() ||
-					!leading->second || !leading->second->leadingLayout)
+				auto *pending = sel.MainCaret() == 0 && leading != visibleLayouts.end() && leading->second ?
+					leading->second->leadingLayout.get() : nullptr;
+				bool confirmedLeadingCaret = pending != nullptr;
+				if (pending && view.enableBackgroundLayout) {
+					const auto *job = pending->job.get();
+					// A descriptor precedes whole-row validation. In L2R mode,
+					// byte zero of an RTL paragraph can be far to the visual right.
+					confirmedLeadingCaret = pending->preview || (job && (job->PreviewReady() || job->Ready()));
+					if (!confirmedLeadingCaret && !pending->backgroundFailed &&
+						(!job || (!job->Ineligible() && !job->Failed()))) {
+						// Full can bypass prefix publication. Its adoption must repair
+						// this deferred viewport even before any text paint has run.
+						pending->deferredPaint = true;
+						QueueLeadingLayoutWork();
+						return false;
+					}
+				}
+				// Only verified leading geometry may omit an exact caret query.
+				if (!confirmedLeadingCaret)
 					x = XYScrollToMakeVisible(SelectionRange(sel.CaretForDisplay()), XYScrollOptions::horizontal, caretPolicies).xOffset;
 			} else if (BidirectionalR2L()) {
 				// A fresh editor may have a much narrower canvas than the previous

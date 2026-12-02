@@ -46,6 +46,13 @@ and is repeated after scrollbar layout. Full background eligibility is still
 validated separately. The absolute saved offset remains valid even
 beyond the eventual line end, matching the existing restore contract. Implicit
 interior-caret restores, RTL and wrapping retain their exact geometry paths.
+An implicit caret-zero restore waits for verified leading geometry before
+omitting exact caret reveal: an unvalidated descriptor may still contain an
+RTL paragraph in LTR base direction. Rejection uses exact reveal, and waiting
+marks the viewport for repair even if Full completes without a prefix.
+The compositor update callback consumes redraw coalescing flags on entry and
+exit, including preflight waits, so failure and edit repairs can invalidate
+again even when no text paint has run.
 
 An uncovered pending row paints its base/mark background and annotations; text,
 selection highlighting and caret geometry are deferred. This can last multiple

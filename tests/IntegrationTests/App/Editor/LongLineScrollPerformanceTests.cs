@@ -1043,6 +1043,9 @@ internal static partial class LongLineScrollPerformanceTests
             var normalizedExpected = body + "\r";
             Check(core.GetText() == normalizedExpected,
                 "The snapshot fixture must begin with the complete CR-normalized source.");
+            // Observe copying independently of implicit caret following, which
+            // must now await whole-row eligibility before completing restore.
+            view.RestoreViewport(0, 0, 0, 0, false);
             NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 1);
             NativeMethods.PauseWorkers(1);
             try
