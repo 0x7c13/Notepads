@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Notepads.Features.Preferences;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Settings;
+using Notepads.Infrastructure.Threading;
 using Notepads.Presentation.Theming;
 using NotepadsEditorTests;
 using NotepadsIntegrationTests;
@@ -27,6 +28,7 @@ public sealed partial class App : Application
 {
     public App()
     {
+        WinRtAsyncExtensions.CancellationFailureReporter = static error => LoggingService.LogException(error);
         UnhandledException += (_, args) => WriteResult("FAIL: unhandled " + args.Exception);
         InitializeComponent();
     }

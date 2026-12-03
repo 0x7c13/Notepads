@@ -59,3 +59,19 @@ namespace Notepads.Utilities
 {
     internal sealed class ForbiddenUnknownNamespace { }
 }
+
+namespace Notepads.Infrastructure.Diagnostics
+{
+    internal static class ProbeLogger
+    {
+        public static void Log() { }
+    }
+}
+
+namespace Notepads.Infrastructure.Threading
+{
+    internal sealed class ForbiddenThreadingDiagnostics
+    {
+        public void Call() => Diagnostics.ProbeLogger.Log();
+    }
+}

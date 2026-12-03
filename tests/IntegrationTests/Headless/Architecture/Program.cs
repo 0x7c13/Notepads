@@ -19,13 +19,13 @@ internal static class ArchitectureSuite
         if (args.Length == 1 && args[0] == "--self-test")
         {
             var violations = Inspect(Assembly.GetExecutingAssembly().Location);
-            foreach (var kind in new[] { "Field", "Signature", "Property", "Call", "Attribute", "Interface", "Xaml", "UnknownNamespace" })
+            foreach (var kind in new[] { "Field", "Signature", "Property", "Call", "Attribute", "Interface", "Xaml", "UnknownNamespace", "ThreadingDiagnostics" })
             {
                 if (!violations.Any(v => v.Contains("Forbidden" + kind)))
                     throw new InvalidOperationException("The dependency probe escaped detection: " + kind);
             }
 
-            Console.WriteLine("PASS: architecture guard rejects forbidden fields, generic signatures, properties, IL calls, attributes, interfaces, external XAML and unknown application namespaces.");
+            Console.WriteLine("PASS: architecture guard rejects forbidden fields, generic signatures, properties, IL calls, attributes, interfaces, external XAML, unknown application namespaces and threading-to-diagnostics dependencies.");
             return 0;
         }
         if (args.Length != 1) throw new ArgumentException("Pass the managed Notepads.dll before Native AOT compilation, or --self-test.");

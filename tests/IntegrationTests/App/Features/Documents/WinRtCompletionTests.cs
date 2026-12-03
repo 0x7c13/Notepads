@@ -18,14 +18,30 @@ internal static partial class WinRtCompletionTests
 {
     internal static async Task CheckThrowingCancellationAsync(StringBuilder log)
     {
-        await CheckAsync(cancelBeforeRegistration: true);
-        await CheckAsync(cancelBeforeRegistration: false);
-        log.AppendLine("PASS: native completion remains pending after an unexpected WinRT cancellation failure.");
+        var previousReporter = WinRtAsyncExtensions.CancellationFailureReporter;
+        try
+        {
+            foreach (var reporting in new[] { "none", "record", "throw" })
+            {
+                await CheckAsync(cancelBeforeRegistration: true, reporting);
+                await CheckAsync(cancelBeforeRegistration: false, reporting);
+            }
+        }
+        finally { WinRtAsyncExtensions.CancellationFailureReporter = previousReporter; }
+        log.AppendLine("PASS: native completion remains pending after WinRT cancellation failure, including missing or throwing diagnostics.");
     }
 
-    private static async Task CheckAsync(bool cancelBeforeRegistration)
+    private static async Task CheckAsync(bool cancelBeforeRegistration, string reporting)
     {
         var operation = new ThrowingCancelAction();
+        var reports = 0;
+        Exception reported = null;
+        WinRtAsyncExtensions.CancellationFailureReporter = reporting == "none" ? null : error =>
+        {
+            ++reports;
+            reported = error;
+            if (reporting == "throw") throw new InvalidOperationException("Injected diagnostic failure.");
+        };
         using var cancellation = new CancellationTokenSource();
         if (cancelBeforeRegistration)
             cancellation.Cancel();
@@ -37,6 +53,8 @@ internal static partial class WinRtCompletionTests
                 cancellation.Cancel();
             Check(operation.CancelCalls == 1 && !completion.IsCompleted,
                 "A failed WinRT Cancel call must leave the wait pending until the operation completes.");
+            Check(reporting == "none" ? reports == 0 : reports == 1 && reported?.HResult == unchecked((int)0x80004005),
+                "Cancellation diagnostics must receive the original failure once, without ending the native wait.");
         }
         finally
         {

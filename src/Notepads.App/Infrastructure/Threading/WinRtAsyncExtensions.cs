@@ -7,13 +7,22 @@ using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using Notepads.Infrastructure.Diagnostics;
 using Windows.Foundation;
 
 namespace Notepads.Infrastructure.Threading;
 
 internal static class WinRtAsyncExtensions
 {
+    private static Action<Exception> _cancellationFailureReporter;
+
+    // Composition supplies diagnostics; the threading primitives stay independent
+    // of the application's logging implementation.
+    internal static Action<Exception> CancellationFailureReporter
+    {
+        get => Volatile.Read(ref _cancellationFailureReporter);
+        set => Volatile.Write(ref _cancellationFailureReporter, value);
+    }
+
     // AsTask(token) may cancel its task before the WinRT operation completes.
     // Owners of streams, document leases and admission gates must request
     // cancellation but await native completion before releasing those resources.
@@ -61,7 +70,20 @@ internal static class WinRtAsyncExtensions
                 unchecked((int)0x800706BA) or unchecked((int)0x89020001)) { }
             // Already-canceled tokens invoke this inline, and timeouts invoke it
             // on a timer thread. Only native completion may end the wait.
-            catch (Exception error) { LoggingService.LogException(error); }
+            catch (Exception error)
+            {
+                try
+                {
+                    var reporter = CancellationFailureReporter;
+                    if (reporter != null) reporter(error);
+                    else System.Diagnostics.Debug.WriteLine(error);
+                }
+                catch (Exception)
+                {
+                    // Diagnostics must not make the cancellation callback release
+                    // owners before the native operation actually completes.
+                }
+            }
         }, operation);
     }
 }

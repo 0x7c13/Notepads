@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Notepads.Composition;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Storage;
+using Notepads.Infrastructure.Threading;
 
 namespace Notepads;
 
@@ -15,6 +16,7 @@ public static class Program
 {
     static void Main(string[] args)
     {
+        WinRtAsyncExtensions.CancellationFailureReporter = static error => LoggingService.LogException(error);
 #if DEBUG
         Task.Run(() => LoggingService.InitializeAsync(new FileLogSink()));
 #endif
