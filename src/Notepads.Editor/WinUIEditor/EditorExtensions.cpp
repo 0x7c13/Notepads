@@ -13,6 +13,37 @@
 
 namespace winrt::WinUIEditor::implementation
 {
+	com_ptr<EditorBaseControl> Editor::GetLiveEditor() const
+	{
+		auto view = _editor.get();
+		if (!view || view->IsFinalized()) winrt::throw_hresult(RO_E_CLOSED);
+		return view;
+	}
+	int64_t Editor::AutomationCharacterBoundary(int64_t position, int direction)
+	{
+		auto view = _editor.get();
+		if (!view || view->IsFinalized()) winrt::throw_hresult(RO_E_CLOSED);
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
+		return view->AutomationCharacterBoundary(std::clamp(position, int64_t{0}, Length()), direction);
+	}
+
+	hstring Editor::AutomationText(int64_t start, int64_t end)
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
+		const auto length = Length();
+		start = std::clamp(start, int64_t{0}, length);
+		end = std::clamp(end, start, length);
+		return hstring(view->AutomationText(start, end));
+	}
+
+	hstring Editor::DecodeDocumentText(std::string_view text)
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
+		return hstring(view->DecodeDocumentText(text));
+	}
+
 	std::vector<Scintilla::Internal::PRectangle> Editor::AutomationRangeRectangles(int64_t start, int64_t end)
 	{
 		auto view = _editor.get();
@@ -167,18 +198,23 @@ namespace winrt::WinUIEditor::implementation
 			std::shared_ptr<TextLoadState> &active;
 			std::shared_ptr<TextLoadState> owner;
 			DWORD owningThreadId;
+			com_ptr<EditorBaseControl> view;
 			~LoadingState()
 			{
+				view->ReleaseLexerChangeLease();
 				if (::GetCurrentThreadId() == owningThreadId && active == owner)
 					active.reset();
 			}
-		} loadingState{_textLoadState, state, ::GetCurrentThreadId()};
+		};
+		view->AcquireLexerChangeLease();
+		LoadingState loadingState{_textLoadState, state, ::GetCurrentThreadId(), view};
 		auto uiThread = apartment_context();
 		auto progress = co_await get_progress_token();
-		// Candidate text is streamed without optional styles. Syntax admission
-		// enables storage after publication; undo preservation needs no styles.
-		const auto options = static_cast<Scintilla::sptr_t>(Scintilla::DocumentOption::StylesNone) |
-			(preserveUndo ? view->PublicWndProc(Scintilla::Message::GetDocumentOptions, 0, 0) : 0);
+		// Snapshot live policy on the UI thread. In-place undo preservation
+		// retains mandatory generic styles; canonical attachment starts plain.
+		const auto attachment = view->DocumentAttachmentGeneration();
+		const auto options = static_cast<Scintilla::sptr_t>(preserveUndo ?
+			view->DocumentForSaveSnapshot().ReplacementOptions() : Scintilla::DocumentOption::StylesNone);
 		auto pointer = view->PublicWndProc(Scintilla::Message::CreateLoader, static_cast<Scintilla::uptr_t>(byteLength), options);
 		if (!pointer)
 			throw_hresult(E_OUTOFMEMORY);
@@ -292,6 +328,10 @@ namespace winrt::WinUIEditor::implementation
 			throw hresult_canceled();
 		if (preserveUndo)
 		{
+			// Both the stream read and progress/unlock callbacks can outlive
+			// the attachment and encoding whose replacement policy was captured.
+			if (view->DocumentAttachmentGeneration() != attachment || CodePage() != Scintilla::CpUtf8)
+				throw_hresult(E_ILLEGAL_METHOD_CALL);
 			view->ReplaceDocumentWithUndo(*nativeDocument, undoToken);
 			view->PublicWndProc(Scintilla::Message::SetEOLMode, static_cast<Scintilla::uptr_t>(Scintilla::EndOfLine::Cr), 0);
 		}
@@ -307,6 +347,7 @@ namespace winrt::WinUIEditor::implementation
 		const auto view{_editor.get()};
 		if (!view || view->IsFinalized())
 			winrt::throw_hresult(RO_E_CLOSED);
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
 		view->PasteText(text);
 	}
 

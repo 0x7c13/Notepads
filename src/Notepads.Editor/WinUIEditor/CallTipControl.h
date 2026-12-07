@@ -19,6 +19,12 @@ namespace winrt::WinUIEditor::implementation
 	{
 		CallTipControl(winrt::com_ptr<Scintilla::Internal::ScintillaWinUI> const &scintilla);
 		~CallTipControl();
+		static winrt::fire_and_forget final_release(std::unique_ptr<CallTipControl> self) noexcept;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		std::function<void(DWORD, DWORD, DWORD, bool)> DiagnosticDestruction;
+		unsigned int DiagnosticLoadedCalls{}, DiagnosticUnloadedCalls{}, DiagnosticTemplateCalls{}, DiagnosticSurfaceResizes{};
+		void ProbeSurfaceSizing();
+#endif
 
 		void OnApplyTemplate();
 		void OnTapped(DUX::Input::TappedRoutedEventArgs const &e);
@@ -32,6 +38,12 @@ namespace winrt::WinUIEditor::implementation
 		std::shared_ptr<::WinUIEditor::CallTipWrapper> Wrapper();
 
 	private:
+		winrt::apartment_context _owningApartment;
+		DWORD _owningThreadId{ ::GetCurrentThreadId() };
+		bool _owningApartmentDisconnected{};
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		DWORD _diagnosticFinalReleaseThread{};
+#endif
 		winrt::com_ptr<Scintilla::Internal::ScintillaWinUI> _scintilla;
 		DUXC::Border _imageTarget{ nullptr };
 		bool _hasFcu{ Windows::Foundation::Metadata::ApiInformation::IsApiContractPresent(L"Windows.Foundation.UniversalApiContract", 5) }; // Todo: Make static
@@ -52,6 +64,7 @@ namespace winrt::WinUIEditor::implementation
 		DUX::XamlRoot::Changed_revoker _xamlRootChangedRevoker{};
 		void XamlRoot_Changed(DUX::XamlRoot const &sender, DUX::XamlRootChangedEventArgs const &args);
 		void UpdateDpi(float dpiScale);
+		void UpdateSurfaceSize(Windows::Foundation::Size size);
 		winrt::com_ptr<::IVirtualSurfaceImageSourceNative> _vsisNative;
 		std::shared_ptr<::WinUIEditor::CallTipWrapper> _wrapper{ nullptr };
 		Windows::Graphics::Display::DisplayInformation::DpiChanged_revoker _dpiChangedRevoker{};

@@ -6,9 +6,24 @@
 
 #include "pch.h"
 #include "Helpers.h"
+#include <limits>
 
 namespace WinUIEditor
 {
+	bool TryConvertDipSizeToPixels(winrt::Windows::Foundation::Size size, float dpiScale, int &width, int &height) noexcept
+	{
+		if (!std::isfinite(dpiScale) || dpiScale <= 0 || !std::isfinite(size.Width) || !std::isfinite(size.Height) ||
+			size.Width < 0 || size.Height < 0) return false;
+		// Keep multiplication and rounding in double: a finite float product
+		// immediately below INT_MAX can round up to INT_MAX + 1 in float.
+		const double pixelWidth = std::floor(static_cast<double>(size.Width) * dpiScale + 0.5);
+		const double pixelHeight = std::floor(static_cast<double>(size.Height) * dpiScale + 0.5);
+		if (pixelWidth > std::numeric_limits<int>::max() || pixelHeight > std::numeric_limits<int>::max()) return false;
+		width = static_cast<int>(pixelWidth);
+		height = static_cast<int>(pixelHeight);
+		return true;
+	}
+
 	// Derived from https://github.com/microsoft/Windows-universal-samples/blob/main/Samples/ComplexInk/cpp/Common/DeviceResources.h
 	int ConvertFromDipToPixelUnit(float val, float dpiAdjustmentRatio, bool rounded)
 	{

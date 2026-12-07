@@ -23,6 +23,7 @@ namespace WinUIEditor
 		return used < limit && reserve < limit - used && required <= limit - used - reserve;
 	}
 
+	bool TryConvertDipSizeToPixels(winrt::Windows::Foundation::Size size, float dpiScale, int &width, int &height) noexcept;
 	int ConvertFromDipToPixelUnit(float val, float dpiAdjustmentRatio, bool rounded = true);
 	bool IsClassicWindow();
 	unsigned int WheelScrollUnits(bool horizontal);

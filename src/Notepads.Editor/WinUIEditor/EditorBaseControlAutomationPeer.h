@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "EditorBaseControlAutomationPeer.g.h"
+#include <functional>
 
 namespace winrt::WinUIEditor::implementation
 {
@@ -29,7 +30,12 @@ namespace winrt::WinUIEditor::implementation
         hstring Value();
         void SetValue(hstring const &value);
 
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+        inline static std::function<void(EditorBaseControlAutomationPeer const *)> DiagnosticUpdateUI;
+#endif
+
     private:
+        WinUIEditor::EditorBaseControl RequireOwner();
         uint64_t _textRevision{};
         WinUIEditor::Editor::UpdateUI_revoker _updateUIRevoker{};
         void Editor_UpdateUI(WinUIEditor::Editor const &sender, WinUIEditor::UpdateUIEventArgs const &args);

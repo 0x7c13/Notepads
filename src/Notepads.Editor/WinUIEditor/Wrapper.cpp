@@ -10,6 +10,8 @@
 #include "CallTipWrapper.h"
 #include "AutocompletionWrapper.h"
 #include "Helpers.h"
+#include <cmath>
+#include <utility>
 
 namespace WinUIEditor
 {
@@ -25,7 +27,7 @@ namespace WinUIEditor
 
 	Wrapper::~Wrapper()
 	{
-		ReleaseAutocompletePopup();
+		ReleaseAutocompletePopup(true);
 	}
 
 	winrt::com_ptr<::IVirtualSurfaceImageSourceNative> Wrapper::VsisNative()
@@ -35,8 +37,30 @@ namespace WinUIEditor
 
 	void Wrapper::VsisNative(winrt::com_ptr<::IVirtualSurfaceImageSourceNative> const &value)
 	{
+		if (!value)
+		{
+			RetireSurface();
+			return;
+		}
+		// Validate the replacement before detaching the existing surface. Both
+		// editor and call-tip retemplates pass through this ownership boundary.
+		const auto withD2D = value.as<::ISurfaceImageSourceNativeWithD2D>();
+		if (_vsisNative && _vsisNative != value)
+			winrt::check_hresult(_vsisNative->RegisterForUpdatesNeeded(nullptr));
 		_vsisNative = value;
-		_sisNativeWithD2D = _vsisNative.as<::ISurfaceImageSourceNativeWithD2D>();
+		_sisNativeWithD2D = withD2D;
+		++_surfaceGeneration;
+	}
+
+	void Wrapper::RetireSurface() noexcept
+	{
+		// Retire admission and both owning interfaces before native cleanup can
+		// release a callback reentrantly. Failure cannot preserve a reference cycle
+		// or escape a noexcept finalizer; live replacement still reports failure.
+		const auto surface = std::exchange(_vsisNative, {});
+		const auto withD2D = std::exchange(_sisNativeWithD2D, {});
+		++_surfaceGeneration;
+		if (surface) (void)surface->RegisterForUpdatesNeeded(nullptr);
 	}
 
 	winrt::com_ptr<::ISurfaceImageSourceNativeWithD2D> Wrapper::SisNativeWithD2D()
@@ -193,30 +217,40 @@ namespace WinUIEditor
 		callTip.insetX = ::WinUIEditor::ConvertFromDipToPixelUnit(10, _logicalDpi / 96.f);
 	}
 
-	bool Wrapper::TransformToRoot(float &x, float &y) const
+	bool Wrapper::TransformToRoot(float &x, float &y) const noexcept
 	{
-		if (const auto element{ CoordinateElement() })
+		if (!std::isfinite(x) || !std::isfinite(y)) return false;
+		try
 		{
-			// TransformToVisual(nullptr) is relative to root
-			const auto relative{ element.TransformToVisual(nullptr).TransformPoint({ x, y }) };
-			x = relative.X;
-			y = relative.Y;
-			return true;
+			if (const auto element{ CoordinateElement() })
+			{
+				// Publish both coordinates only after the XAML transform succeeds.
+				const auto relative{ element.TransformToVisual(nullptr).TransformPoint({ x, y }) };
+				if (!std::isfinite(relative.X) || !std::isfinite(relative.Y)) return false;
+				x = relative.X;
+				y = relative.Y;
+				return true;
+			}
 		}
-
+		catch (winrt::hresult_error const &) { return false; }
 		return false;
 	}
 
-	bool Wrapper::TransformFromRoot(float &x, float &y) const
+	bool Wrapper::TransformFromRoot(float &x, float &y) const noexcept
 	{
-		if (const auto element{ CoordinateElement() }) {
-			const auto inverse = element.TransformToVisual(nullptr).Inverse();
-			if (!inverse) return false;
-			const auto relative = inverse.TransformPoint({ x, y });
-			x = relative.X;
-			y = relative.Y;
-			return true;
+		if (!std::isfinite(x) || !std::isfinite(y)) return false;
+		try {
+			if (const auto element{ CoordinateElement() }) {
+				const auto inverse = element.TransformToVisual(nullptr).Inverse();
+				if (!inverse) return false;
+				const auto relative = inverse.TransformPoint({ x, y });
+				if (!std::isfinite(relative.X) || !std::isfinite(relative.Y)) return false;
+				x = relative.X;
+				y = relative.Y;
+				return true;
+			}
 		}
+		catch (winrt::hresult_error const &) { return false; }
 		return false;
 	}
 
@@ -229,12 +263,24 @@ namespace WinUIEditor
 
 			// Scintilla and UIA use physical pixels; XAML transforms use DIPs.
 			const auto scale{ _logicalDpi / 96.f };
-			const auto relative{ element.TransformToVisual(nullptr).TransformBounds({
+			if (!std::isfinite(scale) || scale <= 0 ||
+				!std::isfinite(rectangle.left) || !std::isfinite(rectangle.top) ||
+				!std::isfinite(rectangle.right) || !std::isfinite(rectangle.bottom) ||
+				!std::isfinite(rectangle.Width()) || !std::isfinite(rectangle.Height()) ||
+				rectangle.Width() < 0 || rectangle.Height() < 0) return false;
+			const winrt::Windows::Foundation::Rect dips{
 				static_cast<float>(rectangle.left / scale), static_cast<float>(rectangle.top / scale),
-				static_cast<float>(rectangle.Width() / scale), static_cast<float>(rectangle.Height() / scale) }) };
-			rectangle = Scintilla::Internal::PRectangle{
-				relative.X * scale, relative.Y * scale,
-				(relative.X + relative.Width) * scale, (relative.Y + relative.Height) * scale };
+				static_cast<float>(rectangle.Width() / scale), static_cast<float>(rectangle.Height() / scale) };
+			if (!std::isfinite(dips.X) || !std::isfinite(dips.Y) || !std::isfinite(dips.Width) || !std::isfinite(dips.Height)) return false;
+			const auto relative{ element.TransformToVisual(nullptr).TransformBounds(dips) };
+			if (!std::isfinite(relative.X) || !std::isfinite(relative.Y) || !std::isfinite(relative.Width) ||
+				!std::isfinite(relative.Height) || relative.Width < 0 || relative.Height < 0) return false;
+			const Scintilla::Internal::PRectangle transformed{
+				static_cast<double>(relative.X) * scale, static_cast<double>(relative.Y) * scale,
+				(static_cast<double>(relative.X) + relative.Width) * scale, (static_cast<double>(relative.Y) + relative.Height) * scale };
+			if (!std::isfinite(transformed.left) || !std::isfinite(transformed.top) ||
+				!std::isfinite(transformed.right) || !std::isfinite(transformed.bottom)) return false;
+			rectangle = transformed;
 			return true;
 		}
 		catch (winrt::hresult_error const &)
@@ -267,15 +313,45 @@ namespace WinUIEditor
 		}
 	}
 
-	void Wrapper::ReleaseAutocompletePopup()
+	void Wrapper::ReleaseAutocompletePopup(bool apartmentClosed) noexcept
 	{
-		if (_autocompletionPopup)
+		// Disconnect native selection callbacks before the popup can release its child.
+		if (const auto child = _autocompletionWrapper.lock()) child->Retire(apartmentClosed);
+		_autocompletionWrapper.reset();
+		const auto popup = std::exchange(_autocompletionPopup, nullptr);
+		if (!popup || apartmentClosed) return;
+		try
 		{
-			_autocompletionPopup.Tag(winrt::box_value(false));
-			_autocompletionPopup.IsOpen(false);
-			_autocompletionPopup = nullptr;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			++_popupCleanupCalls;
+			if (_popupCleanupFault == 1) winrt::throw_hresult(RO_E_CLOSED);
+#endif
+			popup.Tag(winrt::box_value(false));
 		}
+		catch (...) {}
+		try
+		{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			++_popupCleanupCalls;
+			if (_popupCleanupFault == 2) winrt::throw_hresult(RO_E_CLOSED);
+#endif
+			popup.IsOpen(false);
+		}
+		catch (...) { /* Teardown must also remain safe from a noexcept destructor. */ }
 	}
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	bool Wrapper::ProbeAutocompleteCleanup(int failure, bool apartmentClosed)
+	{
+		const auto child = CreateAutocompletionWindow();
+		_popupCleanupFault = failure;
+		_popupCleanupCalls = 0;
+		ReleaseAutocompletePopup(apartmentClosed);
+		const auto calls = _popupCleanupCalls;
+		_popupCleanupFault = 0;
+		return !_autocompletionPopup && calls == (apartmentClosed ? 0 : 2);
+	}
+#endif
 
 	std::shared_ptr<Wrapper> Wrapper::CreateAutocompletionWindow()
 	{
@@ -314,9 +390,12 @@ namespace WinUIEditor
 			}
 		}
 
+		if (_hasUac8 && _autocompletionPopup.XamlRoot() != xamlRoot)
+			_autocompletionPopup.XamlRoot(xamlRoot);
 		_autocompletionPopup.RequestedTheme(theme);
 
 		const auto wrapper{ AutocompletionWrapper::Create(_autocompletionPopup, _logicalDpi) };
+		_autocompletionWrapper = std::static_pointer_cast<AutocompletionWrapper>(wrapper);
 
 		wrapper->Show(false);
 

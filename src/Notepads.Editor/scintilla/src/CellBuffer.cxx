@@ -126,20 +126,33 @@ public:
 	Partitioning<POS> starts{4};
 
 	bool Allocate(Sci::Line lines) {
-		refCount++;
-		Sci::Position length = starts.PositionFromPartition(starts.Partitions());
-		for (Sci::Line line = starts.Partitions(); line < lines; line++) {
-			// Produce an ascending sequence that will be filled in with correct widths later
-			length++;
-			starts.InsertPartition(line_cast(line), line_cast(length));
+		// An inactive table may be incomplete after failed growth or release.
+		// Its partitions do not follow document deletions until it is active.
+		if (!refCount && starts.Partitions() != 1) starts.DeleteAll();
+		try {
+			Sci::Position length = starts.PositionFromPartition(starts.Partitions());
+			for (Sci::Line line = starts.Partitions(); line < lines; line++) {
+				// Produce an ascending sequence that will be filled in with correct widths later
+				length++;
+				starts.InsertPartition(line_cast(line), line_cast(length));
+			}
+		} catch (...) {
+			// No reference has been acquired. Discard partial growth; a retry
+			// also repairs the base if its sentinel allocation fails here.
+			if (!refCount) { try { starts.DeleteAll(); } catch (...) {} }
+			throw;
 		}
+		++refCount;
 		return refCount == 1;
 	}
-	bool Release() {
-		if (refCount == 1) {
-			starts.DeleteAll();
+	bool Release() noexcept {
+		if (refCount <= 0) return false;
+		--refCount;
+		if (!refCount) {
+			// Dropping an index request must succeed even if rebuilding the
+			// empty table's two sentinel entries cannot allocate during rollback.
+			try { starts.DeleteAll(); } catch (...) {}
 		}
-		refCount--;
 		return refCount == 0;
 	}
 	[[nodiscard]] bool Active() const noexcept {
@@ -310,13 +323,21 @@ public:
 	}
 	bool AllocateLineCharacterIndex(LineCharacterIndexType lineCharacterIndex, Sci::Line lines) override {
 		const LineCharacterIndexType activeIndicesStart = activeIndices;
-		if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf32)) {
-			startsUTF32.Allocate(lines);
-			assert(startsUTF32.starts.Partitions() == starts.Partitions());
-		}
-		if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf16)) {
-			startsUTF16.Allocate(lines);
-			assert(startsUTF16.starts.Partitions() == starts.Partitions());
+		bool added32 = false;
+		try {
+			if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf32)) {
+				startsUTF32.Allocate(lines);
+				added32 = true;
+				assert(startsUTF32.starts.Partitions() == starts.Partitions());
+			}
+			if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf16)) {
+				startsUTF16.Allocate(lines);
+				assert(startsUTF16.starts.Partitions() == starts.Partitions());
+			}
+		} catch (...) {
+			if (added32) startsUTF32.Release();
+			SetActiveIndices();
+			throw;
 		}
 		SetActiveIndices();
 		return activeIndicesStart != activeIndices;
@@ -652,7 +673,10 @@ void CellBuffer::SetLineEndTypes(LineEndType utf8LineEnds_) {
 		const LineCharacterIndexType indexes = plv->LineCharacterIndex();
 		utf8LineEnds = utf8LineEnds_;
 		ResetLineEnds();
-		AllocateLineCharacterIndex(indexes);
+		// ResetLineEnds preserves the existing references; rebuilding its
+		// widths must not acquire another consumer reference.
+		if (indexes != LineCharacterIndexType::None)
+			RecalculateIndexLineStarts(0, Lines() - 1);
 	}
 }
 
@@ -684,10 +708,15 @@ LineCharacterIndexType CellBuffer::LineCharacterIndex() const noexcept {
 }
 
 void CellBuffer::AllocateLineCharacterIndex(LineCharacterIndexType lineCharacterIndex) {
-	if (utf8Substance) {
-		if (plv->AllocateLineCharacterIndex(lineCharacterIndex, Lines())) {
-			// Changed so recalculate whole file
+	// Requests must stay balanced while a consumer temporarily uses a legacy
+	// code page. These internal tables always index the UTF-8 interpretation;
+	// legacy ACP queries use Document's code-page-aware counting instead.
+	if (plv->AllocateLineCharacterIndex(lineCharacterIndex, Lines())) {
+		try {
 			RecalculateIndexLineStarts(0, Lines() - 1);
+		} catch (...) {
+			plv->ReleaseLineCharacterIndex(lineCharacterIndex);
+			throw;
 		}
 	}
 }
@@ -777,9 +806,12 @@ void CellBuffer::DropOptionalStyles() noexcept {
 	styleStorageFailed = true;
 }
 
-bool CellBuffer::SetStyleStorage(bool enabled) {
-	optionalStyles = true;
-	if (hasStyles == enabled) return false;
+bool CellBuffer::SetStyleStorage(bool enabled, bool optional) {
+	if (hasStyles == enabled) {
+		optionalStyles = optional;
+		styleStorageFailed = false;
+		return false;
+	}
 	// Publish independent storage only after it is ready. Optional syntax
 	// allocation cannot fail a text operation or interrupt its notifications.
 	SplitVector<char> replacement;
@@ -789,13 +821,16 @@ bool CellBuffer::SetStyleStorage(bool enabled) {
 #endif
 		if (enabled) replacement.InsertValue(0, Length(), 0);
 	} catch (const std::bad_alloc &) {
+		if (!optional) throw;
+		optionalStyles = true;
 		DropOptionalStyles();
 		return true;
 	}
 	using std::swap;
 	swap(style, replacement);
 	hasStyles = enabled;
-	if (enabled) styleStorageFailed = false;
+	optionalStyles = optional;
+	styleStorageFailed = false;
 	return true;
 }
 
@@ -923,8 +958,7 @@ CountWidths CountCharacterWidthsUTF8(std::string_view sv) noexcept {
 	CountWidths cw;
 	size_t remaining = sv.length();
 	while (remaining > 0) {
-		const int utf8Status = UTF8Classify(sv);
-		const int lenChar = utf8Status & UTF8MaskWidth;
+		const int lenChar = UTF8DrawBytes(sv.data(), sv.size());
 		cw.CountChar(lenChar);
 		sv.remove_prefix(lenChar);
 		remaining -= lenChar;
@@ -973,7 +1007,7 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 	const bool maintainingIndex = MaintainingLineCharacterIndex();
 
 	// Check for breaking apart a UTF-8 sequence and inserting invalid UTF-8
-	if (utf8Substance && maintainingIndex) {
+	if (maintainingIndex) {
 		// Actually, don't need to check that whole insertion is valid just that there
 		// are no potential fragments at ends.
 		simpleInsertion = UTF8IsCharacterBoundary(position) &&
@@ -1159,7 +1193,7 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 
 		// Check for breaking apart a UTF-8 sequence
 		// Needs further checks that text is UTF-8 or that some other break apart is occurring
-		if (utf8Substance && MaintainingLineCharacterIndex()) {
+		if (MaintainingLineCharacterIndex()) {
 			const Sci::Position posEnd = position + deleteLength;
 			const Sci::Line lineEndRemove = plv->LineFromPosition(posEnd);
 			const bool simpleDeletion =

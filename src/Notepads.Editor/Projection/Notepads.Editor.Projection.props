@@ -7,6 +7,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.22000.0</TargetPlatformMinVersion>
+    <WindowsSdkPackageVersion>10.0.26100.87</WindowsSdkPackageVersion>
     <UseUwp>true</UseUwp>
     <UseUwpTools>false</UseUwpTools>
     <IsAotCompatible>true</IsAotCompatible>

@@ -153,6 +153,7 @@ private:
 	int _desiredVisibleRows = defaultVisibleRows;
 	unsigned int _aveCharWidth = commonCharacterWidth;
 	LineToItem _lti;
+	std::shared_ptr<WinUIEditor::AutocompletionWrapper> _wrapper;
 
 	WinUIEditor::AutocompletionWrapper *Wrapper();
 };
@@ -164,7 +165,8 @@ ListBoxWinUI::ListBoxWinUI() noexcept
 
 ListBoxWinUI::~ListBoxWinUI() noexcept
 {
-	// winui todo constructor/destructor
+	if (_wrapper) _wrapper->Retire(true);
+	wid = nullptr;
 }
 
 void ListBoxWinUI::SetFont(const Font */*font*/)
@@ -175,7 +177,8 @@ void ListBoxWinUI::SetFont(const Font */*font*/)
 void ListBoxWinUI::Create(Window &parent, int /*ctrlID*/, Point /*location*/, int /*lineHeight_*/, bool /*unicodeMode_*/, Scintilla::Technology /*technology_*/)
 {
 	const auto wrapper{ static_cast<WinUIEditor::Wrapper *>(parent.GetID()) };
-	wid = static_cast<WinUIEditor::Wrapper *>(wrapper->CreateAutocompletionWindow().get());
+	_wrapper = std::static_pointer_cast<WinUIEditor::AutocompletionWrapper>(wrapper->CreateAutocompletionWindow());
+	wid = _wrapper.get();
 }
 
 void ListBoxWinUI::SetAverageCharWidth(int width)
@@ -299,7 +302,7 @@ void ListBoxWinUI::AppendListItem(const char *text, const char *numword)
 
 WinUIEditor::AutocompletionWrapper *ListBoxWinUI::Wrapper()
 {
-	return static_cast<WinUIEditor::AutocompletionWrapper *>(static_cast<WinUIEditor::Wrapper *>(GetID()));
+	return _wrapper.get();
 }
 
 void ListBoxWinUI::SetList(const char *list, char separator, char typesep)

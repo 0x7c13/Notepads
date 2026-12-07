@@ -38,3 +38,5 @@
 		Windows.Foundation.IAsyncActionWithProgress<UInt64> RestoreUtf8Async(Windows.Storage.Streams.IInputStream baselineStream, UInt64 baselineLength, EditorJournalCheckpoint checkpoint);
 		// Adds a container action to the same undo group as the publication. At least one document must contain text.
 		Windows.Foundation.IAsyncActionWithProgress<UInt64> LoadUtf8WithUndoTokenAsync(Windows.Storage.Streams.IInputStream stream, UInt64 byteLength, Int32 undoToken);
+		// Single replacement may skip a previously visited empty boundary; -1 excludes none.
+		Windows.Foundation.IAsyncOperation<EditorSearchResult> ReplaceRegexWithEmptyExclusionAsync(String pattern, Boolean matchCase, String replacement, Int64 origin, Boolean previous, Boolean replaceAll, Int64 excludedEmpty);

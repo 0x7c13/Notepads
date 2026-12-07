@@ -12,6 +12,8 @@ namespace winrt::WinUIEditor::implementation
 {
 	namespace
 	{
+		// Shutdown may still join writers after Finalize. Active entrypoints
+		// resolve through GetLiveEditor before this apartment-only check.
 		void RequireUI(com_ptr<EditorBaseControl> const &view)
 		{
 			if (!view)
@@ -35,13 +37,13 @@ namespace winrt::WinUIEditor::implementation
 	} // namespace
 	uint64_t Editor::DocumentSequence()
 	{
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		return view->DocumentSequence();
 	}
 	void Editor::StartJournal(hstring const &path, uint64_t sequence)
 	{
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		if (_regexJob || view->HasJournal() || (_textLoadState && !_textLoadState->canceled.load()))
 			throw_hresult(E_ILLEGAL_METHOD_CALL);
@@ -60,13 +62,15 @@ namespace winrt::WinUIEditor::implementation
 	}
 	WinUIEditor::EditorJournalCheckpoint Editor::AcquireJournalCheckpoint()
 	{
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		return make<implementation::EditorJournalCheckpoint>(view->ActiveJournalFile(), view->AcquireJournalPrefix());
 	}
 	Windows::Foundation::IAsyncAction Editor::StopJournalAsync()
 	{
 		auto lifetime = get_strong();
+		// Finalization has already detached journals into the retiring set.
+		// Their owner must remain resolvable so shutdown can join every worker.
 		auto view = _editor.get();
 		RequireUI(view);
 		if (_regexJob) throw_hresult(E_ILLEGAL_METHOD_CALL);
@@ -81,7 +85,7 @@ namespace winrt::WinUIEditor::implementation
 	}
 	bool Editor::JournalFaulted()
 	{
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		auto file = view->ActiveJournalFile();
 		return file && file->Faulted();
@@ -89,11 +93,14 @@ namespace winrt::WinUIEditor::implementation
 	Windows::Foundation::IAsyncAction Editor::StartJournalFromCheckpointAsync(hstring path, WinUIEditor::EditorJournalCheckpoint checkpoint)
 	{
 		auto lifetime = get_strong();
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		if (_regexJob || !checkpoint || view->HasJournal() || (_textLoadState && !_textLoadState->canceled.load()))
 			throw_hresult(E_ILLEGAL_METHOD_CALL);
+		if (CodePage() != Scintilla::CpUtf8)
+			throw hresult_invalid_argument();
 		auto state = std::make_shared<TextLoadState>();
+		state->kind = TextLoadState::Kind::JournalPreparation;
 		auto cancellation = co_await get_cancellation_token();
 		cancellation.callback([state]() noexcept { state->canceled.store(true); });
 		cancellation.enable_propagation(false);
@@ -103,11 +110,12 @@ namespace winrt::WinUIEditor::implementation
 	Windows::Foundation::IAsyncAction Editor::RotateJournalAsync(hstring path, uint64_t sequence)
 	{
 		auto lifetime = get_strong();
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		if (_regexJob || !view->HasJournal() || view->DocumentSequence() != sequence || (_textLoadState && !_textLoadState->canceled.load()))
 			throw_hresult(E_ILLEGAL_METHOD_CALL);
 		auto state = std::make_shared<TextLoadState>();
+		state->kind = TextLoadState::Kind::JournalPreparation;
 		auto cancellation = co_await get_cancellation_token();
 		cancellation.callback([state]() noexcept { state->canceled.store(true); });
 		cancellation.enable_propagation(false);
@@ -118,7 +126,7 @@ namespace winrt::WinUIEditor::implementation
 		hstring path, WinUIEditor::EditorJournalCheckpoint checkpoint, uint64_t sequence, bool rotate, std::shared_ptr<TextLoadState> state)
 	{
 		auto lifetime = get_strong();
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		const auto length = static_cast<uint64_t>(Length());
 		const auto revision = view->DocumentRevision();
@@ -212,7 +220,7 @@ namespace winrt::WinUIEditor::implementation
 		Windows::Storage::Streams::IInputStream stream, uint64_t length, WinUIEditor::EditorJournalCheckpoint checkpoint)
 	{
 		auto lifetime = get_strong();
-		auto view = _editor.get();
+		auto view = GetLiveEditor();
 		RequireUI(view);
 		if (!stream || !checkpoint || length > INT32_MAX || view->HasJournal())
 			throw hresult_invalid_argument();

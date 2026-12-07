@@ -5,10 +5,15 @@
 
 #include <windows.h>
 #include "RegexText.h"
+#include "RegexReplacement.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -88,6 +93,37 @@ namespace
 			}
 		}
 	}
+
+	void CheckIcuEmptyEnumeration()
+	{
+		using Interval = std::pair<int64_t, int64_t>;
+		struct Fixture { const char16_t *pattern; std::string source; std::vector<Interval> expected; };
+		for (const auto &fixture : std::array{
+			Fixture{u"^|a", "a", {{0, 0}}}, Fixture{u"(?=a)|a", "a", {{0, 0}}},
+			Fixture{u"a*", "a", {{0, 1}, {1, 1}}}, Fixture{u"a|(?<=a)", "a", {{0, 1}, {1, 1}}},
+			Fixture{u"a|$", "a", {{0, 1}, {1, 1}}},
+			Fixture{u"a*", "\xe4\xb8\xad" "a", {{0, 0}, {3, 4}, {4, 4}}}})
+		{
+			for (size_t gap = 0; gap <= fixture.source.size(); ++gap)
+			{
+				UErrorCode error = U_ZERO_ERROR;
+				UParseError parse{};
+				Text text;
+				WinUIEditor::OpenSplitText(&text.value, {
+					std::string_view(fixture.source.data(), gap), std::string_view(fixture.source.data() + gap, fixture.source.size() - gap)}, &error);
+				auto matcher = std::unique_ptr<URegularExpression, decltype(&uregex_close)>(
+					uregex_open(fixture.pattern, -1, UREGEX_MULTILINE, &parse, &error), uregex_close);
+				Check(U_SUCCESS(error), "compile actual ICU empty/consuming fixture");
+				uregex_setUText(matcher.get(), &text.value, &error);
+				std::vector<Interval> actual;
+				for (auto found = uregex_find64(matcher.get(), 0, &error); found && U_SUCCESS(error);
+					found = uregex_findNext(matcher.get(), &error))
+					actual.emplace_back(uregex_start64(matcher.get(), 0, &error), uregex_end64(matcher.get(), 0, &error));
+				Check(U_SUCCESS(error) && actual == fixture.expected,
+					"ICU enumerates touching end-boundary matches but advances past same-start consuming alternatives after empty matches");
+			}
+		}
+	}
 }
 
 int main()
@@ -103,8 +139,15 @@ int main()
 		CheckSource(source, "Unicode/NUL");
 		CheckSource("", "empty");
 		CheckMalformed();
+		CheckIcuEmptyEnumeration();
+		Check(WinUIEditor::CanonicalReplacementLiteral(L"\\r\\n") == L"\r", "one literal token folds CRLF");
+		Check(WinUIEditor::CanonicalReplacementLiteral(L"\\r") + WinUIEditor::CanonicalReplacementLiteral(L"\\n") == L"\r\r",
+			"independent literal tokens on either side of an empty capture retain both line breaks");
+		std::string substitution;
+		WinUIEditor::CanonicalReplacementSource("\r\n", substitution);
+		Check(substitution == "\r\r", "source substitutions retain each logical newline without cross-token folding");
 		CoUninitialize();
-		std::puts("PASS: production UText gap/window boundaries, Unicode/native offsets, NUL, clones, extraction, malformed UTF-8.");
+		std::puts("PASS: production UText gap/window boundaries, Unicode/native offsets, NUL, clones, extraction, malformed UTF-8 and actual ICU empty/consuming enumeration.");
 		return 0;
 	}
 	catch (std::exception const &error)

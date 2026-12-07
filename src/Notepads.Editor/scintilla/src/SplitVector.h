@@ -91,12 +91,15 @@ public:
 		if (newSize > body.size()) {
 			// Move the gap to the end
 			GapTo(lengthBody);
-			gapLength += newSize - body.size();
+			const auto previousSize = body.size();
 			// RoomFor implements a growth strategy but so does vector::resize so
 			// ensure vector::resize allocates exactly the amount wanted by
 			// calling reserve first.
 			body.reserve(newSize);
 			body.resize(newSize);
+			// Publish the new gap only after allocation succeeds. A failed
+			// reserve must leave the old buffer safe to read and retry.
+			gapLength += newSize - previousSize;
 		}
 	}
 

@@ -9,7 +9,9 @@
 #include "EditorBaseControl.g.h"
 
 #include "ScintillaWin.h"
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 #include "ScintillaCall.h"
+#endif
 #include "Wrapper.h"
 #include "MainWrapper.h"
 #include "DisplayLineMap.h"
@@ -32,13 +34,13 @@ namespace winrt::WinUIEditor::implementation
 		void MouseWheelZoomEnabled(bool value) noexcept { _mouseWheelZoomEnabled = value; }
 		void SetBackgroundColor(Windows::UI::Color const &color);
 		void RestoreViewport(double horizontalOffset, int64_t documentLine, int64_t subLine, double verticalOffset, bool preservePreferredColumn)
-		{ _scintilla->RestoreViewport(horizontalOffset, documentLine, subLine, verticalOffset, preservePreferredColumn); }
+		{ RequireLiveControl(); _scintilla->RestoreViewport(horizontalOffset, documentLine, subLine, verticalOffset, preservePreferredColumn); }
 		void SetDisplayViewport(int64_t row, double leadingOffset, double verticalOffset)
-		{ _scintilla->SetDisplayViewport(row, leadingOffset, verticalOffset); }
-		void SetVerticalViewport(int64_t row, double offset) { _scintilla->SetVerticalViewport(row, offset); }
+		{ RequireLiveControl(); _scintilla->SetDisplayViewport(row, leadingOffset, verticalOffset); }
+		void SetVerticalViewport(int64_t row, double offset) { RequireLiveControl(); _scintilla->SetVerticalViewport(row, offset); }
 		double DisplayVerticalOffset() const noexcept { return _scintilla->DisplayVerticalOffset(); }
 		void ScrollBy(double horizontalDelta, double verticalDelta, bool animated)
-		{ _scintilla->ScrollBy(horizontalDelta, verticalDelta, animated); }
+		{ RequireLiveControl(); _scintilla->ScrollBy(horizontalDelta, verticalDelta, animated); }
 		bool IsScrollAnimating() const noexcept { return _scintilla->IsScrollAnimating(); }
 		void CancelScrollAnimation() noexcept { _scintilla->CancelScrollAnimation(); }
 		event_token ScrollStarted(Windows::Foundation::EventHandler<Windows::Foundation::IInspectable> const &handler)
@@ -62,11 +64,13 @@ namespace winrt::WinUIEditor::implementation
 		void PasteText(hstring const &text);
 		void SetSyntaxLexer(hstring const &name, array_view<hstring const> keywords,
 			array_view<hstring const> propertyNames, array_view<hstring const> propertyValues)
-		{ _scintilla->SetSyntaxLexer(name, keywords, propertyNames, propertyValues); }
+		{ RequireLiveControl(); _scintilla->SetSyntaxLexer(name, keywords, propertyNames, propertyValues); }
 		WinUIEditor::EditorSyntaxPauseReason SyntaxHighlightingPauseReason() const noexcept { return _scintilla->SyntaxHighlightingPauseReason(); }
 		void FinalizeAfterApartmentClosed() noexcept;
 		void AcquireReadLease();
 		void ReleaseReadLease() noexcept;
+		void AcquireLexerChangeLease() noexcept { _scintilla->AcquireLexerChangeLease(); }
+		void ReleaseLexerChangeLease() noexcept { _scintilla->ReleaseLexerChangeLease(); }
 		std::unique_ptr<::WinUIEditor::EditorStateWriter> CaptureEditorState() { return _scintilla->CaptureEditorState(); }
 		void PublishEditorState(::WinUIEditor::EditorState state) { _scintilla->PublishEditorState(std::move(state)); }
 		void ReplaceDocumentWithUndo(Scintilla::Internal::Document &replacement, int32_t undoToken);
@@ -80,7 +84,7 @@ namespace winrt::WinUIEditor::implementation
 		Scintilla::Internal::Document &DocumentForSaveSnapshot() const { return _scintilla->DocumentForSaveSnapshot(); }
 		std::shared_ptr<::WinUIEditor::NativeDocumentJournal> PrepareJournalReplacement();
 		bool IsFinalized() const noexcept { return _uiResourcesFinalized.load(); }
-		bool IsDrawingVisible() noexcept;
+		bool IsDrawingVisible() const noexcept;
 		uint64_t DocumentSequence() const noexcept;
 		uint64_t DocumentRevision() const noexcept;
 		uint64_t SelectionRevision() const noexcept;
@@ -88,18 +92,28 @@ namespace winrt::WinUIEditor::implementation
         uint64_t DocumentAttachmentGeneration() const noexcept;
 		Scintilla::Internal::Range AutomationUnitRange(int64_t position, bool word)
 		{ return _scintilla->AutomationUnitRange(static_cast<Sci::Position>(position), word); }
+		int64_t AutomationCharacterBoundary(int64_t position, int direction)
+		{ return _scintilla->AutomationCharacterBoundary(static_cast<Sci::Position>(position), direction); }
+		std::wstring AutomationText(int64_t start, int64_t end)
+		{ return _scintilla->AutomationText(static_cast<Sci::Position>(start), static_cast<Sci::Position>(end)); }
+		std::wstring DecodeDocumentText(std::string_view text) { return _scintilla->DecodeDocumentText(text); }
 		Scintilla::Internal::Range AutomationFindText(int64_t start, int64_t end, std::wstring_view text, bool backward, bool ignoreCase)
 		{ return _scintilla->AutomationFindText(static_cast<Sci::Position>(start), static_cast<Sci::Position>(end), text, backward, ignoreCase); }
 		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, std::string_view text, bool matchCase, bool wholeWord)
 		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), text, matchCase, wholeWord); }
 		std::pair<int64_t, int64_t> AutomationVisibleDisplayRows()
 		{
-			if (!IsLoadedCompat() || Visibility() != DUX::Visibility::Visible) return {};
+			if (!IsDrawingVisible()) return {};
 			return _scintilla->AutomationVisibleDisplayRows();
+		}
+		std::vector<Scintilla::Internal::Range> AutomationVisibleLineRanges()
+		{
+			if (!IsDrawingVisible()) return {};
+			return _scintilla->AutomationVisibleLineRanges();
 		}
 		std::vector<Scintilla::Internal::PRectangle> AutomationRangeRectangles(int64_t start, int64_t end)
 		{
-			if (!IsLoadedCompat() || Visibility() != DUX::Visibility::Visible) return {};
+			if (!IsDrawingVisible()) return {};
 			auto rectangles = _scintilla->AutomationRangeRectangles(
 				static_cast<Sci::Position>(start), static_cast<Sci::Position>(end));
 			for (auto &rectangle : rectangles)
@@ -108,12 +122,16 @@ namespace winrt::WinUIEditor::implementation
 			return rectangles;
 		}
 		bool HasJournal() const noexcept;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		void RegisterRegexCancellationForDiagnostics(Windows::Foundation::IAsyncInfo const &operation) {
+			if (_diagnosticCancelDuringUnlock) _diagnosticUnlockCancellation = operation;
+		}
+#endif
 		Windows::Foundation::IAsyncAction WaitForTextStoreUnlockAsync();
 		void StartJournal(std::shared_ptr<::WinUIEditor::NativeJournalFile> file, uint64_t sequence, bool rotate);
 		::WinUIEditor::JournalPrefix AcquireJournalPrefix();
 		std::shared_ptr<::WinUIEditor::NativeJournalFile> ActiveJournalFile() const noexcept;
 		std::vector<std::shared_ptr<::WinUIEditor::NativeJournalFile>> StopJournal();
-		std::shared_ptr<Scintilla::ScintillaCall> Call() noexcept { return _call; }
 
 		void OnApplyTemplate();
 		void OnGotFocus(DUX::RoutedEventArgs const &e);
@@ -146,6 +164,11 @@ namespace winrt::WinUIEditor::implementation
 		event<Windows::Foundation::EventHandler<int64_t>> InternalNotifyMessageReceived;
 
 	private:
+		void RequireLiveControl() const { if (IsFinalized()) winrt::throw_hresult(RO_E_CLOSED); }
+		DUX::FrameworkElement::Loaded_revoker _loadedRevoker{};
+		DUX::FrameworkElement::Unloaded_revoker _unloadedRevoker{};
+		DUX::UIElement::LosingFocus_revoker _losingFocusRevoker{};
+		DUX::UIElement::CharacterReceived_revoker _characterReceivedRevoker{};
 		bool _viewportGeometryDirty{ true };
 		bool _drawingVisible{ false };
 		bool _drawingVisibilityDirty{};
@@ -160,9 +183,22 @@ namespace winrt::WinUIEditor::implementation
 		winrt::apartment_context _owningApartment;
 		DWORD _owningThreadId{ ::GetCurrentThreadId() };
 		std::atomic<bool> _uiResourcesFinalized{ false };
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		DUX::Controls::MenuFlyout _diagnosticRetainedMenu{ nullptr };
+		uint64_t _diagnosticMenuSelection{};
+		bool _diagnosticFinalizeDuringUnlock{}, _diagnosticCancelDuringUnlock{};
+		Windows::Foundation::IAsyncInfo _diagnosticUnlockCancellation{ nullptr };
+		DUX::Controls::Primitives::Popup _diagnosticRetainedPopup{ nullptr };
+		std::shared_ptr<::WinUIEditor::AutocompletionWrapper> _diagnosticRetainedCompletion;
+		Scintilla::sptr_t ProbePopupSurfaceContracts();
+		Windows::Foundation::IAsyncAction ProbeCallTipWorkerReleaseAsync();
+		Windows::Foundation::IAsyncAction _diagnosticCallTipReleaseOperation{ nullptr };
+		Windows::Foundation::IAsyncAction ProbeAutocompleteCallbackDurationAsync();
+		Windows::Foundation::IAsyncAction _diagnosticAutocompleteCallbackOperation{ nullptr };
+#endif
 		DUD::DispatcherQueue::ShutdownStarting_revoker _shutdownStartingRevoker;
 		Windows::UI::Core::CoreWindow::Closed_revoker _coreWindowClosedRevoker;
-		void FinalizeUIResources();
+		void FinalizeUIResources() noexcept;
 		bool _hasFcu{ Windows::Foundation::Metadata::ApiInformation::IsApiContractPresent(L"Windows.Foundation.UniversalApiContract", 5) }; // Todo: Make static
 		bool _hasXamlRoot{ Windows::Foundation::Metadata::ApiInformation::IsTypePresent(L"Windows.UI.Xaml.XamlRoot") }; // Todo: Make static
 		bool _hasIsLoaded{ Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(L"Windows.UI.Xaml.FrameworkElement", L"IsLoaded") }; // Todo: Make static
@@ -172,7 +208,11 @@ namespace winrt::WinUIEditor::implementation
 		bool _isFocused{ false };
 		bool _mouseWheelZoomEnabled{ true };
 		WinUIEditor::Editor _editorWrapper{ nullptr };
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		// Retain the existing strict diagnostic probes without using the status
+		// adapter in product control/lifecycle or editing paths.
 		std::shared_ptr<Scintilla::ScintillaCall> _call{ nullptr };
+#endif
 		com_ptr<::Scintilla::Internal::ScintillaWinUI> _scintilla{ nullptr };
 		float _dpiScale{ 0 };
 		event<Windows::Foundation::EventHandler<double>> _dpiChangedEvent;
@@ -210,7 +250,7 @@ namespace winrt::WinUIEditor::implementation
 		void OnLoaded(Windows::Foundation::IInspectable const &sender, DUX::RoutedEventArgs const &args);
 		void OnUnloaded(Windows::Foundation::IInspectable const &sender, DUX::RoutedEventArgs const &args);
 		void OnLosingFocus(Windows::Foundation::IInspectable const &sender, DUX::Input::LosingFocusEventArgs const &args);
-		bool IsLoadedCompat();
+		bool IsLoadedCompat() const;
 		DUX::XamlRoot::Changed_revoker _xamlRootChangedRevoker{};
 		void XamlRoot_Changed(DUX::XamlRoot const &sender, DUX::XamlRootChangedEventArgs const &args);
 		void UpdateDpi(float dpiScale);

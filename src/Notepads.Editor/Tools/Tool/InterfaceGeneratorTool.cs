@@ -584,6 +584,10 @@ public partial class InterfaceGeneratorTool
 
         return type switch
         {
+            // IDL position/line values are Int64 even in the x86 projection.
+            // Preserve native signed sentinels and prevent modulo-width wrap.
+            "position" or "line" => (false, string.Empty,
+                $"static_cast<{ptrType}>(std::clamp<int64_t>(" + name + ", std::numeric_limits<Scintilla::sptr_t>::min(), std::numeric_limits<Scintilla::sptr_t>::max()))", string.Empty),
             "cells" => (false, string.Empty, $"reinterpret_cast<{ptrType}>(" + name + ".data())", string.Empty),
             "stringresult" => (false, string.Empty, $"reinterpret_cast<{ptrType}>(" + name + " ? " + name + ".data() : nullptr)", string.Empty),
             "string" when usesString => (false,
@@ -613,6 +617,68 @@ public partial class InterfaceGeneratorTool
     {
         sb.Append(In).Append('{').Append(End);
 
+        if (func.Msg == "PrivateLexerCall")
+        {
+            // This probe distinguishes an expired weak owner from a live but
+            // finalized control; it does not alter the shipping interface.
+            sb.Append("#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)").Append(End)
+                .Append(In).Append(In).Append("if (operation == 0x4e50000d && pointer == 0) return _editor.get() ? 1 : 0;").Append(End)
+                .Append(In).Append(In).Append("if (operation == 0x4e50000b || operation == 0x4e50000c)").Append(End)
+                .Append(In).Append(In).Append('{').Append(End)
+                .Append(In).Append(In).Append(In).Append("const auto owner{ _editor.get() };").Append(End)
+                .Append(In).Append(In).Append(In).Append("if (!owner) winrt::throw_hresult(RO_E_CLOSED);").Append(End)
+                .Append(In).Append(In).Append(In).Append("return static_cast<uint64_t>(static_cast<Scintilla::uptr_t>(owner->PublicWndProc(Scintilla::Message::PrivateLexerCall, static_cast<Scintilla::uptr_t>(operation), static_cast<Scintilla::sptr_t>(pointer))));").Append(End)
+                .Append(In).Append(In).Append('}').Append(End)
+                .Append("#endif").Append(End);
+            sb.Append("#ifdef _DEBUG").Append(End)
+                .Append(In).Append(In).Append("if (operation == 0x4e500003 || operation == 0x4e500004 || operation == 0x4e500006)").Append(End)
+                .Append(In).Append(In).Append('{').Append(End)
+                .Append(In).Append(In).Append(In).Append("const auto owner{ _editor.get() };").Append(End)
+                .Append(In).Append(In).Append(In).Append("if (!owner) winrt::throw_hresult(RO_E_CLOSED);").Append(End)
+                .Append(In).Append(In).Append(In).Append("return static_cast<uint64_t>(static_cast<Scintilla::uptr_t>(owner->PublicWndProc(Scintilla::Message::PrivateLexerCall, static_cast<Scintilla::uptr_t>(operation), static_cast<Scintilla::sptr_t>(pointer))));").Append(End)
+                .Append(In).Append(In).Append('}').Append(End)
+                .Append("#endif").Append(End);
+        }
+        // Resolve once, before conversion/early returns, and retain the owner
+        // for the complete generated getter or command.
+        sb.Append(In).Append(In).Append(usesString && func.Msg is "GetText" or "GetCurLine" ? "[[maybe_unused]] " : "")
+            .Append("const auto editor{ GetLiveEditor() };").Append(End);
+
+        // Validate the public signed count before pointer-width narrowing.
+        // Oversized positive capacities still cover every native document byte;
+        // a null-buffer length query keeps ignoring its count in Scintilla.
+        if (!usesString && UsesStringReturn(func) && func.Msg is "GetText" or "GetCurLine")
+        {
+            sb.Append(In).Append(In).Append("if (text && length < 0) return 0;").Append(End)
+                .Append(In).Append(In).Append("return static_cast<int64_t>(editor->PublicWndProc(Scintilla::Message::").Append(func.Msg)
+                .Append(", static_cast<Scintilla::uptr_t>(std::min<int64_t>(length, std::numeric_limits<Scintilla::sptr_t>::max())), reinterpret_cast<Scintilla::sptr_t>(text ? text.data() : nullptr)));").Append(End)
+                .Append(In).Append('}').Append(End).Append(End);
+            return;
+        }
+
+        // The string overload reads document text through validated character
+        // boundaries and the document's code page. The buffer overload remains
+        // the ordinary byte-oriented Scintilla message.
+        if (usesString && UsesStringReturn(func) && func.Msg is "GetText" or "GetCurLine")
+        {
+            sb.Append(In).Append(In).Append("if (length <= 0) return {};").Append(End);
+            if (func.Msg == "GetText")
+            {
+                sb.Append(In).Append(In).Append("return AutomationText(0, std::min(Length(), length));").Append(End);
+            }
+            else
+            {
+                // SCI_GETCURLINE includes the line terminator. Keep its byte
+                // extent while returning only complete document characters.
+                sb.Append(In).Append(In).Append("const auto line{ LineFromPosition(CurrentPos()) };").Append(End)
+                    .Append(In).Append(In).Append("const auto start{ PositionFromLine(line) };").Append(End)
+                    .Append(In).Append(In).Append("const auto end{ line + 1 < LineCount() ? PositionFromLine(line + 1) : Length() };").Append(End)
+                    .Append(In).Append(In).Append("return AutomationText(start, start + std::min(end - start, length));").Append(End);
+            }
+            sb.Append(In).Append('}').Append(End).Append(End);
+            return;
+        }
+
         var hasWParam = GetParam(func, usesString, ParamType.WParam, out var wParam);
         var hasLParam = GetParam(func, usesString, ParamType.LParam, out var lParam);
         var needsResult = (hasWParam && wParam.NeedsResult) || (hasLParam && lParam.NeedsResult);
@@ -638,14 +704,10 @@ public partial class InterfaceGeneratorTool
                 throw new NotImplementedException();
             }
 
-            // These messages return the full source length when queried, but
-            // write at most the requested byte length. Reject negative lengths
-            // before converting the signed WinRT parameter to native size_t.
-            var boundedText = func.Msg == "GetText" || func.Msg == "GetCurLine";
-            if (boundedText)
-            {
-                sb.Append(In).Append(In).Append("if (length <= 0) return hstring{};").Append(End);
-            }
+            // These are document byte ranges, including undo and regex capture
+            // text. Metadata/property strings keep their independent UTF8 ABI.
+            var decodeDocumentText = func.Msg is "GetCurLine" or "GetLine" or "GetSelText"
+                or "GetUndoActionText" or "GetTargetText" or "GetTag";
 
             string wParamArg;
             if (hasWParam)
@@ -658,15 +720,17 @@ public partial class InterfaceGeneratorTool
                 wParamArg = "static_cast<Scintilla::uptr_t>(0)";
             }
 
-            sb.Append(In).Append(In).Append("const auto sourceLength{ static_cast<size_t>(_editor.get()->PublicWndProc(Scintilla::Message::").Append(func.Msg).Append(", ").Append(wParamArg).Append(", static_cast<Scintilla::sptr_t>(0))) };").Append(End)
-                .Append(In).Append(In).Append("const auto len{ ")
-                .Append(boundedText ? "std::min(sourceLength, static_cast<size_t>(length))" : "sourceLength")
-                .Append(" };").Append(End)
+            // Preserve the signed native result until negative/empty results
+            // have been rejected. A positive sptr_t also leaves room for NUL.
+            sb.Append(In).Append(In).Append("const auto sourceLength{ editor->PublicWndProc(Scintilla::Message::").Append(func.Msg).Append(", ").Append(wParamArg).Append(", static_cast<Scintilla::sptr_t>(0)) };").Append(End)
+                .Append(In).Append(In).Append("if (sourceLength <= 0) return hstring{};").Append(End)
+                .Append(In).Append(In).Append("const auto len{ static_cast<size_t>(sourceLength) };").Append(End)
                 .Append(In).Append(In).Append("if (len)").Append(End)
                 .Append(In).Append(In).Append('{').Append(End)
                 .Append(In).Append(In).Append(In).Append("std::string value(len + 1, '\\0');").Append(End)
-                .Append(In).Append(In).Append(In).Append("_editor.get()->PublicWndProc(Scintilla::Message::").Append(func.Msg).Append(", ").Append(wParamArg).Append(", reinterpret_cast<Scintilla::sptr_t>(value.data()));").Append(End)
-                .Append(In).Append(In).Append(In).Append("return to_hstring(std::string_view(value.data(), len));").Append(End)
+                .Append(In).Append(In).Append(In).Append("editor->PublicWndProc(Scintilla::Message::").Append(func.Msg).Append(", ").Append(wParamArg).Append(", reinterpret_cast<Scintilla::sptr_t>(value.data()));").Append(End)
+                .Append(In).Append(In).Append(In).Append("return ").Append(decodeDocumentText ? "DecodeDocumentText" : "to_hstring")
+                .Append("(std::string_view(value.data(), len));").Append(End)
                 .Append(In).Append(In).Append('}').Append(End)
                 .Append(In).Append(In).Append("else").Append(End)
                 .Append(In).Append(In).Append('{').Append(End)
@@ -687,14 +751,16 @@ public partial class InterfaceGeneratorTool
                     sb.Append("return");
                 }
                 sb.Append(" static_cast<").Append(ConvertToCppType(func.RetType, false)).Append(">(");
+                if (func.RetType == "pointer") sb.Append("static_cast<Scintilla::uptr_t>(");
             }
-            sb.Append("_editor.get()->PublicWndProc(Scintilla::Message::")
+            sb.Append("editor->PublicWndProc(Scintilla::Message::")
                 .Append(func.Msg).Append(", ")
                 .Append(hasWParam ? wParam.Argument : "static_cast<Scintilla::uptr_t>(0)")
                 .Append(", ")
                 .Append(hasLParam ? lParam.Argument : "static_cast<Scintilla::sptr_t>(0)");
             if (func.RetType != "void")
             {
+                if (func.RetType == "pointer") sb.Append(')');
                 sb.Append(')');
             }
 

@@ -69,18 +69,59 @@ namespace WinUIEditor
 
 	void MainWrapper::SetMouseCaptureElement(winrt::DUX::UIElement const &element)
 	{
+		ReleaseMouseCaptureElement();
 		_mouseCaptureElement = element;
-		// Todo: Do we need to revoke?
-		// Todo: Do we need a strong/weak reference?
-		_mouseCaptureElement.PointerPressed([&](winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::DUX::Input::PointerRoutedEventArgs const &args)
+		if (!element) return;
+		_pointerPressedRevoker = element.PointerPressed(winrt::auto_revoke, [weak = weak_from_this()](winrt::Windows::Foundation::IInspectable const &sender, winrt::DUX::Input::PointerRoutedEventArgs const &args)
 			{
-				_lastPointer = args.Pointer();
+				if (const auto self = weak.lock(); self && sender == self->_mouseCaptureElement)
+					self->_lastPointer = args.Pointer();
 			});
-		_mouseCaptureElement.PointerCaptureLost([&](winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::DUX::Input::PointerRoutedEventArgs const &/*args*/)
+		_pointerCaptureLostRevoker = element.PointerCaptureLost(winrt::auto_revoke, [weak = weak_from_this()](winrt::Windows::Foundation::IInspectable const &sender, winrt::DUX::Input::PointerRoutedEventArgs const &/*args*/)
 			{
-				_captured = false;
+				if (const auto self = weak.lock(); self && sender == self->_mouseCaptureElement)
+					self->_captured = false;
 			});
 	}
+
+	void MainWrapper::ReleaseMouseCaptureElement(bool apartmentClosed) noexcept
+	{
+		const auto element = std::exchange(_mouseCaptureElement, nullptr);
+		const bool captured = std::exchange(_captured, false);
+		_lastPointer = nullptr;
+		// These revokers hold weak references and remove at the noexcept ABI.
+		_pointerPressedRevoker.revoke();
+		_pointerCaptureLostRevoker.revoke();
+		if (element && captured && !apartmentClosed)
+		{
+			try {
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				++_captureCleanupCalls;
+				if (_captureCleanupFault) winrt::throw_hresult(RO_E_CLOSED);
+#endif
+				element.ReleasePointerCaptures();
+			}
+			catch (...) { /* References and event admission are already retired. */ }
+		}
+	}
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	bool MainWrapper::ProbeMouseCaptureCleanup(bool apartmentClosed)
+	{
+		const auto element = _mouseCaptureElement;
+		if (!element || !_pointerPressedRevoker || !_pointerCaptureLostRevoker) return false;
+		// No synthetic OS pointer is needed: fault at the release call itself.
+		_captured = true;
+		_captureCleanupFault = true;
+		_captureCleanupCalls = 0;
+		ReleaseMouseCaptureElement(apartmentClosed);
+		const bool retired = !_mouseCaptureElement && !_lastPointer && !_captured &&
+			!_pointerPressedRevoker && !_pointerCaptureLostRevoker && _captureCleanupCalls == (apartmentClosed ? 0 : 1);
+		_captureCleanupFault = false;
+		SetMouseCaptureElement(element);
+		return retired;
+	}
+#endif
 
 	void MainWrapper::SetCursor(winrt::DCUR cursor)
 	{

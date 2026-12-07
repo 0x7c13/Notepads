@@ -7,14 +7,93 @@
 
 #include <windows.h>
 #include <textstor.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <array>
+#include <string>
+#include <string_view>
+#include <stdexcept>
+#include <utility>
+#include "UniConversion.h"
+#include "DBCS.h"
 
 namespace Scintilla::Internal::TextStoreConversions {
 
 static_assert(sizeof(LONG) == sizeof(std::int32_t));
 inline constexpr std::int64_t MaximumAcp = (std::numeric_limits<LONG>::max)();
+
+// Match Document::NextPosition: every malformed byte is one character. A
+// bulk Windows conversion may combine a truncated sequence into one replacement.
+inline size_t CountUtf16Units(std::string_view text) noexcept {
+	size_t units = 0;
+	while (!text.empty()) {
+		const auto width = UTF8DrawBytes(text.data(), text.size());
+		units += width == 4 ? 2 : 1;
+		text.remove_prefix(width);
+	}
+	return units;
+}
+
+// The caller supplies CountUtf16Units(text) writable code units.
+inline void WriteUtf16(std::string_view text, wchar_t *result) noexcept {
+	while (!text.empty()) {
+		const auto status = UTF8Classify(text);
+		if (status & UTF8MaskInvalid) {
+			*result++ = static_cast<wchar_t>(unicodeReplacementChar);
+			text.remove_prefix(1);
+			continue;
+		}
+		const auto width = status & UTF8MaskWidth;
+		unsigned int scalar = static_cast<unsigned char>(text[0]) & (width == 1 ? 0x7f : (0x7f >> width));
+		for (int index = 1; index < width; ++index)
+			scalar = (scalar << 6) | (static_cast<unsigned char>(text[index]) & 0x3f);
+		wchar_t wide[2]{};
+		const auto units = UTF16FromUTF32Character(scalar, wide);
+		for (unsigned int index = 0; index < units; ++index) *result++ = wide[index];
+		text.remove_prefix(width);
+	}
+}
+
+inline void AppendUtf16(std::string_view text, std::wstring &result) {
+	const auto start = result.size();
+	const auto units = CountUtf16Units(text);
+	if (units > result.max_size() - start) throw std::length_error("UTF-16 text exceeds the native string limit.");
+	result.resize(start + units);
+	WriteUtf16(text, result.data() + start);
+}
+
+inline size_t DocumentCharacterBytes(UINT codePage, std::string_view text) noexcept {
+	if (codePage == CP_UTF8) return UTF8DrawBytes(text.data(), text.size());
+	return text.size() > 1 && IsDBCSCodePage(codePage) && DBCSIsLeadByte(codePage, text[0]) &&
+		DBCSIsTrailByte(codePage, text[1]) ? 2 : 1;
+}
+
+inline size_t CountDocumentUnits(UINT codePage, std::string_view text) noexcept {
+	if (codePage == CP_UTF8) return CountUtf16Units(text);
+	size_t units = 0;
+	while (!text.empty()) { text.remove_prefix(DocumentCharacterBytes(codePage, text)); ++units; }
+	return units;
+}
+
+// Preserve invalid DBCS lead bytes as separate document characters. Bulk
+// Windows conversion otherwise consumes the following space or line ending.
+inline bool WriteDocumentUtf16(UINT codePage, UINT characterCodePage, std::string_view text, wchar_t *result) noexcept {
+	if (characterCodePage == CP_UTF8) { WriteUtf16(text, result); return true; }
+	while (!text.empty()) {
+		const auto bytes = DocumentCharacterBytes(characterCodePage, text);
+		if (static_cast<unsigned char>(text[0]) < 0x80) *result = static_cast<unsigned char>(text[0]);
+		else if (::MultiByteToWideChar(codePage, 0, text.data(), static_cast<int>(bytes), result, 1) != 1) return false;
+		++result;
+		text.remove_prefix(bytes);
+	}
+	return true;
+}
+
+inline bool WriteDocumentUtf16(UINT codePage, std::string_view text, wchar_t *result) noexcept {
+	return WriteDocumentUtf16(codePage, codePage, text, result);
+}
 
 // ACPs count UTF-16 code units. Invalid positions must not become valid ones
 // through truncation or saturation. Failed conversions leave outputs unchanged.
@@ -33,6 +112,124 @@ inline constexpr bool TryAcpAdd(LONG start, std::int64_t delta, LONG &result) no
 inline constexpr bool ValidRange(LONG start, LONG end, std::int64_t length) noexcept {
 	return length >= 0 && length <= MaximumAcp && start >= 0 && end >= start && end <= length;
 }
+
+inline constexpr bool TryAcpRange(std::int64_t start, std::int64_t end, LONG &first, LONG &last) noexcept {
+	LONG checkedStart = 0, checkedEnd = 0;
+	if (end < start || !TryAcp(start, checkedStart) || !TryAcp(end, checkedEnd)) return false;
+	first = checkedStart;
+	last = checkedEnd;
+	return true;
+}
+
+inline constexpr bool TryTextNotification(std::int64_t start, std::int64_t units, bool inserted,
+	TS_TEXTCHANGE &result) noexcept {
+	TS_TEXTCHANGE change{};
+	if (units < 0 || !TryAcp(start, change.acpStart) ||
+		!TryAcpAdd(change.acpStart, inserted ? 0 : units, change.acpOldEnd) ||
+		!TryAcpAdd(change.acpStart, inserted ? units : 0, change.acpNewEnd)) return false;
+	result = change;
+	return true;
+}
+
+// Compose edits expressed in successive document versions. Only the touched
+// interval and its length change are retained; document text is never copied.
+inline constexpr bool TryComposeTextChanges(const TS_TEXTCHANGE &first, const TS_TEXTCHANGE &next,
+	TS_TEXTCHANGE &result) noexcept {
+	if (first.acpStart < 0 || first.acpOldEnd < first.acpStart || first.acpNewEnd < first.acpStart ||
+		next.acpStart < 0 || next.acpOldEnd < next.acpStart || next.acpNewEnd < next.acpStart) return false;
+	const std::int64_t firstDelta = static_cast<std::int64_t>(first.acpNewEnd) - first.acpOldEnd;
+	const std::int64_t nextDelta = static_cast<std::int64_t>(next.acpNewEnd) - next.acpOldEnd;
+	TS_TEXTCHANGE combined{};
+	combined.acpStart = (std::min)(first.acpStart, next.acpStart);
+	if (!TryAcp((std::max)(static_cast<std::int64_t>(first.acpOldEnd), next.acpOldEnd - firstDelta), combined.acpOldEnd) ||
+		!TryAcp((std::max)(static_cast<std::int64_t>(next.acpNewEnd), first.acpNewEnd + nextDelta), combined.acpNewEnd)) return false;
+	result = combined;
+	return true;
+}
+
+struct DocumentTextChange {
+	TS_TEXTCHANGE change{};
+	LONG editEnd{};
+	bool valid{};
+};
+
+// A byte edit can complete or split a character across its endpoints. Retain a
+// small old prefix and character counts, then find the nearest shared old/new
+// boundaries. Ambiguous DBCS lead/trail runs extend only until they resynchronize.
+struct DocumentTextChangeWindow {
+	std::int64_t position{}, length{}, oldLength{}, left{}, floor{}, right{}, units{}, leftAcp{};
+	UINT codePage{};
+	std::array<char, UTF8MaxBytes * 2> prefix{};
+	bool inserted{}, valid{};
+
+	template <typename Document, typename MapAcp>
+	static DocumentTextChangeWindow Capture(const Document &document, std::int64_t position, std::int64_t length,
+		bool inserted, MapAcp mapAcp) {
+		using Position = decltype(document.Length());
+		DocumentTextChangeWindow window{};
+		const auto total = document.Length();
+		if (position < 0 || position > total || length < 0 || (!inserted && length > total - position)) return window;
+		window.position = position;
+		window.length = length;
+		window.oldLength = total;
+		window.inserted = inserted;
+		window.codePage = static_cast<UINT>(document.dbcsCodePage);
+		window.left = document.MovePositionOutsideChar(static_cast<Position>((std::max)(std::int64_t{0}, position - UTF8MaxBytes)), -1, false);
+		window.floor = document.MovePositionOutsideChar(static_cast<Position>(position), -1, false);
+		window.right = document.MovePositionOutsideChar(static_cast<Position>(position + (inserted ? 0 : length)), 1, false);
+		const auto prefixBytes = position - window.left;
+		if (prefixBytes < 0 || prefixBytes > static_cast<std::int64_t>(window.prefix.size())) return window;
+		document.GetCharRange(window.prefix.data(), static_cast<Position>(window.left), static_cast<Position>(prefixBytes));
+		window.units = document.CountUTF16(static_cast<Position>(window.left), static_cast<Position>(window.right));
+		window.leftAcp = mapAcp(static_cast<Position>(window.left));
+		window.valid = true;
+		return window;
+	}
+
+	template <typename Document>
+	DocumentTextChange Resolve(const Document &document, std::int64_t at, std::int64_t count, bool insertion) const {
+		using Position = decltype(document.Length());
+		DocumentTextChange result{};
+		const auto total = document.Length();
+		if (!valid || at != position || count != length || insertion != inserted || codePage != static_cast<UINT>(document.dbcsCodePage)) return result;
+		const auto delta = inserted ? length : -length;
+		if (static_cast<std::int64_t>(total) - oldLength != delta) return result;
+		const auto editPosition = position + (inserted ? length : 0);
+		const auto sharedLeft = (std::min)(floor, static_cast<std::int64_t>(document.MovePositionOutsideChar(static_cast<Position>(position), -1, false)));
+		if (sharedLeft < left || sharedLeft > position) return result;
+		const auto prefixUnits = CountDocumentUnits(codePage, {prefix.data(), static_cast<size_t>(sharedLeft - left)});
+		auto oldBoundary = right + delta;
+		auto newBoundary = static_cast<std::int64_t>(document.MovePositionOutsideChar(static_cast<Position>(editPosition), 1, false));
+		if (oldBoundary < editPosition || oldBoundary > total || newBoundary < editPosition || newBoundary > total) return result;
+		std::int64_t extraOldUnits = 0;
+		while (oldBoundary != newBoundary) {
+			if (oldBoundary < newBoundary) {
+				std::array<char, UTF8MaxBytes> bytes{};
+				const auto available = (std::min)(static_cast<std::int64_t>(UTF8MaxBytes), total - oldBoundary);
+				if (available <= 0) return result;
+				document.GetCharRange(bytes.data(), static_cast<Position>(oldBoundary), static_cast<Position>(available));
+				const auto width = DocumentCharacterBytes(codePage, {bytes.data(), static_cast<size_t>(available)});
+				oldBoundary += static_cast<std::int64_t>(width);
+				extraOldUnits += width == 4 ? 2 : 1;
+			} else {
+				const auto following = document.NextPosition(static_cast<Position>(newBoundary), 1);
+				if (following <= newBoundary) return result;
+				newBoundary = following;
+			}
+		}
+		const auto oldUnits = units - static_cast<std::int64_t>(prefixUnits) + extraOldUnits;
+		const auto newUnits = document.CountUTF16(static_cast<Position>(sharedLeft), static_cast<Position>(newBoundary));
+		const auto editUnits = editPosition == newBoundary ? newUnits :
+			document.CountUTF16(static_cast<Position>(sharedLeft), static_cast<Position>(editPosition));
+		LONG prefixAcp = 0;
+		if (oldUnits < 0 || !TryAcp(leftAcp, prefixAcp) || !TryAcpAdd(prefixAcp, static_cast<std::int64_t>(prefixUnits), result.change.acpStart) ||
+			!TryAcpAdd(result.change.acpStart, oldUnits, result.change.acpOldEnd) ||
+			!TryAcpAdd(result.change.acpStart, newUnits, result.change.acpNewEnd) ||
+			!TryAcpAdd(result.change.acpStart, editUnits, result.editEnd)) return result;
+		result.valid = true;
+		return result;
+	}
+};
 
 struct Replacement {
 	LONG end;
@@ -84,6 +281,7 @@ bool TryInputReplacement(Document &document, const Selection &selection, bool ov
 struct TextChangeResult {
 	TS_TEXTCHANGE change;
 	LONG insertionStart;
+	LONG insertionEnd{};
 };
 
 inline bool TryTextChange(std::int64_t oldLength, LONG oldEnd, std::int64_t actualEnd,
@@ -92,14 +290,36 @@ inline bool TryTextChange(std::int64_t oldLength, LONG oldEnd, std::int64_t actu
 	if (!ValidRange(0, oldEnd, oldLength) || removed < 0 || inserted < 0 || !TryAcp(actualEnd, newEnd)) return false;
 	LONG start = 0, correctedOldEnd = 0;
 	if (TryAcpAdd(newEnd, -inserted, start) && TryAcpAdd(start, removed, correctedOldEnd) && correctedOldEnd <= oldLength) {
-		result = {{start, correctedOldEnd, newEnd}, start};
+		result = {{start, correctedOldEnd, newEnd}, start, newEnd};
 	} else {
 		// Other rectangle rows can move the main caret so far that the old
 		// interval shifted by the same amount would no longer be a valid ACP.
 		// Report the encompassing prefix, but keep the inserted range separate:
 		// callers must not treat unchanged prefix text as part of the insertion.
-		result = {{0, oldEnd, newEnd}, start};
+		result = {{0, oldEnd, newEnd}, start, newEnd};
 	}
+	return true;
+}
+
+// CoreText collects bounded ACP reads. A successful reader must consume exactly
+// the plain UTF-16 units it returns; reject stalled or malformed results.
+template <typename Read>
+bool ReadTextRange(LONG start, LONG end, std::wstring &text, Read &&read) {
+	if (start < 0 || end < start) return false;
+	std::wstring result;
+	LONG next = start;
+	while (next < end) {
+		std::array<WCHAR, 128> plain{};
+		std::array<TS_RUNINFO, 33> runs{};
+		ULONG plainCount = 0, runCount = 0;
+		const LONG previous = next;
+		const auto hr = read(previous, end, plain.data(), static_cast<ULONG>(plain.size()), &plainCount,
+			runs.data(), static_cast<ULONG>(runs.size()), &runCount, &next);
+		if (FAILED(hr) || next <= previous || next > end || plainCount > plain.size() || runCount > runs.size() ||
+			static_cast<ULONG>(next - previous) != plainCount) return false;
+		result.append(plain.data(), plainCount);
+	}
+	text = std::move(result);
 	return true;
 }
 

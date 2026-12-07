@@ -104,7 +104,26 @@ internal static partial class LongLineScrollPerformanceTests
                     NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 0) >= requestQpc,
                     $"Implicit {scenario} repair must wake restore and stop layout work: pending={view.IsViewportRestorePending}, state={NativeMethods.LeadingPaintState(editor.DirectPointer, 0)}, activity={NativeMethods.ActivityState(editor.DirectPointer)} ({phases}).");
                 var observed = trace.Drain();
-                Check(observed.Dropped == 0 && HasPhase(observed, 15) && (mutation || HasPhase(observed, 21)),
+                var exercisedWork = observed.Dropped == 0 && HasPhase(observed, 15) && (mutation || HasPhase(observed, 21));
+                if (!exercisedWork)
+                {
+                    log.AppendLine($"Implicit trace diagnostic: scenario={scenario}, phases={phases}, dropped={observed.Dropped}, publish={CountPhase(observed, 15)}, exact={CountPhase(observed, 21)}, rebuild={CountPhase(observed, 3)}, adopt={CountPhase(observed, 18)}, tsf={CountPhase(observed, 31)}, automation={CountPhase(observed, 32)}.");
+                    try
+                    {
+                        using var stream = new System.IO.MemoryStream();
+                        using var writer = new System.Text.Json.Utf8JsonWriter(stream);
+                        writer.WriteStartObject();
+                        observed.Write(writer);
+                        writer.WriteEndObject();
+                        writer.Flush();
+                        log.AppendLine(Encoding.UTF8.GetString(stream.ToArray()));
+                    }
+                    catch (Exception diagnosticError)
+                    {
+                        log.AppendLine($"Implicit trace diagnostic serialization failed: {diagnosticError}");
+                    }
+                }
+                Check(exercisedWork,
                     "Implicit repair must actually exercise background work and, on failure, exact fallback.");
                 Check(editor.CurrentPos == 0 && editor.Anchor == 0 && editor.XOffset == 0 &&
                     core.GetText() == expected && NativeMethods.CompareGeometry(editor.DirectPointer, 0) == 0,

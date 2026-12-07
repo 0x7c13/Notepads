@@ -24,6 +24,7 @@ namespace winrt::WinUIEditor::implementation
 		{
 			try
 			{
+				co_await resume_background();
 				auto result = co_await worker;
 				operation->Finish(result, result.Status == Status::Canceled ? hresult{HRESULT_FROM_WIN32(ERROR_CANCELLED)} : hresult{S_OK});
 			}
@@ -55,11 +56,11 @@ namespace winrt::WinUIEditor::implementation
 			uint64_t baselineBytes{};
 			uint64_t undoBytes{};
 
-			Candidate(Scintilla::Internal::Document const &source)
+			Candidate(Scintilla::Internal::Document const &source, Scintilla::DocumentOption options)
 				: baselineBytes(source.LengthNoExcept()), undoBytes(source.UndoMemoryUsage())
 			{
 				CheckMemory(undoBytes + baselineBytes * 3 + uint64_t{8 * 1024 * 1024});
-				document = std::make_unique<Scintilla::Internal::Document>(source.Options());
+				document = std::make_unique<Scintilla::Internal::Document>(options);
 				document->SetUndoCollection(false);
 				document->eolMode = Scintilla::EndOfLine::Cr;
 				document->AllocateLineCharacterIndex(Scintilla::LineCharacterIndexType::Utf16);
@@ -157,6 +158,11 @@ namespace winrt::WinUIEditor::implementation
 	Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> Editor::ReplaceRegexAsync(
 		hstring pattern, bool matchCase, hstring replacement, int64_t origin, bool previous, bool replaceAll)
 	{
+		return ReplaceRegexWithEmptyExclusionAsync(std::move(pattern), matchCase, std::move(replacement), origin, previous, replaceAll, -1);
+	}
+	Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> Editor::ReplaceRegexWithEmptyExclusionAsync(
+		hstring pattern, bool matchCase, hstring replacement, int64_t origin, bool previous, bool replaceAll, int64_t excludedEmpty)
+	{
 		auto job = std::make_shared<::WinUIEditor::RegexJob>();
 		auto operation = make_self<RegexOperation>(job);
 		if (pattern.size() > ::WinUIEditor::MaximumRegexInput || replacement.size() > ::WinUIEditor::MaximumRegexInput)
@@ -164,8 +170,11 @@ namespace winrt::WinUIEditor::implementation
 			operation->Finish(::WinUIEditor::StatusResult(Status::ResourceLimit));
 			return operation.as<SearchOperation>();
 		}
-		::WinUIEditor::RegexRequest request{std::wstring(pattern), std::wstring(replacement), matchCase, previous, false, true, replaceAll, origin};
-		if (replaceAll) { request.previous = false; request.origin = 0; }
+		::WinUIEditor::RegexRequest request{std::wstring(pattern), std::wstring(replacement), matchCase, previous, false, true, replaceAll, origin, excludedEmpty};
+		if (replaceAll) { request.previous = false; request.origin = 0; request.excludedEmpty = -1; }
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (const auto view = _editor.get()) view->RegisterRegexCancellationForDiagnostics(operation.as<Windows::Foundation::IAsyncInfo>());
+#endif
 		CompleteRegexAsync(operation, RunRegexOperationAsync(std::move(request), std::move(job)));
 		return operation.as<SearchOperation>();
 	}
@@ -177,16 +186,19 @@ namespace winrt::WinUIEditor::implementation
 		auto result = ::WinUIEditor::StatusResult(Status::Stale);
 		if (!view || view->IsFinalized()) co_return result;
 		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
-		if (_regexJob || _textLoadState) co_return result;
-		if (CodePage() != Scintilla::CpUtf8 || request.origin < 0 || request.origin > Length()) throw hresult_invalid_argument();
+		if (_regexJob || (request.replace ? (_textLoadState && !_textLoadState->canceled.load()) : DocumentReplacementPending())) co_return result;
+		if (CodePage() != Scintilla::CpUtf8 || request.origin < 0 || request.origin > Length() ||
+			request.excludedEmpty < -1 || request.excludedEmpty > Length()) throw hresult_invalid_argument();
 		if (request.replace && (ReadOnly() || !view->IsEnabled())) { result.Status = Status::ReadOnly; co_return result; }
 		_regexJob = job;
+		view->AcquireLexerChangeLease();
 		struct ActiveJob
 		{
 			std::shared_ptr<::WinUIEditor::RegexJob> &active;
+			com_ptr<EditorBaseControl> view;
 			DWORD threadId{GetCurrentThreadId()};
-			~ActiveJob() { if (GetCurrentThreadId() == threadId) active.reset(); }
-		} active{_regexJob};
+			~ActiveJob() { view->ReleaseLexerChangeLease(); if (GetCurrentThreadId() == threadId) active.reset(); }
+		} active{_regexJob, view};
 		auto owner = apartment_context();
 		const auto owningThreadId = GetCurrentThreadId();
 		bool disconnected = false;
@@ -223,6 +235,10 @@ namespace winrt::WinUIEditor::implementation
 		} preparation{journal};
 		std::unique_ptr<Candidate> candidate;
 		std::string replacementText;
+		// A byte/undo read lease does not freeze optional lexer storage. Snapshot
+		// its policy on the UI thread; optional styles are rebuilt after commit.
+		// Generic SCI_SETILEXER documents retain their mandatory style policy.
+		const auto candidateOptions = document.ReplacementOptions();
 		co_await resume_background();
 		try
 		{
@@ -234,12 +250,12 @@ namespace winrt::WinUIEditor::implementation
 					replacementText.append(bytes);
 					return;
 				}
-				if (!candidate) candidate = std::make_unique<Candidate>(document);
+				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
 				candidate->Emit(bytes, *job);
 			});
 			if (request.replaceAll && result.Status == Status::Found)
 			{
-				if (!candidate) candidate = std::make_unique<Candidate>(document);
+				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
 				candidate->Prepare(document, *job);
 				if (journal) journal->StageReplacement(candidate->document->AllView(), [&]() { job->Check(); });
 			}
@@ -248,6 +264,7 @@ namespace winrt::WinUIEditor::implementation
 		catch (std::bad_alloc const &) { result.Status = Status::ResourceLimit; }
 		catch (...) { result.Status = Status::Failed; }
 		result.Revision = revision;
+		result.SelectionRevision = selectionRevision;
 		bool committed = false;
 		try
 		{
@@ -272,9 +289,10 @@ namespace winrt::WinUIEditor::implementation
 				if (ReadOnly()) result.Status = Status::ReadOnly;
 				else
 				{
-					auto call = view->Call();
-					call->SetTargetRange(result.Start, result.End);
-					call->ReplaceTarget(static_cast<Scintilla::Position>(replacementText.size()), replacementText.data());
+					view->PublicWndProc(Scintilla::Message::SetTargetRange,
+						static_cast<Scintilla::uptr_t>(result.Start), static_cast<Scintilla::sptr_t>(result.End));
+					view->PublicWndProc(Scintilla::Message::ReplaceTarget,
+						static_cast<Scintilla::uptr_t>(replacementText.size()), reinterpret_cast<Scintilla::sptr_t>(replacementText.data()));
 					result.End = result.Start + static_cast<int64_t>(replacementText.size());
 					result.Revision = view->DocumentRevision();
 					result.SelectionRevision = view->SelectionRevision();
@@ -283,9 +301,11 @@ namespace winrt::WinUIEditor::implementation
 		}
 		catch (hresult_error const &error)
 		{
-			disconnected = ::WinUIEditor::IsApartmentDisconnected(error.code());
+			disconnected = GetCurrentThreadId() != owningThreadId && ::WinUIEditor::IsApartmentDisconnected(error.code());
 			if (!disconnected && GetCurrentThreadId() != owningThreadId) std::terminate();
-			result.Status = disconnected ? Status::Canceled : Status::Failed;
+			result.Status = disconnected ? Status::Canceled :
+				(error.code() == RO_E_CLOSED && view->IsFinalized() ?
+					(!committed && job->canceled.load() ? Status::Canceled : Status::Stale) : Status::Failed);
 		}
 		catch (...)
 		{
@@ -301,7 +321,7 @@ namespace winrt::WinUIEditor::implementation
 				try { co_await owner; }
 				catch (hresult_error const &error)
 				{
-					if (!::WinUIEditor::IsApartmentDisconnected(error.code())) std::terminate();
+					if (!::WinUIEditor::IsApartmentDisconnected(error.code()) || GetCurrentThreadId() == owningThreadId) std::terminate();
 					disconnected = true;
 				}
 			}

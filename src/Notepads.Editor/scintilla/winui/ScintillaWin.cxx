@@ -38,6 +38,10 @@
 #include <memory>
 #include <chrono>
 #include <mutex>
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+#include <functional>
+#include <winrt/Windows.Globalization.h>
+#endif
 #ifdef _DEBUG
 #include <barrier>
 #include <latch>
@@ -60,6 +64,10 @@
 //#include <zmouse.h>
 // WinUI Todo
 #include <ole2.h>
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+#include <UIAutomationCore.h>
+#include <UIAutomationCoreApi.h>
+#endif
 
 #if !defined(DISABLE_D2D)
 #define USE_D2D 1
@@ -270,6 +278,15 @@ extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorRunLayout
 #endif
 
 namespace Scintilla::Internal {
+
+	// Raw COM callbacks do not have C++/WinRT's generated exception fence.
+	// Keep translation at the owning ABI entry point; internal edits may throw.
+	template <typename Action>
+	HRESULT TextStoreBoundary(Action &&action) noexcept
+	{
+		try { return action(); }
+		catch (...) { return winrt::to_hresult(); }
+	}
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 	uint32_t ScintillaWinUI::PendingLeadingLayouts() const noexcept {
 		uint32_t pending = view.llc.HasDiscardedLeadingLayouts() ? 1U : 0U;
@@ -475,6 +492,14 @@ int MultiByteLenFromWideChar(UINT codePage, std::wstring_view wsv) noexcept {
 }
 
 int WideCharFromMultiByte(UINT codePage, std::string_view sv, LPWSTR lpWideCharStr, ptrdiff_t cchWideChar) noexcept {
+	if (codePage == CP_UTF8 || Scintilla::Internal::IsDBCSCodePage(codePage))
+	{
+		const auto units = Scintilla::Internal::TextStoreConversions::CountDocumentUnits(codePage, sv);
+		if (units > INT_MAX || (lpWideCharStr && (cchWideChar < 0 || static_cast<size_t>(cchWideChar) < units))) return 0;
+		if (lpWideCharStr && !Scintilla::Internal::TextStoreConversions::WriteDocumentUtf16(codePage, sv, lpWideCharStr)) return 0;
+		return static_cast<int>(units);
+	}
+	if (sv.size() > INT_MAX || cchWideChar > INT_MAX) return 0;
 	return ::MultiByteToWideChar(codePage, 0, sv.data(), static_cast<int>(sv.length()), lpWideCharStr, static_cast<int>(cchWideChar));
 }
 
@@ -492,6 +517,13 @@ std::string StringEncode(std::wstring_view wsv, int codePage) {
 }
 
 std::wstring StringDecode(std::string_view sv, int codePage) {
+	if (codePage == CP_UTF8 || Scintilla::Internal::IsDBCSCodePage(codePage))
+	{
+		std::wstring result(Scintilla::Internal::TextStoreConversions::CountDocumentUnits(codePage, sv), L'\0');
+		if (!Scintilla::Internal::TextStoreConversions::WriteDocumentUtf16(codePage, sv, result.data())) winrt::throw_hresult(E_FAIL);
+		return result;
+	}
+	if (sv.size() > INT_MAX) throw std::length_error("A legacy text conversion exceeds the Windows buffer limit.");
 	const int cchWide = sv.empty() ? 0 : WideCharLenFromMultiByte(codePage, sv);
 	std::wstring sWide(cchWide, 0);
 	if (cchWide) {
@@ -556,6 +588,148 @@ namespace Scintilla::Internal {
 	// NOLINTEND(*-magic-numbers)
 
 	constexpr uint8_t NotifyMessageId = 1;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	// Fault callbacks use the real queue dispatcher without synthesizing an
+	// input event or publishing a WinRT testing API in the product component.
+	constexpr uint8_t TextStoreQueueProbeMessageId = 255;
+	class TextStoreQueueProbeMessage final : public IMessage
+	{
+		std::function<void()> _callback;
+	public:
+		explicit TextStoreQueueProbeMessage(std::function<void()> callback) : _callback(std::move(callback)) {}
+		uint8_t Type() const override { return TextStoreQueueProbeMessageId; }
+		void Run() { _callback(); }
+	};
+
+	// Fixed 32-bit header and inline buffers; no ABI pointers inside the payload.
+	struct TextStoreReadProbe
+	{
+		uint32_t magic, mode;
+		LONG start, end;
+		ULONG plainCapacity, runCapacity, nullPointers;
+		HRESULT status;
+		ULONG plainCount, runCount;
+		LONG next;
+		ULONG reserved;
+		WCHAR text[1026];
+		TS_RUNINFO runs[35];
+	};
+	static_assert(sizeof(TextStoreReadProbe) == 2380);
+
+	struct TextStoreProbeSink : winrt::implements<TextStoreProbeSink, ITextStoreACPSink>
+	{
+		std::function<HRESULT(DWORD)> granted;
+		std::function<void(const TS_TEXTCHANGE &)> changed;
+		std::function<void()> selected;
+		IFACEMETHODIMP OnTextChange(DWORD, const TS_TEXTCHANGE *change) override { if (changed) changed(*change); return S_OK; }
+		IFACEMETHODIMP OnSelectionChange() override { if (selected) selected(); return S_OK; }
+		IFACEMETHODIMP OnLayoutChange(TsLayoutCode, TsViewCookie) override { return S_OK; }
+		IFACEMETHODIMP OnStatusChange(DWORD) override { return S_OK; }
+		IFACEMETHODIMP OnAttrsChange(LONG, LONG, ULONG, const TS_ATTRID *) override { return S_OK; }
+		IFACEMETHODIMP OnLockGranted(DWORD flags) override { return granted(flags); }
+		IFACEMETHODIMP OnStartEditTransaction() override { return S_OK; }
+		IFACEMETHODIMP OnEndEditTransaction() override { return S_OK; }
+	};
+
+	struct TextStoreDeferredProbe
+	{
+		winrt::com_ptr<ITextStoreACPSink> previousSink;
+		winrt::com_ptr<IUnknown> previousIdentity;
+		DWORD previousMask{};
+		bool previousCore{}, accepted{}, hold{}, retryHold{}, reentrantPause{}, checkingSync{};
+		bool previousFocus{}, previousTrackWidth{}, visualPausePreserved{true}, editVerified{};
+		HRESULT writeStatus{E_PENDING};
+		TS_TEXTCHANGE writeChange{};
+		int previousCaretPeriod{};
+		unsigned visualAttempts{};
+		unsigned indirectVisualAttempts{};
+		bool centralWidenAttempted{};
+		Status previousStatus{};
+		int readGrants{}, writeGrants{}, expectedReads{1}, failures{};
+	};
+	struct TextStoreReadonlyProbe
+	{
+		winrt::com_ptr<ITextStoreACPSink> previousSink;
+		winrt::com_ptr<IUnknown> previousIdentity;
+		std::function<LRESULT(winrt::Windows::Foundation::IInspectable const &, UINT, WPARAM, LPARAM)> previousCallback;
+		DWORD previousMask{};
+		bool previousCore{}, previousReadonly{}, previousNotify{};
+		int grants{}, queued{}, readonlyAttempts{};
+		bool grantOutsideRequest{}, writeRejected{};
+		uint64_t revision{};
+		std::wstring text;
+	};
+	// A valid COM identity that deliberately does not expose a text-store sink.
+	struct TextStoreProbeIdentity : IUnknown
+	{
+		ULONG references{1};
+		IFACEMETHODIMP QueryInterface(REFIID id, void **value) override
+		{
+			if (!value) return E_POINTER;
+			*value = nullptr;
+			if (id != IID_IUnknown) return E_NOINTERFACE;
+			*value = static_cast<IUnknown *>(this); AddRef(); return S_OK;
+		}
+		ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+		ULONG STDMETHODCALLTYPE Release() override { return --references; }
+	};
+
+	namespace TextStoreProbe
+	{
+		using namespace winrt::Windows::UI::Text::Core;
+		struct SelectionUpdate : winrt::implements<SelectionUpdate, ICoreTextSelectionUpdatingEventArgs>
+		{
+			CoreTextRange selection{};
+			CoreTextSelectionUpdatingResult result{};
+			CoreTextRange Selection() const { return selection; }
+			CoreTextSelectionUpdatingResult Result() const { return result; }
+			void Result(CoreTextSelectionUpdatingResult value) { result = value; }
+			bool IsCanceled() const { return false; }
+			winrt::Windows::Foundation::Deferral GetDeferral() const { return nullptr; }
+		};
+		struct TextUpdate : winrt::implements<TextUpdate, ICoreTextTextUpdatingEventArgs>
+		{
+			CoreTextRange range{}, selection{};
+			winrt::hstring text;
+			CoreTextTextUpdatingResult result{};
+			CoreTextRange Range() const { return range; }
+			CoreTextRange NewSelection() const { return selection; }
+			winrt::hstring Text() const { return text; }
+			winrt::Windows::Globalization::Language InputLanguage() const { return nullptr; }
+			CoreTextTextUpdatingResult Result() const { return result; }
+			void Result(CoreTextTextUpdatingResult value) { result = value; }
+			bool IsCanceled() const { return false; }
+			winrt::Windows::Foundation::Deferral GetDeferral() const { return nullptr; }
+		};
+		struct EditContext : winrt::implements<EditContext, ICoreTextEditContext>
+		{
+			std::function<void(CoreTextRange, int32_t, CoreTextRange)> changed;
+			std::function<void(CoreTextRange)> selected;
+			winrt::hstring Name() const { return {}; }
+			void Name(winrt::hstring const &) {}
+			CoreTextInputScope InputScope() const { return static_cast<CoreTextInputScope>(0); }
+			void InputScope(CoreTextInputScope) {}
+			bool IsReadOnly() const { return false; }
+			void IsReadOnly(bool) {}
+			CoreTextInputPaneDisplayPolicy InputPaneDisplayPolicy() const { return static_cast<CoreTextInputPaneDisplayPolicy>(0); }
+			void InputPaneDisplayPolicy(CoreTextInputPaneDisplayPolicy) {}
+			template <typename T> winrt::event_token TextRequested(T const &) { return {}; }
+			template <typename T> winrt::event_token SelectionRequested(T const &) { return {}; }
+			template <typename T> winrt::event_token LayoutRequested(T const &) { return {}; }
+			template <typename T> winrt::event_token TextUpdating(T const &) { return {}; }
+			template <typename T> winrt::event_token SelectionUpdating(T const &) { return {}; }
+			template <typename T> winrt::event_token FormatUpdating(T const &) { return {}; }
+			template <typename T> winrt::event_token CompositionStarted(T const &) { return {}; }
+			template <typename T> winrt::event_token CompositionCompleted(T const &) { return {}; }
+			template <typename T> winrt::event_token FocusRemoved(T const &) { return {}; }
+			void NotifyFocusEnter() {}
+			void NotifyFocusLeave() {}
+			void NotifyTextChanged(CoreTextRange range, int32_t length, CoreTextRange selection) { if (changed) changed(range, length, selection); }
+			void NotifySelectionChanged(CoreTextRange range) { if (selected) selected(range); }
+			void NotifyLayoutChanged() {}
+		};
+	}
+#endif
 	class NotifyMessage
 		: public IMessage
 	{
@@ -563,19 +737,24 @@ namespace Scintilla::Internal {
 		uptr_t _wParam;
 		NotificationData _notificationData;
 		bool _notifyTsf;
-		Sci::Position _deletedUtf16Length;
+		TextStoreConversions::DocumentTextChange _textChange;
 		std::string _text;
 
 	public:
-		NotifyMessage(uptr_t wParam, NotificationData notificationData, bool notifyTsf, Sci::Position deletedUtf16Length)
+		NotifyMessage(uptr_t wParam, NotificationData notificationData, bool notifyTsf, TextStoreConversions::DocumentTextChange textChange)
 		{
 			_wParam = wParam;
 			_notificationData = notificationData;
 			_notifyTsf = notifyTsf;
-			_deletedUtf16Length = deletedUtf16Length;
+			_textChange = textChange;
 			if (_notificationData.text)
 			{
-				_text = { _notificationData.text, static_cast<size_t>(_notificationData.length) };
+				// Scintilla's completion/URI payloads are NUL terminated; only
+				// modification notifications carry an explicit byte length.
+				const auto code = _notificationData.nmhdr.code;
+				const bool terminated = code == Notification::AutoCSelection || code == Notification::UserListSelection ||
+					code == Notification::AutoCSelectionChange || code == Notification::AutoCCompleted || code == Notification::URIDropped;
+				_text = { _notificationData.text, terminated ? std::strlen(_notificationData.text) : static_cast<size_t>(_notificationData.length) };
 				_notificationData.text = _text.c_str();
 			}
 		}
@@ -595,7 +774,7 @@ namespace Scintilla::Internal {
 			return _notifyTsf;
 		}
 
-		Sci::Position DeletedUtf16Length() const { return _deletedUtf16Length; }
+		TextStoreConversions::DocumentTextChange TextChange() const noexcept { return _textChange; }
 
 		NotificationData const &NotificationData() const
 		{
@@ -804,18 +983,18 @@ namespace Scintilla::Internal {
 		if (_tsfCore)
 		{
 			auto manager{ winrt::Windows::UI::Text::Core::CoreTextServicesManager::GetForCurrentView() };
-			_inputLanguageChangedRevoker = manager.InputLanguageChanged(winrt::auto_revoke, { this, &ScintillaWinUI::OnInputLanguageChanged });
+			_inputLanguageChangedRevoker = manager.InputLanguageChanged(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnInputLanguageChanged });
 			_editContext = manager.CreateEditContext();
 			_editContext.InputScope(winrt::Windows::UI::Text::Core::CoreTextInputScope::Text); // Todo: make sure this is needed. Update: Unset value is 0, Default
-			_textRequestedRevoker = _editContext.TextRequested(winrt::auto_revoke, { this, &ScintillaWinUI::OnTextRequested });
-			_selectionRequestedRevoker = _editContext.SelectionRequested(winrt::auto_revoke, { this, &ScintillaWinUI::OnSelectionRequested });
-			_focusRemovedRevoker = _editContext.FocusRemoved(winrt::auto_revoke, { this, &ScintillaWinUI::OnFocusRemoved });
-			_textUpdatingRevoker = _editContext.TextUpdating(winrt::auto_revoke, { this, &ScintillaWinUI::OnTextUpdating });
-			_selectionUpdatingRevoker = _editContext.SelectionUpdating(winrt::auto_revoke, { this, &ScintillaWinUI::OnSelectionUpdating });
-			_formatUpdatingRevoker = _editContext.FormatUpdating(winrt::auto_revoke, { this, &ScintillaWinUI::OnFormatUpdating });
-			_layoutRequestedRevoker = _editContext.LayoutRequested(winrt::auto_revoke, { this, &ScintillaWinUI::OnLayoutRequested });
-			_compositionStartedRevoker = _editContext.CompositionStarted(winrt::auto_revoke, { this, &ScintillaWinUI::OnCompositionStarted });
-			_compositionCompletedRevoker = _editContext.CompositionCompleted(winrt::auto_revoke, { this, &ScintillaWinUI::OnCompositionCompleted });
+			_textRequestedRevoker = _editContext.TextRequested(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnTextRequested });
+			_selectionRequestedRevoker = _editContext.SelectionRequested(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnSelectionRequested });
+			_focusRemovedRevoker = _editContext.FocusRemoved(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnFocusRemoved });
+			_textUpdatingRevoker = _editContext.TextUpdating(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnTextUpdating });
+			_selectionUpdatingRevoker = _editContext.SelectionUpdating(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnSelectionUpdating });
+			_formatUpdatingRevoker = _editContext.FormatUpdating(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnFormatUpdating });
+			_layoutRequestedRevoker = _editContext.LayoutRequested(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnLayoutRequested });
+			_compositionStartedRevoker = _editContext.CompositionStarted(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnCompositionStarted });
+			_compositionCompletedRevoker = _editContext.CompositionCompleted(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnCompositionCompleted });
 			// Todo: needs to close touch keyboard on backspace etc.
 		}
 		else
@@ -829,14 +1008,14 @@ namespace Scintilla::Internal {
 			// Todo: This is cleaned up in the Finalize method. Make sure everything is truly shut down
 		}
 
-		_caretTickRevoker = _caretTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnCaretTimerTick });
-		_scrollTickRevoker = _scrollTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnScrollTimerTick });
-		_widenTickRevoker = _widenTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnWidenTimerTick });
-		_dwellTickRevoker = _dwellTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnDwellTimerTick });
+		_caretTickRevoker = _caretTimer.Tick(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnCaretTimerTick });
+		_scrollTickRevoker = _scrollTimer.Tick(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnScrollTimerTick });
+		_widenTickRevoker = _widenTimer.Tick(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnWidenTimerTick });
+		_dwellTickRevoker = _dwellTimer.Tick(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnDwellTimerTick });
 		_idleTimer.Interval(std::chrono::milliseconds(16));
-		_idleTickRevoker = _idleTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnIdleTimerTick });
+		_idleTickRevoker = _idleTimer.Tick(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnIdleTimerTick });
 		_layoutTimer.Interval(std::chrono::milliseconds(16));
-		_layoutTickRevoker = _layoutTimer.Tick(winrt::auto_revoke, { this, &ScintillaWinUI::OnLayoutTimerTick });
+		_layoutTickRevoker = _layoutTimer.Tick(winrt::auto_revoke, { get_weak(), &ScintillaWinUI::OnLayoutTimerTick });
 
 		technology = Scintilla::Technology::DirectWrite; // Todo: This should be the default anyway
 		if (!LoadD2D())
@@ -875,10 +1054,74 @@ namespace Scintilla::Internal {
 		return StringEncode(wsv, CodePageOfDocument());
 	}
 
+	struct ScintillaWinUI::TextInputNotification
+	{
+		ScintillaWinUI &owner;
+		TextInputNotification *previous{};
+		Document *document;
+		uint64_t attachment, sinkGeneration;
+		winrt::com_ptr<ITextStoreACPSink> sink;
+		winrt::Windows::UI::Text::Core::CoreTextEditContext context;
+		TS_TEXTCHANGE change{};
+		Sci::Position lastPosition{};
+		LONG lastAcp{};
+		LONG lastStart{};
+		bool previousNotify{}, active{}, changed{}, valid{true}, publish;
+		explicit TextInputNotification(ScintillaWinUI &owner_, bool publish_ = true)
+			: owner(owner_), document(owner.pdoc), attachment(owner._documentAttachmentGeneration),
+			sinkGeneration(owner._textStoreSinkGeneration), sink(owner._tfTextStoreACPSink),
+			context(owner._tsfCore ? owner._editContext : nullptr), publish(publish_)
+		{
+			previous = std::exchange(owner._textInputNotification, this);
+			previousNotify = std::exchange(owner._shouldNotifyTsf, false);
+			active = true;
+		}
+		TextInputNotification(const TextInputNotification &) = delete;
+		TextInputNotification &operator=(const TextInputNotification &) = delete;
+		~TextInputNotification() noexcept
+		{
+			try { Finish(); }
+			catch (...) { owner.errorStatus = Status::Failure; }
+		}
+		void Record(const TextStoreConversions::DocumentTextChange &next, Sci::Position position) noexcept
+		{
+			valid &= next.valid;
+			if (valid)
+			{
+				if (changed) valid = TextStoreConversions::TryComposeTextChanges(change, next.change, change);
+				else change = next.change;
+			}
+			changed = true;
+			lastPosition = position;
+			lastAcp = next.editEnd;
+			lastStart = next.change.acpStart;
+		}
+		void Finish()
+		{
+			if (!std::exchange(active, false)) return;
+			owner._textInputNotification = previous;
+			owner._shouldNotifyTsf = previousNotify;
+			if (!publish || !previousNotify || !changed || !valid || owner._idleFinalized ||
+				document != owner.pdoc || attachment != owner._documentAttachmentGeneration) return;
+			if (context && owner._tsfCore && context == owner._editContext)
+			{
+				const auto start = owner.SelectionStart().Position();
+				const auto end = owner.SelectionEnd().Position();
+				LONG first = lastAcp, last = lastAcp;
+				// Ordinary typing ends at the last actual insertion endpoint. Reuse
+				// its counted ACP instead of rescanning a long line for the caret.
+				if ((start != lastPosition || end != lastPosition) &&
+					!TextStoreConversions::TryAcpRange(owner.DocPositionToAcp(start), owner.DocPositionToAcp(end), first, last)) return;
+				context.NotifyTextChanged({change.acpStart, change.acpOldEnd}, change.acpNewEnd - change.acpStart, {first, last});
+			}
+			else if (!context && owner._lock == NONE && sink && sink == owner._tfTextStoreACPSink &&
+				sinkGeneration == owner._textStoreSinkGeneration && (owner._textStoreSinkMask & TS_AS_TEXT_CHANGE))
+				sink->OnTextChange(0, &change);
+		}
+	};
+
 	void ScintillaWinUI::ProcessCharacterReceivedMessage(char16_t character)
 	{
-		// Todo: Make sure this updates TSF caret position correctly
-
 		// Win32 code is:
 		// ((wParam >= 128) || !iscntrl(static_cast<int>(wParam))) || !lastKeyDownConsumed
 		// We are blocking control characters because, unlike in Win32, keyboard accelerators
@@ -892,43 +1135,73 @@ namespace Scintilla::Internal {
 				return;
 			}
 			else if (IS_LOW_SURROGATE(wcs[0])) {
-				wcs[1] = wcs[0];
-				wcs[0] = lastHighSurrogateChar;
-				lastHighSurrogateChar = 0;
-				wclen = 2;
+				if (lastHighSurrogateChar) {
+					wcs[1] = wcs[0];
+					wcs[0] = lastHighSurrogateChar;
+					wclen = 2;
+				} else wcs[0] = 0xfffd;
 			}
+			// A pending high half belongs only to the immediately following
+			// low half, never to a later independent CharacterReceived event.
+			lastHighSurrogateChar = 0;
 
 			if (_tsfCore || _tfTextStoreACPSink)
 			{
-				TS_TEXTCHANGE chg{};
-				if (!TextStoreConversions::TryAcp(DocPositionToAcp(SelectionStart().Position()), chg.acpStart) ||
-					!TextStoreConversions::TryAcp(DocPositionToAcp(SelectionEnd().Position()), chg.acpOldEnd) ||
-					!TextStoreConversions::TryAcpAdd(chg.acpStart, wclen, chg.acpNewEnd)) return;
-				_shouldNotifyTsf = false;
+				TextInputNotification notification(*this);
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				if (_textStoreFault == 9) winrt::throw_hresult(E_ABORT);
+#endif
 				AddWString(std::wstring_view(wcs, wclen), CharacterSource::DirectInput);
-				_shouldNotifyTsf = true;
-				if (_tsfCore)
-				{
-					_editContext.NotifyTextChanged(winrt::Windows::UI::Text::Core::CoreTextRange{ chg.acpStart, chg.acpOldEnd }, chg.acpNewEnd - chg.acpStart, winrt::Windows::UI::Text::Core::CoreTextRange{ chg.acpNewEnd, chg.acpNewEnd });
-					//_editContext.NotifySelectionChanged(winrt::Windows::UI::Text::Core::CoreTextRange{ static_cast<int32_t>(DocPositionToAcp(SelectionStart().Position())), static_cast<int32_t>(DocPositionToAcp(SelectionEnd().Position())) });
-				}
-				else if (_tfTextStoreACPSink)
-				{
-					_tfTextStoreACPSink->OnTextChange(0, &chg);
-					// Todo: Figure out if adding OnSelectionChange here was ever needed
-					//_tfTextStoreACPSink->OnSelectionChange();
-				}
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				if (_textStoreFault == 12) winrt::throw_hresult(E_ABORT);
+#endif
+				notification.Finish();
 			}
 			else
 			{
 				AddWString(std::wstring_view(wcs, wclen), CharacterSource::DirectInput);
 			}
 		}
+		else lastHighSurrogateChar = 0;
 	}
 
 	// Todo: wParam might not make sense here
 	void ScintillaWinUI::NotifyModified(Document *document, DocModification modification, void *userData)
 	{
+		const bool captureChange = _textInputNotification ||
+			(_shouldNotifyTsf && (_tsfCore || (_tfTextStoreACPSink && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))) &&
+				(_lock == NONE || _fromNotifyQueue));
+		if (FlagSet(modification.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete))
+		{
+			_pendingTextChange = {};
+			_beforeTextChangeDocument = document;
+			_beforeTextChangeAttachment = _documentAttachmentGeneration;
+			_beforeTextChange = {};
+			if (captureChange && document == pdoc && !document->InAtomicReplacement())
+				_beforeTextChange = TextStoreConversions::DocumentTextChangeWindow::Capture(*document,
+					modification.position, modification.length, FlagSet(modification.modificationType, ModificationFlags::BeforeInsert),
+					[this](auto position) { return DocPositionToAcp(position); });
+		}
+		if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText))
+		{
+			const bool inserted = FlagSet(modification.modificationType, ModificationFlags::InsertText);
+			_pendingTextChange = {};
+			if (captureChange && document == pdoc && document->InAtomicReplacement() && modification.position == 0 && modification.text)
+			{
+				// Atomic publication swaps the complete document between its before
+				// and after events; these owned whole-range payloads need no fringe.
+				const auto units = TextStoreConversions::CountDocumentUnits(document->dbcsCodePage,
+					{modification.text, static_cast<size_t>(modification.length)});
+				_pendingTextChange.valid = TextStoreConversions::TryTextNotification(0, units, inserted, _pendingTextChange.change);
+				_pendingTextChange.editEnd = _pendingTextChange.change.acpNewEnd;
+			}
+			else if (captureChange && document == pdoc && document == _beforeTextChangeDocument && _beforeTextChangeAttachment == _documentAttachmentGeneration)
+				_pendingTextChange = _beforeTextChange.Resolve(*document, modification.position, modification.length, inserted);
+			_beforeTextChange.valid = false;
+			for (auto input = _textInputNotification; input; input = input->previous)
+				if (input->document == document)
+					input->Record(_pendingTextChange, modification.position + (inserted ? modification.length : 0));
+		}
 		if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText))
 		{
 			CancelSmoothScroll();
@@ -955,80 +1228,78 @@ namespace Scintilla::Internal {
 				}
 			}
 		}
-		// With undo disabled, DeleteText has no retained text pointer. Capture
-		// its UTF-16 length while the range still exists, independently of the
-		// public modification mask (which may exclude BeforeDelete). Atomic
-		// replacement always passes the previous text, so skip the O(n) count.
-		if (FlagSet(modification.modificationType, ModificationFlags::BeforeDelete) && !document->InAtomicReplacement())
-		{
-			_deletedUtf16Length = document->CountUTF16(modification.position,
-				modification.position + modification.length);
-		}
 		__super::NotifyModified(document, modification, userData);
 	}
 
-	void ScintillaWinUI::ProcessNotifyMessage(uptr_t /*wParam*/, NotificationData const &notificationData, bool notifyTsf, Sci::Position deletedUtf16Length)
+	void ScintillaWinUI::ProcessNotifyMessage(uptr_t /*wParam*/, NotificationData const &notificationData, bool notifyTsf, TextStoreConversions::DocumentTextChange textChange)
 	{
 		if (_idleFinalized) return;
-		if (notificationData.nmhdr.code == Scintilla::Notification::UpdateUI && FlagSet(notificationData.updated, Update::Selection))
+		const auto sink = _tfTextStoreACPSink;
+		const auto sinkGeneration = _textStoreSinkGeneration;
+		const auto document = pdoc;
+		const auto attachment = _documentAttachmentGeneration;
+		const auto context = _tsfCore ? _editContext : nullptr;
+		if (notifyTsf && notificationData.nmhdr.code == Scintilla::Notification::UpdateUI && FlagSet(notificationData.updated, Update::Selection))
 			ClaimSelection();
 
 		const bool modified = notificationData.nmhdr.code == Notification::Modified;
 		const bool textChanged = modified && FlagSet(notificationData.modificationType,
 			ModificationFlags::InsertText | ModificationFlags::DeleteText);
 		TS_TEXTCHANGE change{};
-		int utf16Length = 0;
 		LONG selectionStart = 0;
 		LONG selectionEnd = 0;
+		bool validTextChange = false;
 		if (notifyTsf && (_tsfCore || _tfTextStoreACPSink) && textChanged)
 		{
-			// Capture coordinates and counted text while native storage is valid.
-			// Public callbacks can change selections and other editor state.
-			change.acpStart = static_cast<LONG>(DocPositionToAcp(notificationData.position));
-			utf16Length = notificationData.text
-				? WideCharLenFromMultiByte(IsUnicodeMode() ? CP_UTF8 : pdoc->dbcsCodePage,
-					std::string_view{ notificationData.text, static_cast<size_t>(notificationData.length) })
-				: static_cast<int>(deletedUtf16Length);
+			// This value was resolved at mutation time, before app callbacks or
+			// later queued edits can change neighboring character boundaries.
 			const bool inserted = FlagSet(notificationData.modificationType, ModificationFlags::InsertText);
-			change.acpOldEnd = change.acpStart + (inserted ? 0 : utf16Length);
-			change.acpNewEnd = change.acpStart + (inserted ? utf16Length : 0);
+			LONG documentEnd = 0;
+			validTextChange = TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), documentEnd) &&
+				textChange.valid;
+			change = textChange.change;
 			// Typing has not yet moved the caret past inserted text, so report
 			// the insertion end. A deletion delivered now has already moved the
 			// selection, so report it: a host edit away from the caret must not
 			// tell TSF that the caret moved to the edit. A queued deletion's
 			// selection is stale by the time it is delivered.
-			selectionStart = selectionEnd = change.acpNewEnd;
+			selectionStart = selectionEnd = textChange.editEnd;
 			if (_tsfCore && !inserted && _lock == NONE)
 			{
 				// Backspace and Delete leave the caret at the deletion, which is
 				// already counted; recounting a long line costs time per key.
 				const auto start{ SelectionStart().Position() };
 				const auto end{ SelectionEnd().Position() };
-				if (start != notificationData.position) selectionStart = static_cast<LONG>(DocPositionToAcp(start));
-				selectionEnd = end == start ? selectionStart : static_cast<LONG>(DocPositionToAcp(end));
+				if (start != notificationData.position)
+					validTextChange = TextStoreConversions::TryAcp(DocPositionToAcp(start), selectionStart) && validTextChange;
+				if (end == start) selectionEnd = selectionStart;
+				else validTextChange = TextStoreConversions::TryAcp(DocPositionToAcp(end), selectionEnd) && validTextChange;
 			}
 		}
 
 		SendMessage(WM_NOTIFY, GetCtrlID(), reinterpret_cast<LPARAM>(&notificationData));
 
-		if (!notifyTsf || !(_tsfCore || _tfTextStoreACPSink)) return;
+		if (!notifyTsf || _idleFinalized || pdoc != document || attachment != _documentAttachmentGeneration ||
+			(context ? (!_tsfCore || context != _editContext) : _tsfCore)) return;
 		if (textChanged)
 		{
-			if (_tsfCore)
-				_editContext.NotifyTextChanged({ change.acpStart, change.acpOldEnd },
+			if (!validTextChange) return;
+			if (context)
+				context.NotifyTextChanged({ change.acpStart, change.acpOldEnd },
 					change.acpNewEnd - change.acpStart, { selectionStart, selectionEnd });
-			else if (_tfTextStoreACPSink)
+			else if (sink && sink == _tfTextStoreACPSink && sinkGeneration == _textStoreSinkGeneration && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))
 			{
 #ifdef EnableTsfDebugMessages
 				DebugOut(L"OnTextChange, Start: %d, Old End: %d, New End: %d\n", change.acpStart, change.acpOldEnd, change.acpNewEnd);
 #endif
-				_tfTextStoreACPSink->OnTextChange(0, &change);
+				sink->OnTextChange(0, &change);
 			}
 		}
 		else if (notificationData.nmhdr.code == Notification::UpdateUI)
 		{
-			if (_tsfCore) _editContext.NotifyLayoutChanged();
-			else if (_tfTextStoreACPSink) _tfTextStoreACPSink->OnLayoutChange(TS_LC_CHANGE, 0);
+			if (context) context.NotifyLayoutChanged();
+			else if (sink && sink == _tfTextStoreACPSink && sinkGeneration == _textStoreSinkGeneration && (_textStoreSinkMask & TS_AS_LAYOUT_CHANGE))
+				sink->OnLayoutChange(TS_LC_CHANGE, 0);
 		}
 	}
 
@@ -1036,10 +1307,15 @@ namespace Scintilla::Internal {
 	{
 		switch (message->Type())
 		{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		case TextStoreQueueProbeMessageId:
+			static_cast<TextStoreQueueProbeMessage *>(message.get())->Run();
+			break;
+#endif
 		case NotifyMessageId:
 		{
 			const auto notifyMessage{ static_cast<NotifyMessage *>(message.get()) };
-			ProcessNotifyMessage(notifyMessage->WParam(), notifyMessage->NotificationData(), notifyMessage->NotifyTsf(), notifyMessage->DeletedUtf16Length());
+			ProcessNotifyMessage(notifyMessage->WParam(), notifyMessage->NotificationData(), notifyMessage->NotifyTsf(), notifyMessage->TextChange());
 		}
 		break;
 
@@ -1149,15 +1425,17 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::ImeEndComposition()
 	{
+		if (_idleFinalized) return;
 		// Called when IME Window closed
 		// clear IME composition state.
 		view.imeCaretBlockOverride = false;
 		pdoc->TentativeUndo(); // Todo: IME undo support needs work
-		ShowCaretAtCurrentPosition();
+		if (!_idleSuspended && !_idleFinalized && _mainWrapper->IsDrawingVisible()) ShowCaretAtCurrentPosition();
 	}
 
 	void ScintillaWinUI::CharacterReceived(char16_t character)
 	{
+		if (_idleFinalized) return;
 		if (_lock != NONE)
 		{
 			msgq.push(std::make_unique<CharacterReceivedMessage>(character));
@@ -1170,23 +1448,39 @@ namespace Scintilla::Internal {
 
 	bool ScintillaWinUI::ShouldShowContextMenu(winrt::Windows::Foundation::Point const &point)
 	{
-		return ShouldDisplayPopup(Point{ point.X, point.Y });
+		return !_idleFinalized && ShouldDisplayPopup(Point{ point.X, point.Y });
 	}
 
-	void ScintillaWinUI::HandleCallTipClick(winrt::Windows::Foundation::Point const &point)
+	bool ScintillaWinUI::IsActiveCallTip(WinUIEditor::Wrapper const *wrapper) const noexcept
 	{
+		return !_idleFinalized && wrapper && ct.inCallTipMode && ct.wCallTip.GetID() == wrapper &&
+			_callTipWrapper.get() == wrapper && !_callTipWrapper->Retired();
+	}
+
+	void ScintillaWinUI::HandleCallTipClick(WinUIEditor::Wrapper const *wrapper, winrt::Windows::Foundation::Point const &point)
+	{
+		auto lifetime = get_strong();
+		if (!IsActiveCallTip(wrapper)) return;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		++DiagnosticCallTipInputEntries;
+#endif
 		ct.MouseClick(Point{ point.X, point.Y });
 		CallTipClick();
 	}
 
-	void ScintillaWinUI::HandleCallTipPointerMove(winrt::Windows::Foundation::Point const &point)
+	void ScintillaWinUI::HandleCallTipPointerMove(WinUIEditor::Wrapper const *wrapper, winrt::Windows::Foundation::Point const &point)
 	{
+		if (!IsActiveCallTip(wrapper)) return;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		++DiagnosticCallTipInputEntries;
+#endif
 		ct.MouseMove(Point{ point.X, point.Y });
 	}
 
 	void ScintillaWinUI::SetSyntaxLexer(winrt::hstring const &name, winrt::array_view<winrt::hstring const> keywords,
 		winrt::array_view<winrt::hstring const> propertyNames, winrt::array_view<winrt::hstring const> propertyValues)
 	{
+		RequireLexerChange();
 		if (propertyNames.size() != propertyValues.size()) throw winrt::hresult_invalid_argument();
 		if (name.empty())
 		{
@@ -1394,8 +1688,9 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::ResumeIdleWork()
 	{
-		if (_idleFinalized) return;
-		_idleSuspended = false;
+		if (_idleFinalized || !_mainWrapper->IsDrawingVisible()) return;
+		const bool resumed = std::exchange(_idleSuspended, false);
+		if (resumed && hasFocus) ShowCaretAtCurrentPosition();
 		if (needIdleStyling || wrapPending.NeedsWrap() || workNeeded.items != WorkItems::none) SetIdle(true);
 		if (view.HasPendingLeadingLayouts() || pendingWidthMeasure != WidthMeasure::none) QueueLeadingLayoutWork();
 	}
@@ -1411,6 +1706,7 @@ namespace Scintilla::Internal {
 		// Pending drags belong to this attachment, even if it is reloaded
 		// before the other process finishes providing or accepting text.
 		++_dragGeneration;
+		// Accepted text-service work continues while visual/idle work is paused.
 		for (const auto &dispatcherTimer : { _caretTimer, _scrollTimer, _widenTimer, _dwellTimer, _idleTimer, _layoutTimer })
 		{
 			try
@@ -1447,6 +1743,13 @@ namespace Scintilla::Internal {
 	// Todo: conflated with the incorrectly spelled version
 	void ScintillaWinUI::Finalize()
 	{
+		_idleFinalized = true;
+		RetireTextStoreQueues();
+		try { _textStoreQueueTimer.Stop(); }
+		catch (winrt::hresult_error const &error)
+		{
+			if (!::WinUIEditor::IsApartmentDisconnected(error.code())) throw;
+		}
 		StopTimers();
 		ScintillaBase::Finalise();
 		if (_tfDocumentManager)
@@ -1454,6 +1757,9 @@ namespace Scintilla::Internal {
 			_tfDocumentManager->Pop(TF_POPF_ALL);
 			_tfThreadManager->Deactivate();
 		}
+		// Normal owning-thread finalization must also close a partially
+		// initialized popup that never acquired a Scintilla list window.
+		_mainWrapper->ReleaseAutocompletePopup();
 		FinalizeAfterApartmentClosed();
 		//DropRenderTarget(); // WinUI Todo
 		/*::RevokeDragDrop(MainHWND());
@@ -1463,8 +1769,33 @@ namespace Scintilla::Internal {
 		// WinUI Todo
 	}
 
+	void ScintillaWinUI::ForgetCallTipWindow(WinUIEditor::Wrapper const *wrapper) noexcept
+	{
+		// A popup child can release its last native reference after its wrapper
+		// member is destroyed. Detach only this child's raw platform window.
+		if (!wrapper) return;
+		if (ct.wCallTip.GetID() == wrapper)
+		{
+			ct.wCallTip = nullptr;
+			ct.wDraw = nullptr;
+			ct.CallTipCancel();
+		}
+		// Cancellation clears Window::wid before closing the popup. Ownership
+		// identity still lets that old child's retirement release its own slot.
+		if (_callTipWrapper.get() == wrapper) _callTipWrapper.reset();
+	}
+
 	void ScintillaWinUI::FinalizeAfterApartmentClosed() noexcept
 	{
+		// No projected XAML calls are legal here. Retire raw list delegates and
+		// window handles while their native wrappers still have strong owners.
+		_mainWrapper->ReleaseAutocompletePopup(true);
+		static_cast<Window &>(*ac.lb) = nullptr;
+		ac.Cancel();
+		ct.wCallTip = nullptr;
+		ct.wDraw = nullptr;
+		ct.CallTipCancel();
+		if (const auto wrapper = std::exchange(_callTipWrapper, {})) wrapper->Retire(true);
 		view.CancelLeadingLayouts();
 		view.llc.ClearVisibleLines();
 		view.repaintLeadingLayouts = false;
@@ -1476,6 +1807,7 @@ namespace Scintilla::Internal {
 		_horizontalViewport.reset();
 		_compositionCount = 0;
 		_idleFinalized = true;
+		RetireTextStoreQueues();
 		_idleSuspended = true;
 		StopJournals();
 		_coreTextComposition.reset();
@@ -1483,12 +1815,9 @@ namespace Scintilla::Internal {
 		// raw-this handlers before their source objects are released. Once
 		// the apartment is gone, stopping timers or calling TSF on that
 		// thread is impossible; only native/COM reference retirement remains.
-		if (const auto surface{ _mainWrapper->VsisNative() })
-		{
-			// This native COM method returns an HRESULT when the surface is
-			// disconnected; it does not make a projected XAML/dispatcher call.
-			surface->RegisterForUpdatesNeeded(nullptr);
-		}
+		// Native/COM-only retirement remains nonthrowing after apartment loss,
+		// even when the disconnected surface refuses callback unregistration.
+		_mainWrapper->RetireSurface();
 		_caretTickRevoker.revoke();
 		_scrollTickRevoker.revoke();
 		_widenTickRevoker.revoke();
@@ -1513,6 +1842,7 @@ namespace Scintilla::Internal {
 		_tfThreadManager = nullptr;
 		_tfContext = nullptr;
 		_sinkUnk = nullptr;
+		++_textStoreSinkGeneration;
 		_tfTextStoreACPSink = nullptr;
 	}
 
@@ -1520,36 +1850,29 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::OnTextRequested(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextTextRequestedEventArgs const &args)
 	{
-		if (!TsfCoreLock(READONLY))
+		TextStoreLockSession session(*this, READONLY);
+		if (!session)
 		{
 			return;
 		}
 
-		WCHAR text[128];
-		ULONG retText;
-		TS_RUNINFO runs[33];
-		ULONG retRuns;
-		LONG next{ args.Request().Range().StartCaretPosition };
-		LONG end{ std::min(args.Request().Range().EndCaretPosition, static_cast<int32_t>(DocPositionToAcp(pdoc->Length()))) };
-		std::wstringstream str{};
-		while (next < end)
+		LONG lastAcp = 0;
+		if (TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), lastAcp))
 		{
-			if (FAILED(GetText(next, end, text, 128, &retText, runs, 33, &retRuns, &next)))
-			{
-				TsfCoreUnlock();
-
-				return;
-			}
-			str << std::wstring_view{ text, retText };
+			const auto request = args.Request();
+			const auto range = request.Range();
+			std::wstring text;
+			if (ReadTextRange(range.StartCaretPosition, std::min<LONG>(range.EndCaretPosition, lastAcp), text))
+				request.Text(text);
 		}
-		args.Request().Text(str.str());
 
-		TsfCoreUnlock();
+		session.Finish();
 	}
 
 	void ScintillaWinUI::OnSelectionRequested(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextSelectionRequestedEventArgs const &args)
 	{
-		if (!TsfCoreLock(READONLY))
+		TextStoreLockSession session(*this, READONLY);
+		if (!session)
 		{
 			return;
 		}
@@ -1561,18 +1884,20 @@ namespace Scintilla::Internal {
 			args.Request().Selection(winrt::Windows::UI::Text::Core::CoreTextRange{ textSelection.acpStart, textSelection.acpEnd });
 		}
 
-		TsfCoreUnlock();
+		session.Finish();
 	}
 
 	void ScintillaWinUI::OnFocusRemoved(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::Foundation::IInspectable const &/*args*/)
 	{
+		if (_idleFinalized) return;
 		SetFocusState(false);
 	}
 
 	void ScintillaWinUI::OnTextUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextTextUpdatingEventArgs const &args)
 	{
 		args.Result(winrt::Windows::UI::Text::Core::CoreTextTextUpdatingResult::Failed);
-		if (!TsfCoreLock(READWRITE))
+		TextStoreLockSession session(*this, READWRITE);
+		if (!session)
 		{
 			return;
 		}
@@ -1584,43 +1909,50 @@ namespace Scintilla::Internal {
 		TextStoreConversions::Replacement replacement{};
 		if (!TryTextStoreReplacement(oldLength, range.StartCaretPosition, range.EndCaretPosition, text.size(), replacement) ||
 			!TextStoreConversions::ValidRange(selection.StartCaretPosition, selection.EndCaretPosition, replacement.length)) {
-			TsfCoreUnlock();
+			session.Finish();
 			return;
 		}
 		TS_TEXTCHANGE chg{};
 		const auto hr{ SetText(0, range.StartCaretPosition, range.EndCaretPosition, text.c_str(), text.size(), &chg) };
 		if (FAILED(hr)) {
-			TsfCoreUnlock();
+			session.Finish();
 			return;
 		}
 
 		LONG start{ selection.StartCaretPosition };
 		LONG end{ selection.EndCaretPosition };
 		LONG documentEnd = 0;
-		bool validSelection = TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), documentEnd);
+		const bool validDocument = TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), documentEnd);
+		bool validSelection = validDocument;
 
 		if (_multiCorrect != 0 && start == _multiInsert)
 		{
 			validSelection = validSelection && TextStoreConversions::TryAcpAdd(start, _multiCorrect, start) &&
 				TextStoreConversions::TryAcpAdd(end, _multiCorrect, end);
-
-			// Todo: Figure out which parts actually changed instead of doing the WHOLE document
-			// Notify selection instead does not work
-			if (validSelection && TextStoreConversions::ValidRange(start, end, documentEnd))
-				sender.NotifyTextChanged({ 0, documentEnd }, 0, { start, end });
 		}
+		// CoreText has already applied its requested single range. Reconcile
+		// any different actual interval, including a later secondary caret that
+		// changes no coordinates of the main caret.
+		const bool resynchronize = chg.acpStart != range.StartCaretPosition || chg.acpOldEnd != range.EndCaretPosition ||
+			chg.acpNewEnd != replacement.end;
 		_multiInsert = 0;
 		_multiCorrect = 0;
 		validSelection = validSelection && TextStoreConversions::ValidRange(start, end, documentEnd);
-		if (validSelection) SetTextStoreSelection(AcpToDocPosition(start), AcpToDocPosition(end));
+		if (validSelection) SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
 		else {
 			// The text was already accepted. Keep the native edit's selection
 			// and resynchronize it instead of reporting the whole edit as failed.
 			TS_SELECTION_ACP current{};
 			ULONG fetched = 0;
-			if (SUCCEEDED(GetSelection(TS_DEFAULT_SELECTION, 1, &current, &fetched)) && fetched == 1)
-				sender.NotifySelectionChanged({ current.acpStart, current.acpEnd });
+			if (SUCCEEDED(GetSelection(TS_DEFAULT_SELECTION, 1, &current, &fetched)) && fetched == 1) {
+				start = current.acpStart;
+				end = current.acpEnd;
+				validSelection = true;
+				if (!resynchronize) sender.NotifySelectionChanged({ start, end });
+			}
 		}
+		if (resynchronize && validDocument && validSelection)
+			sender.NotifyTextChanged({ 0, replacement.length }, documentEnd, { start, end });
 
 		args.Result(winrt::Windows::UI::Text::Core::CoreTextTextUpdatingResult::Succeeded);
 
@@ -1629,12 +1961,14 @@ namespace Scintilla::Internal {
 		// the whole composition as one action. Preserve any caller's outer group.
 		if (_journal && _coreTextComposition && pdoc->UndoSequenceDepth() == 1)
 			_journal->CompleteEdit();
-		TsfCoreUnlock();
+		session.Finish();
 	}
 
 	void ScintillaWinUI::OnSelectionUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextSelectionUpdatingEventArgs const &args)
 	{
-		if (!TsfCoreLock(READWRITE))
+		args.Result(winrt::Windows::UI::Text::Core::CoreTextSelectionUpdatingResult::Failed);
+		TextStoreLockSession session(*this, READWRITE);
+		if (!session)
 		{
 			return;
 		}
@@ -1651,7 +1985,7 @@ namespace Scintilla::Internal {
 			? winrt::Windows::UI::Text::Core::CoreTextSelectionUpdatingResult::Succeeded
 			: winrt::Windows::UI::Text::Core::CoreTextSelectionUpdatingResult::Failed);
 
-		TsfCoreUnlock();
+		session.Finish();
 	}
 
 	void ScintillaWinUI::OnFormatUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextFormatUpdatingEventArgs const &/*args*/)
@@ -1661,7 +1995,8 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::OnLayoutRequested(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextLayoutRequestedEventArgs const &args)
 	{
 		NOTEPADS_EDITOR_TRACE(tsfTrace, TsfLayoutRequested);
-		if (!TsfCoreLock(READONLY))
+		TextStoreLockSession session(*this, READONLY);
+		if (!session)
 		{
 			return;
 		}
@@ -1683,7 +2018,7 @@ namespace Scintilla::Internal {
 
 		// Todo: Make a helper method for converting RECT to Windows.Foundation.Rect
 
-		TsfCoreUnlock();
+		session.Finish();
 	}
 
 	void ScintillaWinUI::OnCompositionStarted(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextCompositionStartedEventArgs const &/*args*/)
@@ -1699,6 +2034,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::OnInputLanguageChanged(winrt::Windows::UI::Text::Core::CoreTextServicesManager const &, winrt::Windows::Foundation::IInspectable const &)
 	{
+		if (_idleFinalized) return;
 		// A profile switch precedes the old IME's completion notification. Mark
 		// only its active transaction; never delete a previously committed edit.
 		// Shift/Enter may explicitly commit Latin text before this event arrives.
@@ -1711,7 +2047,9 @@ namespace Scintilla::Internal {
 		// The local owner keeps the group open until rollback and selection finish.
 		const auto composition = std::move(_coreTextComposition);
 		if (!composition) return;
-		if (composition->cancel && composition->undoStart >= 0 &&
+		// Late completion still closes its undo group during retirement, but
+		// cancellation must not start another document edit after that boundary.
+		if (!_idleFinalized && composition->cancel && composition->undoStart >= 0 &&
 			pdoc->IsCollectingUndo() && !pdoc->IsReadOnly() &&
 			pdoc->UndoCurrent() > composition->undoStart) {
 			// Reuse retained native edit records rather than copying the selected
@@ -1726,32 +2064,35 @@ namespace Scintilla::Internal {
 		}
 	}
 
-	void ScintillaWinUI::FinishCoreTextComposition()
+	bool ScintillaWinUI::FinishCoreTextComposition()
 	{
-		if (!_tsfCore || !IsComposing()) return;
+		if (!_tsfCore || !IsComposing()) return false;
 		// CoreText has no terminate-composition API. Leave and re-enter its
 		// focus scope before invalidating the document or its undo history.
 		// Do not attempt that reentrantly while a text-service edit is in flight.
 		if (HasTextStoreLock()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		const bool focused = hasFocus;
 		SetFocusState(false);
-		if (focused) SetFocusState(true);
+		if (focused && !_idleFinalized) SetFocusState(true);
+		return true;
 	}
 
 	void ScintillaWinUI::OnCaretTimerTick(winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::Windows::Foundation::IInspectable const &/*args*/)
 	{
+		if (!CanRunVisualTimers()) { if (!_idleFinalized) FineTickerCancel(TickReason::caret); return; }
 		TickFor(TickReason::caret);
 	}
 
 	void ScintillaWinUI::OnScrollTimerTick(winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::Windows::Foundation::IInspectable const &/*args*/)
 	{
+		if (!CanRunVisualTimers()) { if (!_idleFinalized) FineTickerCancel(TickReason::scroll); return; }
 		TickFor(TickReason::scroll);
 	}
 
 	void ScintillaWinUI::OnWidenTimerTick(winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::Windows::Foundation::IInspectable const &/*args*/)
 	{
 		if (_idleFinalized) return;
-		if (_idleSuspended || !view.RetainsVisibleLayouts()) {
+		if (!CanRunVisualTimers() || !view.RetainsVisibleLayouts()) {
 			_redrawPendingLeadingLayouts |= pendingWidthMeasure != WidthMeasure::none;
 			FineTickerCancel(TickReason::widen);
 			return;
@@ -1768,6 +2109,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::OnDwellTimerTick(winrt::Windows::Foundation::IInspectable const &/*sender*/, winrt::Windows::Foundation::IInspectable const &/*args*/)
 	{
+		if (!CanRunVisualTimers()) { if (!_idleFinalized) FineTickerCancel(TickReason::dwell); return; }
 		TickFor(TickReason::dwell);
 	}
 
@@ -1778,56 +2120,65 @@ namespace Scintilla::Internal {
 
 	IFACEMETHODIMP ScintillaWinUI::AdviseSink(REFIID riid, IUnknown *punk, DWORD dwMask)
 	{
-		HRESULT	hr;
-		winrt::com_ptr<IUnknown> punkID;
-
-		// Determine if the sink interface exists.
-		// Get the pointer to the IUnknown interface and check if the IUnknown
-		// pointer is the same as a pointer to an existing sink.
-		// If the sink exists, update the existing sink with the
-		// dwMask parameters passed to this method.
-		hr = punk->QueryInterface(IID_IUnknown, (LPVOID *)&punkID);
-
-		if (FAILED(hr))
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-
-		if (!!_sinkUnk && punkID == _sinkUnk)
-		{
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (!punk || !IsEqualIID(riid, IID_ITextStoreACPSink)) return E_INVALIDARG;
+			winrt::com_ptr<IUnknown> identity;
+			const auto identified = punk->QueryInterface(IID_IUnknown, identity.put_void());
+			if (FAILED(identified) || !identity) return E_UNEXPECTED;
+			if (_sinkUnk)
+			{
+				if (identity != _sinkUnk) return CONNECT_E_ADVISELIMIT;
+				_textStoreSinkMask = dwMask;
+				return S_OK;
+			}
+			winrt::com_ptr<ITextStoreACPSink> sink;
+			const auto queried = punk->QueryInterface(IID_ITextStoreACPSink, sink.put_void());
+			if (FAILED(queried) || !sink) return CONNECT_E_ADVISELIMIT;
+			_sinkUnk = std::move(identity);
+			_tfTextStoreACPSink = std::move(sink);
 			_textStoreSinkMask = dwMask;
+			++_textStoreSinkGeneration;
 			return S_OK;
-		}
-		if (!!_tfTextStoreACPSink) // if we already have a sink, we can't add another one.
-		{
-			return CONNECT_E_ADVISELIMIT;
-		}
-
-		// If the sink does not exist, do the following:
-		// 1. Install a new sink.
-		// 2. Keep the pointer to the IUnknown interface to uniquely
-		//	  identify this advise sink.
-		// 3. Set the dwMask parameter of this new sink to the dwMask
-		//    parameters passed to this method.
-
-		if (IsEqualIID(riid, IID_ITextStoreACPSink))
-		{
-			punk->QueryInterface(IID_ITextStoreACPSink, _tfTextStoreACPSink.put_void());
-			_sinkUnk = punkID;
-			_textStoreSinkMask = dwMask;
-
-			hr = S_OK;
-		}
-		else
-		{
-			hr = E_INVALIDARG; // we only support IID_ITextStoreACPSink
-		}
-		return hr;
+		});
 	}
 
-	bool ScintillaWinUI::TsfCoreLock(DWORD lock)
+	ScintillaWinUI::TextStoreLockSession::TextStoreLockSession(ScintillaWinUI &owner, DWORD lock, bool acquire, bool deferQueues) noexcept
+		: _owner(acquire && owner.TsfCoreLock(lock) ? &owner : nullptr), _deferQueues(deferQueues)
 	{
-		if (_lock == NONE)
+		// A reentrant text-service session does not inherit its calling app
+		// notification's origin: the service already knows its own edits.
+		if (_owner) _previousNotifyOrigin = std::exchange(owner._fromNotifyQueue, false);
+	}
+
+	ScintillaWinUI::TextStoreLockSession::~TextStoreLockSession() noexcept
+	{
+		try
+		{
+			Finish();
+		}
+		catch (...)
+		{
+			// Normal exits call Finish explicitly. A secondary drain failure
+			// must not replace the body exception that caused this unwind.
+		}
+	}
+
+	void ScintillaWinUI::TextStoreLockSession::Finish()
+	{
+		// A failed drain still releases this session. Never retry its queue
+		// during destruction after propagating that failure to the caller.
+		if (const auto owner = std::exchange(_owner, nullptr))
+		{
+			struct RestoreOrigin { bool &current, previous; ~RestoreOrigin() noexcept { current = previous; } } restore{owner->_fromNotifyQueue, _previousNotifyOrigin};
+			owner->TsfCoreUnlock(_deferQueues);
+		}
+	}
+
+	bool ScintillaWinUI::TsfCoreLock(DWORD lock) noexcept
+	{
+		if (!_idleFinalized && _lock == NONE)
 		{
 			_lock = static_cast<LockTypes>(lock);
 			return true;
@@ -1835,190 +2186,424 @@ namespace Scintilla::Internal {
 		return false;
 	}
 
-	void ScintillaWinUI::TsfCoreUnlock()
+	HRESULT ScintillaWinUI::TextStoreWriteAccess() const noexcept
 	{
-		ProcessQueues();
-
-		_lock = NONE;
+		// A granted callback can reentrantly retire its owner. Preserve that
+		// session's lock until Finish, while refusing any further mutation.
+		if (_idleFinalized) return RO_E_CLOSED;
+		return _lock == READWRITE ? S_OK : TS_E_NOLOCK;
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::UnadviseSink(IUnknown *)
+	void ScintillaWinUI::TsfCoreUnlock(bool deferQueues)
 	{
-		return E_NOTIMPL;
+		// Complete the session before ordinary queued input. It must capture
+		// and publish its own changes rather than look like TSF's locked edit.
+		_lock = NONE;
+		_lockAsync = NONE;
+		_activeTextStoreSinkGeneration = 0;
+		_multiInsert = 0;
+		_multiCorrect = 0;
+		if (deferQueues)
+		{
+			// Application changes and OnTextChange are forbidden inside the
+			// classic RequestLock call, including after OnLockGranted returns.
+			ScheduleTextStoreQueues();
+		}
+		else ProcessQueues();
+	}
+
+	void ScintillaWinUI::ScheduleTextStoreQueues(bool pendingLock)
+	{
+		if (_idleFinalized || _textStoreDrainScheduled) return;
+		if (!pendingLock && msgq.empty() && notifyq.empty() && _deferredLock == NONE && !_drainingTextStoreQueues) return;
+		if (!_textStoreQueueTickRevoker)
+			_textStoreQueueTickRevoker = _textStoreQueueTimer.Tick(winrt::auto_revoke,
+				[weak = get_weak()](auto const &, auto const &)
+				{
+					if (auto self = weak.get()) (void)self->DispatchTextStoreQueues();
+				});
+		_textStoreQueueTimer.Interval(winrt::Windows::Foundation::TimeSpan{std::chrono::milliseconds{1}});
+		// Start before acknowledging any deferred lock. Once armed, failures
+		// leave the timer running so accepted rights have an actual retry path.
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_textStoreFault == 19) winrt::throw_hresult(E_ABORT);
+		if (_textStoreFault == 20) throw std::bad_alloc();
+#endif
+		_textStoreQueueTimer.Start();
+		_textStoreDrainScheduled = true;
+	}
+
+	void ScintillaWinUI::RetireTextStoreQueues() noexcept
+	{
+		_textStoreDrainScheduled = false;
+		_deferredLock = NONE;
+		_lockAsync = NONE;
+		while (!msgq.empty()) msgq.pop();
+		while (!notifyq.empty()) notifyq.pop();
+		_textStoreQueueTickRevoker.revoke();
+	}
+
+	HRESULT ScintillaWinUI::DispatchTextStoreQueues() noexcept
+	{
+		if (!_textStoreDrainScheduled || _requestLockDepth || _lock != NONE || _drainingTextStoreQueues) return S_OK;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_textStoreDeferredProbe && _textStoreDeferredProbe->hold) return S_OK;
+#endif
+		const auto result = TextStoreBoundary([&]() -> HRESULT
+		{
+			// Resolving the XAML owner pins it through notifications and prevents
+			// a native TSF reference from dispatching into a retired wrapper.
+			const auto owner = _wndProcTag.get();
+			if (_idleFinalized || !owner)
+			{
+				_deferredLock = NONE;
+				while (!msgq.empty()) msgq.pop();
+				while (!notifyq.empty()) notifyq.pop();
+				return RO_E_CLOSED;
+			}
+			struct DrainScope
+			{
+				bool &draining;
+				~DrainScope() noexcept { draining = false; }
+			} scope{_drainingTextStoreQueues};
+			_drainingTextStoreQueues = true;
+			// A read-only tentative group cannot be undone. Grant the lock so
+			// TSF can inspect status and receive TS_E_READONLY from edits.
+			if (_deferredLock == READWRITE && pdoc->TentativeActive() && !pdoc->IsReadOnly()) ImeEndComposition();
+			ProcessQueues();
+			// A reentrant application callback can start another tentative edit.
+			// Keep the accepted write request armed for the next preparation tick.
+			if (_deferredLock == READWRITE && pdoc->TentativeActive() && !pdoc->IsReadOnly()) return S_OK;
+			if (_idleFinalized || !_tfTextStoreACPSink)
+			{
+				_deferredLock = NONE;
+				return _idleFinalized ? RO_E_CLOSED : S_OK;
+			}
+			if (_deferredLock != NONE)
+			{
+				struct DeferredGrant
+				{
+					ScintillaWinUI &owner;
+					LockTypes access;
+					uint64_t sinkGeneration;
+					bool delivered{};
+					~DeferredGrant() noexcept
+					{
+						if (!delivered && !owner._idleFinalized && owner._textStoreSinkGeneration == sinkGeneration && owner._deferredLock != READWRITE)
+							owner._deferredLock = access;
+					}
+				} grant{*this, std::exchange(_deferredLock, NONE), _textStoreSinkGeneration};
+				HRESULT sessionResult = E_FAIL;
+				return GrantTextStoreLock(grant.access, &sessionResult, &grant.delivered);
+			}
+			return S_OK;
+		});
+		if (FAILED(result)) errorStatus = Status::Failure;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (FAILED(result) && _textStoreDeferredProbe && (_textStoreDeferredProbe->retryHold || _textStoreDeferredProbe->reentrantPause))
+		{
+			++_textStoreDeferredProbe->failures;
+			_textStoreDeferredProbe->hold = _textStoreDeferredProbe->retryHold;
+			_textStoreFault = 0;
+		}
+#endif
+		if (msgq.empty() && notifyq.empty() && _deferredLock == NONE)
+		{
+			_textStoreDrainScheduled = false;
+			const auto stopped = TextStoreBoundary([&]() -> HRESULT { _textStoreQueueTimer.Stop(); return S_OK; });
+			if (FAILED(stopped)) errorStatus = Status::Failure;
+		}
+		return result;
+	}
+
+	HRESULT ScintillaWinUI::GrantTextStoreLock(DWORD access, HRESULT *sessionResult, bool *delivered)
+	{
+		if (delivered) *delivered = false;
+		const auto sink = _tfTextStoreACPSink;
+		const auto sinkGeneration = _textStoreSinkGeneration;
+		if (_idleFinalized || !sink) return CONNECT_E_NOCONNECTION;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_textStoreFault == 7 || _textStoreFault == 8)
+		{
+			HRESULT nested = E_FAIL;
+			winrt::check_hresult(RequestLock(_textStoreFault == 7 ? TS_LF_READ : TS_LF_READWRITE, &nested));
+			if (nested != TS_S_ASYNC) winrt::throw_hresult(E_FAIL);
+			winrt::throw_hresult(E_ABORT);
+		}
+#endif
+		if (access == TS_LF_READWRITE)
+		{
+			view.imeCaretBlockOverride = false;
+			if (!_idleSuspended && !_idleFinalized && _mainWrapper->IsDrawingVisible()) ShowCaretAtCurrentPosition();
+		}
+		TextStoreLockSession session(*this, access, true, true);
+		if (!session) return E_UNEXPECTED;
+		_activeTextStoreSinkGeneration = sinkGeneration;
+		struct PendingUpgrade
+		{
+			ScintillaWinUI &owner;
+			uint64_t sinkGeneration;
+			void Transfer() noexcept
+			{
+				if (owner._lockAsync != NONE)
+				{
+					const auto pending = std::exchange(owner._lockAsync, NONE);
+					if (!owner._idleFinalized && owner._textStoreSinkGeneration == sinkGeneration && owner._deferredLock != READWRITE) owner._deferredLock = pending;
+				}
+			}
+			~PendingUpgrade() noexcept { Transfer(); }
+		} upgrade{*this, sinkGeneration};
+		if (_idleFinalized || sinkGeneration != _textStoreSinkGeneration || sink != _tfTextStoreACPSink) return CONNECT_E_NOCONNECTION;
+		if (delivered) *delivered = true;
+		const HRESULT granted = sink->OnLockGranted(_lock);
+		// Nested acceptance is a promise independent of the outer callback's
+		// result. Transfer during unwind too, before the lock session cleans up.
+		upgrade.Transfer();
+		session.Finish();
+		*sessionResult = granted;
+		return S_OK;
+	}
+
+	IFACEMETHODIMP ScintillaWinUI::UnadviseSink(IUnknown *punk)
+	{
+		return TextStoreBoundary([&]() -> HRESULT
+		{
+			if (!punk) return E_INVALIDARG;
+			winrt::com_ptr<IUnknown> identity;
+			if (FAILED(punk->QueryInterface(IID_IUnknown, identity.put_void())) || !identity || identity != _sinkUnk)
+				return CONNECT_E_NOCONNECTION;
+			_sinkUnk = nullptr;
+			_tfTextStoreACPSink = nullptr;
+			_textStoreSinkMask = 0;
+			_deferredLock = _lockAsync = NONE;
+			++_textStoreSinkGeneration;
+			return S_OK;
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::RequestLock(DWORD dwLockFlags, HRESULT *phrSession)
 	{
-		if (phrSession == NULL)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		if (_tfTextStoreACPSink == nullptr)
-		{
-			return E_UNEXPECTED;
-		}
-		/*if (!MainHWND())
-		{
-			return E_FAIL; // WinUI Todo
-		}*/
-
-		HRESULT hr = S_OK;
-		*phrSession = E_FAIL;
-
-		if (_lock != NONE)
-		{
-			// The document is locked, therefore since lock re-entrancy is not allowed
-			// we reject synchronous lock requests and postpone asynchronous ones.
-			if (dwLockFlags & TS_LF_SYNC)
+			struct RequestScope
 			{
-				// TS_E_SYNCHRONOUS means "the document can not be locked synchronously"
-				*phrSession = TS_E_SYNCHRONOUS;
-			}
-			else if (_lockAsync == NONE &&
-				(_lock == READONLY) &&
-				(dwLockFlags & TS_LF_READWRITE) == TS_LF_READWRITE)
+				unsigned int &depth;
+				~RequestScope() noexcept { --depth; }
+			} request{_requestLockDepth};
+			++_requestLockDepth;
+			if (phrSession == NULL)
 			{
-				// While in a synch read-only lock, we allow one asynch read-write request.
-				// It'll be postponed until the read-only session is over.
-				*phrSession = TS_S_ASYNC;
-				_lockAsync = READWRITE;
+				return E_INVALIDARG;
 			}
-			else
+			*phrSession = E_FAIL;
+			if (_idleFinalized) return RO_E_CLOSED;
+			const auto access = dwLockFlags & TS_LF_READWRITE;
+			if ((access != TS_LF_READ && access != TS_LF_READWRITE) ||
+				(dwLockFlags & ~(TS_LF_SYNC | TS_LF_READWRITE))) return E_INVALIDARG;
+			if (_tfTextStoreACPSink == nullptr)
 			{
-				*phrSession = E_FAIL;
-				hr = E_FAIL;
+				return E_UNEXPECTED;
 			}
-		}
-		else
-		{
-			if (dwLockFlags & (TS_LF_READWRITE & ~TS_LF_READ))
+			/*if (!MainHWND())
 			{
-				ImeEndComposition();
-			}
+				return E_FAIL; // WinUI Todo
+			}*/
 
-			// Lock it and give it to the manager.
-			_lock = static_cast<LockTypes>(dwLockFlags & TS_LF_READWRITE);
+			HRESULT hr = S_OK;
+			*phrSession = E_FAIL;
 
-			*phrSession = _tfTextStoreACPSink->OnLockGranted(_lock);
-
-			while (_lockAsync && _tfTextStoreACPSink != NULL)
+			if (_lock != NONE && _activeTextStoreSinkGeneration != _textStoreSinkGeneration)
 			{
-				// Grant the pending async read/write lock if there's one.
-				_lock = _lockAsync;
-				_lockAsync = NONE;
-				_tfTextStoreACPSink->OnLockGranted(_lock);
+				if (dwLockFlags & TS_LF_SYNC) *phrSession = TS_E_SYNCHRONOUS;
+				else
+				{
+					ScheduleTextStoreQueues(true);
+					if (_deferredLock != READWRITE) _deferredLock = static_cast<LockTypes>(access);
+					*phrSession = TS_S_ASYNC;
+				}
 			}
+			else if (_lock != NONE)
+			{
+				// The document is locked, therefore since lock re-entrancy is not allowed
+				// we reject synchronous lock requests and postpone asynchronous ones.
+				if (dwLockFlags & TS_LF_SYNC)
+				{
+					// TS_E_SYNCHRONOUS means "the document can not be locked synchronously"
+					*phrSession = TS_E_SYNCHRONOUS;
+				}
+				else if (_lockAsync == NONE &&
+					(_lock == READONLY) &&
+					(dwLockFlags & TS_LF_READWRITE) == TS_LF_READWRITE)
+				{
+					// While in a synch read-only lock, we allow one asynch read-write request.
+					// It'll be postponed until the read-only session is over.
+					ScheduleTextStoreQueues(true);
+					_lockAsync = READWRITE;
+					*phrSession = TS_S_ASYNC;
+				}
+				else
+				{
+					*phrSession = E_FAIL;
+					hr = E_FAIL;
+				}
+			}
+			else if (!msgq.empty() || !notifyq.empty() || _drainingTextStoreQueues || _requestLockDepth > 1 || _deferredLock != NONE ||
+				(access == TS_LF_READWRITE && pdoc->TentativeActive() && !pdoc->IsReadOnly()))
+			{
+				// Report application changes before another grant. Rejected sync
+				// requests never erase previously acknowledged asynchronous rights.
+				// Only an accepted asynchronous request contributes new pending work.
+				ScheduleTextStoreQueues(!(dwLockFlags & TS_LF_SYNC));
+				if (dwLockFlags & TS_LF_SYNC) *phrSession = TS_E_SYNCHRONOUS;
+				else
+				{
+					if (_deferredLock != READWRITE) _deferredLock = static_cast<LockTypes>(access);
+					*phrSession = TS_S_ASYNC;
+				}
+			}
+			else return GrantTextStoreLock(access, phrSession);
 
-			_multiInsert = 0;
-			_multiCorrect = 0; // Todo: Should we update text if this is set? Arguably yes, based on how TSFCore does it. Check the log and see what GetText is called. Maybe not? Lots of queued notifications
-
-			ProcessQueues();
-
-			_lock = NONE;
-		}
-
-		return hr;
+			return hr;
+		});
 	}
 
 	void ScintillaWinUI::ProcessQueues()
 	{
-		while (!msgq.empty())
+		if (_processingTextStoreQueues) return;
+		struct DrainScope
 		{
-#ifdef EnableTsfDebugMessages
-			DebugOut(L"Processing Queued Message\n");
-#endif
-			ProcessMessage(msgq.front());
-			msgq.pop();
-		}
-		_fromNotifyQueue = true;
-		while (!notifyq.empty())
+			ScintillaWinUI &owner;
+			bool previousDrain, previousOrigin;
+			~DrainScope() noexcept
+			{
+				owner._processingTextStoreQueues = false;
+				owner._drainingTextStoreQueues = previousDrain;
+				owner._fromNotifyQueue = previousOrigin;
+			}
+		} scope{*this, _drainingTextStoreQueues, _fromNotifyQueue};
+		_processingTextStoreQueues = _drainingTextStoreQueues = true;
+		do
 		{
+			_fromNotifyQueue = false;
+			while (!msgq.empty())
+			{
 #ifdef EnableTsfDebugMessages
-			DebugOut(L"Processing Queued Notification\n");
+				DebugOut(L"Processing Queued Message\n");
 #endif
-			ProcessMessage(notifyq.front());
-			notifyq.pop();
-		}
-		_fromNotifyQueue = false;
+				// A callback may partially execute before throwing. Retire the
+				// current item first so a later drain cannot execute it twice.
+				auto message = std::move(msgq.front());
+				msgq.pop();
+				ProcessMessage(message);
+			}
+			_fromNotifyQueue = true;
+			while (!notifyq.empty())
+			{
+#ifdef EnableTsfDebugMessages
+				DebugOut(L"Processing Queued Notification\n");
+#endif
+				auto message = std::move(notifyq.front());
+				notifyq.pop();
+				ProcessMessage(message);
+			}
+		} while (!msgq.empty() || !notifyq.empty());
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetStatus(TS_STATUS *pdcs)
 	{
-		if (!pdcs)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		pdcs->dwStaticFlags = multipleSelection ? TF_SS_DISJOINTSEL : 0; // Todo: if multipleSelection changes, will this be a problem because it is a static flag? // Scintilla doesn't support regions, disjoint selections, etc.
-		pdcs->dwDynamicFlags = pdoc->IsReadOnly() ? TS_SD_READONLY : 0; // Todo: TS_SS_TKBAUTOCORRECTENABLE, TS_SS_TKBPREDICTIONENABLE?
-		return S_OK;
+			if (!pdcs)
+			{
+				return E_INVALIDARG;
+			}
+			*pdcs = {};
+			if (_idleFinalized) return RO_E_CLOSED;
+			pdcs->dwStaticFlags = multipleSelection ? TF_SS_DISJOINTSEL : 0; // Todo: if multipleSelection changes, will this be a problem because it is a static flag? // Scintilla doesn't support regions, disjoint selections, etc.
+			pdcs->dwDynamicFlags = pdoc->IsReadOnly() ? TS_SD_READONLY : 0; // Todo: TS_SS_TKBAUTOCORRECTENABLE, TS_SS_TKBPREDICTIONENABLE?
+			return S_OK;
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::QueryInsert(LONG acpTestStart, LONG acpTestEnd, ULONG /*cch*/, LONG *pacpResultStart, LONG *pacpResultEnd)
 	{
-		if (pacpResultStart == 0 || pacpResultEnd == 0)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		if (_lock == NONE)
-			return TS_E_NOLOCK;
+			if (pacpResultStart) *pacpResultStart = 0;
+			if (pacpResultEnd) *pacpResultEnd = 0;
+			if (pacpResultStart == 0 || pacpResultEnd == 0)
+			{
+				return E_INVALIDARG;
+			}
+			if (_lock == NONE)
+				return TS_E_NOLOCK;
 
-		if ((acpTestStart < 0) || (acpTestStart > acpTestEnd) ||
-			(acpTestEnd > DocPositionToAcp(pdoc->Length())))
-		{
-			return E_INVALIDARG;
-		}
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (!TextStoreConversions::ValidRange(acpTestStart, acpTestEnd, DocPositionToAcp(pdoc->Length())))
+			{
+				return TS_E_INVALIDPOS;
+			}
 
-		// ACP offsets count UTF-16 units, while the document stores UTF-8 bytes.
-		// A surrogate midpoint snaps forward to the next character boundary;
-		// rounding both endpoints in the same direction keeps the range ordered.
-		*pacpResultStart = static_cast<LONG>(DocPositionToAcp(AcpToDocPosition(acpTestStart)));
-		*pacpResultEnd = static_cast<LONG>(DocPositionToAcp(AcpToDocPosition(acpTestEnd)));
+			// ACP offsets count UTF-16 units, while the document stores UTF-8 bytes.
+			// A surrogate midpoint snaps forward to the next character boundary;
+			// rounding both endpoints in the same direction keeps the range ordered.
+			LONG start = 0, end = 0;
+			if (!TextStoreConversions::TryAcpRange(DocPositionToAcp(AcpToDocPosition(acpTestStart)),
+				DocPositionToAcp(AcpToDocPosition(acpTestEnd)), start, end)) return TS_E_INVALIDPOS;
+			*pacpResultStart = start;
+			*pacpResultEnd = end;
 
-		return S_OK;
+			return S_OK;
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetSelection(ULONG ulIndex, ULONG ulCount, TS_SELECTION_ACP *pSelection, ULONG *pcFetched)
 	{
-		if (pSelection == 0 || pcFetched == 0)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		if (_lock == NONE)
-		{
-			return TS_E_NOLOCK;
-		}
-		// we only have one selection, so if you ask for more than one, fail.
-		if (ulIndex != 0 && ulIndex != TF_DEFAULT_SELECTION)
-		{
-			return E_INVALIDARG;
-		}
-		*pcFetched = 0;
-		if (ulCount == 0)
-		{
-			return S_OK;
-		}
-		auto &range{ sel.RangeMain() };
-		LONG caretAcp = 0, anchorAcp = 0;
-		if (!TextStoreConversions::TryAcp(DocPositionToAcp(range.caret.Position()), caretAcp) ||
-			!TextStoreConversions::TryAcp(DocPositionToAcp(range.anchor.Position()), anchorAcp)) return TS_E_INVALIDPOS;
-		if (range.caret < range.anchor)
-		{
-			pSelection->acpStart = caretAcp;
-			pSelection->acpEnd = anchorAcp;
-			pSelection->style.ase = caret.active ? TS_AE_START : TS_AE_NONE;
-		}
-		else
-		{
-			pSelection->acpStart = anchorAcp;
-			pSelection->acpEnd = caretAcp;
-			pSelection->style.ase = caret.active ? TS_AE_END : TS_AE_NONE;
-		}
-		pSelection->style.fInterimChar = 0;
-		*pcFetched = 1;
+			if (pcFetched) *pcFetched = 0;
+			if (pSelection && ulCount) *pSelection = {};
+			if (pSelection == 0 || pcFetched == 0)
+			{
+				return E_INVALIDARG;
+			}
+			if (_lock == NONE)
+			{
+				return TS_E_NOLOCK;
+			}
+			// we only have one selection, so if you ask for more than one, fail.
+			if (ulIndex != 0 && ulIndex != TF_DEFAULT_SELECTION)
+			{
+				return E_INVALIDARG;
+			}
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (ulCount == 0)
+			{
+				return S_OK;
+			}
+			auto &range{ sel.RangeMain() };
+			LONG caretAcp = 0, anchorAcp = 0;
+			if (!TextStoreConversions::TryAcp(DocPositionToAcp(range.caret.Position()), caretAcp) ||
+				!TextStoreConversions::TryAcp(DocPositionToAcp(range.anchor.Position()), anchorAcp)) return TS_E_INVALIDPOS;
+			if (range.caret < range.anchor)
+			{
+				pSelection->acpStart = caretAcp;
+				pSelection->acpEnd = anchorAcp;
+				pSelection->style.ase = caret.active ? TS_AE_START : TS_AE_NONE;
+			}
+			else
+			{
+				pSelection->acpStart = anchorAcp;
+				pSelection->acpEnd = caretAcp;
+				pSelection->style.ase = caret.active ? TS_AE_END : TS_AE_NONE;
+			}
+			pSelection->style.fInterimChar = 0;
+			*pcFetched = 1;
 #ifdef EnableTsfDebugMessages
-		DebugOut(L"GetSelection, ACP: %d, Sci: %d; ACP: %d, Sci: %d, Mode: %d\n", DocPositionToAcp(SelectionStart().Position()), SelectionStart().Position(), DocPositionToAcp(SelectionEnd().Position()), SelectionEnd().Position(), pSelection->style.ase);
+			DebugOut(L"GetSelection, ACP: %d, Sci: %d; ACP: %d, Sci: %d, Mode: %d\n", DocPositionToAcp(SelectionStart().Position()), SelectionStart().Position(), DocPositionToAcp(SelectionEnd().Position()), SelectionEnd().Position(), pSelection->style.ase);
 #endif
-		return S_OK;
+			return S_OK;
+		});
 	}
 
 	void ScintillaWinUI::SetTextStoreSelection(Sci::Position caretPosition, Sci::Position anchorPosition)
@@ -2042,259 +2627,2616 @@ namespace Scintilla::Internal {
 
 	IFACEMETHODIMP ScintillaWinUI::SetSelection(ULONG ulCount, const TS_SELECTION_ACP *pSelection)
 	{
-		// UTF-16 idea
-		if (pSelection == 0)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		if (_lock != READWRITE)
-		{
-			return TS_E_NOLOCK;
-		}
-		// we only have one selection, so if you ask for more than one, fail.
-		if (ulCount != 1)
-		{
-			return E_INVALIDARG;
-		}
+			// UTF-16 idea
+			if (pSelection == 0)
+			{
+				return E_INVALIDARG;
+			}
+			const auto access = TextStoreWriteAccess();
+			if (FAILED(access)) return access;
+			// we only have one selection, so if you ask for more than one, fail.
+			if (ulCount != 1)
+			{
+				return E_INVALIDARG;
+			}
 
-		// Comments somewhat out of date
-		// Not sure about combos (e.g. multi-tone emojis)
-		// DebugOut below is wrong
-		// I think this only seems to not work because the other methods are not changed yet
-		// Todo: Make work for selection end
+			// Comments somewhat out of date
+			// Not sure about combos (e.g. multi-tone emojis)
+			// DebugOut below is wrong
+			// I think this only seems to not work because the other methods are not changed yet
+			// Todo: Make work for selection end
 
-		// The version with NextPosition does not work with 4 byte UTF-16 chars!
-		// The CountUTF16 one does, but is insanely slow (think 10 minutes to insert in a file of this size)
+			// The version with NextPosition does not work with 4 byte UTF-16 chars!
+			// The CountUTF16 one does, but is insanely slow (think 10 minutes to insert in a file of this size)
 
-		auto start{ pSelection->acpStart };
-		auto end{ pSelection->acpEnd };
+			auto start{ pSelection->acpStart };
+			auto end{ pSelection->acpEnd };
 
-		if (_multiCorrect != 0 && start == _multiInsert)
-		{
-			if (!TextStoreConversions::TryAcpAdd(start, _multiCorrect, start) ||
-				!TextStoreConversions::TryAcpAdd(end, _multiCorrect, end)) return TS_E_INVALIDPOS;
-		}
-		if (!TextStoreConversions::ValidRange(start, end, DocPositionToAcp(pdoc->Length()))) return TS_E_INVALIDPOS;
-
-		switch (pSelection->style.ase)
-		{
-		case TsActiveSelEnd::TS_AE_START:
-			SetTextStoreSelection(AcpToDocPosition(start), AcpToDocPosition(end));
-			break;
-		case TsActiveSelEnd::TS_AE_NONE:
-			//DropCaret();
-			//[[fallthrough]];
-		case TsActiveSelEnd::TS_AE_END:
-			SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
-			break;
-		}
-#ifdef EnableTsfDebugMessages
-		DebugOut(L"SetSelection, ACP: %d, Sci: %d; ACP: %d, Sci: %d; Mode: %d\n", start, AcpToDocPosition(start), end, AcpToDocPosition(end), pSelection->style.ase);
+			if (_multiCorrect != 0 && start == _multiInsert)
+			{
+				if (!TextStoreConversions::TryAcpAdd(start, _multiCorrect, start) ||
+					!TextStoreConversions::TryAcpAdd(end, _multiCorrect, end)) return TS_E_INVALIDPOS;
+			}
+			if (!TextStoreConversions::ValidRange(start, end, DocPositionToAcp(pdoc->Length()))) return TS_E_INVALIDPOS;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 1) winrt::throw_hresult(E_ABORT);
+			if (_textStoreFault == 6) throw std::bad_alloc();
 #endif
-		return S_OK;
+			// The correction belongs to one accepted selection echo. A second
+			// SetSelection in the same lock names its own unadjusted ACPs.
+			_multiInsert = 0;
+			_multiCorrect = 0;
+
+			switch (pSelection->style.ase)
+			{
+			case TsActiveSelEnd::TS_AE_START:
+				SetTextStoreSelection(AcpToDocPosition(start), AcpToDocPosition(end));
+				break;
+			case TsActiveSelEnd::TS_AE_NONE:
+				//DropCaret();
+				//[[fallthrough]];
+			case TsActiveSelEnd::TS_AE_END:
+				SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
+				break;
+			}
+	#ifdef EnableTsfDebugMessages
+			DebugOut(L"SetSelection, ACP: %d, Sci: %d; ACP: %d, Sci: %d; Mode: %d\n", start, AcpToDocPosition(start), end, AcpToDocPosition(end), pSelection->style.ase);
+	#endif
+			return S_OK;
+		});
+	}
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	sptr_t ScintillaWinUI::ProbeTextStoreRead(sptr_t parameter)
+	{
+		// This private diagnostic opcode is excluded from Production builds.
+		auto *probe = reinterpret_cast<TextStoreReadProbe *>(parameter);
+		if (!probe || probe->magic != 0x4e505453 || probe->mode > 2 || probe->plainCapacity > 1024 ||
+			probe->runCapacity > 33 || (probe->mode == 0 && probe->plainCapacity > 128))
+			winrt::throw_hresult(E_INVALIDARG);
+		const bool lock = !(probe->nullPointers & 32);
+		TextStoreLockSession session(*this, READONLY, lock);
+		if (lock && !session) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		if (probe->mode == 0)
+		{
+			const auto flags = probe->nullPointers;
+			probe->status = GetText(probe->start, probe->end, flags & 1 ? nullptr : probe->text + 1,
+				probe->plainCapacity, flags & 4 ? nullptr : &probe->plainCount,
+				flags & 2 ? nullptr : probe->runs + 1, probe->runCapacity,
+				flags & 8 ? nullptr : &probe->runCount, flags & 16 ? nullptr : &probe->next);
+		}
+		else if (probe->mode == 1)
+		{
+			std::wstring result;
+			probe->status = ReadTextRange(probe->start, probe->end, result) && result.size() <= 1024 ? S_OK : E_FAIL;
+			probe->plainCount = static_cast<ULONG>(result.size());
+			probe->runCount = 0;
+			probe->next = probe->end;
+			if (SUCCEEDED(probe->status)) std::copy(result.begin(), result.end(), probe->text + 1);
+		}
+		else
+		{
+			probe->plainCount = static_cast<ULONG>(GetText(probe->plainCapacity,
+				reinterpret_cast<sptr_t>(probe->text + 1)));
+			probe->runCount = 0;
+			probe->next = static_cast<LONG>(probe->plainCount);
+			probe->status = S_OK;
+		}
+		session.Finish();
+		return 1;
+	}
+
+	sptr_t ScintillaWinUI::ProbeTextStoreLock()
+	{
+		if (_lock != NONE || _fromNotifyQueue || !msgq.empty() || !notifyq.empty())
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		// A failed assertion must not leave callbacks referring to this stack,
+		// nor keep the isolated test control locked while reporting the failure.
+		struct RestoreProbeState
+		{
+			ScintillaWinUI &owner;
+			~RestoreProbeState() noexcept
+			{
+				while (!owner.msgq.empty()) owner.msgq.pop();
+				while (!owner.notifyq.empty()) owner.notifyq.pop();
+				owner._fromNotifyQueue = false;
+				owner._lock = NONE;
+			}
+		} restore{*this};
+		const auto require = [](bool condition, const char *message)
+		{
+			if (!condition) throw std::runtime_error(message);
+		};
+		const auto expectFailure = [&](auto &&action, HRESULT expected)
+		{
+			HRESULT actual = S_OK;
+			try { action(); }
+			catch (const winrt::hresult_error &error) { actual = error.code(); }
+			require(actual == expected, "CoreText lock probe lost or suppressed the expected exception.");
+		};
+		const auto enqueue = [](auto &queue, std::function<void()> callback)
+		{
+			queue.push(std::make_unique<TextStoreQueueProbeMessage>(std::move(callback)));
+		};
+		const auto settled = [&]
+		{
+			return _lock == NONE && !_fromNotifyQueue && msgq.empty() && notifyq.empty();
+		};
+		sptr_t scenarios = 0;
+
+		// A rejected session and the actual flags32 read-probe path own no lock.
+		{
+			TextStoreLockSession outer(*this, READONLY);
+			require(static_cast<bool>(outer), "CoreText outer session did not acquire its lock.");
+			{
+				TextStoreLockSession rejected(*this, READWRITE);
+				require(!rejected && _lock == READONLY, "A nested CoreText session acquired another owner's lock.");
+				rejected.Finish();
+				require(_lock == READONLY, "A rejected CoreText session released another owner's lock.");
+			}
+			TextStoreReadProbe read{};
+			read.magic = 0x4e505453;
+			read.nullPointers = 32;
+			require(ProbeTextStoreRead(reinterpret_cast<sptr_t>(&read)) == 1 && read.status == S_OK && _lock == READONLY,
+				"The flags32 read probe released or replaced its outer lock.");
+			outer.Finish();
+			outer.Finish();
+			require(settled(), "CoreText repeated Finish did not leave an unlocked control.");
+		}
+		++scenarios;
+
+		// A body exception drains both queues before releasing, without replacing
+		// the exception that the CoreText getter, setter or edit could have raised.
+		{
+			int messages = 0, notifications = 0;
+			expectFailure([&]
+			{
+				TextStoreLockSession session(*this, READWRITE);
+				enqueue(msgq, [&] { require(_lock == NONE && !_fromNotifyQueue, "Wrong message-drain lock/origin."); ++messages; });
+				enqueue(notifyq, [&] { require(_lock == NONE && _fromNotifyQueue, "Wrong notification-drain lock/origin."); ++notifications; });
+				winrt::throw_hresult(E_ABORT);
+			}, E_ABORT);
+			require(messages == 1 && notifications == 1 && settled(), "CoreText body unwind did not drain and release exactly once.");
+		}
+		++scenarios;
+
+		// Explicit Finish propagates a failed message once. Its destructor must
+		// not retry the drain, and a later session recovers the remaining items.
+		{
+			int failed = 0, remaining = 0, notifications = 0;
+			{
+				TextStoreLockSession session(*this, READWRITE);
+				enqueue(msgq, [&] { ++failed; winrt::throw_hresult(E_FAIL); });
+				enqueue(msgq, [&] { ++remaining; });
+				enqueue(notifyq, [&] { require(_fromNotifyQueue, "Recovered notification lost its origin."); ++notifications; });
+				expectFailure([&] { session.Finish(); }, E_FAIL);
+				session.Finish();
+			}
+			require(failed == 1 && remaining == 0 && notifications == 0 && _lock == NONE && !_fromNotifyQueue &&
+				msgq.size() == 1 && notifyq.size() == 1, "A failed message was replayed or its remaining queue was discarded.");
+			TextStoreLockSession recovery(*this, READONLY);
+			recovery.Finish();
+			require(failed == 1 && remaining == 1 && notifications == 1 && settled(), "The message queue did not recover after a failed Finish.");
+		}
+		++scenarios;
+
+		// A partially executed notification is also retired once, while its
+		// following item remains queued and the origin flag is restored on throw.
+		{
+			int failed = 0, remaining = 0;
+			{
+				TextStoreLockSession session(*this, READWRITE);
+				enqueue(notifyq, [&] { require(_fromNotifyQueue, "Failed notification lost its origin."); ++failed; winrt::throw_hresult(E_FAIL); });
+				enqueue(notifyq, [&] { require(_fromNotifyQueue, "Remaining notification lost its origin."); ++remaining; });
+				expectFailure([&] { session.Finish(); }, E_FAIL);
+			}
+			require(failed == 1 && remaining == 0 && _lock == NONE && !_fromNotifyQueue && notifyq.size() == 1,
+				"A failed notification was replayed or leaked its lock/origin.");
+			TextStoreLockSession recovery(*this, READONLY);
+			recovery.Finish();
+			require(failed == 1 && remaining == 1 && settled(), "The notification queue did not recover after a failed Finish.");
+		}
+		++scenarios;
+
+		// A secondary notification failure during body unwind must preserve the
+		// original failure and leave later notifications recoverable, not replayed.
+		{
+			int failed = 0, remaining = 0;
+			expectFailure([&]
+			{
+				TextStoreLockSession session(*this, READWRITE);
+				enqueue(notifyq, [&] { ++failed; winrt::throw_hresult(E_FAIL); });
+				enqueue(notifyq, [&] { ++remaining; });
+				winrt::throw_hresult(E_ABORT);
+			}, E_ABORT);
+			require(failed == 1 && remaining == 0 && _lock == NONE && !_fromNotifyQueue && notifyq.size() == 1,
+				"A secondary drain failure replaced the body failure or retained lock/origin state.");
+			TextStoreLockSession recovery(*this, READONLY);
+			recovery.Finish();
+			require(failed == 1 && remaining == 1 && settled(), "CoreText unwind failed to retain only the remaining notification.");
+		}
+		++scenarios;
+
+		// Validation/COM-failure returns call Finish before returning normally.
+		// A queued failure must remain observable rather than be swallowed by RAII.
+		{
+			int failed = 0;
+			expectFailure([&]
+			{
+				TextStoreLockSession session(*this, READWRITE);
+				enqueue(msgq, [&] { ++failed; winrt::throw_hresult(E_FAIL); });
+				session.Finish();
+				return;
+			}, E_FAIL);
+			require(failed == 1 && settled(), "An ordinary CoreText return suppressed its drain failure.");
+		}
+		return scenarios + 1;
+	}
+
+	sptr_t ScintillaWinUI::ProbeTextStoreDeferred(sptr_t mode)
+	{
+		if (mode == 8)
+		{
+			// Exercise the central start path after terminal retirement too.
+			FineTickerStart(TickReason::caret, 500, 0);
+			FineTickerStart(TickReason::widen, 50, 0);
+			return _idleFinalized && !_textStoreDrainScheduled && _deferredLock == NONE && _lockAsync == NONE &&
+				msgq.empty() && notifyq.empty() && !_textStoreQueueTickRevoker && !_textStoreQueueTimer.IsEnabled() &&
+				!_caretTimer.IsEnabled() && !_widenTimer.IsEnabled() &&
+				(!_textStoreDeferredProbe || _textStoreDeferredProbe->writeGrants == 0) ? 1 : 0;
+		}
+		if (mode == 4)
+		{
+			if (!_textStoreDeferredProbe || !_textStoreDrainScheduled || !_textStoreQueueTimer.IsEnabled()) winrt::throw_hresult(E_FAIL);
+			_textStoreDeferredProbe->hold = false;
+			return 1;
+		}
+		if (mode == 6) return _textStoreDeferredProbe && _textStoreDeferredProbe->failures == 1 && _textStoreDeferredProbe->hold ? 1 : 0;
+		const auto restore = [&]
+		{
+			if (const auto probe = std::exchange(_textStoreDeferredProbe, nullptr))
+			{
+				while (!msgq.empty()) msgq.pop();
+				while (!notifyq.empty()) notifyq.pop();
+				_textStoreDrainScheduled = false;
+				_lock = _lockAsync = _deferredLock = NONE;
+				_activeTextStoreSinkGeneration = 0;
+				_tfTextStoreACPSink = probe->previousSink;
+				_sinkUnk = probe->previousIdentity;
+				_textStoreSinkMask = probe->previousMask;
+				++_textStoreSinkGeneration;
+				_tsfCore = probe->previousCore;
+				hasFocus = probe->previousFocus;
+				trackLineWidth = probe->previousTrackWidth;
+				caret.period = probe->previousCaretPeriod;
+				FineTickerCancel(TickReason::caret);
+				FineTickerCancel(TickReason::widen);
+				errorStatus = probe->previousStatus;
+				_textStoreFault = 0;
+				_textStoreQueueTimer.Stop();
+			}
+		};
+		if (mode == 2) { restore(); return 0; }
+		if (mode == 1)
+		{
+			const auto probe = _textStoreDeferredProbe;
+			if (!probe) return 2;
+			const auto fail = [&](const wchar_t *stage, HRESULT readStatus = E_PENDING, HRESULT readSession = E_PENDING)
+			{
+				const auto message = std::wstring(L"Deferred TSF diagnostic stage=") + stage +
+					L", editVerified=" + std::to_wstring(probe->editVerified) +
+					L", writeHR=" + std::to_wstring(probe->writeStatus) +
+					L", change=[" + std::to_wstring(probe->writeChange.acpStart) + L"," + std::to_wstring(probe->writeChange.acpOldEnd) + L"," + std::to_wstring(probe->writeChange.acpNewEnd) + L"]" +
+					L", visualPausePreserved=" + std::to_wstring(probe->visualPausePreserved) +
+					L", visualAttempts=" + std::to_wstring(probe->visualAttempts) +
+					L", indirectVisualAttempts=" + std::to_wstring(probe->indirectVisualAttempts) + L", centralWidenAttempted=" + std::to_wstring(probe->centralWidenAttempted) +
+					L", canRunVisualTimers=" + std::to_wstring(CanRunVisualTimers()) +
+					L", caretEnabled=" + std::to_wstring(_caretTimer.IsEnabled()) + L", widenEnabled=" + std::to_wstring(_widenTimer.IsEnabled()) +
+					L", suspended=" + std::to_wstring(_idleSuspended) + L", finalized=" + std::to_wstring(_idleFinalized) +
+					L", drawingVisible=" + std::to_wstring(_mainWrapper->IsDrawingVisible()) +
+					L", accepted=" + std::to_wstring(probe->accepted) + L", reads=" + std::to_wstring(probe->readGrants) +
+					L", expectedReads=" + std::to_wstring(probe->expectedReads) + L", writes=" + std::to_wstring(probe->writeGrants) +
+					L", lock=" + std::to_wstring(_lock) + L", async=" + std::to_wstring(_lockAsync) + L", deferred=" + std::to_wstring(_deferredLock) +
+					L", scheduled=" + std::to_wstring(_textStoreDrainScheduled) + L", msgq=" + std::to_wstring(msgq.size()) + L", notifyq=" + std::to_wstring(notifyq.size()) +
+					L", requestDepth=" + std::to_wstring(_requestLockDepth) + L", freshReadHR=" + std::to_wstring(readStatus) + L", freshSessionHR=" + std::to_wstring(readSession);
+				throw winrt::hresult_error(E_FAIL, winrt::hstring(message));
+			};
+			if (!probe->accepted || probe->readGrants != probe->expectedReads || probe->writeGrants != 1 ||
+				_textStoreDrainScheduled || !msgq.empty() || !notifyq.empty() || _deferredLock != NONE) return 0;
+			if (!probe->editVerified || !probe->visualPausePreserved || !(probe->indirectVisualAttempts & 1U) ||
+				!probe->centralWidenAttempted || !(probe->visualAttempts & 2U) ||
+				(!CanRunVisualTimers() && (_caretTimer.IsEnabled() || _widenTimer.IsEnabled()))) fail(L"post-write");
+			probe->checkingSync = true;
+			HRESULT session = E_FAIL;
+			const auto status = RequestLock(TS_LF_READ | TS_LF_SYNC, &session);
+			probe->checkingSync = false;
+			if (FAILED(status) || FAILED(session) || _lock != NONE || _textStoreDrainScheduled) fail(L"fresh-read", status, session);
+			restore();
+			return 2;
+		}
+		if ((mode != 0 && mode != 3 && mode != 5 && mode != 7) || _textStoreDeferredProbe || _textStoreDrainScheduled || _lock != NONE ||
+			!msgq.empty() || !notifyq.empty()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		auto probe = std::make_shared<TextStoreDeferredProbe>();
+		probe->previousSink = _tfTextStoreACPSink;
+		probe->previousIdentity = _sinkUnk;
+		probe->previousMask = _textStoreSinkMask;
+		probe->previousCore = _tsfCore;
+		probe->previousFocus = hasFocus;
+		probe->previousTrackWidth = trackLineWidth;
+		probe->previousCaretPeriod = caret.period;
+		probe->previousStatus = errorStatus;
+		probe->hold = mode == 3;
+		probe->retryHold = mode == 5;
+		probe->reentrantPause = mode == 7;
+		probe->expectedReads = mode == 3 || mode == 5 ? 0 : 1;
+		_textStoreDeferredProbe = probe;
+		auto sink = winrt::make_self<TextStoreProbeSink>();
+		sink->granted = [probe, weak = get_weak()](DWORD access)
+		{
+			if (probe->checkingSync) return S_OK;
+			if (access == TS_LF_READ)
+			{
+				++probe->readGrants;
+				if (auto self = weak.get())
+					self->notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([probe, weak]
+					{
+						if (auto owner = weak.get())
+						{
+							HRESULT result = E_FAIL;
+							const auto status = owner->RequestLock(TS_LF_READWRITE, &result);
+							probe->accepted = status == S_OK && result == TS_S_ASYNC && !owner->_requestLockDepth;
+							if (probe->reentrantPause)
+							{
+								if (const auto control = owner->_wndProcTag.get().try_as<winrt::DUXC::Control>())
+									control.Visibility(winrt::DUX::Visibility::Collapsed);
+								owner->StopTimers();
+								owner->_textStoreFault = 7;
+							}
+						}
+					}));
+			}
+			else if (access == TS_LF_READWRITE)
+			{
+				++probe->writeGrants;
+				if (auto owner = weak.get())
+				{
+					// Retained focus is possible until a queued focus change arrives.
+					// Exercise the edit's real indirect caret start; the widen gate
+					// has its own explicit request below, independent of painting.
+					owner->hasFocus = true;
+					owner->trackLineWidth = true;
+					owner->caret.period = 500;
+					owner->FineTickerCancel(TickReason::caret);
+					owner->FineTickerCancel(TickReason::widen);
+					probe->visualAttempts = 0;
+					TS_TEXTCHANGE change{};
+					probe->writeStatus = owner->SetText(0, 0, 0, L"x", 1, &change);
+					probe->writeChange = change;
+					probe->editVerified = probe->writeStatus == S_OK &&
+						change.acpStart == 0 && change.acpOldEnd == 0 && change.acpNewEnd == 1;
+					probe->indirectVisualAttempts = probe->visualAttempts;
+					// Pure insertion need not invalidate widths, and hidden owners do
+					// not paint. Exercise the central widen gate separately rather than
+					// mistaking incidental painting for a guaranteed edit side effect.
+					owner->FineTickerStart(TickReason::widen, 50, 0);
+					probe->centralWidenAttempted = true;
+					if (!owner->CanRunVisualTimers())
+						probe->visualPausePreserved &= !owner->_caretTimer.IsEnabled() && !owner->_widenTimer.IsEnabled();
+				}
+			}
+			return S_OK;
+		};
+		_tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+		_sinkUnk = sink.as<IUnknown>();
+		_textStoreSinkMask = TS_AS_ALL_SINKS;
+		++_textStoreSinkGeneration;
+		_tsfCore = false;
+		HRESULT result = E_FAIL;
+		if (mode == 3 || mode == 5)
+		{
+			notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([] {}));
+			winrt::check_hresult(RequestLock(TS_LF_READWRITE, &result));
+			probe->accepted = result == TS_S_ASYNC;
+			if (mode == 5) _textStoreFault = 7;
+		}
+		else winrt::check_hresult(RequestLock(TS_LF_READ | TS_LF_SYNC, &result));
+		if (probe->readGrants != probe->expectedReads || probe->writeGrants || !_textStoreDrainScheduled) winrt::throw_hresult(E_FAIL);
+		return 1;
+	}
+
+	sptr_t ScintillaWinUI::ProbeTextStoreBoundaries()
+	{
+		using namespace TextStoreProbe;
+		if (_lock != NONE || _fromNotifyQueue || !msgq.empty() || !notifyq.empty() || _textStoreDrainScheduled || _deferredLock != NONE)
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		struct Restore
+		{
+			ScintillaWinUI &owner;
+			winrt::com_ptr<ITextStoreACPSink> sink;
+			winrt::com_ptr<IUnknown> identity;
+			DWORD mask;
+			bool core, multiple, additional, notify, overtype;
+			Status status;
+			winrt::Windows::UI::Text::Core::CoreTextEditContext context;
+			~Restore() noexcept
+			{
+				while (!owner.msgq.empty()) owner.msgq.pop();
+				while (!owner.notifyq.empty()) owner.notifyq.pop();
+				owner._tfTextStoreACPSink = std::move(sink);
+				owner._sinkUnk = std::move(identity);
+				owner._textStoreSinkMask = mask;
+				++owner._textStoreSinkGeneration;
+				owner._tsfCore = core;
+				owner._editContext = context;
+				owner.multipleSelection = multiple;
+				owner.additionalSelectionTyping = additional;
+				owner._shouldNotifyTsf = notify;
+				owner.inOverstrike = overtype;
+				owner._lock = owner._lockAsync = NONE;
+				owner._activeTextStoreSinkGeneration = 0;
+				owner._deferredLock = NONE;
+				owner._textStoreDrainScheduled = false;
+				try { owner._textStoreQueueTimer.Stop(); } catch (...) {}
+				owner.errorStatus = status;
+				owner._multiInsert = owner._multiCorrect = 0;
+				owner._fromNotifyQueue = false;
+				owner._textStoreFault = 0;
+			}
+		} restore{*this, std::move(_tfTextStoreACPSink), std::move(_sinkUnk), _textStoreSinkMask, _tsfCore, multipleSelection, additionalSelectionTyping, _shouldNotifyTsf, inOverstrike, errorStatus, _editContext};
+		const auto require = [](bool condition, const char *message)
+		{
+			if (!condition) throw std::runtime_error(message);
+		};
+		const auto settled = [&]
+		{
+			return _lock == NONE && _lockAsync == NONE && _deferredLock == NONE && !_textStoreDrainScheduled &&
+				!_multiInsert && !_multiCorrect && !_fromNotifyQueue;
+		};
+		const auto resetDocument = [&](bool multi)
+		{
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("aa\rbb"));
+			WndProc(Message::SetSelection, 3, 3);
+			multipleSelection = additionalSelectionTyping = multi;
+			if (multi)
+			{
+				WndProc(Message::AddSelection, 0, 0);
+				WndProc(Message::SetMainSelection, 0, 0);
+			}
+		};
+		auto sink = winrt::make_self<TextStoreProbeSink>();
+		_tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+		_sinkUnk = sink.as<IUnknown>();
+		_textStoreSinkMask = TS_AS_ALL_SINKS;
+		++_textStoreSinkGeneration;
+		_tsfCore = false;
+		sptr_t scenarios = 0;
+		HRESULT sessionResult = S_OK;
+		int grants = 0;
+		{
+			const auto composition = get_strong().as<ITfContextOwnerCompositionSink>();
+			const auto before = _compositionCount;
+			BOOL accepted = FALSE;
+			require(composition->OnStartComposition(nullptr, nullptr) == E_INVALIDARG && _compositionCount == before,
+				"A null composition acceptance output must not create composition state.");
+			require(composition->OnStartComposition(nullptr, &accepted) == S_OK && accepted && _compositionCount == before + 1 &&
+				composition->OnStartComposition(nullptr, nullptr) == E_INVALIDARG && _compositionCount == before + 1 &&
+				composition->OnEndComposition(nullptr) == S_OK && _compositionCount == before,
+				"Invalid nested composition admission changed the valid composition lifetime.");
+			++scenarios;
+		}
+		{
+			struct RestoreWidth
+			{
+				WinUIEditor::MainWrapper &wrapper;
+				int width;
+				~RestoreWidth() { wrapper.Width(width); }
+			} restoreWidth{*_mainWrapper, _mainWrapper->Width()};
+			_mainWrapper->Width(0);
+			require(GetTextRectangle().Empty(), "The screen-ext fixture must have a genuinely empty/inverted text viewport.");
+			sink->granted = [&](DWORD)
+			{
+				RECT rectangle{1, 2, 3, 4};
+				_textStoreFault = 13;
+				const auto status = GetScreenExt(0, &rectangle);
+				_textStoreFault = 0;
+				require(status == TS_E_NOLAYOUT && !rectangle.left && !rectangle.top && !rectangle.right && !rectangle.bottom,
+					"An empty text viewport must not enter the projected rectangle transform.");
+				return S_OK;
+			};
+			require(RequestLock(TS_LF_READ | TS_LF_SYNC, &sessionResult) == S_OK && sessionResult == S_OK && settled(),
+				"The screen-ext fixture failed its real synchronous text-store session.");
+			++scenarios;
+		}
+		sink->granted = [&](DWORD) { ++grants; return S_OK; };
+		for (const auto flags : {DWORD{0}, DWORD{TS_LF_SYNC}, DWORD{4}, DWORD{TS_LF_READ | 8}})
+			require(RequestLock(flags, &sessionResult) == E_INVALIDARG && grants == 0 && settled(),
+				"Invalid classic TSF access flags granted or retained a lock.");
+		++scenarios;
+
+		// Connection attempts commit atomically, and identity controls both the
+		// repeat-advise mask and retirement of accepted rights.
+		TextStoreProbeIdentity unrelated;
+		const auto sinkIdentity = sink.as<IUnknown>();
+		require(AdviseSink(IID_ITextStoreACPSink, nullptr, TS_AS_ALL_SINKS) == E_INVALIDARG &&
+			AdviseSink(IID_IUnknown, sinkIdentity.get(), TS_AS_ALL_SINKS) == E_INVALIDARG &&
+			AdviseSink(IID_ITextStoreACPSink, &unrelated, TS_AS_ALL_SINKS) == CONNECT_E_ADVISELIMIT &&
+			UnadviseSink(nullptr) == E_INVALIDARG && UnadviseSink(&unrelated) == CONNECT_E_NOCONNECTION &&
+			AdviseSink(IID_ITextStoreACPSink, sinkIdentity.get(), TS_AS_TEXT_CHANGE) == S_OK && _textStoreSinkMask == TS_AS_TEXT_CHANGE,
+			"Text-store sink identity, null validation or repeat-advise mask is inconsistent.");
+		require(UnadviseSink(sinkIdentity.get()) == S_OK && !_sinkUnk && !_tfTextStoreACPSink &&
+			AdviseSink(IID_ITextStoreACPSink, &unrelated, TS_AS_ALL_SINKS) == CONNECT_E_ADVISELIMIT && !_sinkUnk && !_tfTextStoreACPSink &&
+			unrelated.references == 1 && UnadviseSink(sinkIdentity.get()) == CONNECT_E_NOCONNECTION &&
+			AdviseSink(IID_ITextStoreACPSink, sinkIdentity.get(), TS_AS_ALL_SINKS) == S_OK,
+			"A failed sink QI left a partial connection or unadvise prevented a new connection.");
+		++scenarios;
+
+		// RequestLock returns before queued application callbacks run. Invoke
+		// the actual timer dispatcher afterward to inspect failures/recovery.
+		int failed = 0, remaining = 0;
+		sink->granted = [&](DWORD)
+		{
+			notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&] { ++failed; winrt::throw_hresult(E_ABORT); }));
+			notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&] { ++remaining; }));
+			return S_OK;
+		};
+		require(RequestLock(TS_LF_READWRITE | TS_LF_SYNC, &sessionResult) == S_OK &&
+			failed == 0 && remaining == 0 && _lock == NONE && _textStoreDrainScheduled,
+			"Classic TSF dispatched application notifications inside RequestLock.");
+		require(DispatchTextStoreQueues() == E_ABORT && failed == 1 && remaining == 0 && _lock == NONE &&
+			_textStoreDrainScheduled && notifyq.size() == 1,
+			"A failed deferred notification lost its remaining queue or its scheduled retry.");
+		sink->granted = [](DWORD) { return S_OK; };
+		require(DispatchTextStoreQueues() == S_OK && remaining == 1 &&
+			notifyq.empty() && settled(), "Classic TSF did not recover the remaining queue exactly once.");
+		++scenarios;
+
+		// A nested accepted upgrade survives either a throwing or failing outer
+		// grant. A later notification failure retains its armed retry as well.
+		for (const bool throws : {false, true})
+		{
+			int upgraded = 0;
+			sink->granted = [&](DWORD flags) -> HRESULT
+			{
+				if (flags == TS_LF_READWRITE) { ++upgraded; return S_OK; }
+				HRESULT accepted = E_FAIL;
+				require(RequestLock(TS_LF_READWRITE, &accepted) == S_OK && accepted == TS_S_ASYNC,
+					"The failing outer grant did not acknowledge its nested asynchronous upgrade.");
+				_multiInsert = _multiCorrect = 7;
+				notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([] { winrt::throw_hresult(E_FAIL); }));
+				if (throws) winrt::throw_hresult(E_ABORT);
+				return E_ABORT;
+			};
+			require(RequestLock(TS_LF_READ | TS_LF_SYNC, &sessionResult) == (throws ? E_ABORT : S_OK) &&
+				(throws || sessionResult == E_ABORT) && _lock == NONE && _lockAsync == NONE &&
+				!_multiInsert && !_multiCorrect && _deferredLock == READWRITE && _textStoreDrainScheduled,
+				"Classic TSF outer failure dropped accepted rights, leaked state or replaced its primary failure.");
+			require(DispatchTextStoreQueues() == E_FAIL && upgraded == 0 && _deferredLock == READWRITE &&
+				_textStoreDrainScheduled, "A failed deferred notification dropped accepted asynchronous rights.");
+			require(DispatchTextStoreQueues() == S_OK && upgraded == 1 && settled(),
+				"The armed retry did not serve the accepted upgrade after the outer and notification failures.");
+			++scenarios;
+		}
+		grants = 0;
+		sink->granted = [&](DWORD flags)
+		{
+			++grants;
+			if (flags == TS_LF_READ)
+			{
+				HRESULT upgraded = E_FAIL;
+				require(RequestLock(TS_LF_READWRITE, &upgraded) == S_OK && upgraded == TS_S_ASYNC,
+					"Classic TSF lost the supported asynchronous read-to-write upgrade.");
+			}
+			else require(flags == TS_LF_READWRITE, "Classic TSF granted an invalid access mode.");
+			return S_OK;
+		};
+		require(RequestLock(TS_LF_READ | TS_LF_SYNC, &sessionResult) == S_OK && grants == 1 && _textStoreDrainScheduled,
+			"Classic TSF did not defer its acknowledged read-to-write upgrade.");
+		require(DispatchTextStoreQueues() == S_OK && grants == 2 && settled(),
+			"Classic TSF did not finish a successful deferred upgraded session.");
+		++scenarios;
+
+		resetDocument(false);
+		grants = 0;
+		int changes = 0;
+		sink->changed = [&](const TS_TEXTCHANGE &)
+		{
+			require(!_requestLockDepth && _lock == NONE, "TSF OnTextChange ran inside RequestLock or a document lock.");
+			++changes;
+		};
+		sink->granted = [&](DWORD access)
+		{
+			++grants;
+			if (access == TS_LF_READ)
+				notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&]
+				{
+					require(!_requestLockDepth && _lock == NONE, "The post-grant callback still owns a classic TSF lock.");
+					HRESULT deferred = E_FAIL;
+					require(RequestLock(TS_LF_READWRITE, &deferred) == S_OK && deferred == TS_S_ASYNC,
+						"A write request during deferred application changes was not acknowledged.");
+					require(RequestLock(TS_LF_READ, &deferred) == S_OK && deferred == TS_S_ASYNC && _deferredLock == READWRITE,
+						"A later read downgraded an accepted asynchronous write request.");
+					require(RequestLock(TS_LF_READ | TS_LF_SYNC, &deferred) == S_OK && deferred == TS_E_SYNCHRONOUS &&
+						_deferredLock == READWRITE, "A rejected synchronous request discarded accepted asynchronous rights.");
+				}));
+			else
+			{
+				require(access == TS_LF_READWRITE, "Deferred TSF rights did not retain write access.");
+				msgq.push(std::make_unique<TextStoreQueueProbeMessage>([&]
+				{
+					require(!_requestLockDepth && _lock == NONE, "An application edit ran in the granting lock session.");
+					WndProc(Message::AddText, 1, reinterpret_cast<sptr_t>("x"));
+				}));
+			}
+			return S_OK;
+		};
+		require(RequestLock(TS_LF_READ | TS_LF_SYNC, &sessionResult) == S_OK && grants == 1 && changes == 0,
+			"The initial read request dispatched a post-grant application change.");
+		require(DispatchTextStoreQueues() == S_OK && grants == 2 && changes == 0 && _textStoreDrainScheduled,
+			"An acknowledged post-grant write was lost, or its new edit ran in the same drain.");
+		require(DispatchTextStoreQueues() == S_OK && changes == 1 && settled(),
+			"The later application edit was not reported outside RequestLock exactly once.");
+		sink->changed = {};
+		sink->granted = [](DWORD) { return S_OK; };
+		++scenarios;
+
+		resetDocument(false);
+		pdoc->TentativeStart();
+		WndProc(Message::AddText, 1, reinterpret_cast<sptr_t>("t"));
+		grants = changes = 0;
+		sink->granted = [&](DWORD access) { require(access == TS_LF_READWRITE, "Tentative preparation granted the wrong rights."); ++grants; return S_OK; };
+		sink->changed = [&](const TS_TEXTCHANGE &)
+		{
+			require(!_requestLockDepth && _lock == NONE, "Tentative undo reported a text change inside RequestLock.");
+			++changes;
+		};
+		require(msgq.empty() && notifyq.empty() && settled() && !_textStoreQueueTimer.IsEnabled(),
+			"The rejected-sync fixture must begin with no asynchronous work.");
+		for (const auto fault : std::array<uint8_t, 3>{0, 19, 20})
+		{
+			_textStoreFault = fault;
+			require(RequestLock(TS_LF_READWRITE | TS_LF_SYNC, &sessionResult) == S_OK &&
+				sessionResult == TS_E_SYNCHRONOUS && grants == 0 && pdoc->TentativeActive() && settled() && !_textStoreQueueTimer.IsEnabled(),
+				"A rejected synchronous request scheduled nonexistent work or entered the failing timer Start path.");
+		}
+		_textStoreFault = 0;
+		int rejectedQueued = 0;
+		notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&] { ++rejectedQueued; }));
+		require(RequestLock(TS_LF_READWRITE | TS_LF_SYNC, &sessionResult) == S_OK &&
+			sessionResult == TS_E_SYNCHRONOUS && _textStoreDrainScheduled && _textStoreQueueTimer.IsEnabled() &&
+			DispatchTextStoreQueues() == S_OK && rejectedQueued == 1 && settled() && pdoc->TentativeActive(),
+			"Rejected synchronous admission must still schedule and drain existing application work.");
+		require(RequestLock(TS_LF_READWRITE, &sessionResult) == S_OK && sessionResult == TS_S_ASYNC,
+			"Tentative application changes did not retain an asynchronous write request.");
+		require(DispatchTextStoreQueues() == S_OK && grants == 1 && changes > 0 && !pdoc->TentativeActive() &&
+			AutomationText(0, pdoc->Length()) == L"aa\rbb" && settled(),
+			"Tentative application preparation did not finish before the deferred write grant.");
+		sink->changed = {};
+		sink->granted = [](DWORD) { return S_OK; };
+		++scenarios;
+
+		struct Utf8Change { std::string_view raw; LONG units; };
+		for (const auto fixture : std::array{
+			Utf8Change{std::string_view("\xc3(", 2), 2}, Utf8Change{std::string_view("\xe1\x80", 2), 2},
+			Utf8Change{"\xef\xbf\xbf" "a", 2}, Utf8Change{"\xef\xbf\xbf\na", 3},
+			Utf8Change{"\xef\xb7\x90" "a", 2}, Utf8Change{"\xf0\x9f\xbf\xbf" "a", 3}})
+		{
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+			TS_TEXTCHANGE change{};
+			sink->changed = [&](const TS_TEXTCHANGE &value) { change = value; };
+			WndProc(Message::AddText, fixture.raw.size(), reinterpret_cast<sptr_t>(fixture.raw.data()));
+			LONG last = -1;
+			{
+				TextStoreLockSession read(*this, READONLY);
+				require(GetEndACP(&last) == S_OK, "The UTF-8 fixture could not read its actual ACP end under the granted lock.");
+				read.Finish();
+			}
+			require(change.acpStart == 0 && change.acpOldEnd == 0 && change.acpNewEnd == fixture.units && last == fixture.units,
+				"UTF-8 text-change notifications, noncharacter scalars and the maintained ACP end disagree.");
+			WndProc(Message::ClearAll, 0, 0);
+			require(change.acpStart == 0 && change.acpOldEnd == fixture.units && change.acpNewEnd == 0,
+				"UTF-8 insertion/deletion notifications disagree on ACP units.");
+			sink->changed = {};
+		}
+		++scenarios;
+		struct LegacyChange { int codePage; CharacterSet characterSet; std::string_view raw; LONG units; };
+		for (const auto &fixture : std::array{
+			LegacyChange{932, CharacterSet::Default, std::string_view("\x81 ", 2), 2},
+			LegacyChange{932, CharacterSet::Default, std::string_view("\x81\n" "a", 3), 3},
+			LegacyChange{0, CharacterSet::ShiftJis, std::string_view("\x82\xa0", 2), 2},
+			LegacyChange{932, CharacterSet::Ansi, std::string_view("\x82\xa0", 2), 1}})
+		{
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+			WndProc(Message::SetCodePage, fixture.codePage, 0);
+			WndProc(Message::StyleSetCharacterSet, StyleDefault, static_cast<sptr_t>(fixture.characterSet));
+			TS_TEXTCHANGE change{};
+			sink->changed = [&](const TS_TEXTCHANGE &value) { change = value; };
+			WndProc(Message::AddText, fixture.raw.size(), reinterpret_cast<sptr_t>(fixture.raw.data()));
+			LONG last = -1;
+			{
+				TextStoreLockSession read(*this, READONLY);
+				require(GetEndACP(&last) == S_OK, "The malformed DBCS fixture could not read the actual ACP end under its lock.");
+				read.Finish();
+			}
+			require(last == fixture.units &&
+				change.acpStart == 0 && change.acpOldEnd == 0 && change.acpNewEnd == last,
+				"A malformed DBCS lead swallowed a following space or line ending in its text-change notification.");
+			WndProc(Message::ClearAll, 0, 0);
+			require(change.acpStart == 0 && change.acpOldEnd == last && change.acpNewEnd == 0,
+				"Malformed DBCS insertion/deletion notifications disagree with the document ACP count.");
+			sink->changed = {};
+		}
+		WndProc(Message::SetCodePage, CpUtf8, 0);
+		WndProc(Message::StyleSetCharacterSet, StyleDefault, static_cast<sptr_t>(CharacterSet::Default));
+		++scenarios;
+
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+		WndProc(Message::SetCodePage, 932, 0);
+		WndProc(Message::AddText, 1, reinterpret_cast<sptr_t>("\x81"));
+		int queuedChanges = 0;
+		sink->changed = [&](const TS_TEXTCHANGE &change)
+		{
+			const TS_TEXTCHANGE expected = queuedChanges++ == 0 ? TS_TEXTCHANGE{0, 1, 1} : TS_TEXTCHANGE{0, 0, 1};
+			require(change.acpStart == expected.acpStart && change.acpOldEnd == expected.acpOldEnd && change.acpNewEnd == expected.acpNewEnd,
+				"A queued text-change notification recomputed boundaries after a later neighboring edit.");
+		};
+		{
+			TextStoreLockSession session(*this, READWRITE, true, true);
+			_fromNotifyQueue = true;
+			pdoc->InsertString(1, "@");
+			pdoc->InsertString(0, "q");
+			_fromNotifyQueue = false;
+			session.Finish();
+		}
+		require(queuedChanges == 0 && _textStoreDrainScheduled && DispatchTextStoreQueues() == S_OK &&
+			queuedChanges == 2 && settled() && AutomationText(0, pdoc->Length()) == L"q\u3000",
+			"Queued DBCS boundary changes were lost or no longer describe their original document versions.");
+		sink->changed = {};
+		WndProc(Message::SetCodePage, CpUtf8, 0);
+		++scenarios;
+
+		struct MutationCase
+		{
+			const char *source;
+			Sci::Position start, end;
+			std::wstring_view text, expected;
+			TS_TEXTCHANGE change;
+			LONG insertionStart, insertionEnd;
+			int codePage{CpUtf8};
+			bool overtype{}, multi{};
+		};
+		for (const bool atSelection : {false, true})
+			for (const auto &fixture : std::array{
+				MutationCase{"", 0, 0, L"\u4f60\u597d", L"\u4f60\u597d", {0, 0, 2}, 0, 2},
+				MutationCase{"", 0, 0, L"\u00e9a", L"\u00e9a", {0, 0, 2}, 0, 2},
+				MutationCase{"", 0, 0, L"\U0001f600a", L"\U0001f600a", {0, 0, 3}, 0, 3},
+				MutationCase{"\x81", 1, 1, L"@", L"\u3000", {0, 1, 1}, 0, 1, 932},
+				MutationCase{"A\xf0\x9f\x98\x80" "B", 1, 5, L"\u00e9", L"A\u00e9B", {1, 3, 2}, 1, 2},
+				MutationCase{"ab", 0, 0, L"\U0001f600", L"\U0001f600b", {0, 1, 2}, 0, 2, CpUtf8, true},
+				MutationCase{"aa\rbb", 3, 3, L"\u00e9", L"\u00e9aa\r\u00e9bb", {0, 3, 5}, 0, 1, CpUtf8, false, true}})
+			{
+				inOverstrike = false;
+				WndProc(Message::ClearAll, 0, 0);
+				WndProc(Message::SetCodePage, fixture.codePage, 0);
+				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(fixture.source));
+				WndProc(Message::SetSel, fixture.start, fixture.end);
+				multipleSelection = additionalSelectionTyping = fixture.multi;
+				if (fixture.multi) { WndProc(Message::AddSelection, 0, 0); WndProc(Message::SetMainSelection, 1, 0); }
+				inOverstrike = fixture.overtype;
+				TextStoreLockSession session(*this, READWRITE);
+				TS_TEXTCHANGE actual{};
+				LONG start = -1, end = -1;
+				const auto status = atSelection ? InsertTextAtSelection(0, fixture.text.data(), static_cast<ULONG>(fixture.text.size()), &start, &end, &actual) :
+					SetText(0, static_cast<LONG>(DocPositionToAcp(SelectionStart().Position())), static_cast<LONG>(DocPositionToAcp(SelectionEnd().Position())),
+						fixture.text.data(), static_cast<ULONG>(fixture.text.size()), &actual);
+				TS_SELECTION_ACP selection{};
+				ULONG fetched = 0;
+				require(status == S_OK && actual.acpStart == fixture.change.acpStart && actual.acpOldEnd == fixture.change.acpOldEnd &&
+					actual.acpNewEnd == fixture.change.acpNewEnd && AutomationText(0, pdoc->Length()) == fixture.expected &&
+					GetSelection(TS_DEFAULT_SELECTION, 1, &selection, &fetched) == S_OK && fetched == 1 &&
+					selection.acpStart == fixture.insertionEnd && selection.acpEnd == fixture.insertionEnd &&
+					(!atSelection || (start == fixture.insertionStart && end == fixture.insertionEnd)),
+					"A TSF mutator confused its aggregate text-change interval with the actual main insertion range.");
+				session.Finish();
+				require(settled() && !_textInputNotification && _shouldNotifyTsf,
+					"A raw TSF mutator retained its suppressed notification collector or session state.");
+				++scenarios;
+			}
+		// CP0 retains single-byte geometry even when its font charset encodes
+		// a BMP character as two bytes. The main insertion is the last two ACPs.
+		for (const bool atSelection : {false, true})
+		{
+			inOverstrike = false;
+			multipleSelection = additionalSelectionTyping = false;
+			WndProc(Message::SetCodePage, 0, 0);
+			WndProc(Message::StyleSetCharacterSet, StyleDefault, static_cast<sptr_t>(CharacterSet::ShiftJis));
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
+			WndProc(Message::SetSel, 2, 2);
+			multipleSelection = additionalSelectionTyping = true;
+			WndProc(Message::AddSelection, 0, 0);
+			WndProc(Message::SetMainSelection, 0, 0);
+			require(CodePageOfDocument() == 932 && pdoc->dbcsCodePage == 0,
+				"The legacy insertion fixture did not establish distinct encoding and document geometry.");
+			TextStoreLockSession session(*this, READWRITE);
+			TS_TEXTCHANGE change{};
+			LONG start = -1, end = -1;
+			const auto status = atSelection ? InsertTextAtSelection(0, L"\u3042", 1, &start, &end, &change) : SetText(0, 2, 2, L"\u3042", 1, &change);
+			std::string raw(static_cast<size_t>(pdoc->Length()), '\0');
+			pdoc->GetCharRange(raw.data(), 0, pdoc->Length());
+			TS_SELECTION_ACP selection{};
+			ULONG fetched = 0;
+			require(status == S_OK && raw == std::string_view("\x82\xa0" "ab\x82\xa0", 6) &&
+				change.acpStart == 0 && change.acpOldEnd == 2 && change.acpNewEnd == 6 &&
+				GetSelection(TS_DEFAULT_SELECTION, 1, &selection, &fetched) == S_OK && fetched == 1 &&
+				selection.acpStart == 6 && selection.acpEnd == 6 && (!atSelection || (start == 4 && end == 6)),
+				"A legacy multi-caret mutator confused UTF16 input length with its actual encoded main insertion range.");
+			session.Finish();
+			require(settled(), "The legacy multi-caret insertion retained transient text-store state.");
+			++scenarios;
+		}
+		inOverstrike = false;
+		WndProc(Message::StyleSetCharacterSet, StyleDefault, static_cast<sptr_t>(CharacterSet::Default));
+		WndProc(Message::SetCodePage, CpUtf8, 0);
+
+		// Accepted rights are consumed when the callback is entered, rather
+		// than when visual preparation begins. Cover both coalescing orders.
+		for (const auto fault : std::array<uint8_t, 2>{7, 8})
+		{
+			resetDocument(false);
+			grants = 0;
+			sink->granted = [&](DWORD access)
+			{
+				require(access == TS_LF_READWRITE, "A retried pre-grant failure lost accepted write access.");
+				++grants;
+				return S_OK;
+			};
+			notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([] {}));
+			require(RequestLock(fault == 7 ? TS_LF_READWRITE : TS_LF_READ, &sessionResult) == S_OK &&
+				sessionResult == TS_S_ASYNC && grants == 0, "The pre-grant fixture did not acknowledge deferred rights.");
+			_textStoreFault = fault;
+			require(DispatchTextStoreQueues() == E_ABORT && grants == 0 && _deferredLock == READWRITE &&
+				_textStoreDrainScheduled && !_drainingTextStoreQueues && _lock == NONE,
+				"A preparation exception discarded or downgraded accepted rights before callback delivery.");
+			_textStoreFault = 0;
+			require(DispatchTextStoreQueues() == S_OK && grants == 1 && settled(),
+				"The armed retry did not deliver accepted rights after pre-grant failure.");
+			++scenarios;
+		}
+		grants = 0;
+		sink->granted = [&](DWORD) -> HRESULT { ++grants; winrt::throw_hresult(E_ABORT); };
+		notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([] {}));
+		require(RequestLock(TS_LF_READWRITE, &sessionResult) == S_OK && sessionResult == TS_S_ASYNC,
+			"The entered-callback fixture did not acknowledge deferred rights.");
+		require(DispatchTextStoreQueues() == E_ABORT && grants == 1 && settled() &&
+			DispatchTextStoreQueues() == S_OK && grants == 1,
+			"A throwing callback that was already entered was incorrectly granted a second time.");
+		sink->granted = [](DWORD) { return S_OK; };
+		++scenarios;
+
+		// A document-swap notification may disconnect its sink reentrantly.
+		// Never send the following selection change through that retired sink.
+		resetDocument(false);
+		int selections = 0;
+		changes = 0;
+		sink->selected = [&] { ++selections; };
+		sink->changed = [&](const TS_TEXTCHANGE &)
+		{
+			++changes;
+			require(UnadviseSink(sinkIdentity.get()) == S_OK, "A text-change callback could not retire its connection.");
+		};
+		OnSetDocPointer(0, 0);
+		require(changes == 1 && selections == 0 && !_tfTextStoreACPSink,
+			"A document swap used a disconnected sink for its follow-up selection notification.");
+		sink->changed = {}; sink->selected = {};
+		require(AdviseSink(IID_ITextStoreACPSink, sinkIdentity.get(), TS_AS_ALL_SINKS) == S_OK,
+			"A retired document-swap sink could not reconnect.");
+		WndProc(Message::SetCodePage, CpUtf8, 0);
+		++scenarios;
+
+		// Re-advising inside a granted session cannot grant the new connection
+		// reentrantly or transfer the retired connection's accepted upgrade.
+		auto nextSink = winrt::make_self<TextStoreProbeSink>();
+		const auto nextIdentity = nextSink.as<IUnknown>();
+		grants = 0;
+		nextSink->granted = [&](DWORD access) { require(access == TS_LF_READWRITE, "Reconnected sink lost write rights."); ++grants; return S_OK; };
+		sink->granted = [&](DWORD) -> HRESULT
+		{
+			require(UnadviseSink(sinkIdentity.get()) == S_OK &&
+				AdviseSink(IID_ITextStoreACPSink, nextIdentity.get(), TS_AS_ALL_SINKS) == S_OK,
+				"A granted sink could not atomically retire and replace its connection.");
+			HRESULT nested = E_FAIL;
+			require(RequestLock(TS_LF_READWRITE, &nested) == S_OK && nested == TS_S_ASYNC && grants == 0,
+				"A new sink was granted inside the retired connection's active session.");
+			return S_OK;
+		};
+		require(RequestLock(TS_LF_READ | TS_LF_SYNC, &sessionResult) == S_OK && grants == 0 &&
+			DispatchTextStoreQueues() == S_OK && grants == 1 && settled(),
+			"The deferred dispatcher did not serve the new connection's accepted rights exactly once.");
+		require(UnadviseSink(nextIdentity.get()) == S_OK &&
+			AdviseSink(IID_ITextStoreACPSink, sinkIdentity.get(), TS_AS_ALL_SINKS) == S_OK,
+			"The reconnection fixture could not restore the original connection.");
+		sink->granted = [](DWORD) { return S_OK; };
+		++scenarios;
+
+		resetDocument(false);
+		int staleChanges = 0, sinkSwaps = 0;
+		nextSink->changed = [&](const TS_TEXTCHANGE &) { ++staleChanges; };
+		{
+			using WndProcFunction = decltype(_wndProc);
+			struct RestoreWndProc
+			{
+				WndProcFunction &current;
+				WndProcFunction previous;
+				~RestoreWndProc() noexcept { current = std::move(previous); }
+			} callback{_wndProc, _wndProc};
+			_wndProc = [&, previous = callback.previous](auto const &owner, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT
+			{
+				const auto result = previous ? previous(owner, message, wParam, lParam) : 0;
+				if (message == WM_NOTIFY && !sinkSwaps)
+				{
+					const auto notification = reinterpret_cast<const NotificationData *>(lParam);
+					if (notification->nmhdr.code == Notification::Modified && FlagSet(notification->modificationType, ModificationFlags::InsertText))
+					{
+						++sinkSwaps;
+						require(UnadviseSink(sinkIdentity.get()) == S_OK &&
+							AdviseSink(IID_ITextStoreACPSink, nextIdentity.get(), TS_AS_ALL_SINKS) == S_OK,
+							"An insertion observer could not replace its classic TSF connection.");
+					}
+				}
+				return result;
+			};
+			ProcessCharacterReceivedMessage(u'\u00e9');
+			require(sinkSwaps == 1 && staleChanges == 0 && AutomationText(0, pdoc->Length()) == L"aa\r\u00e9bb",
+				"Direct character input reported an edit preceding the replacement sink's connection.");
+			ProcessCharacterReceivedMessage(u'\u00e9');
+			require(staleChanges == 1, "The replacement sink did not receive its later real character edit exactly once.");
+		}
+		nextSink->changed = {};
+		require(UnadviseSink(nextIdentity.get()) == S_OK &&
+			AdviseSink(IID_ITextStoreACPSink, sinkIdentity.get(), TS_AS_ALL_SINKS) == S_OK,
+			"The character-input fixture could not restore its original sink.");
+		++scenarios;
+
+		// These faults enter the actual raw mutator vtables, rather than merely
+		// testing the exception helper in isolation. The partial edit is retained.
+		sink->granted = [](DWORD) { return S_OK; };
+		for (const auto fault : std::array<uint8_t, 5>{1, 2, 3, 4, 6})
+		{
+			resetDocument(false);
+			TextStoreLockSession session(*this, READWRITE);
+			_textStoreFault = fault;
+			TS_SELECTION_ACP selection{0, 0, {TS_AE_END, FALSE}};
+			TS_TEXTCHANGE change{};
+			LONG start = 0, end = 0;
+			const auto hr = fault == 1 || fault == 6 ? SetSelection(1, &selection) :
+				fault == 2 ? SetText(0, 3, 3, L"x", 1, &change) :
+				fault == 3 ? InsertTextAtSelection(0, L"x", 1, &start, &end, &change) : OnEndComposition(nullptr);
+			require(hr == (fault == 6 ? E_OUTOFMEMORY : E_ABORT), "A raw TSF mutation leaked or masked its C++ exception.");
+			_textStoreFault = 0;
+			session.Finish();
+			require(settled(), "A failed raw TSF mutation retained transient session state.");
+			++scenarios;
+		}
+
+		for (const bool previous : {false, true})
+		{
+			resetDocument(false);
+			_shouldNotifyTsf = previous;
+			_textStoreFault = 9;
+			HRESULT thrown = S_OK;
+			try { ProcessCharacterReceivedMessage(u'\u00e9'); } catch (...) { thrown = winrt::to_hresult(); }
+			_textStoreFault = 0;
+			require(thrown == E_ABORT && _shouldNotifyTsf == previous && AutomationText(0, pdoc->Length()) == L"aa\rbb",
+				"A failed direct character insertion changed the previous TSF notification policy.");
+			_shouldNotifyTsf = true;
+			changes = 0;
+			sink->changed = [&](const TS_TEXTCHANGE &) { ++changes; };
+			ProcessCharacterReceivedMessage(u'\u00e9');
+			require(changes == 1 && _shouldNotifyTsf && AutomationText(0, pdoc->Length()) == L"aa\r\u00e9bb",
+				"A later real character insertion remained muted or reported duplicate TSF text changes.");
+			sink->changed = {};
+			++scenarios;
+		}
+
+		const auto callTip = winrt::make_self<CallTipCallback>(_mainWrapper, get_strong()).as<IVirtualSurfaceUpdatesCallbackNative>();
+		for (const auto fault : std::array<uint8_t, 2>{10, 11})
+		{
+			_textStoreFault = fault;
+			require(callTip->UpdatesNeeded() == (fault == 10 ? E_ABORT : E_OUTOFMEMORY),
+				"The raw CallTip surface callback allowed a native exception across its COM ABI.");
+			_textStoreFault = 0;
+			++scenarios;
+		}
+
+		struct InputCase
+		{
+			const char *source;
+			Sci::Position start, end;
+			std::u16string_view input;
+			std::wstring_view expected;
+			TS_TEXTCHANGE change;
+			LONG caret;
+			bool overtype{}, multi{};
+			int blocked{}; // Read-only, actual native read lease, protected style, or masked public notifications.
+			int codePage{CpUtf8};
+		};
+		for (const bool core : {false, true})
+		{
+			size_t inputCase = 0;
+			for (const auto &fixture : std::array{
+				InputCase{"", 0, 0, u"\xdc00", L"\ufffd", {0, 0, 1}, 1},
+				InputCase{"ab", 0, 0, u"\u00e9", L"ab", {}, 0, false, false, 1},
+				InputCase{"ab", 0, 0, u"\u00e9", L"ab", {}, 0, false, false, 2},
+				InputCase{"ab", 0, 1, u"\u00e9", L"ab", {}, 0, false, false, 3},
+				InputCase{"ab", 0, 0, u"\u00e9", L"\u00e9ab", {0, 0, 1}, 1},
+				InputCase{"ab", 0, 0, u"\u00e9", L"\u00e9b", {0, 1, 1}, 1, true},
+				InputCase{"\xf0\x9f\x98\x80" "b", 0, 0, u"\u00e9", L"\u00e9b", {0, 2, 1}, 1, true},
+				InputCase{"A\xf0\x9f\x98\x80" "B", 1, 5, u"\u00e9", L"A\u00e9B", {1, 3, 2}, 2},
+				InputCase{"a\r\nb", 1, 3, u"\u00e9", L"a\u00e9b", {1, 3, 2}, 2},
+				InputCase{"aa\rbb", 3, 3, u"\u00e9", L"\u00e9aa\r\u00e9bb", {0, 3, 5}, 5, false, true},
+				InputCase{"aa\rbb", 3, 3, u"\u00e9", L"\u00e9a\r\u00e9b", {0, 4, 4}, 4, true, true},
+				InputCase{"ab", 0, 0, u"\U0001f600", L"\U0001f600ab", {0, 0, 2}, 2},
+				InputCase{"ab", 0, 0, u"\U0001f600", L"\U0001f600b", {0, 1, 2}, 2, true},
+				InputCase{"ab", 0, 0, u"\u00e9", L"\u00e9ab", {0, 0, 1}, 1, false, false, 4},
+				InputCase{"\x81", 1, 1, u"@", L"\u3000", {0, 1, 1}, 1, false, false, 0, 932}})
+			{
+				const auto caseIndex = inputCase++;
+				struct RestoreInput
+				{
+					ScintillaWinUI &owner;
+					winrt::Windows::UI::Text::Core::CoreTextEditContext context;
+					ModificationFlags mask;
+					bool overtype, changeable, readOnly, core, keyConsumed, lease{}, protectionChanged{};
+					void RestoreProtection()
+					{
+						if (!protectionChanged) return;
+						owner.WndProc(Message::StyleSetChangeable, 0, changeable);
+						owner.RefreshStyleData();
+						const bool expected = std::any_of(owner.vs.styles.begin(), owner.vs.styles.end(),
+							[](const auto &style) { return style.IsProtected(); });
+						if (owner.vs.ProtectionActive() != expected) throw std::runtime_error("The protected-input fixture did not restore its actual style cache.");
+						protectionChanged = false;
+					}
+					~RestoreInput() noexcept
+					{
+						if (lease) owner.ReleaseReadLease();
+						owner.pdoc->SetReadOnly(readOnly);
+						try { RestoreProtection(); } catch (...) { owner.errorStatus = Status::Failure; }
+						owner.inOverstrike = overtype;
+						owner.modEventMask = mask;
+						owner._editContext = context;
+						owner._tsfCore = core;
+						owner.lastKeyDownConsumed = keyConsumed;
+					}
+				} inputState{*this, _editContext, modEventMask, inOverstrike, vs.styles[0].changeable, pdoc->IsReadOnly(), _tsfCore, lastKeyDownConsumed};
+				_tsfCore = false;
+				_tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+				WndProc(Message::ClearAll, 0, 0);
+				WndProc(Message::SetCodePage, fixture.codePage, 0);
+				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(fixture.source));
+				WndProc(Message::SetSel, fixture.start, fixture.end);
+				multipleSelection = additionalSelectionTyping = fixture.multi;
+				if (fixture.multi) { WndProc(Message::AddSelection, 0, 0); WndProc(Message::SetMainSelection, 0, 0); }
+				inOverstrike = fixture.overtype;
+				lastKeyDownConsumed = false;
+				auto context = winrt::make_self<EditContext>();
+				int notices = 0;
+				const auto sourceBytes = pdoc->Length();
+				const auto sourceUnits = DocPositionToAcp(sourceBytes);
+				struct ClearInputObservers
+				{
+					TextStoreProbeSink &sink;
+					EditContext &context;
+					~ClearInputObservers() noexcept
+					{
+						sink.changed = nullptr;
+						context.changed = nullptr;
+						context.selected = nullptr;
+					}
+				} observers{*sink.get(), *context.get()};
+				const auto observe = [&](const TS_TEXTCHANGE &actual)
+				{
+					++notices;
+					if (actual.acpStart != fixture.change.acpStart || actual.acpOldEnd != fixture.change.acpOldEnd ||
+						actual.acpNewEnd != fixture.change.acpNewEnd)
+					{
+						const auto range = [](const TS_TEXTCHANGE &value) {
+							return std::to_string(value.acpStart) + "," + std::to_string(value.acpOldEnd) + "," + std::to_string(value.acpNewEnd);
+						};
+						throw std::runtime_error("Direct input range mismatch: case=" + std::to_string(caseIndex) +
+							" core=" + std::to_string(core) + " cp=" + std::to_string(fixture.codePage) +
+							" blocked=" + std::to_string(fixture.blocked) + " overtype=" + std::to_string(fixture.overtype) +
+							" multi=" + std::to_string(fixture.multi) + " notice=" + std::to_string(notices) +
+							" inputUnits=" + std::to_string(fixture.input.size()) + " sourceBytes=" + std::to_string(sourceBytes) +
+							" sourceUnits=" + std::to_string(sourceUnits) + " documentBytes=" + std::to_string(pdoc->Length()) +
+							" documentUnits=" + std::to_string(DocPositionToAcp(pdoc->Length())) +
+							" expected=[" + range(fixture.change) + "] actual=[" + range(actual) + "]");
+					}
+				};
+				context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection)
+				{
+					observe({range.StartCaretPosition, range.EndCaretPosition, range.StartCaretPosition + length});
+					require(selection.StartCaretPosition == fixture.caret && selection.EndCaretPosition == fixture.caret,
+						"CoreText direct-input reporting did not retain the actual final main selection.");
+				};
+				sink->changed = observe;
+				_tsfCore = core;
+				if (core) _editContext = context.as<CoreTextEditContext>();
+				if (fixture.blocked == 1) pdoc->SetReadOnly(true);
+				if (fixture.blocked == 2) { AcquireReadLease(); inputState.lease = true; }
+				if (fixture.blocked == 3)
+				{
+					inputState.protectionChanged = true;
+					WndProc(Message::StyleSetChangeable, 0, 0);
+					RefreshStyleData();
+					require(vs.ProtectionActive() && RangeContainsProtected(SelectionStart().Position(), SelectionEnd().Position()),
+						"The protected-input fixture did not activate real selection protection.");
+				}
+				if (fixture.blocked == 4) modEventMask = ModificationFlags::None;
+				for (const auto character : fixture.input) ProcessCharacterReceivedMessage(character);
+				require(notices == (fixture.blocked > 0 && fixture.blocked < 4 ? 0 : 1) && _shouldNotifyTsf &&
+					!_textInputNotification && AutomationText(0, pdoc->Length()) == fixture.expected,
+					"Rejected, overtype, selection, CRLF or multi-caret input reported the wrong actual text change.");
+				inputState.RestoreProtection();
+				sink->changed = {};
+				++scenarios;
+			}
+			WndProc(Message::SetCodePage, CpUtf8, 0);
+			resetDocument(false);
+			int notices = 0;
+			const auto observe = [&](const TS_TEXTCHANGE &change)
+			{
+				++notices;
+				require(change.acpStart == 3 && change.acpOldEnd == 3 && change.acpNewEnd == 4,
+					"An interrupted direct-input body lost its completed mutation range.");
+			};
+			struct RestoreInputContext
+			{
+				winrt::Windows::UI::Text::Core::CoreTextEditContext &current, previous;
+				bool &flag;
+				bool value;
+				~RestoreInputContext() noexcept { current = previous; flag = value; }
+			} restoreContext{_editContext, _editContext, _tsfCore, _tsfCore};
+			auto context = winrt::make_self<EditContext>();
+			context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection)
+			{
+				observe({range.StartCaretPosition, range.EndCaretPosition, range.StartCaretPosition + length});
+				require(selection.StartCaretPosition == 4 && selection.EndCaretPosition == 4,
+					"CoreText direct-input unwind reported a stale selection.");
+				if (core) winrt::throw_hresult(E_FAIL);
+			};
+			sink->changed = observe;
+			_tsfCore = core;
+			if (core) _editContext = context.as<CoreTextEditContext>();
+			errorStatus = Status::Ok;
+			_textStoreFault = 12;
+			HRESULT thrown = S_OK;
+			try { ProcessCharacterReceivedMessage(u'\u00e9'); } catch (...) { thrown = winrt::to_hresult(); }
+			_textStoreFault = 0;
+			require(thrown == E_ABORT && notices == 1 && _shouldNotifyTsf && !_textInputNotification &&
+				AutomationText(0, pdoc->Length()) == L"aa\r\u00e9bb" && (!core || errorStatus == Status::Failure),
+				"Direct-input unwind muted a completed edit or failed to restore notification ownership.");
+			sink->changed = {};
+			++scenarios;
+		}
+
+		_tsfCore = true;
+		_tfTextStoreACPSink = nullptr;
+		auto selectionArgs = winrt::make_self<SelectionUpdate>();
+		{
+			TextStoreLockSession outer(*this, READONLY);
+			OnSelectionUpdating(nullptr, selectionArgs.as<CoreTextSelectionUpdatingEventArgs>());
+			require(selectionArgs->result == CoreTextSelectionUpdatingResult::Failed && _lock == READONLY,
+				"A CoreText selection update reported success after failing to acquire its lock.");
+			outer.Finish();
+		}
+		++scenarios;
+
+		for (const int fault : {0, 1, 2})
+		{
+			_tsfCore = false;
+			resetDocument(true);
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			int notices = 0;
+			context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection)
+			{
+				++notices;
+				require(range.StartCaretPosition == 0 && range.EndCaretPosition == 6 && length == 7 &&
+					selection.StartCaretPosition == 5 && selection.EndCaretPosition == 5,
+					"CoreText multi-caret resynchronization described the wrong old/new document.");
+				if (fault == 1) winrt::throw_hresult(E_ABORT);
+			};
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {3, 3}; args->selection = {4, 4}; args->text = L"x";
+			_textStoreFault = fault == 2 ? 5 : 0;
+			HRESULT thrown = S_OK;
+			try { OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>()); }
+			catch (...) { thrown = winrt::to_hresult(); }
+			_textStoreFault = 0;
+			require(thrown == (fault == 1 ? E_ABORT : S_OK) && settled() &&
+				args->result == (fault ? CoreTextTextUpdatingResult::Failed : CoreTextTextUpdatingResult::Succeeded) &&
+				notices == (fault == 2 ? 0 : 1) && AutomationText(0, pdoc->Length()) == L"xaa\rxbb",
+				"CoreText text updates leaked correction state, suppressed a failure, or changed multi-caret semantics.");
+			++scenarios;
+		}
+		for (const bool overtype : {false, true})
+		{
+			_tsfCore = false;
+			resetDocument(true);
+			WndProc(Message::SetMainSelection, 1, 0);
+			inOverstrike = overtype;
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			int notices = 0;
+			context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection)
+			{
+				++notices;
+				require(range.StartCaretPosition == 0 && range.EndCaretPosition == 6 && length == (overtype ? 5 : 7) &&
+					selection.StartCaretPosition == 1 && selection.EndCaretPosition == 1,
+					"CoreText missed a secondary edit that did not move the main insertion endpoint.");
+			};
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {0, 0}; args->selection = {1, 1}; args->text = L"x";
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			require(notices == 1 && args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				AutomationText(0, pdoc->Length()) == (overtype ? L"xa\rxb" : L"xaa\rxbb"),
+				"A successful CoreText update failed to resynchronize an additional caret after the main caret.");
+			inOverstrike = false;
+			++scenarios;
+		}
+		// A completed CoreText session must release its lock before actual
+		// queued keys, including messages appended by notification callbacks.
+		{
+			const auto previousContext = _editContext;
+			struct RestoreContext { decltype(_editContext) &current, previous; ~RestoreContext() { current = previous; } } restoreContext{_editContext, previousContext};
+			_tsfCore = false;
+			_tfTextStoreACPSink = nullptr;
+			multipleSelection = additionalSelectionTyping = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
+			WndProc(Message::SetSel, 2, 2);
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			int changes = 0, selections = 0, reentrant = 0;
+			CoreTextRange textSelection{-1, -1}, lastSelection{-1, -1};
+			struct ClearQueueObservers
+			{
+				EditContext &context;
+				~ClearQueueObservers() noexcept { context.changed = nullptr; context.selected = nullptr; }
+			} observers{*context.get()};
+			context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection) {
+				require(_lock == NONE && range.StartCaretPosition == 1 && range.EndCaretPosition == 2 && length == 0,
+					"Queued Backspace lost its actual CoreText deletion notification.");
+				textSelection = selection;
+				++changes;
+			};
+			context->selected = [&](CoreTextRange selection) {
+				require(_lock == NONE, "Queued key selection was reported inside its completed lock.");
+				lastSelection = selection;
+				++selections;
+			};
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			TextStoreLockSession session(*this, READWRITE);
+			msgq.push(std::make_unique<KeyMessage>(KeyMessage::KeyEventType::KeyDown, winrt::Windows::System::VirtualKey::Back,
+				winrt::Windows::System::VirtualKeyModifiers::None, false));
+			notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&] {
+				msgq.push(std::make_unique<KeyMessage>(KeyMessage::KeyEventType::KeyDown, winrt::Windows::System::VirtualKey::Left,
+					winrt::Windows::System::VirtualKeyModifiers::None, false));
+				msgq.push(std::make_unique<TextStoreQueueProbeMessage>([&] { ++reentrant; }));
+			}));
+			session.Finish();
+			const bool settledNow = settled();
+			const bool textMatches = AutomationText(0, pdoc->Length()) == L"a";
+			// Backspace's text notification carries its updated selection; its
+			// separate UpdateUI is deferred to idle. Left reports selection now.
+			if (!(changes == 1 && textSelection.StartCaretPosition == 1 && textSelection.EndCaretPosition == 1 &&
+				selections == 1 && lastSelection.StartCaretPosition == 0 && lastSelection.EndCaretPosition == 0 &&
+				reentrant == 1 && settledNow && textMatches && sel.MainCaret() == 0))
+				throw std::runtime_error("CoreText queued scenario mismatch: changes=" + std::to_string(changes) +
+					" selections=" + std::to_string(selections) + " reentrant=" + std::to_string(reentrant) +
+					" settled=" + std::to_string(settledNow) + " textMatches=" + std::to_string(textMatches) +
+					" caret=" + std::to_string(sel.MainCaret()) + " anchor=" + std::to_string(sel.MainAnchor()) +
+					" lock=" + std::to_string(static_cast<unsigned>(_lock)) + " async=" + std::to_string(static_cast<unsigned>(_lockAsync)) +
+					" deferred=" + std::to_string(static_cast<unsigned>(_deferredLock)) + " scheduled=" + std::to_string(_textStoreDrainScheduled) +
+					" fromNotify=" + std::to_string(_fromNotifyQueue) + " shouldNotify=" + std::to_string(_shouldNotifyTsf) +
+					" msgq=" + std::to_string(msgq.size()) + " notifyq=" + std::to_string(notifyq.size()) +
+					" processing=" + std::to_string(_processingTextStoreQueues) + " draining=" + std::to_string(_drainingTextStoreQueues) +
+					" multiInsert=" + std::to_string(_multiInsert) + " multiCorrect=" + std::to_string(_multiCorrect) +
+					" contextCurrent=" + std::to_string(_editContext == context.as<CoreTextEditContext>()) +
+					" documentBytes=" + std::to_string(pdoc->Length()) + " documentUnits=" + std::to_string(DocPositionToAcp(pdoc->Length())) +
+					" textSelection=[" + std::to_string(textSelection.StartCaretPosition) + "," + std::to_string(textSelection.EndCaretPosition) +
+					"] lastSelection=[" + std::to_string(lastSelection.StartCaretPosition) + "," + std::to_string(lastSelection.EndCaretPosition) + "]");
+			++scenarios;
+			selections = 0;
+			{
+				TextStoreLockSession outer(*this, READONLY);
+				notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&] {
+					require(_fromNotifyQueue, "The reentrant CoreText fixture did not enter a real notification drain.");
+					TextStoreLockSession nested(*this, READWRITE);
+					require(nested && !_fromNotifyQueue, "A reentrant text-service session inherited application notification origin.");
+					NotificationData update{};
+					update.nmhdr.code = Notification::UpdateUI;
+					update.updated = Update::Selection;
+					NotifyParent(update);
+					nested.Finish();
+					require(_fromNotifyQueue, "A completed reentrant session lost its outer notification origin.");
+				}));
+				outer.Finish();
+			}
+			require(selections == 0 && settled(), "Unlocking queued TSF-owned UI updates echoed a selection already known by the service.");
+			_tsfCore = false;
+			++scenarios;
+		}
+		// A fallback selection still accompanies the mandatory text resync.
+		{
+			_tsfCore = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
+			inOverstrike = true;
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			int notices = 0;
+			context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection) {
+				++notices;
+				require(range.StartCaretPosition == 0 && range.EndCaretPosition == 3 && length == 2 &&
+					selection.StartCaretPosition == 1 && selection.EndCaretPosition == 1,
+					"CoreText fallback selection omitted its corrected document length.");
+			};
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {0, 0}; args->selection = {3, 3}; args->text = L"x";
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			require(notices == 1 && args->result == CoreTextTextUpdatingResult::Succeeded && AutomationText(0, pdoc->Length()) == L"xb" && settled(),
+				"CoreText accepted an overtype edit without reconciling its out-of-range proposed selection.");
+			inOverstrike = false;
+			++scenarios;
+		}
+		for (const auto text : {std::wstring_view(L"\u4f60\u597d"), std::wstring_view(L"\u00e9a"), std::wstring_view(L"\U0001f600a")})
+		{
+			_tsfCore = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {0, 0}; args->selection = {static_cast<int32_t>(text.size()), static_cast<int32_t>(text.size())}; args->text = winrt::hstring{text};
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && AutomationText(0, pdoc->Length()) == text && settled(),
+				"A multi-character non-ASCII CoreText commit threw after changing the document.");
+			++scenarios;
+		}
+		struct CoreSelectionCase { std::wstring_view text, expected; LONG end; Sci::Position caret; };
+		for (const auto &fixture : std::array{
+			CoreSelectionCase{L"x", L"xab", 2, 2}, CoreSelectionCase{L"\u00e9", L"\u00e9ab", 2, 3},
+			CoreSelectionCase{L"\U0001f600", L"\U0001f600ab", 3, 5}})
+		{
+			_tsfCore = false;
+			multipleSelection = additionalSelectionTyping = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {0, 0}; args->selection = {0, fixture.end}; args->text = winrt::hstring{fixture.text};
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && AutomationText(0, pdoc->Length()) == fixture.expected &&
+				sel.MainCaret() == fixture.caret && sel.MainAnchor() == 0 && settled(),
+				"CoreText TextUpdating reversed the active end of its nonempty new selection.");
+			auto selection = winrt::make_self<SelectionUpdate>();
+			selection->selection = {0, fixture.end};
+			OnSelectionUpdating(context.as<CoreTextEditContext>(), selection.as<CoreTextSelectionUpdatingEventArgs>());
+			require(selection->result == CoreTextSelectionUpdatingResult::Succeeded && sel.MainCaret() == fixture.caret && sel.MainAnchor() == 0,
+				"CoreText text and selection updates disagree about the active selection end.");
+			ProcessKeyDownMessage(winrt::Windows::System::VirtualKey::Right, winrt::Windows::System::VirtualKeyModifiers::Shift, false, nullptr);
+			require(sel.MainCaret() == fixture.caret + 1 && sel.MainAnchor() == 0 && settled(),
+				"Shift+Right did not extend the active end established by CoreText's nonempty text-update selection.");
+			++scenarios;
+		}
+		_tsfCore = false;
+		_tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+		{
+			int changes = 0;
+			sink->changed = [&](const TS_TEXTCHANGE &) { ++changes; };
+			lastKeyDownConsumed = false;
+			ProcessCharacterReceivedMessage(0xd800);
+			ProcessCharacterReceivedMessage(u'a');
+			ProcessCharacterReceivedMessage(0xdc00);
+			require(changes == 2 && lastHighSurrogateChar == 0 && AutomationText(0, pdoc->Length()) == L"a\ufffd",
+				"An intervening character retained a stale high surrogate or an isolated low half inserted NUL.");
+			sink->changed = {};
+			++scenarios;
+		}
+		for (const bool replaceContext : {false, true})
+		{
+			_tsfCore = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
+			auto context = winrt::make_self<EditContext>();
+			auto nextContext = winrt::make_self<EditContext>();
+			int originalNotices = 0, replacementNotices = 0, swaps = 0;
+			context->changed = [&](CoreTextRange, int32_t, CoreTextRange) { ++originalNotices; };
+			nextContext->changed = [&](CoreTextRange, int32_t, CoreTextRange) { ++replacementNotices; };
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			using WndProcFunction = decltype(_wndProc);
+			struct RestoreCallback { WndProcFunction &current, previous; ~RestoreCallback() { current = std::move(previous); } } callback{_wndProc, _wndProc};
+			_wndProc = [&](auto const &, UINT message, WPARAM, LPARAM) -> LRESULT {
+				if (message == WM_NOTIFY && swaps == 0) {
+					++swaps;
+					if (replaceContext) _editContext = nextContext.as<CoreTextEditContext>();
+					else OnSetDocPointer(0, 0);
+				}
+				return 0;
+			};
+			NotificationData notification{};
+			notification.nmhdr.code = Notification::Modified;
+			notification.modificationType = ModificationFlags::InsertText;
+			ProcessNotifyMessage(0, notification, true, {{0, 0, 1}, 1, true});
+			require(swaps == 1 && replacementNotices == 0 && originalNotices == (replaceContext ? 0 : 1),
+				"A synchronous app notification sent stale text offsets to a replacement document or CoreText context.");
+			_tsfCore = false;
+			++scenarios;
+		}
+		for (const auto raw : {std::string_view("\xc0" "a", 2), std::string_view("\xe0" "a", 2)})
+		{
+			WndProc(Message::SetCodePage, CpUtf8, 0);
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+			int first = -1;
+			using WndProcFunction = decltype(_wndProc);
+			struct RestoreCallback { WndProcFunction &current, previous; ~RestoreCallback() { current = std::move(previous); } } callback{_wndProc, _wndProc};
+			_wndProc = [&, previous = callback.previous](auto const &owner, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+				if (message == WM_NOTIFY) {
+					const auto notification = reinterpret_cast<const NotificationData *>(lParam);
+					if (notification->nmhdr.code == Notification::CharAdded) first = notification->ch;
+				}
+				return previous ? previous(owner, message, wParam, lParam) : 0;
+			};
+			InsertCharacter(raw, CharacterSource::DirectInput);
+			std::string actual(raw.size(), '\0');
+			pdoc->GetCharRange(actual.data(), 0, pdoc->Length());
+			require(first == static_cast<unsigned char>(raw[0]) && actual == raw,
+				"A malformed first byte was decoded past its one-byte boundary or changed the CharAdded byte policy.");
+			++scenarios;
+		}
+		return scenarios;
+	}
+
+	winrt::Windows::Foundation::IAsyncAction ScintillaWinUI::ProbeRetireWaitingForUnlock(
+		std::function<winrt::Windows::Foundation::IAsyncAction()> wait, std::function<void()> retire)
+	{
+		auto lifetime = get_strong();
+		TextStoreLockSession session(*this, READWRITE);
+		if (!session) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		auto pending = wait(); // Suspends in the actual lock-wait loop.
+		if (pending.Status() != winrt::Windows::Foundation::AsyncStatus::Started) winrt::throw_hresult(E_FAIL);
+		retire();
+		co_await pending; // RO_E_CLOSED is raised on the still-live owning thread.
+	}
+
+	sptr_t ScintillaWinUI::ProbeTextStoreOutputs()
+	{
+		const auto require = [](bool valid, const char *message) { if (!valid) throw std::runtime_error(message); };
+		if (_idleFinalized || _lock != NONE) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		const auto store = get_strong().as<ITextStoreACP2>();
+		WndProc(Message::SetCodePage, CpUtf8, 0);
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+		WndProc(Message::SetSel, 1, 2);
+		const auto revision = _documentRevision;
+		LONG begin = 7, end = 7;
+		TS_TEXTCHANGE change{7, 7, 7};
+		require(store->InsertTextAtSelection(TS_IAS_QUERYONLY, nullptr, 0, &begin, &end, nullptr) == TS_E_NOLOCK && !begin && !end,
+			"A query-only insertion accepted access without a document read lock.");
+		{
+			TextStoreLockSession read(*this, READONLY);
+			pdoc->SetReadOnly(true);
+			struct RestoreReadOnly { Document &doc; ~RestoreReadOnly() { doc.SetReadOnly(false); } } restore{*pdoc};
+			require(store->InsertTextAtSelection(TS_IAS_QUERYONLY, nullptr, 0, &begin, &end, nullptr) == S_OK && begin == 1 && end == 2,
+				"A query-only insertion requires no writable document or TS_TEXTCHANGE output.");
+			require(store->InsertTextAtSelection(TS_IAS_QUERYONLY | TS_IAS_NOQUERY, nullptr, 0, &begin, &end, nullptr) == E_INVALIDARG && !begin && !end,
+				"The mutually exclusive TSF insertion flags were accepted.");
+			require(_documentRevision == revision && AutomationText(0, pdoc->Length()) == L"abc" && sel.MainCaret() == 2 && sel.MainAnchor() == 1,
+				"A query-only insertion changed document or selection state.");
+			std::array<WCHAR, 8> text{};
+			TS_RUNINFO run{};
+			ULONG plain = 7, runs = 7;
+			LONG next = 7;
+			require(store->GetText(999, -1, text.data(), text.size(), &plain, &run, 1, &runs, &next) == TS_E_INVALIDPOS && !plain && !runs && !next,
+				"An invalid nonzero GetText start published failure metadata.");
+			struct RestoreFault { uint8_t &value; ~RestoreFault() { value = 0; } } fault{_textStoreFault};
+			for (const auto failure : {uint8_t{14}, uint8_t{15}, uint8_t{18}}) {
+				_textStoreFault = failure;
+				plain = runs = 7; next = 7;
+				require(store->GetText(1, -1, text.data(), text.size(), &plain, &run, 1, &runs, &next) ==
+					(failure == 14 ? E_OUTOFMEMORY : E_ABORT) && !plain && !runs && !next,
+					"A raw GetText failure published partial count, run or next metadata.");
+			}
+			_textStoreFault = 0;
+			require(store->GetText(1, -1, text.data(), text.size(), &plain, &run, 1, &runs, &next) == S_OK &&
+				plain == 2 && runs == 1 && next == 3 && std::wstring_view(text.data(), plain) == L"bc",
+				"A successful raw GetText failed to publish its final metadata.");
+		}
+		{
+			TextStoreLockSession write(*this, READWRITE);
+			WndProc(Message::SetSel, 1, 1);
+			struct RestoreFault { uint8_t &value; ~RestoreFault() { value = 0; } } fault{_textStoreFault};
+			_textStoreFault = 3;
+			begin = end = 7; change = {7, 7, 7};
+			require(store->InsertTextAtSelection(0, L"x", 1, &begin, &end, &change) == E_ABORT && !begin && !end &&
+				!change.acpStart && !change.acpOldEnd && !change.acpNewEnd && AutomationText(0, pdoc->Length()) == L"axbc",
+				"An insertion failure must clear metadata while retaining its already committed document edit.");
+			_textStoreFault = 0;
+			require(store->InsertTextAtSelection(TS_IAS_NOQUERY, L"", 0, nullptr, nullptr, &change) == S_OK,
+				"An empty text span remains a valid zero-length insertion.");
+		}
+		return 1;
+	}
+
+	sptr_t ScintillaWinUI::ProbeTextStorePostReview(sptr_t mode)
+	{
+		const auto require = [](bool valid, const char *message) { if (!valid) throw std::runtime_error(message); };
+		const auto store = get_strong().as<ITextStoreACP2>();
+
+        if (mode == 13)
+        {
+            using namespace TextStoreProbe;
+            using namespace winrt::Windows::UI::Text::Core;
+            require(!_idleFinalized && !_journal && !_readLeases && _lock == NONE && !IsComposing(),
+                "Focus-callback admission requires an isolated live editor.");
+            const auto release = [](Document *document) { document->Release(); };
+            pdoc->AddRef();
+            std::unique_ptr<Document, decltype(release)> original(pdoc, release);
+            using Callback = decltype(_wndProc);
+            struct Restore {
+                ScintillaWinUI &view; Document *document; Callback callback;
+                CoreTextEditContext context; bool core, focused;
+                ~Restore() noexcept {
+                    view._wndProc = std::move(callback); view._compositionCount = 0;
+                    if (view._readLeases) view.ReleaseReadLease();
+                    view._tsfCore = false;
+                    try { view.OnSetDocPointer(0, reinterpret_cast<sptr_t>(document->AsDocumentEditable())); } catch (...) {}
+                    view._editContext = context; view._tsfCore = core; view.hasFocus = focused;
+                }
+            } restore{*this, original.get(), _wndProc, _editContext, _tsfCore, hasFocus};
+            auto context = winrt::make_self<EditContext>();
+            const auto invoke = [&](Message message, uptr_t wParam, sptr_t lParam) {
+                HRESULT failure = S_OK;
+                try { WndProc(message, wParam, lParam); } catch (...) { failure = winrt::to_hresult(); }
+                return failure;
+            };
+            for (const auto message : {Message::SetDocPointer, Message::SetUndoCollection, Message::EmptyUndoBuffer,
+                Message::SetUndoCurrent, Message::SetUndoTentative, Message::ClearAll, Message::SetText})
+            {
+                _tsfCore = false; _wndProc = restore.callback;
+                WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("old"));
+                auto incoming = std::make_unique<Document>(DocumentOption::Default);
+                incoming->AddRef();
+                std::unique_ptr<Document, decltype(release)> incomingOwner(incoming.release(), release);
+                const auto old = pdoc;
+                const auto actions = pdoc->UndoActions(), current = pdoc->UndoCurrent(), tentative = pdoc->UndoTentative();
+                const auto collecting = pdoc->IsCollectingUndo();
+                int callbacks = 0;
+                _wndProc = [&](auto const &, UINT id, WPARAM, LPARAM data) -> LRESULT {
+                    if (id == WM_NOTIFY && reinterpret_cast<const NotificationData *>(data)->nmhdr.code == Notification::FocusOut && callbacks++ == 0)
+                        AcquireReadLease();
+                    return 0;
+                };
+                _editContext = context.as<CoreTextEditContext>(); _tsfCore = true; _compositionCount = 1; hasFocus = true;
+                const auto argument = message == Message::SetDocPointer ? reinterpret_cast<sptr_t>(incomingOwner->AsDocumentEditable()) :
+                    message == Message::SetText ? reinterpret_cast<sptr_t>("new") : 0;
+                require(invoke(message, 0, argument) == E_ILLEGAL_METHOD_CALL && callbacks == 1 && pdoc == old &&
+                    AutomationText(0, pdoc->Length()) == L"old" && pdoc->UndoActions() == actions && pdoc->UndoCurrent() == current &&
+                    pdoc->UndoTentative() == tentative && pdoc->IsCollectingUndo() == collecting &&
+                    incomingOwner->LineCharacterIndex() == LineCharacterIndexType::None && !_settingDocumentPointer && !_committingDocumentPointer,
+                    "A focus callback's read lease was bypassed or left document/index/undo/transaction state changed.");
+                ReleaseReadLease(); _tsfCore = false; _wndProc = restore.callback;
+                // An aborted preflight cannot leave an admission gate behind.
+                OnSetDocPointer(0, reinterpret_cast<sptr_t>(incomingOwner->AsDocumentEditable()));
+                OnSetDocPointer(0, reinterpret_cast<sptr_t>(old->AsDocumentEditable()));
+            }
+            // A focus callback can switch documents for ordinary destructive commands;
+            // the outer command must not apply its captured intent to the replacement.
+            _tsfCore = false; WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("old"));
+            auto replacement = std::make_unique<Document>(DocumentOption::Default);
+            replacement->AddRef(); replacement->InsertString(0, "replacement");
+            std::unique_ptr<Document, decltype(release)> replacementOwner(replacement.release(), release);
+            int swaps = 0;
+            _wndProc = [&](auto const &, UINT id, WPARAM, LPARAM data) -> LRESULT {
+                if (id == WM_NOTIFY && reinterpret_cast<const NotificationData *>(data)->nmhdr.code == Notification::FocusOut && swaps++ == 0)
+                    OnSetDocPointer(0, reinterpret_cast<sptr_t>(replacementOwner->AsDocumentEditable()));
+                return 0;
+            };
+            _editContext = context.as<CoreTextEditContext>(); _tsfCore = true; _compositionCount = 1; hasFocus = true;
+            require(invoke(Message::SetText, 0, reinterpret_cast<sptr_t>("stale")) == E_ILLEGAL_METHOD_CALL && swaps == 1 &&
+                pdoc == replacementOwner.get() && AutomationText(0, pdoc->Length()) == L"replacement" && !_settingDocumentPointer && !_committingDocumentPointer,
+                "A destructive command continued on a replacement document after its focus callback.");
+            _tsfCore = false; _wndProc = restore.callback;
+            OnSetDocPointer(0, reinterpret_cast<sptr_t>(original->AsDocumentEditable()));
+            struct RestoreSink { ScintillaWinUI &view; winrt::com_ptr<ITextStoreACPSink> sink; DWORD mask;
+                ~RestoreSink() { view._tfTextStoreACPSink = sink; view._textStoreSinkMask = mask; }
+            } oldSink{*this, _tfTextStoreACPSink, _textStoreSinkMask};
+            auto sink = winrt::make_self<TextStoreProbeSink>();
+            int textChanges = 0, selections = 0;
+            sink->changed = [&](const TS_TEXTCHANGE &) {
+                require(!_settingDocumentPointer && !_committingDocumentPointer, "Success notifications retain the attachment transaction gate.");
+                if (++textChanges == 1) OnSetDocPointer(0, 0);
+            };
+            sink->selected = [&] { ++selections; };
+            _tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+            _textStoreSinkMask = TS_AS_TEXT_CHANGE | TS_AS_SEL_CHANGE;
+            OnSetDocPointer(0, reinterpret_cast<sptr_t>(replacementOwner->AsDocumentEditable()));
+            require(textChanges == 2 && selections == 1 && pdoc != replacementOwner.get(),
+                "A post-success TSF text callback sent a stale outer selection notification after reattachment.");
+            return 1;
+        }
+		if (mode == 11 || mode == 12)
+		{
+			require(!_idleFinalized && !_journal && _lock == NONE && !_readLeases && msgq.empty() && notifyq.empty() && !_textStoreDrainScheduled,
+				"The attachment/buffer regression requires an isolated unlocked editor.");
+			const auto release = [](Document *document) { document->Release(); };
+			const auto makeDocument = [&](std::string_view text) {
+				auto document = std::make_unique<Document>(DocumentOption::Default);
+				document->InsertString(0, text);
+				document->AddRef();
+				return std::unique_ptr<Document, decltype(release)>(document.release(), release);
+			};
+			pdoc->AddRef();
+			std::unique_ptr<Document, decltype(release)> original(pdoc, release);
+			struct RestoreDocument { ScintillaWinUI &view; Document *document;
+				~RestoreDocument() noexcept { view._textStoreFault = 0; try { view.OnSetDocPointer(0, reinterpret_cast<sptr_t>(document->AsDocumentEditable())); } catch (...) {} }
+			} restore{*this, original.get()};
+			if (mode == 11)
+			{
+				for (const bool fresh : {false, true}) for (const bool paused : {false, true})
+				{
+					auto previous = makeDocument("old document");
+					OnSetDocPointer(0, reinterpret_cast<sptr_t>(previous->AsDocumentEditable()));
+					SetSyntaxLexer(L"json", {}, {}, {});
+					require(static_cast<bool>(_syntaxState), "The attachment failure fixture needs real syntax state for its old document.");
+					if (paused) PauseSyntaxForMemory();
+					_documentSequence = 47;
+					_viewportRestore = {0, -1, 0};
+					auto incoming = makeDocument("a\xf0\x9f\x98\x80\r\nb");
+					incoming->SetUndoCollection(false);
+					const auto revision = _documentRevision, attachment = _documentAttachmentGeneration;
+					_textStoreFault = 21;
+					HRESULT failure = S_OK;
+					try { OnSetDocPointer(0, fresh ? 0 : reinterpret_cast<sptr_t>(incoming->AsDocumentEditable())); }
+					catch (...) { failure = winrt::to_hresult(); }
+					require(failure == E_ABORT && pdoc != previous.get() && (fresh || pdoc == incoming.get()) &&
+						previous->LineCharacterIndex() == LineCharacterIndexType::None &&
+						FlagSet(pdoc->LineCharacterIndex(), LineCharacterIndexType::Utf16) && pdoc->IsCollectingUndo() &&
+						!_syntaxState && !_syntaxMemoryPaused && !_viewportRestore && !_displayViewport && !_horizontalViewport &&
+						_documentRevision == revision + 1 && _documentAttachmentGeneration == attachment + 1 && _documentSequence == 0,
+						"A post-commit scrollbar failure left attachment indexes, syntax, viewports, undo or document versions unreconciled.");
+					require(DocPositionToAcp(pdoc->Length()) == (fresh ? 0 : 6), "A failed attachment left an unusable actual UTF-16 ACP index.");
+					pdoc->AddRef();
+					std::unique_ptr<Document, decltype(release)> failed(pdoc, release);
+					OnSetDocPointer(0, reinterpret_cast<sptr_t>(original->AsDocumentEditable()));
+					require(failed->LineCharacterIndex() == LineCharacterIndexType::None,
+						"Detaching a failed-but-committed attachment leaked an extra native UTF-16 index reference.");
+				}
+				return 1;
+			}
+			auto temporary = makeDocument("abcd");
+			OnSetDocPointer(0, reinterpret_cast<sptr_t>(temporary->AsDocumentEditable()));
+			pdoc->StartStyling(0); pdoc->SetStyleFor(4, 3);
+			std::array<char, 64> bytes{};
+			const auto untouched = [&] { return std::all_of(bytes.begin(), bytes.end(), [](char value) { return value == 'Z'; }); };
+			TextRangeFull range{{3, 1}, bytes.data() + 8};
+			bytes.fill('Z');
+			require(WndProc(Message::GetTextRangeFull, 0, reinterpret_cast<sptr_t>(&range)) == 0 && untouched(),
+				"A reversed raw text range wrote before the supplied buffer.");
+			range.chrg = {-1, 2}; bytes.fill('Z');
+			require(WndProc(Message::GetTextRangeFull, 0, reinterpret_cast<sptr_t>(&range)) == 0 && untouched(),
+				"A negative text start was accepted as a document range.");
+			range.chrg = {1, -1}; bytes.fill('Z');
+			require(WndProc(Message::GetTextRangeFull, 0, reinterpret_cast<sptr_t>(&range)) == 3 &&
+				std::string_view(bytes.data() + 8, 4) == std::string_view("bcd\0", 4) && bytes[7] == 'Z' && bytes[12] == 'Z',
+				"The raw text range lost its -1 end sentinel, terminator or buffer bounds.");
+			range.chrg = {-1, 2}; bytes.fill('Z');
+			const std::array<char, 8> expected{0, 0, 'a', 3, 'b', 3, 0, 0};
+			require(WndProc(Message::GetStyledTextFull, 0, reinterpret_cast<sptr_t>(&range)) == 6 &&
+				std::equal(expected.begin(), expected.end(), bytes.begin() + 8) && bytes[7] == 'Z' && bytes[16] == 'Z',
+				"Styled ranges must retain documented out-of-document zero cells and two trailing NULs.");
+			range.chrg = {3, 1}; bytes.fill('Z');
+			require(WndProc(Message::GetStyledTextFull, 0, reinterpret_cast<sptr_t>(&range)) == 0 && bytes[8] == 0 && bytes[9] == 0 && bytes[7] == 'Z' && bytes[10] == 'Z',
+				"A reversed styled range changed its existing empty-result two-NUL behavior.");
+			range = {{0, 2}, nullptr};
+			require(WndProc(Message::GetStyledTextFull, 0, reinterpret_cast<sptr_t>(&range)) == 0 &&
+				WndProc(Message::GetTextRangeFull, 0, reinterpret_cast<sptr_t>(&range)) == 0, "A raw range dereferenced its null embedded buffer.");
+			const auto gap = pdoc->GapPosition();
+			for (const auto request : std::array<std::pair<Sci::Position, Sci::Position>, 5>{{{-1, 10}, {0, -1}, {3, 2}, {5, 0}, {std::numeric_limits<Sci::Position>::max(), 1}}})
+				require(WndProc(Message::GetRangePointer, static_cast<uptr_t>(request.first), request.second) == 0 && pdoc->GapPosition() == gap,
+					"An invalid range pointer request moved the document gap or returned an out-of-bounds pointer.");
+			const auto pointer = WndProc(Message::GetRangePointer, 1, 2);
+			require(pointer && std::string_view(reinterpret_cast<const char *>(pointer), 2) == "bc", "A valid range pointer lost its exact requested bytes.");
+			require(!pdoc->DeleteChars(std::numeric_limits<Sci::Position>::max(), 1) &&
+				!pdoc->DeleteChars(1, std::numeric_limits<Sci::Position>::max()) && pdoc->Length() == 4,
+				"Extreme deletion ranges overflowed instead of preserving the small document.");
+			return 1;
+		}
+		if (mode == 10)
+		{
+			require(!_idleFinalized && _lock == NONE && msgq.empty() && notifyq.empty() && !_textStoreDrainScheduled,
+				"The returned-insertion/index lifecycle fixture needs an unlocked isolated editor.");
+			struct RestoreSelections { ScintillaWinUI &view; bool multiple, additional;
+				~RestoreSelections() { view.multipleSelection = multiple; view.additionalSelectionTyping = additional; }
+			} selectionPolicy{*this, multipleSelection, additionalSelectionTyping};
+			multipleSelection = additionalSelectionTyping = true;
+			for (const auto source : {"aa\r", "aa\rbb"})
+			{
+				WndProc(Message::SetCodePage, CpUtf8, 0);
+				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(source));
+				WndProc(Message::SetSelection, 3, 3);
+				WndProc(Message::AddSelection, 0, 0);
+				WndProc(Message::SetMainSelection, 0, 0);
+				TextStoreLockSession write(*this, READWRITE);
+				LONG start = -1, end = -1;
+				TS_TEXTCHANGE change{};
+				require(store->InsertTextAtSelection(0, L"X", 1, &start, &end, &change) == S_OK && start == 4 && end == 5,
+					"The actual multi-caret insertion did not publish its shifted main endpoints.");
+				TS_SELECTION_ACP echo{start, end, {TS_AE_END, FALSE}};
+				require(!_multiInsert && !_multiCorrect && store->SetSelection(1, &echo) == S_OK &&
+					DocPositionToAcp(sel.RangeMain().Start().Position()) == 4 && DocPositionToAcp(sel.RangeMain().End().Position()) == 5 &&
+					AutomationText(sel.RangeMain().Start().Position(), sel.RangeMain().End().Position()) == L"X",
+					"A same-lock selection echo double-shifted the insertion endpoints at EOF or before trailing text.");
+				write.Finish();
+			}
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("aa\rbb"));
+			WndProc(Message::SetSelection, 3, 3);
+			WndProc(Message::AddSelection, 0, 0);
+			WndProc(Message::SetMainSelection, 0, 0);
+			{
+				TextStoreLockSession write(*this, READWRITE);
+				TS_TEXTCHANGE change{};
+				LONG start = -1, end = -1;
+				require(store->SetText(0, 3, 3, L"X", 1, &change) == S_OK && _multiCorrect != 0,
+					"The SetText counterexample must still arm its distinct unadjusted echo protocol.");
+				require(store->InsertTextAtSelection(0, L"Y", 1, &start, &end, &change) == S_OK && start == 6 && end == 7 && !_multiInsert && !_multiCorrect,
+					"A real insertion retained the previous SetText echo correction.");
+				TS_SELECTION_ACP echo{start, end, {TS_AE_END, FALSE}};
+				require(store->SetSelection(1, &echo) == S_OK && AutomationText(sel.RangeMain().Start().Position(), sel.RangeMain().End().Position()) == L"Y",
+					"Returned insertion endpoints inherited an earlier SetText correction.");
+				write.Finish();
+			}
+			WndProc(Message::SetCodePage, 932, 0);
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+			WndProc(Message::DeleteRange, 1, 1);
+			WndProc(Message::SetCodePage, CpUtf8, 0);
+			{
+				TextStoreLockSession read(*this, READONLY);
+				LONG end = -1; std::wstring text;
+				require(store->GetEndACP(&end) == S_OK && end == 2 && ReadTextRange(0, end, text) && text == L"ac",
+					"A temporary legacy-codepage partial delete left the actual WinUI ACP end stale.");
+				read.Finish();
+			}
+			Document *previous = pdoc;
+			previous->AddRef();
+			auto release = [](Document *document) { document->Release(); };
+			std::unique_ptr<Document, decltype(release)> previousReference(previous, release);
+			auto *legacy = new Document(DocumentOption::Default);
+			legacy->AddRef();
+			std::unique_ptr<Document, decltype(release)> legacyReference(legacy, release);
+			struct RestoreDocument { ScintillaWinUI &view; Document *previous;
+				~RestoreDocument() noexcept { try { view.OnSetDocPointer(0, reinterpret_cast<sptr_t>(previous->AsDocumentEditable())); } catch (...) {} }
+			} restoreDocument{*this, previous};
+			legacy->SetDBCSCodePage(932);
+			legacy->InsertString(0, "a\nb");
+			for (int attach = 0; attach < 2; ++attach)
+			{
+				OnSetDocPointer(0, reinterpret_cast<sptr_t>(legacy->AsDocumentEditable()));
+				WndProc(Message::SetCodePage, CpUtf8, 0);
+				{
+					TextStoreLockSession read(*this, READONLY);
+					LONG end = -1; std::wstring text;
+					require(FlagSet(legacy->LineCharacterIndex(), LineCharacterIndexType::Utf16) && store->GetEndACP(&end) == S_OK &&
+						end == 3 && ReadTextRange(0, end, text) && text == L"a\nb",
+						"A legacy-born attached document did not acquire/reacquire a usable multiline ACP index.");
+					read.Finish();
+				}
+				OnSetDocPointer(0, reinterpret_cast<sptr_t>(previous->AsDocumentEditable()));
+				require(legacy->LineCharacterIndex() == LineCharacterIndexType::None,
+					"Detaching a document retained or underflowed its one native index request.");
+			}
+			return 1;
+		}
+		if (mode == 9)
+		{
+			require(!_idleFinalized && _lock == NONE && msgq.empty() && notifyq.empty() &&
+				!_textStoreDrainScheduled && _deferredLock == NONE && !_textStoreReadonlyProbe && !_textStoreDeferredProbe,
+				"The grant-result fixture requires an isolated unlocked editor.");
+			struct RestoreGrant
+			{
+				ScintillaWinUI &owner;
+				winrt::com_ptr<ITextStoreACPSink> sink;
+				winrt::com_ptr<IUnknown> identity;
+				DWORD mask;
+				~RestoreGrant() noexcept {
+					owner._textStoreFault = 0;
+					try { owner._textStoreQueueTimer.Stop(); } catch (...) {}
+					owner._textStoreQueueTickRevoker.revoke();
+					while (!owner.msgq.empty()) owner.msgq.pop();
+					while (!owner.notifyq.empty()) owner.notifyq.pop();
+					owner._textStoreDrainScheduled = false;
+					owner._lock = owner._lockAsync = owner._deferredLock = NONE;
+					owner._activeTextStoreSinkGeneration = 0;
+					owner._tfTextStoreACPSink = sink; owner._sinkUnk = identity;
+					owner._textStoreSinkMask = mask; ++owner._textStoreSinkGeneration;
+				}
+			} restore{*this, _tfTextStoreACPSink, _sinkUnk, _textStoreSinkMask};
+			const auto sink = winrt::make_self<TextStoreProbeSink>();
+			_tfTextStoreACPSink = sink.as<ITextStoreACPSink>(); _sinkUnk = sink.as<IUnknown>();
+			_textStoreSinkMask = TS_AS_ALL_SINKS; ++_textStoreSinkGeneration;
+			unsigned int grants = 0, queued = 0;
+			sink->granted = [&](DWORD) { ++grants; return S_FALSE; };
+			HRESULT result = E_FAIL;
+			require(store->RequestLock(TS_LF_READ | TS_LF_SYNC, &result) == S_OK && result == S_FALSE && grants == 1,
+				"A successful lock did not publish its actual callback HRESULT after cleanup.");
+			for (const uint8_t fault : {uint8_t{19}, uint8_t{20}})
+			{
+				sink->granted = [&](DWORD) {
+					++grants;
+					notifyq.push(std::make_unique<TextStoreQueueProbeMessage>([&] { ++queued; }));
+					return S_OK;
+				};
+				_textStoreFault = fault; result = S_OK;
+				const HRESULT status = store->RequestLock(TS_LF_READ | TS_LF_SYNC, &result);
+				_textStoreFault = 0;
+				require(status == (fault == 19 ? E_ABORT : E_OUTOFMEMORY) && result == E_FAIL &&
+					_lock == NONE && !_requestLockDepth && !_textStoreDrainScheduled && notifyq.size() == 1,
+					"A post-grant queue Start failure advertised a successful session or retained its lock.");
+				ProcessQueues();
+				require(notifyq.empty() && msgq.empty() && queued == fault - 18U,
+					"A failed post-grant preparation lost or duplicated its retained application notification.");
+			}
+			require(grants == 3 && queued == 2, "The grant-result probe repeated a delivered callback.");
+			return 1;
+		}
+		if (mode == 8)
+		{
+			if (const auto state = std::exchange(_textStoreReadonlyProbe, nullptr))
+			{
+				try { _textStoreQueueTimer.Stop(); } catch (...) {}
+				_textStoreQueueTickRevoker.revoke();
+				while (!msgq.empty()) msgq.pop();
+				while (!notifyq.empty()) notifyq.pop();
+				_lock = _lockAsync = _deferredLock = NONE;
+				_activeTextStoreSinkGeneration = 0;
+				_textStoreDrainScheduled = false;
+				_wndProc = std::move(state->previousCallback);
+				pdoc->SetReadOnly(false);
+				pdoc->TentativeUndo();
+				pdoc->SetReadOnly(state->previousReadonly);
+				_tfTextStoreACPSink = state->previousSink;
+				_sinkUnk = state->previousIdentity;
+				_textStoreSinkMask = state->previousMask;
+				++_textStoreSinkGeneration;
+				_tsfCore = state->previousCore;
+				_shouldNotifyTsf = state->previousNotify;
+			}
+			return 1;
+		}
+		if (mode == 7)
+		{
+			const auto state = _textStoreReadonlyProbe;
+			require(static_cast<bool>(state), "The read-only tentative timer fixture was not armed.");
+			require(state->readonlyAttempts == 0 && state->grants <= 1,
+				"A read-only tentative group retried undo or granted the accepted lock more than once.");
+			if (!state->grants || _textStoreDrainScheduled) return 0;
+			require(state->grants == 1 && state->queued == 1 && state->grantOutsideRequest && state->writeRejected &&
+				_lock == NONE && _deferredLock == NONE && !_textStoreQueueTimer.IsEnabled() &&
+				pdoc->IsReadOnly() && pdoc->TentativeActive() && state->revision == _documentRevision &&
+				state->text == AutomationText(0, pdoc->Length()),
+				"The actual timer failed to settle its read-only tentative write grant without changing the document.");
+			return 1;
+		}
+		require(!_idleFinalized && _lock == NONE && msgq.empty() && notifyq.empty() &&
+			!_textStoreDrainScheduled && _deferredLock == NONE && !_readLeases && !pdoc->TentativeActive() &&
+			!_textStoreReadonlyProbe && !_textStoreDeferredProbe,
+			"The post-review TSF fixture needs an isolated unlocked editor.");
+		if (mode == 6)
+		{
+			const auto state = std::make_shared<TextStoreReadonlyProbe>();
+			state->previousSink = _tfTextStoreACPSink;
+			state->previousIdentity = _sinkUnk;
+			state->previousMask = _textStoreSinkMask;
+			state->previousCore = _tsfCore;
+			state->previousReadonly = pdoc->IsReadOnly();
+			state->previousNotify = _shouldNotifyTsf;
+			state->previousCallback = _wndProc;
+			_textStoreReadonlyProbe = state;
+			_tsfCore = false;
+			_shouldNotifyTsf = false;
+			pdoc->SetReadOnly(false);
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+			pdoc->TentativeStart();
+			WndProc(Message::AddText, 1, reinterpret_cast<sptr_t>("t"));
+			pdoc->SetReadOnly(true);
+			state->revision = _documentRevision;
+			state->text = AutomationText(0, pdoc->Length());
+			_wndProc = [weak = std::weak_ptr<TextStoreReadonlyProbe>{state}, previous = _wndProc](auto const &owner, UINT message, WPARAM wParam, LPARAM data) -> LRESULT {
+				if (const auto current = weak.lock(); current && message == WM_NOTIFY && data &&
+					reinterpret_cast<NotificationData *>(data)->nmhdr.code == Notification::ModifyAttemptRO) ++current->readonlyAttempts;
+				return previous ? previous(owner, message, wParam, data) : 0;
+			};
+			const auto sink = winrt::make_self<TextStoreProbeSink>();
+			sink->granted = [weak = get_weak(), current = std::weak_ptr<TextStoreReadonlyProbe>{state}](DWORD flags) -> HRESULT {
+				const auto self = weak.get();
+				const auto probe = current.lock();
+				if (!self || !probe) return RO_E_CLOSED;
+				++probe->grants;
+				probe->grantOutsideRequest = !self->_requestLockDepth && flags == TS_LF_READWRITE && self->_lock == READWRITE;
+				TS_TEXTCHANGE change{7, 7, 7};
+				probe->writeRejected = self->SetText(0, 0, 0, L"x", 1, &change) == TS_E_READONLY &&
+					!change.acpStart && !change.acpOldEnd && !change.acpNewEnd;
+				return S_OK;
+			};
+			_tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+			_sinkUnk = sink.as<IUnknown>();
+			_textStoreSinkMask = TS_AS_ALL_SINKS;
+			++_textStoreSinkGeneration;
+			HRESULT session = E_FAIL;
+			require(store->RequestLock(TS_LF_READWRITE | TS_LF_SYNC, &session) == S_OK && session == S_OK &&
+				state->grants == 1 && state->writeRejected && state->readonlyAttempts == 0 && !_textStoreDrainScheduled,
+				"Read-only tentative state incorrectly forced an otherwise synchronous raw write lock into undo preparation.");
+			state->grants = 0;
+			state->grantOutsideRequest = state->writeRejected = false;
+			// Pending application work forces the real asynchronous timer path.
+			msgq.push(std::make_unique<TextStoreQueueProbeMessage>([state] { ++state->queued; }));
+			session = E_FAIL;
+			require(store->RequestLock(TS_LF_READWRITE, &session) == S_OK && session == TS_S_ASYNC &&
+				state->grants == 0 && _textStoreDrainScheduled && _textStoreQueueTimer.IsEnabled(),
+				"The read-only tentative fixture did not acknowledge and arm a genuinely deferred raw write lock.");
+			return 1;
+		}
+		require(mode == 5, "Unknown post-review TSF fixture selector.");
+		LONG start = 7, end = 7, next = 7;
+		ULONG fetched = 7, plain = 7, runs = 7;
+		TsViewCookie view = 7;
+		TS_SELECTION_ACP selection{};
+		TS_TEXTCHANGE change{7, 7, 7};
+		RECT rectangle{1, 2, 3, 4};
+		BOOL clipped = TRUE;
+		require(store->QueryInsert(0, 0, 0, &start, &end) == TS_E_NOLOCK && !start && !end,
+			"QueryInsert retained outputs after rejecting an unlocked caller.");
+		start = 7;
+		require(store->QueryInsert(0, 0, 0, &start, nullptr) == E_INVALIDARG && !start,
+			"QueryInsert changed argument/lock precedence or failed to clear its valid output.");
+		selection.acpStart = 7;
+		require(store->GetSelection(0, 1, &selection, &fetched) == TS_E_NOLOCK && !fetched && !selection.acpStart,
+			"GetSelection retained advertised results without a document lock.");
+		require(store->GetText(0, 0, nullptr, 0, &plain, nullptr, 0, &runs, &next) == TS_E_NOLOCK && !plain && !runs && !next,
+			"GetText retained advertised results without a document lock.");
+		require(store->GetEndACP(&start) == TS_E_NOLOCK && !start && store->GetActiveView(&view) == TS_E_NOLOCK && !view &&
+			store->GetActiveView(nullptr) == TS_E_NOLOCK,
+			"Read-query defaults changed the original lock-versus-pointer precedence.");
+		require(store->GetTextExt(0, 0, 0, &rectangle, &clipped) == TS_E_NOLOCK && !rectangle.left && !rectangle.bottom && !clipped,
+			"GetTextExt retained geometry after rejecting an unlocked caller.");
+		rectangle = {1, 2, 3, 4};
+		require(store->GetScreenExt(1, &rectangle) == E_INVALIDARG && !rectangle.left && !rectangle.bottom,
+			"GetScreenExt changed view/lock precedence or retained failed geometry.");
+		require(store->SetText(0, 0, 0, L"x", 1, &change) == TS_E_NOLOCK && !change.acpStart && !change.acpOldEnd && !change.acpNewEnd,
+			"An unlocked SetText retained change metadata.");
+		IDataObject *data = reinterpret_cast<IDataObject *>(uintptr_t{1});
+		IUnknown *object = reinterpret_cast<IUnknown *>(uintptr_t{1});
+		require(store->GetFormattedText(0, 0, &data) == E_NOTIMPL && !data &&
+			store->GetEmbedded(0, GUID_NULL, IID_IUnknown, &object) == E_NOTIMPL && !object,
+			"An unsupported COM output retained an unowned interface pointer.");
+		{
+			TextStoreLockSession write(*this, READWRITE);
+			const bool wasReadonly = pdoc->IsReadOnly();
+			struct RestoreReadonly { Document &document; bool value; ~RestoreReadonly() { document.SetReadOnly(value); } } restore{*pdoc, wasReadonly};
+			pdoc->SetReadOnly(false);
+			WndProc(Message::SetCodePage, CpUtf8, 0);
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+			change = {7, 7, 7};
+			require(store->SetText(0, 1, 2, nullptr, 0, &change) == S_OK && AutomationText(0, pdoc->Length()) == L"ac" &&
+				change.acpStart == 1 && change.acpOldEnd == 2 && change.acpNewEnd == 1,
+				"A null zero-length SetText did not perform a real deletion.");
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+			WndProc(Message::SetSel, 1, 2);
+			require(store->InsertTextAtSelection(0, nullptr, 0, &start, &end, &change) == S_OK && AutomationText(0, pdoc->Length()) == L"ac",
+				"A null zero-length insertion did not delete its selection.");
+			change = {7, 7, 7};
+			require(store->SetText(0, 0, 0, nullptr, 1, &change) == E_POINTER && !change.acpStart &&
+				store->SetText(0, 999, 999, L"x", 1, &change) == TS_E_INVALIDPOS && !change.acpNewEnd,
+				"SetText changed nonempty-null validation or retained invalid-range metadata.");
+			pdoc->SetReadOnly(true);
+			change = {7, 7, 7};
+			require(store->SetText(0, 0, 0, L"x", 1, &change) == TS_E_READONLY && !change.acpStart && !change.acpOldEnd && !change.acpNewEnd,
+				"A read-only SetText retained change metadata.");
+			pdoc->SetReadOnly(false);
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+			{
+				struct RestoreFault { uint8_t &fault; ~RestoreFault() { fault = 0; } } fault{_textStoreFault};
+				_textStoreFault = 2;
+				change = {7, 7, 7};
+				require(store->SetText(0, 1, 1, L"x", 1, &change) == E_ABORT && !change.acpStart && !change.acpOldEnd && !change.acpNewEnd &&
+					AutomationText(0, pdoc->Length()) == L"abc", "A pre-edit SetText exception advertised stale change metadata.");
+				_textStoreFault = 5;
+				change = {7, 7, 7};
+				require(store->SetText(0, 1, 1, L"x", 1, &change) == E_FAIL && !change.acpStart && !change.acpOldEnd && !change.acpNewEnd &&
+					AutomationText(0, pdoc->Length()) == L"axbc", "A failed SetText publication advertised metadata or rolled back its committed text.");
+			}
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("aa\rbb"));
+			WndProc(Message::SetSelection, 3, 3);
+			const bool wasMultiple = multipleSelection, wasAdditional = additionalSelectionTyping;
+			struct RestoreMultiple { bool &multiple, &additional; bool oldMultiple, oldAdditional; ~RestoreMultiple() { multiple = oldMultiple; additional = oldAdditional; } } multi{multipleSelection, additionalSelectionTyping, wasMultiple, wasAdditional};
+			multipleSelection = additionalSelectionTyping = true;
+			WndProc(Message::AddSelection, 0, 0);
+			WndProc(Message::SetMainSelection, 0, 0);
+			require(store->SetText(0, 3, 3, L"X", 1, &change) == S_OK && _multiCorrect != 0,
+				"The selection-echo fixture failed to make an actual multi-caret correction.");
+			const LONG unadjusted = static_cast<LONG>(_multiInsert), adjusted = static_cast<LONG>(_multiInsert + _multiCorrect);
+			selection = {unadjusted, unadjusted, {TS_AE_END, FALSE}};
+			require(store->SetSelection(1, &selection) == S_OK && DocPositionToAcp(sel.MainCaret()) == adjusted && !_multiInsert && !_multiCorrect &&
+				store->SetSelection(1, &selection) == S_OK && DocPositionToAcp(sel.MainCaret()) == unadjusted,
+				"A second raw SetSelection incorrectly reused the first multi-caret echo correction.");
+		}
+		return 1;
+	}
+
+	sptr_t ScintillaWinUI::ProbeTextStoreGeometry()
+	{
+		const auto require = [](bool valid, const char *message) { if (!valid) throw std::runtime_error(message); };
+		if (_idleFinalized || _lock != NONE || !_mainWrapper->IsDrawingVisible()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		const auto store = get_strong().as<ITextStoreACP2>();
+		const auto revision = _documentRevision;
+		const auto ranges = sel.RangesCopy();
+		TextStoreLockSession lock(*this, READONLY);
+		require(static_cast<bool>(lock), "The geometry output probe needs its actual read lock.");
+		LONG end = 0;
+		require(store->GetEndACP(&end) == S_OK && end > 10, "The painted geometry fixture must contain its real offscreen suffix.");
+		RECT rectangle{1, 2, 3, 4}; BOOL clipped = TRUE;
+		require(store->GetTextExt(0, 0, 1, &rectangle, &clipped) == S_OK && !clipped &&
+			rectangle.right > rectangle.left && rectangle.bottom > rectangle.top, "Visible raw text geometry must first return a real unclipped rectangle.");
+		rectangle = {1, 2, 3, 4}; clipped = FALSE;
+		require(store->GetTextExt(0, 0, end, &rectangle, &clipped) == S_OK && clipped &&
+			rectangle.right > rectangle.left && rectangle.bottom > rectangle.top, "A visible prefix with an offscreen suffix must preserve successful clipped output.");
+		const auto neutral = [&]() { return !rectangle.left && !rectangle.top && !rectangle.right && !rectangle.bottom && !clipped; };
+		rectangle = {1, 2, 3, 4}; clipped = TRUE;
+		require(store->GetTextExt(0, end - 1, end, &rectangle, &clipped) == TS_E_NOLAYOUT && neutral(),
+			"An actual offscreen text range leaked clipped or rectangle output on TS_E_NOLAYOUT.");
+		{
+			const auto margin = WndProc(Message::GetMarginLeft, 0, 0);
+			struct RestoreMargin { ScintillaWinUI &view; sptr_t margin; ~RestoreMargin() noexcept {
+				try { view.WndProc(Message::SetMarginLeft, 0, margin); } catch (...) {}
+			} } restore{*this, margin};
+			WndProc(Message::SetMarginLeft, 0, static_cast<sptr_t>(_mainWrapper->Width()) + 64);
+			require(GetTextRectangle().Empty(), "The real margin setter must consume the geometry fixture's text viewport.");
+			rectangle = {1, 2, 3, 4}; clipped = TRUE;
+			require(store->GetTextExt(0, 0, 1, &rectangle, &clipped) == TS_E_NOLAYOUT && neutral(),
+				"An actual empty text viewport leaked clipped or rectangle output on TS_E_NOLAYOUT.");
+		}
+		{
+			struct RestoreFault { uint8_t &current; uint8_t previous; ~RestoreFault() { current = previous; } } restore{_textStoreFault, _textStoreFault};
+			for (const auto failure : {uint8_t{16}, uint8_t{17}}) {
+				_textStoreFault = failure;
+				rectangle = {1, 2, 3, 4}; clipped = TRUE;
+				require(store->GetTextExt(0, 0, end, &rectangle, &clipped) == (failure == 16 ? E_OUTOFMEMORY : E_ABORT) && neutral(),
+					"A raw text geometry failure escaped the COM fence or published partial geometry output.");
+			}
+		}
+		lock.Finish();
+		require(_lock == NONE && _documentRevision == revision && sel.RangesCopy() == ranges,
+			"Raw geometry output checks retained a lock or changed document/selection state.");
+		return 1;
+	}
+
+	sptr_t ScintillaWinUI::ProbeNativeAdmissions()
+	{
+		const auto require = [](bool valid, const char *message) { if (!valid) throw std::runtime_error(message); };
+		if (_idleFinalized || _lock != NONE || _readLeases || !notifyq.empty() || !msgq.empty()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		WndProc(Message::SetCodePage, CpUtf8, 0);
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("{\"ok\":true}"));
+		const auto installExternal = [&]() {
+			auto state = std::make_shared<WinUIEditor::SyntaxHighlightingState>();
+			state->Reset(*pdoc);
+			auto lexer = WinUIEditor::CreateSyntaxLexer("json", state);
+			WndProc(Message::SetILexer, 0, reinterpret_cast<sptr_t>(lexer.get()));
+			(void)lexer.release();
+		};
+		SetSyntaxLexer(L"", {}, {}, {});
+		require(!pdoc->HasStyleStorage(), "The external lexer regression starts with actual optional StylesNone storage.");
+		installExternal();
+		require(pdoc->HasStyleStorage() && !pdoc->StyleStorageIsOptional() && !_syntaxState && !_syntaxMemoryPaused,
+			"An external lexer must restore mandatory storage and retire managed syntax ownership.");
+		pdoc->StartStyling(0); pdoc->SetStyleFor(pdoc->Length(), 7);
+		require(pdoc->StyleAt(0) == 7, "Mandatory storage must accept real token bytes after external lexer adoption.");
+		SetSyntaxLexer(L"json", {}, {}, {});
+		installExternal();
+		const auto externalIdentifier = WndProc(Message::GetLexer, 0, 0);
+		const std::string longLine(65537, 'x');
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(longLine.c_str()));
+		require(!_syntaxState && !_syntaxMemoryPaused && pdoc->HasStyleStorage() && !pdoc->StyleStorageIsOptional() &&
+			WndProc(Message::GetLexer, 0, 0) == externalIdentifier,
+			"A retired managed syntax controller disabled or replaced its successor's mandatory external lexer storage.");
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("{\"ok\":true}"));
+		{
+			AcquireReadLease();
+			struct Release { ScintillaWinUI &view; ~Release() { view.ReleaseReadLease(); } } lease{*this};
+			installExternal();
+			SetSyntaxLexer(L"json", {}, {}, {});
+			require(pdoc->IsReadOnly() && _syntaxState, "Ordinary byte readers must still permit UI-thread lexer/color changes.");
+		}
+		{
+			AcquireReadLease();
+			AcquireLexerChangeLease();
+			struct Release { ScintillaWinUI &view; ~Release() { view.ReleaseLexerChangeLease(); view.ReleaseReadLease(); } } lease{*this};
+			for (const bool raw : {false, true}) {
+				bool rejected = false;
+				try { if (raw) WndProc(Message::SetILexer, 0, 0); else SetSyntaxLexer(L"", {}, {}, {}); }
+				catch (winrt::hresult_error const &error) { rejected = error.code() == E_ILLEGAL_METHOD_CALL; }
+				require(rejected, "Both lexer entry points must reject the same actual regex-style lease.");
+			}
+		}
+		// Exercise the actual queue ownership transfer, with the same length0
+		// text contract emitted by Scintilla's completion producers.
+		using Callback = decltype(_wndProc);
+		struct Restore { Callback &current; Callback previous; ~Restore() { current = std::move(previous); } } restore{_wndProc, _wndProc};
+		std::vector<std::string> delivered;
+		bool collecting = false, rejectedDuringModify = false;
+		_wndProc = [&](auto const &, UINT message, WPARAM, LPARAM data) -> LRESULT {
+			if (message == WM_NOTIFY) {
+				const auto notification = reinterpret_cast<const NotificationData *>(data);
+				if (!collecting && notification->nmhdr.code == Notification::Modified &&
+					FlagSet(notification->modificationType, ModificationFlags::BeforeInsert)) {
+					try { WndProc(Message::SetILexer, 0, 0); }
+					catch (winrt::hresult_error const &error) { rejectedDuringModify = error.code() == E_ILLEGAL_METHOD_CALL; }
+				}
+				if (collecting && notification->text)
+					delivered.emplace_back(notification->text, notification->nmhdr.code == Notification::Modified ?
+						static_cast<size_t>(notification->length) : std::strlen(notification->text));
+			}
+			return 0;
+		};
+		WndProc(Message::InsertText, 0, reinterpret_cast<sptr_t>("x"));
+		require(rejectedDuringModify, "A real before-insert observer must not replace the active lexer during document modification.");
+		collecting = true;
+		TextStoreLockSession lock(*this, READWRITE);
+		require(static_cast<bool>(lock), "The notification payload fixture needs its actual text-store lock.");
+		for (const auto code : {Notification::AutoCSelection, Notification::UserListSelection, Notification::AutoCSelectionChange,
+			Notification::AutoCCompleted, Notification::URIDropped}) {
+			std::string value = "completion-\xc3\xa9";
+			NotificationData notification{}; notification.nmhdr.code = code; notification.text = value.c_str();
+			NotifyParent(notification);
+			value.assign(value.size(), 'x');
+		}
+		{
+			std::string value{"a\0b", 3};
+			NotificationData notification{}; notification.nmhdr.code = Notification::Modified;
+			notification.text = value.data(); notification.length = 3;
+			NotifyParent(notification);
+			value.assign(3, 'x');
+		}
+		require(delivered.empty() && notifyq.size() == 6, "Payload notifications must really wait under the lock.");
+		lock.Finish();
+		require(delivered.size() == 6 && std::all_of(delivered.begin(), delivered.begin() + 5, [](const auto &value) { return value == "completion-\xc3\xa9"; }) &&
+			delivered.back() == std::string("a\0b", 3),
+			"Queued NUL-terminated completion/URI payloads were truncated or borrowed after their producers retired.");
+		return 1;
+	}
+
+	winrt::Windows::Foundation::IAsyncAction ScintillaWinUI::ProbePasteContentAsync(sptr_t mode)
+	{
+		using namespace winrt::Windows::ApplicationModel::DataTransfer;
+		auto lifetime = get_strong();
+		const auto control = _wndProcTag.get().as<winrt::DUXC::Control>();
+		if (_idleFinalized || _lock != NONE || _readLeases || !control.IsEnabled() || pdoc->IsReadOnly())
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+		WndProc(Message::SetSel, 1, 2);
+		struct State
+		{
+			bool provider{}, lease{}, readOnly{};
+			std::atomic<HRESULT> failure{S_OK};
+			std::unique_ptr<TextStoreLockSession> session;
+			std::wstring expected;
+			std::vector<SelectionRange> ranges;
+			size_t main{};
+			uint64_t revision{};
+		};
+		auto state = std::make_shared<State>();
+		auto snapshot = [this, state]() {
+			state->expected = AutomationText(0, pdoc->Length());
+			state->ranges = sel.RangesCopy();
+			state->main = sel.Main();
+			state->revision = _documentRevision;
+		};
+		snapshot();
+		struct Cleanup
+		{
+			ScintillaWinUI &view;
+			winrt::DUXC::Control control;
+			std::shared_ptr<State> state;
+			~Cleanup() noexcept
+			{
+				state->session.reset();
+				if (state->lease) view.ReleaseReadLease();
+				if (state->readOnly) view.pdoc->SetReadOnly(false);
+				try { if (!view._idleFinalized) control.IsEnabled(true); } catch (...) {}
+			}
+		} cleanup{*this, control, state};
+		DataPackage package;
+		if (mode == 0)
+			package.SetWebLink(winrt::Windows::Foundation::Uri(L"https://example.invalid/"));
+		else
+		{
+			// The provider may be called from another apartment. Hold its actual
+			// deferral and perform every fixture mutation on the captured owner.
+			const auto render = [](winrt::apartment_context owner, winrt::weak_ref<ScintillaWinUI> weak, std::weak_ptr<State> weakState,
+				sptr_t scenario, DataProviderRequest request, DataProviderDeferral deferral) -> winrt::fire_and_forget {
+				const auto held = weakState.lock();
+				try
+				{
+					co_await owner;
+					const auto self = weak.get();
+					if (!self || !held) winrt::throw_hresult(RO_E_CLOSED);
+					held->provider = true;
+					if (scenario == 2) self->_wndProcTag.get().as<winrt::DUXC::Control>().IsEnabled(false);
+					if (scenario == 3) { self->AcquireReadLease(); held->lease = true; }
+					if (scenario == 4) {
+						held->session = std::make_unique<TextStoreLockSession>(*self, READWRITE);
+						if (!*held->session) winrt::throw_hresult(E_FAIL);
+						const auto peer = winrt::WinUIEditor::EditorBaseControlAutomationPeer(
+							self->_wndProcTag.get().as<winrt::WinUIEditor::EditorBaseControl>());
+						const auto value = peer.as<winrt::DUX::Automation::Provider::IValueProvider>();
+						bool rejected = false;
+						try { value.SetValue(L"locked automation paste"); }
+						catch (winrt::hresult_error const &error) { rejected = error.code() == static_cast<HRESULT>(UIA_E_INVALIDOPERATION); }
+						if (!rejected || self->sel.MainCaret() != 2 || self->sel.MainAnchor() != 1 || self->AutomationText(0, self->pdoc->Length()) != L"abc")
+							winrt::throw_hresult(E_FAIL);
+					}
+					if (scenario == 5) self->WndProc(Message::SetSel, 0, 0);
+					if (scenario == 6) self->WndProc(Message::InsertText, 0, reinterpret_cast<sptr_t>("z"));
+					if (scenario == 7) { self->pdoc->SetReadOnly(true); held->readOnly = true; }
+					held->expected = self->AutomationText(0, self->pdoc->Length());
+					held->ranges = self->sel.RangesCopy();
+					held->main = self->sel.Main();
+					held->revision = self->_documentRevision;
+				}
+				catch (...) { if (held) held->failure = winrt::to_hresult(); }
+				try { request.SetData(winrt::box_value(winrt::hstring{L"X"})); }
+				catch (...) { if (held) held->failure = winrt::to_hresult(); }
+				try { deferral.Complete(); }
+				catch (...) { if (held) held->failure = winrt::to_hresult(); }
+			};
+			package.SetDataProvider(StandardDataFormats::Text(), [owner = winrt::apartment_context{}, weak = get_weak(), weakState = std::weak_ptr<State>{state}, mode, render](DataProviderRequest const &request) {
+				render(owner, weak, weakState, mode, request, request.GetDeferral());
+			});
+		}
+		co_await PasteContentAsync(package.GetView());
+		bool valid = state->failure == S_OK && (mode == 0 ? !state->provider : state->provider);
+		if (mode == 1)
+			valid = valid && AutomationText(0, pdoc->Length()) == L"aXc" && sel.MainCaret() == 2 && sel.MainAnchor() == 2 && _documentRevision > state->revision;
+		else
+		{
+			valid = valid && AutomationText(0, pdoc->Length()) == state->expected && _documentRevision == state->revision &&
+				sel.Main() == state->main && sel.Count() == state->ranges.size();
+			for (size_t index = 0; valid && index < state->ranges.size(); ++index)
+				valid = sel.Range(index) == state->ranges[index];
+		}
+		if (!valid) throw std::runtime_error("Actual fake DataPackage paste contract: mode=" + std::to_string(mode) +
+			" provider=" + std::to_string(state->provider) + " providerHR=" + std::to_string(state->failure.load()) +
+			" textMatches=" + std::to_string(AutomationText(0, pdoc->Length()) == state->expected) +
+			" revision=" + std::to_string(_documentRevision) + "/" + std::to_string(state->revision) +
+			" caret=" + std::to_string(sel.MainCaret()) + " anchor=" + std::to_string(sel.MainAnchor()) +
+			" lock=" + std::to_string(_lock) + " readOnly=" + std::to_string(pdoc->IsReadOnly()) +
+			" enabled=" + std::to_string(control.IsEnabled()));
+	}
+
+	sptr_t ScintillaWinUI::ProbeRetiredTextServices(sptr_t mode)
+	{
+		using namespace TextStoreProbe;
+		using namespace winrt::Windows::Foundation;
+		if (_idleFinalized || _lock != NONE || !msgq.empty() || !notifyq.empty() ||
+			_textStoreDrainScheduled || _deferredLock != NONE || mode < 0 || mode > 1)
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		const auto require = [](bool condition, const char *message) {
+			if (!condition) throw std::runtime_error(message);
+		};
+		const auto owner = _wndProcTag.get().as<winrt::WinUIEditor::IEditorAccess>();
+		require(static_cast<bool>(owner), "The retirement probe needs its actual native control owner.");
+		const auto self = get_strong();
+		const auto store = self.as<ITextStoreACP2>();
+		const auto composition = self.as<ITfContextOwnerCompositionSink>();
+		auto sink = winrt::make_self<TextStoreProbeSink>();
+		struct Restore
+		{
+			ScintillaWinUI &view;
+			winrt::com_ptr<TextStoreProbeSink> probe;
+			winrt::com_ptr<ITextStoreACPSink> sink;
+			winrt::com_ptr<IUnknown> identity;
+			DWORD mask;
+			bool core;
+			CoreTextEditContext context;
+			~Restore() noexcept
+			{
+				probe->granted = {};
+				if (!view._idleFinalized)
+				{
+					view._tfTextStoreACPSink = std::move(sink);
+					view._sinkUnk = std::move(identity);
+					view._textStoreSinkMask = mask;
+					++view._textStoreSinkGeneration;
+					view._tsfCore = core;
+					view._editContext = context;
+				}
+			}
+		} restore{*this, sink, _tfTextStoreACPSink, _sinkUnk, _textStoreSinkMask, _tsfCore, _editContext};
+		_tfTextStoreACPSink = sink.as<ITextStoreACPSink>();
+		_sinkUnk = sink.as<IUnknown>();
+		_textStoreSinkMask = TS_AS_ALL_SINKS;
+		++_textStoreSinkGeneration;
+		_tsfCore = false;
+		if (mode == 1)
+		{
+			const std::array<winrt::hstring, 1> keywords{L"false null true"};
+			SetSyntaxLexer(L"json", keywords, {}, {});
+		}
+		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
+		WndProc(Message::SetSel, 1, 1);
+		struct State { std::string bytes, selection; uint64_t documentVersion, selectionVersion; };
+		const auto snapshot = [&] {
+			std::string bytes(static_cast<size_t>(pdoc->Length()), '\0');
+			pdoc->GetCharRange(bytes.data(), 0, pdoc->Length());
+			return State{std::move(bytes), sel.ToString(), _documentRevision, selectionRevision};
+		};
+		const auto unchanged = [&](const State &before) {
+			const auto after = snapshot();
+			return after.bytes == before.bytes && after.selection == before.selection &&
+				after.documentVersion == before.documentVersion && after.selectionVersion == before.selectionVersion;
+		};
+		const auto retire = [&] {
+			require(owner.SendMessage(winrt::WinUIEditor::ScintillaMessage::PrivateLexerCall, 0x4e50000b, 0) == 1 && _idleFinalized,
+				"The text-service probe did not finalize its real control through the owning lifecycle.");
+		};
+		const auto rejectComposition = [&] {
+			BOOL accepted = TRUE;
+			require(composition->OnStartComposition(nullptr, &accepted) == RO_E_CLOSED && !accepted && !IsComposing() &&
+				composition->OnUpdateComposition(nullptr, nullptr) == RO_E_CLOSED && composition->OnEndComposition(nullptr) == S_OK && !IsComposing(),
+				"Retired composition callbacks revived composition state or rejected legitimate end cleanup.");
+		};
+		if (mode == 0)
+		{
+			// Retain actual event delegates before source revocation, then deliver
+			// them with the existing CoreText ABI argument adapters after retirement.
+			const TypedEventHandler<CoreTextEditContext, CoreTextTextUpdatingEventArgs> update{this, &ScintillaWinUI::OnTextUpdating};
+			const TypedEventHandler<CoreTextEditContext, CoreTextSelectionUpdatingEventArgs> select{this, &ScintillaWinUI::OnSelectionUpdating};
+			const TypedEventHandler<CoreTextEditContext, CoreTextCompositionStartedEventArgs> start{this, &ScintillaWinUI::OnCompositionStarted};
+			const TypedEventHandler<CoreTextEditContext, CoreTextCompositionCompletedEventArgs> end{this, &ScintillaWinUI::OnCompositionCompleted};
+			const TypedEventHandler<CoreTextEditContext, IInspectable> focus{this, &ScintillaWinUI::OnFocusRemoved};
+			const TypedEventHandler<CoreTextServicesManager, IInspectable> language{this, &ScintillaWinUI::OnInputLanguageChanged};
+			auto context = winrt::make_self<EditContext>();
+			auto text = winrt::make_self<TextUpdate>();
+			auto selection = winrt::make_self<SelectionUpdate>();
+			const auto projected = context.as<CoreTextEditContext>();
+			_editContext = projected;
+			_tsfCore = true;
+			text->range = {1, 2}; text->selection = {2, 2}; text->text = L"X";
+			update(projected, text.as<CoreTextTextUpdatingEventArgs>());
+			selection->selection = {0, 1};
+			select(projected, selection.as<CoreTextSelectionUpdatingEventArgs>());
+			start(projected, nullptr);
+			require(text->result == CoreTextTextUpdatingResult::Succeeded && selection->result == CoreTextSelectionUpdatingResult::Succeeded &&
+				snapshot().bytes == "aXc" && sel.MainCaret() == 1 && sel.MainAnchor() == 0 && IsComposing(),
+				"The captured CoreText delegates must first accept a real live edit, selection and composition.");
+			end(projected, nullptr);
+			require(!IsComposing(), "The live captured composition must complete before retirement.");
+			const auto before = snapshot();
+			retire();
+			const auto focused = hasFocus;
+			text->range = {0, 0}; text->selection = {4, 4}; text->text = L"late";
+			text->result = CoreTextTextUpdatingResult::Succeeded;
+			selection->selection = {0, 0}; selection->result = CoreTextSelectionUpdatingResult::Succeeded;
+			update(projected, text.as<CoreTextTextUpdatingEventArgs>());
+			select(projected, selection.as<CoreTextSelectionUpdatingEventArgs>());
+			start(projected, nullptr);
+			language(nullptr, nullptr);
+			focus(projected, nullptr);
+			end(projected, nullptr);
+			require(text->result == CoreTextTextUpdatingResult::Failed && selection->result == CoreTextSelectionUpdatingResult::Failed &&
+				unchanged(before) && hasFocus == focused && !IsComposing(),
+				"Captured late CoreText delegates changed text/selection/revisions or admitted a retired update.");
+			TextStoreLockSession rejected(*this, READWRITE);
+			require(!rejected && _lock == NONE, "Retirement still admitted a fresh CoreText text-store lock.");
+			rejectComposition();
+		}
+		else
+		{
+			int grants = 0;
+			sink->granted = [&](DWORD access) -> HRESULT
+			{
+				++grants;
+				TS_TEXTCHANGE change{};
+				TS_SELECTION_ACP selection{1, 2, {TS_AE_END, FALSE}};
+				LONG begin = 0, finish = 0;
+				require(access == TS_LF_READWRITE && store->SetText(0, 1, 2, L"X", 1, &change) == S_OK &&
+					store->SetSelection(1, &selection) == S_OK && store->InsertTextAtSelection(0, L"Y", 1, &begin, &finish, &change) == S_OK &&
+					begin == 1 && finish == 2 && snapshot().bytes == "aYc" && sel.MainCaret() == 2 && sel.MainAnchor() == 2,
+					"The raw ABI fixture must first accept real live SetText/SetSelection/InsertTextAtSelection requests.");
+				TS_STATUS status{};
+				TS_SELECTION_ACP queried{};
+				ULONG fetched = 0, plainCount = 0, runCount = 0;
+				LONG next = 0, endAcp = 0;
+				TsViewCookie activeView = 1;
+				std::array<WCHAR, 8> text{};
+				TS_RUNINFO run{};
+				require(store->GetStatus(&status) == S_OK && store->QueryInsert(0, 1, 1, &begin, &finish) == S_OK && begin == 0 && finish == 1 &&
+					store->GetSelection(TF_DEFAULT_SELECTION, 1, &queried, &fetched) == S_OK && fetched == 1 && queried.acpStart == 2 && queried.acpEnd == 2 &&
+					store->GetText(0, -1, text.data(), static_cast<ULONG>(text.size()), &plainCount, &run, 1, &runCount, &next) == S_OK &&
+					std::wstring_view(text.data(), plainCount) == L"aYc" && next == 3 &&
+					store->GetEndACP(&endAcp) == S_OK && endAcp == 3 && store->GetActiveView(&activeView) == S_OK && activeView == 0,
+					"The six raw read/query methods must expose live document, selection and view state before retirement.");
+				{
+					struct RestoreFault { uint8_t &current; uint8_t previous; ~RestoreFault() { current = previous; } } fault{_textStoreFault, _textStoreFault};
+					for (const auto failure : {uint8_t{14}, uint8_t{15}})
+					{
+						_textStoreFault = failure;
+						plainCount = runCount = 7; next = 7;
+						require(store->GetText(0, -1, text.data(), static_cast<ULONG>(text.size()), &plainCount, &run, 1, &runCount, &next) ==
+							(failure == 14 ? E_OUTOFMEMORY : E_ABORT) && !plainCount && !runCount && !next,
+							"A real raw GetText failure escaped its COM boundary or retained published output counts.");
+					}
+				}
+				BOOL accepted = FALSE;
+				require(composition->OnStartComposition(nullptr, &accepted) == S_OK && accepted && IsComposing() &&
+					composition->OnEndComposition(nullptr) == S_OK && !IsComposing(), "The raw live composition start/end fixture failed.");
+				RECT rectangle{};
+				BOOL clipped = FALSE;
+				require(store->GetTextExt(0, 0, 1, &rectangle, &clipped) == S_OK && rectangle.right > rectangle.left && rectangle.bottom > rectangle.top &&
+					store->GetScreenExt(0, &rectangle) == S_OK && rectangle.right > rectangle.left && rectangle.bottom > rectangle.top,
+					"The raw geometry fixture must first expose real live text and screen layout.");
+				{
+					const auto control = _wndProcTag.get().as<winrt::DUXC::Control>();
+					struct RestoreVisibility
+					{
+						winrt::DUXC::Control control;
+						winrt::DUX::Visibility previous;
+						~RestoreVisibility() noexcept { try { control.Visibility(previous); } catch (...) {} }
+					} visibility{control, control.Visibility()};
+					control.Visibility(winrt::DUX::Visibility::Collapsed);
+					const auto layout = LayoutActivityState();
+					const auto queued = notifyq.size();
+					rectangle = {1, 2, 3, 4}; clipped = TRUE;
+					require(store->GetTextExt(0, 0, 1, &rectangle, &clipped) == TS_E_NOLAYOUT && !clipped &&
+						!rectangle.left && !rectangle.top && !rectangle.right && !rectangle.bottom,
+						"A hidden raw text-range request must return cleared no-layout output before styling or measurement.");
+					rectangle = {1, 2, 3, 4};
+					require(store->GetScreenExt(0, &rectangle) == TS_E_NOLAYOUT && !rectangle.left && !rectangle.top && !rectangle.right && !rectangle.bottom &&
+						layout == LayoutActivityState() && queued == notifyq.size(), "Hidden raw geometry reallocated layout or queued a notification.");
+				}
+				// Leave real lexer work pending so a retired geometry request would
+				// otherwise enter styling and its synchronous notification path.
+				pdoc->ModifiedAt(0);
+				const auto before = snapshot();
+				retire();
+				require(_lock == READWRITE, "Retirement must leave the granted session owned until it unwinds.");
+				status = {1, 1}; queried = {1, 2, {TS_AE_END, TRUE}}; fetched = plainCount = runCount = 7;
+				begin = finish = next = endAcp = 7; activeView = 7;
+				require(store->GetStatus(&status) == RO_E_CLOSED && !status.dwDynamicFlags && !status.dwStaticFlags &&
+					store->QueryInsert(0, 1, 1, &begin, &finish) == RO_E_CLOSED && !begin && !finish &&
+					store->GetSelection(TF_DEFAULT_SELECTION, 1, &queried, &fetched) == RO_E_CLOSED && !fetched && !queried.acpStart && !queried.acpEnd &&
+					store->GetText(0, -1, text.data(), static_cast<ULONG>(text.size()), &plainCount, &run, 1, &runCount, &next) == RO_E_CLOSED && !plainCount && !runCount && !next &&
+					store->GetEndACP(&endAcp) == RO_E_CLOSED && !endAcp && store->GetActiveView(&activeView) == RO_E_CLOSED && !activeView,
+					"A retained raw read/query method accessed retired document state or retained nonzero output.");
+				const auto retiredLayout = LayoutActivityState();
+				const auto retiredStyleClock = pdoc->GetStyleClock();
+				rectangle = {1, 2, 3, 4}; clipped = TRUE;
+				require(store->GetTextExt(0, 0, 1, &rectangle, &clipped) == RO_E_CLOSED && !clipped &&
+					!rectangle.left && !rectangle.top && !rectangle.right && !rectangle.bottom,
+					"A retired raw text-range request must fail closed with cleared output.");
+				rectangle = {1, 2, 3, 4};
+				require(store->GetScreenExt(0, &rectangle) == RO_E_CLOSED && !rectangle.left && !rectangle.top && !rectangle.right && !rectangle.bottom,
+					"A retired raw screen request must fail closed with cleared output.");
+				NotificationData late{};
+				late.nmhdr.code = Notification::UpdateUI;
+				NotifyParent(late);
+				require(retiredLayout == LayoutActivityState() && retiredStyleClock == pdoc->GetStyleClock() && notifyq.empty() && unchanged(before),
+					"Retired raw geometry or notification delivery recreated layout, styles, document state or pending queues.");
+				selection.acpStart = selection.acpEnd = 0;
+				require(store->SetText(0, 0, 0, L"late", 4, &change) == RO_E_CLOSED && store->SetSelection(1, &selection) == RO_E_CLOSED &&
+					store->InsertTextAtSelection(0, L"late", 4, &begin, &finish, &change) == RO_E_CLOSED && unchanged(before),
+					"A retained raw READWRITE grant mutated bytes/selection/revisions after reentrant owner finalization.");
+				PasteText(L"late paste");
+				require(unchanged(before), "A retained direct native paste revived terminal document or selection state.");
+				rejectComposition();
+				return S_OK;
+			};
+			HRESULT granted = E_FAIL;
+			require(store->RequestLock(TS_LF_READWRITE | TS_LF_SYNC, &granted) == S_OK && granted == S_OK && grants == 1,
+				"The real raw granted session did not unwind successfully exactly once after reentrant finalization.");
+		}
+		TS_STATUS retiredStatus{1, 1};
+		require(store->GetStatus(&retiredStatus) == RO_E_CLOSED && !retiredStatus.dwDynamicFlags && !retiredStatus.dwStaticFlags &&
+			store->GetStatus(nullptr) == E_INVALIDARG && store->GetEndACP(nullptr) == E_POINTER && store->GetActiveView(nullptr) == TS_E_NOLOCK,
+			"Retired lock-free status or the existing pointer/lock failure precedence changed.");
+		require(_idleFinalized && _lock == NONE && _lockAsync == NONE && _deferredLock == NONE && !_activeTextStoreSinkGeneration &&
+			!_textStoreDrainScheduled && !_processingTextStoreQueues && !_drainingTextStoreQueues && !_fromNotifyQueue &&
+			msgq.empty() && notifyq.empty() && !IsComposing(), "A retired text-service callback retained a lock, queue, origin or composition.");
+		return 1;
+	}
+#endif
+
+	bool ScintillaWinUI::ReadTextRange(LONG start, LONG end, std::wstring &text)
+	{
+		return TextStoreConversions::ReadTextRange(start, end, text, [this](auto... arguments) {
+			return GetText(arguments...);
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetText(LONG acpStart, LONG acpEnd, WCHAR *pchPlain, ULONG cchPlainReq, ULONG *pcchPlainRet, TS_RUNINFO *prgRunInfo, ULONG cRunInfoReq, ULONG *pcRunInfoRet, LONG *pacpNext)
 	{
-#ifdef EnableTsfDebugMessages
-		DebugOut(L"GetText: %d_%d\n", acpStart, acpEnd);
+		return TextStoreBoundary([&]() -> HRESULT
+		{
+			if (pcchPlainRet) *pcchPlainRet = 0;
+			if (pcRunInfoRet) *pcRunInfoRet = 0;
+			if (pacpNext) *pacpNext = 0;
+			if (_lock == NONE) return TS_E_NOLOCK;
+			if (!pcchPlainRet || !pcRunInfoRet || !pacpNext ||
+				(cchPlainReq && !pchPlain) || (cRunInfoReq && !prgRunInfo)) return E_INVALIDARG;
+			if (_idleFinalized) return RO_E_CLOSED;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 14) throw std::bad_alloc();
+			if (_textStoreFault == 15) winrt::throw_hresult(E_ABORT);
 #endif
+			LONG lastAcp = 0;
+			if (!TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), lastAcp)) return TS_E_INVALIDPOS;
+			if (acpEnd == -1) acpEnd = lastAcp;
+			if (!TextStoreConversions::ValidRange(acpStart, acpEnd, lastAcp)) return TS_E_INVALIDPOS;
+			const bool plainRequested = cchPlainReq != 0;
+			const bool runsRequested = cRunInfoReq != 0;
+			if (acpStart == acpEnd || (!plainRequested && !runsRequested)) { *pacpNext = acpStart; return S_OK; }
 
-		if (_lock == NONE)
-		{
-			return TS_E_NOLOCK;
-		}
-
-		LONG lastAcp = 0;
-		if (!TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), lastAcp)) return TS_E_INVALIDPOS;
-
-		// acpEnd can be -1, initialize it properly.
-		if (acpEnd == -1)
-		{
-			acpEnd = lastAcp;
-		}
-
-		if ((acpStart < 0) || (acpStart > acpEnd) || (acpEnd > lastAcp))
-		{
-			return TF_E_INVALIDPOS;
-		}
-
-		// Validate plain text buffers
-		bool fDoPlainText = cchPlainReq > 0;
-		if (fDoPlainText && (pchPlain == NULL || pcchPlainRet == NULL))
-		{
-			return E_INVALIDARG;
-		}
-
-		// Validate text run buffers
-		bool fDoTextRun = cRunInfoReq > 0;
-		if ((prgRunInfo == NULL || pcRunInfoRet == NULL))
-		{
-			return E_INVALIDARG;
-		}
-
-		// Validate window
-		// WinUI Todo
-		//if (!MainHWND())
-			//return E_FAIL;
-
-			// Limit request to size of internal buffers
-#define MAX_RUN 128
-		if (cchPlainReq > MAX_RUN)
-		{
-			cchPlainReq = MAX_RUN;
-		}
-
-		*pacpNext = acpStart;
-		*pcchPlainRet = 0;
-		*pcRunInfoRet = 0;
-
-		if (fDoPlainText || fDoTextRun)
-		{
-			const UINT codePage{ static_cast<UINT>(IsUnicodeMode() ? CP_UTF8 : pdoc->dbcsCodePage) };
-
-			prgRunInfo->type = TS_RT_PLAIN;
-			prgRunInfo->uCount = 0;
-			ULONG cchFetched(0);
-			ULONG cRunsFetched(1);
-			bool acpStartWithinSurrogatePair;
-			const auto startPos{ AcpToDocPosition(acpStart, &acpStartWithinSurrogatePair) };
-			bool acpEndWithinSurrogatePair;
-			const auto endPos{ AcpToDocPosition(acpEnd, &acpEndWithinSurrogatePair) };
-			bool fProtectionActive = vs.ProtectionActive();
-
-			auto iPos{ startPos };
-
-			if (iPos < endPos)
-			{
-				// IMEs can request an ACP that is within a surrogate pair, so special handling is needed
-				// to insert half the character (two bytes of four) at the ends of the requested string
-				if (acpStartWithinSurrogatePair && cchPlainReq > 0 && iPos - 3 > 0 && pdoc->LenChar(iPos - 4) == 4)
-				{
-					char narrowChar[4];
-					for (auto i{ 0 }; i < 4; i++)
-					{
-						narrowChar[i] = pdoc->CharAt(iPos - 4 + i);
+			// ACPs may name either half of a surrogate pair, including at EOF.
+			bool withinPair = false;
+			auto position = AcpToDocPosition(acpStart, &withinPair);
+			ULONG skip = withinPair ? 1 : 0;
+			if (withinPair) position = pdoc->NextPosition(position, -1);
+			const UINT codePage = CodePageOfDocument();
+			const ULONG budget = plainRequested ? std::min<ULONG>(128, cchPlainReq) : 128;
+			ULONG consumed = 0, plainCount = 0, runCount = 0;
+			while (consumed < static_cast<ULONG>(acpEnd - acpStart) && consumed < budget && position < pdoc->Length()) {
+				// NextPosition counts CR/LF separately, as ACP conversion does.
+				const auto following = pdoc->NextPosition(position, 1);
+				const auto bytes = following - position;
+				if (bytes <= 0 || bytes > UTF8MaxBytes) return E_FAIL;
+				std::array<char, UTF8MaxBytes> raw{};
+				pdoc->GetCharRange(raw.data(), position, bytes);
+				std::array<WCHAR, 2> wide{};
+				const auto units = MultiByteToWideChar(codePage, 0, raw.data(), static_cast<int>(bytes), wide.data(), static_cast<int>(wide.size()));
+				if (units <= 0 || skip >= static_cast<ULONG>(units)) return E_FAIL;
+				const ULONG take = std::min({static_cast<ULONG>(units) - skip,
+					static_cast<ULONG>(acpEnd - acpStart) - consumed, budget - consumed});
+				const auto type = vs.styles[pdoc->StyleIndexAt(position)].IsProtected() ? TS_RT_HIDDEN : TS_RT_PLAIN;
+				if (runsRequested) {
+					if (!runCount || prgRunInfo[runCount - 1].type != type) {
+						if (runCount == cRunInfoReq) break;
+						prgRunInfo[(runCount)++] = {0, type};
 					}
-
-					wchar_t wideChar[2];
-					const auto wideCharSize{ MultiByteToWideChar(codePage, 0, narrowChar, 4, wideChar, 2) };
-					if (wideCharSize == 2)
-					{
-						pchPlain[0] = wideChar[1];
-
-						pchPlain++;
-						cchPlainReq--;
-						cchFetched++;
-
-						const auto runType{ vs.styles[pdoc->StyleAt(iPos - 4)].IsProtected() ? TsRunType::TS_RT_HIDDEN : TsRunType::TS_RT_PLAIN };
-						if (prgRunInfo->type == runType || cRunInfoReq == 0)
-						{
-							prgRunInfo->uCount++;
-						}
-						else
-						{
-							prgRunInfo++;
-							cRunsFetched++;
-							cRunInfoReq--;
-							prgRunInfo->type = runType;
-							prgRunInfo->uCount = 1;
-						}
-					}
+					prgRunInfo[runCount - 1].uCount += take;
 				}
-
-				// Scintilla supports folds (to hide unnecessary text). If we're requesting text that's either invisible
-				// or unchangable, mark it hidden.
-				// Todo: Consider marking unchangable text as visible & failing any SetText operations that cover unchangeable text
-				if (fProtectionActive && vs.styles[pdoc->StyleAt(iPos)].IsProtected())
-				{
-					prgRunInfo->type = TS_RT_HIDDEN;
+				// GetText returns visible and hidden text. Only TS_RT_OPAQUE
+				// runs, which this store does not emit, lack plain-buffer data.
+				if (plainRequested) {
+					std::copy_n(wide.data() + skip, take, pchPlain + plainCount);
+					plainCount += take;
 				}
-
-				char text[MAX_RUN];	// Enough to handle an entire run of text
-				// Go until we run out of space in the output buffers or we run out of text
-				while (cchPlainReq > 0 && cRunInfoReq > 0 && iPos < endPos && (!acpEndWithinSurrogatePair || iPos < endPos - 4))
-				{
-					const auto multiByteCharSize{ pdoc->LenChar(iPos) };
-
-					for (auto i{ 0 }; i < multiByteCharSize; i++)
-					{
-						text[i] = pdoc->CharAt(iPos + i);
-					}
-					const auto wideCharSize{ MultiByteToWideChar(codePage, 0, text, multiByteCharSize, pchPlain, cchPlainReq) }; // Todo: What are all the overloads of this method in this class?
-					if (wideCharSize == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER)
-					{
-						break;
-					}
-					pchPlain += wideCharSize;
-					cchPlainReq -= wideCharSize;
-					cchFetched += wideCharSize;
-
-					auto runType{ TsRunType::TS_RT_PLAIN };
-					if (fProtectionActive && vs.styles[pdoc->StyleAt(iPos)].IsProtected())
-					{
-						runType = TsRunType::TS_RT_HIDDEN;
-					}
-					// Update runs
-					if (prgRunInfo->type == runType)
-					{
-						prgRunInfo->uCount += wideCharSize;
-					}
-					else
-					{
-						prgRunInfo++;
-						cRunsFetched++;
-						cRunInfoReq--;
-						prgRunInfo->type = runType;
-						prgRunInfo->uCount = wideCharSize;
-					}
-					iPos += multiByteCharSize;
-				}
-
-				if (acpEndWithinSurrogatePair && cchPlainReq > 0 && iPos + 3 < endPos && pdoc->LenChar(iPos) == 4)
-				{
-					char narrowChar[4];
-					for (auto i{ 0 }; i < 4; i++)
-					{
-						narrowChar[i] = pdoc->CharAt(iPos + i);
-					}
-
-					wchar_t wideChar[2];
-					const auto wideCharSize{ MultiByteToWideChar(codePage, 0, narrowChar, 4, wideChar, 2) };
-					if (wideCharSize == 2)
-					{
-						pchPlain[0] = wideChar[0];
-
-						pchPlain++;
-						cchPlainReq--;
-						cchFetched++;
-
-						const auto runType{ vs.styles[pdoc->StyleAt(iPos)].IsProtected() ? TsRunType::TS_RT_HIDDEN : TsRunType::TS_RT_PLAIN };
-						if (prgRunInfo->type == runType || cRunInfoReq == 0)
-						{
-							prgRunInfo->uCount++;
-						}
-						else
-						{
-							prgRunInfo++;
-							cRunsFetched++;
-							cRunInfoReq--;
-							prgRunInfo->type = runType;
-							prgRunInfo->uCount = 1;
-						}
-					}
-				}
-
-				*pacpNext = cchFetched + acpStart;
-				*pcchPlainRet = cchFetched;
-				*pcRunInfoRet = cRunsFetched;
+				consumed += take;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				if (_textStoreFault == 18) winrt::throw_hresult(E_ABORT);
+#endif
+				position = following;
+				skip = 0;
 			}
-			else if (fProtectionActive && vs.styles[pdoc->StyleAt(iPos)].IsProtected())
-			{
-				prgRunInfo->type = TS_RT_HIDDEN;
-			}
-		}
-		return S_OK;
+			*pcchPlainRet = plainCount;
+			*pcRunInfoRet = runCount;
+			*pacpNext = acpStart + consumed;
+			return S_OK;
+		});
 	}
 
 	bool ScintillaWinUI::TryTextStoreReplacement(Sci::Position documentLength, LONG start, LONG end, ULONG length,
@@ -2306,26 +5248,30 @@ namespace Scintilla::Internal {
 
 	IFACEMETHODIMP ScintillaWinUI::SetText(DWORD /*dwFlags*/, LONG acpStart, LONG acpEnd, const WCHAR *pchText, ULONG cch, TS_TEXTCHANGE *pChange)
 	{
-		TextStoreConversions::TextChangeResult result{};
-		const auto hr = SetTextWithResult(acpStart, acpEnd, pchText, cch, result);
-		if (SUCCEEDED(hr) && pChange) *pChange = result.change;
-		return hr;
+		return TextStoreBoundary([&]() -> HRESULT
+		{
+			if (pChange) *pChange = {};
+			TextStoreConversions::TextChangeResult result{};
+			const auto hr = SetTextWithResult(acpStart, acpEnd, pchText, cch, result, true);
+			if (SUCCEEDED(hr) && pChange) *pChange = result.change;
+			return hr;
+		});
 	}
 
 	HRESULT ScintillaWinUI::SetTextWithResult(LONG acpStart, LONG acpEnd, const WCHAR *pchText, ULONG cch,
-		TextStoreConversions::TextChangeResult &result)
+		TextStoreConversions::TextChangeResult &result, bool trackMultiEcho)
 	{
 		// Todo: Problem with inserting characters like Right Single Quotation Mark
 		// Todo: Problems with Cyrillic Small Letter Short I (cursor in wrong spot + same problem as above)
 
-		if (pchText == 0)
+		if (!pchText && cch != 0)
 		{
 			return E_POINTER;
 		}
-		if (_lock != READWRITE)
-		{
-			return TS_E_NOLOCK;
-		}
+		const auto access = TextStoreWriteAccess();
+		if (FAILED(access)) return access;
+		_multiInsert = 0;
+		_multiCorrect = 0;
 		if (pdoc->IsReadOnly())
 		{
 			return TS_E_READONLY;
@@ -2343,39 +5289,62 @@ namespace Scintilla::Internal {
 		const auto endPos{ AcpToDocPosition(acpEnd) };
 
 		const auto utf16Len{ pdoc->CountUTF16(startPos, endPos) + replacement.overwritten };
+		TextInputNotification mutation(*this, false);
 		Sci::Position actualEnd{ replacement.end };
-		_multiInsert = 0;
-		_multiCorrect = 0;
+		std::int64_t insertedUnits = cch;
 		if (cch == 0)
 		{
 			pdoc->DeleteChars(startPos, endPos - startPos);
+			if (mutation.changed && mutation.valid) actualEnd = mutation.lastAcp;
 		}
 		else
 		{
 			const auto text{ EncodeWString({ pchText, cch }) };
+			// Legacy font encoding can differ from document geometry (CP0
+			// with a DBCS charset). Use the actual encoded document units.
+			// UTF8 conversion preserves the input's UTF16 width without a scan.
+			if (pdoc->dbcsCodePage != CpUtf8)
+				insertedUnits = static_cast<std::int64_t>(TextStoreConversions::CountDocumentUnits(pdoc->dbcsCodePage, text));
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 2) winrt::throw_hresult(E_ABORT);
+#endif
 			// A replacement interval has no caret orientation. Keep existing
 			// row anchors when it describes the main selection we already own.
 			const auto &current = sel.RangeMain();
 			if (startPos != current.Start().Position() || endPos != current.End().Position())
 				SetTextStoreSelection(startPos, endPos);
-			try
-			{
-				InsertCharacter(text, Scintilla::CharacterSource::DirectInput);
-			}
-			catch (std::runtime_error const &)
-			{
-				// Todo: this catches in error in trying to convert some longer strings into UTF-32
-				// This is not ideal and InsertCharacter should probably be replaced with a custom method based off it
-			}
+			InsertCharacter(text, Scintilla::CharacterSource::DirectInput);
 			// Rectangle islands coalesce into one insertion per row, and
 			// overtype also deletes at empty row carets. Use the completed edit,
 			// not a forecast based on how many selection ranges it started with.
-			actualEnd = DocPositionToAcp(sel.MainCaret());
+			actualEnd = mutation.changed && mutation.valid && sel.MainCaret() == mutation.lastPosition ?
+				mutation.lastAcp : DocPositionToAcp(sel.MainCaret());
+		}
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		// Reach the real failed-publication branch without allocating a >2 GiB document.
+		if (_textStoreFault == 5) actualEnd = -1;
+#endif
+		if (!TextStoreConversions::TryTextChange(documentLength, acpEnd, actualEnd, utf16Len, insertedUnits, result)) return E_FAIL;
+		if (mutation.changed)
+		{
+			if (!mutation.valid) return E_FAIL;
+			result.change = mutation.change;
+			if (sel.Count() == 1 && cch != 0) result.insertionStart = std::min(mutation.lastStart, result.insertionEnd);
+		}
+		else
+		{
+			result.change = {result.insertionEnd, result.insertionEnd, result.insertionEnd};
+			result.insertionStart = result.insertionEnd;
+		}
+		mutation.Finish();
+		// InsertTextAtSelection publishes shifted endpoints itself. Only the
+		// SetText protocol needs a later unadjusted selection echo corrected.
+		if (trackMultiEcho && cch != 0)
+		{
 			_multiInsert = replacement.end;
 			_multiCorrect = actualEnd - _multiInsert;
 		}
-
-		if (!TextStoreConversions::TryTextChange(documentLength, acpEnd, actualEnd, utf16Len, cch, result)) return E_FAIL;
 #ifdef EnableTsfDebugMessages
 		DebugOut(L"SetText, Start: %d, Old End: %d, New End: %d\n", result.change.acpStart, result.change.acpOldEnd, result.change.acpNewEnd);
 #endif
@@ -2383,13 +5352,15 @@ namespace Scintilla::Internal {
 		return S_OK;
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::GetFormattedText(LONG, LONG, IDataObject **)
+	IFACEMETHODIMP ScintillaWinUI::GetFormattedText(LONG, LONG, IDataObject **data)
 	{
+		if (data) *data = nullptr;
 		return E_NOTIMPL; // Not implemented
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::GetEmbedded(LONG, const GUID &, const IID &, IUnknown **)
+	IFACEMETHODIMP ScintillaWinUI::GetEmbedded(LONG, const GUID &, const IID &, IUnknown **object)
 	{
+		if (object) *object = nullptr;
 		return E_NOTIMPL; // Not implemented
 	}
 
@@ -2405,8 +5376,9 @@ namespace Scintilla::Internal {
 		return S_OK;
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::InsertEmbedded(DWORD /*dwFlags*/, LONG /*acpStart*/, LONG /*acpEnd*/, IDataObject *pDataObject, TS_TEXTCHANGE */*pChange*/)
+	IFACEMETHODIMP ScintillaWinUI::InsertEmbedded(DWORD /*dwFlags*/, LONG /*acpStart*/, LONG /*acpEnd*/, IDataObject *pDataObject, TS_TEXTCHANGE *pChange)
 	{
+		if (pChange) *pChange = {};
 		if (!pDataObject)
 		{
 			return E_INVALIDARG;
@@ -2417,66 +5389,87 @@ namespace Scintilla::Internal {
 
 	IFACEMETHODIMP ScintillaWinUI::InsertTextAtSelection(DWORD dwFlags, const WCHAR *pchText, ULONG cch, LONG *pacpStart, LONG *pacpEnd, TS_TEXTCHANGE *pChange)
 	{
-		if (pChange == 0)
-			return E_POINTER;
-		if ((dwFlags & TS_IAS_QUERYONLY) || !(dwFlags & TS_IAS_NOQUERY))
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			if (!pacpStart || !pacpEnd)
+			if (pChange) *pChange = {};
+			if (pacpStart) *pacpStart = 0;
+			if (pacpEnd) *pacpEnd = 0;
+			const bool queryOnly = (dwFlags & TS_IAS_QUERYONLY) != 0;
+			if (!queryOnly && !pChange) return E_POINTER;
+			if (queryOnly || !(dwFlags & TS_IAS_NOQUERY))
+			{
+				if (!pacpStart || !pacpEnd)
+					return E_POINTER;
+			}
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (queryOnly ? _lock == NONE : _lock != READWRITE) return TS_E_NOLOCK;
+			if (dwFlags & ~(TS_IAS_QUERYONLY | TS_IAS_NOQUERY) ||
+				(queryOnly && (dwFlags & TS_IAS_NOQUERY))) return E_INVALIDARG;
+			if (!queryOnly)
+			{
+				const auto access = TextStoreWriteAccess();
+				if (FAILED(access)) return access;
+				if (pdoc->IsReadOnly()) return TS_E_READONLY;
+			}
+
+			TS_SELECTION_ACP acpSelection;
+			ULONG cFetched(0);
+			HRESULT hr = S_OK;
+
+			hr = GetSelection(TS_DEFAULT_SELECTION, 1, &acpSelection, &cFetched);
+			if (hr != S_OK)
+				return hr;
+
+			LONG acpResultStart;
+			LONG acpResultEnd;
+			hr = QueryInsert(acpSelection.acpStart, acpSelection.acpEnd, cch,
+				&acpResultStart, &acpResultEnd);
+
+			if (hr != S_OK)
+				return hr;
+
+			if (queryOnly)
+			{
+				// Query only, return data
+				*pacpStart = acpResultStart;
+				*pacpEnd = acpResultEnd;
+				return S_OK;
+			}
+			if (!pchText && cch != 0)
+			{
 				return E_POINTER;
-		}
-		if (_lock != READWRITE)
-			return TS_E_NOLOCK;
-		if (pdoc->IsReadOnly())
-			return TS_E_READONLY;
+			}
+			TextStoreConversions::TextChangeResult result{};
+			hr = SetTextWithResult(acpResultStart, acpResultEnd, pchText, cch, result, false);
 
-		TS_SELECTION_ACP acpSelection;
-		ULONG cFetched(0);
-		HRESULT hr = S_OK;
+			if (hr != S_OK)
+				return hr;
 
-		hr = GetSelection(TS_DEFAULT_SELECTION, 1, &acpSelection, &cFetched);
-		if (hr != S_OK)
+			if (!(dwFlags & TS_IAS_NOQUERY) && pChange)
+			{
+				SelectionPosition position(AcpToDocPosition(result.insertionEnd));
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				if (_textStoreFault == 3) winrt::throw_hresult(E_ABORT);
+#endif
+				if (position.Position() == sel.MainCaret())
+					position.SetTrailingEdge(sel.RangeMain().caret.TrailingEdge());
+				SetEmptySelection(position);
+			}
+			*pChange = result.change;
+			if (!(dwFlags & TS_IAS_NOQUERY))
+			{
+				*pacpStart = result.insertionStart;
+				*pacpEnd = result.insertionEnd;
+			}
 			return hr;
-
-		LONG acpResultStart;
-		LONG acpResultEnd;
-		hr = QueryInsert(acpSelection.acpStart, acpSelection.acpEnd, cch,
-			&acpResultStart, &acpResultEnd);
-
-		if (hr != S_OK)
-			return hr;
-
-		if (dwFlags & TS_IAS_QUERYONLY)
-		{
-			// Query only, return data
-			*pacpStart = acpResultStart;
-			*pacpEnd = acpResultEnd;
-			return S_OK;
-		}
-		if (pchText == 0)
-		{
-			return E_POINTER;
-		}
-		TextStoreConversions::TextChangeResult result{};
-		hr = SetTextWithResult(acpResultStart, acpResultEnd, pchText, cch, result);
-
-		if (hr != S_OK)
-			return hr;
-
-		*pChange = result.change;
-		if (!(dwFlags & TS_IAS_NOQUERY) && pChange)
-		{
-			*pacpStart = result.insertionStart;
-			*pacpEnd = result.change.acpNewEnd;
-			SelectionPosition position(AcpToDocPosition(result.change.acpNewEnd));
-			if (position.Position() == sel.MainCaret())
-				position.SetTrailingEdge(sel.RangeMain().caret.TrailingEdge());
-			SetEmptySelection(position);
-		}
-		return hr;
+		});
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::InsertEmbeddedAtSelection(DWORD, IDataObject *, LONG *, LONG *, TS_TEXTCHANGE *)
+	IFACEMETHODIMP ScintillaWinUI::InsertEmbeddedAtSelection(DWORD, IDataObject *, LONG *start, LONG *end, TS_TEXTCHANGE *change)
 	{
+		if (start) *start = 0;
+		if (end) *end = 0;
+		if (change) *change = {};
 		return E_NOTIMPL; // Not implemented
 	}
 
@@ -2495,49 +5488,64 @@ namespace Scintilla::Internal {
 		return E_NOTIMPL; // Not implemented
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::FindNextAttrTransition(LONG, LONG, ULONG, const TS_ATTRID *, DWORD, LONG *, BOOL *, LONG *)
+	IFACEMETHODIMP ScintillaWinUI::FindNextAttrTransition(LONG, LONG, ULONG, const TS_ATTRID *, DWORD, LONG *next, BOOL *found, LONG *offset)
 	{
+		if (next) *next = 0;
+		if (found) *found = FALSE;
+		if (offset) *offset = 0;
 		return E_NOTIMPL; // Not implemented
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::RetrieveRequestedAttrs(ULONG, TS_ATTRVAL *, ULONG *)
+	IFACEMETHODIMP ScintillaWinUI::RetrieveRequestedAttrs(ULONG, TS_ATTRVAL *, ULONG *fetched)
 	{
+		if (fetched) *fetched = 0;
 		return E_NOTIMPL; // Not implemented
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetEndACP(LONG *pacp)
 	{
-		if (!pacp)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_POINTER;
-		}
-		if (_lock == NONE)
-		{
-			return TS_E_NOLOCK;
-		}
-		*pacp = static_cast<LONG>(DocPositionToAcp(pdoc->Length()));
-		return S_OK;
+			if (pacp) *pacp = 0;
+			if (!pacp)
+			{
+				return E_POINTER;
+			}
+			if (_lock == NONE)
+			{
+				return TS_E_NOLOCK;
+			}
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (!TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), *pacp)) return TS_E_INVALIDPOS;
+			return S_OK;
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetActiveView(TsViewCookie *pvcView)
 	{
-		if (_lock == NONE)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return TS_E_NOLOCK;
-		}
-		if (!pvcView)
-		{
-			return E_INVALIDARG;
-		}
-		else
-		{
-			*pvcView = 0; // only one view
-		}
-		return S_OK;
+			if (pvcView) *pvcView = 0;
+			if (_lock == NONE)
+			{
+				return TS_E_NOLOCK;
+			}
+			if (!pvcView)
+			{
+				return E_INVALIDARG;
+			}
+			else
+			{
+				*pvcView = 0; // only one view
+			}
+			if (_idleFinalized) return RO_E_CLOSED;
+			return S_OK;
+		});
 	}
 
-	IFACEMETHODIMP ScintillaWinUI::GetACPFromPoint(TsViewCookie /*vcView*/, const POINT */*ptScreen*/, DWORD /*dwFlags*/, LONG */*pacp*/)
+	IFACEMETHODIMP ScintillaWinUI::GetACPFromPoint(TsViewCookie /*vcView*/, const POINT */*ptScreen*/, DWORD /*dwFlags*/, LONG *pacp)
 	{
+		if (pacp) *pacp = 0;
 		// The legacy desktop TSF point-query interface is not implemented by
 		// this UWP backend. CoreText layout requests and UIA use XAML transforms.
 		return E_NOTIMPL;
@@ -2545,23 +5553,30 @@ namespace Scintilla::Internal {
 
 	IFACEMETHODIMP ScintillaWinUI::GetTextExt(TsViewCookie vcView, LONG acpStart, LONG acpEnd, RECT *prc, BOOL *pfClipped)
 	{
-		if (vcView != 0 || prc == 0 || pfClipped == 0)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		if (_lock == NONE)
-		{
-			return TS_E_NOLOCK;
-		}
-
-		*prc = {};
-		*pfClipped = FALSE;
-		if (acpStart < 0 || acpEnd < acpStart || acpEnd > DocPositionToAcp(pdoc->Length()))
-			return TS_E_INVALIDPOS;
-		try {
+			if (prc) *prc = {};
+			if (pfClipped) *pfClipped = FALSE;
+			if (vcView != 0 || prc == 0 || pfClipped == 0)
+			{
+				return E_INVALIDARG;
+			}
+			if (_lock == NONE)
+			{
+				return TS_E_NOLOCK;
+			}
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (!_mainWrapper->IsDrawingVisible()) return TS_E_NOLAYOUT;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 16) throw std::bad_alloc();
+#endif
+			if (!TextStoreConversions::ValidRange(acpStart, acpEnd, DocPositionToAcp(pdoc->Length())))
+				return TS_E_INVALIDPOS;
 			bool clipped = false;
 			const auto rectangles = AutomationRangeRectangles(AcpToDocPosition(acpStart), AcpToDocPosition(acpEnd), &clipped);
-			*pfClipped = clipped;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 17) winrt::throw_hresult(E_ABORT);
+#endif
 			if (rectangles.empty()) return TS_E_NOLAYOUT;
 			// TSF accepts a single enclosing box; UIA exposes each visual island.
 			auto bounds = rectangles.front();
@@ -2572,59 +5587,76 @@ namespace Scintilla::Internal {
 				bounds.bottom = std::max(bounds.bottom, rectangle.bottom);
 			}
 			if (!_mainWrapper->TransformToScreen(bounds)) return TS_E_NOLAYOUT;
-			if (!TextStoreConversions::EnclosingRect(bounds.left, bounds.top, bounds.right, bounds.bottom, *prc)) return TS_E_NOLAYOUT;
+			RECT result{};
+			if (!TextStoreConversions::EnclosingRect(bounds.left, bounds.top, bounds.right, bounds.bottom, result)) return TS_E_NOLAYOUT;
+			*prc = result;
+			*pfClipped = clipped ? TRUE : FALSE;
 			return S_OK;
-		} catch (...) {
-			return winrt::to_hresult();
-		}
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetScreenExt(TsViewCookie vcView, RECT *prc)
 	{
-		if (vcView != 0 || prc == 0)
+		return TextStoreBoundary([&]() -> HRESULT
 		{
-			return E_INVALIDARG;
-		}
-		if (_lock == NONE)
-		{
-			return TS_E_NOLOCK;
-		}
+			if (prc) *prc = {};
+			if (vcView != 0 || prc == 0)
+			{
+				return E_INVALIDARG;
+			}
+			if (_lock == NONE)
+			{
+				return TS_E_NOLOCK;
+			}
 
-		*prc = {};
-		auto pr{ GetTextRectangle() };
-		if (!_mainWrapper->TransformToScreen(pr)) return TS_E_NOLAYOUT;
-		if (!TextStoreConversions::EnclosingRect(pr.left, pr.top, pr.right, pr.bottom, *prc)) return TS_E_NOLAYOUT;
+			if (_idleFinalized) return RO_E_CLOSED;
+			if (!_mainWrapper->IsDrawingVisible()) return TS_E_NOLAYOUT;
+			auto pr{ GetTextRectangle() };
+			if (pr.Empty()) return TS_E_NOLAYOUT;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 13) winrt::throw_hresult(E_ABORT);
+#endif
+			if (!_mainWrapper->TransformToScreen(pr)) return TS_E_NOLAYOUT;
+			if (!TextStoreConversions::EnclosingRect(pr.left, pr.top, pr.right, pr.bottom, *prc)) return TS_E_NOLAYOUT;
 
-		return S_OK;
+			return S_OK;
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::OnEndComposition(ITfCompositionView */*pComposition*/)
 	{
-		if (_compositionCount) --_compositionCount;
-		if (!_compositionCount) CompleteCoreTextComposition();
-#ifdef EnableTsfDebugMessages
-		DebugOut(L"OnEndComposition\n");
+		return TextStoreBoundary([&]() -> HRESULT
+		{
+			if (_compositionCount) --_compositionCount;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 4) winrt::throw_hresult(E_ABORT);
 #endif
-		//ImeEndComposition(); // Todo: Maybe
-		return S_OK;
+			if (!_compositionCount) CompleteCoreTextComposition();
+	#ifdef EnableTsfDebugMessages
+			DebugOut(L"OnEndComposition\n");
+	#endif
+			//ImeEndComposition(); // Todo: Maybe
+			return S_OK;
+		});
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::OnStartComposition(ITfCompositionView */*pComposition*/, BOOL *pfOk)
 	{
+		if (!pfOk) return E_INVALIDARG;
+		*pfOk = FALSE;
+		if (_idleFinalized) return RO_E_CLOSED;
 		++_compositionCount;
 #ifdef EnableTsfDebugMessages
 		DebugOut(L"OnStartComposition\n");
 #endif
-		if (pfOk)
-		{
-			*pfOk = TRUE;
-		}
+		*pfOk = TRUE;
 		//view.imeCaretBlockOverride = true;
 		return S_OK;
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::OnUpdateComposition(ITfCompositionView */*pComposition*/, ITfRange */*pRangeNew*/)
 	{
+		if (_idleFinalized) return RO_E_CLOSED;
 #ifdef EnableTsfDebugMessages
 		DebugOut(L"OnUpdateComposition\n");
 #endif
@@ -2633,6 +5665,13 @@ namespace Scintilla::Internal {
 
 	Sci::Position ScintillaWinUI::AcpToDocPosition(Sci::Position acp, bool *acpWithinSurrogatePair)
 	{
+		// The maintained line index describes UTF-8 only. Legacy single-byte
+		// and DBCS documents count one ACP per character, across every line.
+		if (!IsUnicodeMode())
+		{
+			if (acpWithinSurrogatePair) *acpWithinSurrogatePair = false;
+			return pdoc->GetRelativePositionUTF16(0, acp);
+		}
 		const Sci::Line line{ pdoc->LineFromPositionIndex(acp, Scintilla::LineCharacterIndexType::Utf16) };
 		Sci::Position c{ pdoc->IndexLineStart(line, Scintilla::LineCharacterIndexType::Utf16) };
 		Sci::Position p{ pdoc->LineStart(line) };
@@ -2658,6 +5697,7 @@ namespace Scintilla::Internal {
 
 	Sci::Position ScintillaWinUI::DocPositionToAcp(Sci::Position docPosition)
 	{
+		if (!IsUnicodeMode()) return pdoc->CountUTF16(0, docPosition);
 		// The maintained UTF-16 index includes the end sentinel. Range validation
 		// must not rescan a potentially huge final line on every IME keystroke.
 		if (docPosition == pdoc->Length() && IsUnicodeMode() &&
@@ -2689,8 +5729,23 @@ namespace Scintilla::Internal {
 		return GetTimerForReason(reason).IsEnabled();
 	}
 
+	bool ScintillaWinUI::CanRunVisualTimers() const noexcept
+	{
+		return !_idleFinalized && !_idleSuspended && _mainWrapper->IsDrawingVisible();
+	}
+
 	void ScintillaWinUI::FineTickerStart(TickReason reason, int millis, int /*tolerance*/)
 	{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_textStoreDeferredProbe)
+			_textStoreDeferredProbe->visualAttempts |= reason == TickReason::caret ? 1U : reason == TickReason::widen ? 2U : 0U;
+#endif
+		if (!CanRunVisualTimers())
+		{
+			if (!_idleFinalized && reason == TickReason::widen)
+				_redrawPendingLeadingLayouts |= pendingWidthMeasure != WidthMeasure::none;
+			return;
+		}
 		auto dispatcherTimer{ GetTimerForReason(reason) };
 		dispatcherTimer.Interval(winrt::Windows::Foundation::TimeSpan{ std::chrono::milliseconds{ millis } });
 		dispatcherTimer.Start();
@@ -2834,6 +5889,10 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::SetScrollBars()
 	{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		// One-shot post-commit fault for the actual attachment regression.
+		if (_textStoreFault == 21) { _textStoreFault = 0; winrt::throw_hresult(E_ABORT); }
+#endif
 		if (!_displayViewport) {
 			if (_applyingHorizontalViewport) { __super::SetScrollBars(); return; }
 			// SetXYScroll can change X before publishing its larger range.
@@ -3048,7 +6107,7 @@ namespace Scintilla::Internal {
 		}
 
 		// Change text to UTF-16
-		const std::wstring wsText = StringDecode(s, cpDoc);
+		const std::wstring wsText = DecodeDocumentText(s);
 
 		const DWORD mapFlags = LCMAP_LINGUISTIC_CASING |
 			((caseMapping == CaseMapping::upper) ? LCMAP_UPPERCASE : LCMAP_LOWERCASE);
@@ -3084,20 +6143,39 @@ namespace Scintilla::Internal {
 
 		// WinUI Todo: needs to recognize other paste shapes, formats, etc.
 
-		winrt::hstring paste{};
 		try
 		{
-			auto dpv{ winrt::Windows::ApplicationModel::DataTransfer::Clipboard::GetContent() };
-			if (dpv.Contains(winrt::Windows::ApplicationModel::DataTransfer::StandardDataFormats::Text()))
-			{
-				paste = co_await dpv.GetTextAsync();
-			}
+			if (!CanPasteText()) co_return;
+			co_await PasteContentAsync(winrt::Windows::ApplicationModel::DataTransfer::Clipboard::GetContent());
 		}
 		catch (winrt::hresult_error const &)
 		{
 			co_return;
 		}
+	}
 
+	bool ScintillaWinUI::CanPasteText() const noexcept
+	{
+		return !_idleFinalized && !HasTextStoreLock() && !pdoc->IsReadOnly() && _mainWrapper->IsEnabled();
+	}
+
+	winrt::Windows::Foundation::IAsyncAction ScintillaWinUI::PasteContentAsync(
+		winrt::Windows::ApplicationModel::DataTransfer::DataPackageView content)
+	{
+		auto lifetime = get_strong();
+		if (!CanPasteText() || !content.Contains(winrt::Windows::ApplicationModel::DataTransfer::StandardDataFormats::Text())) co_return;
+		const auto document = pdoc;
+		const auto attachment = _documentAttachmentGeneration;
+		const auto revision = _documentRevision;
+		const auto ranges = sel.RangesCopy();
+		const auto main = sel.Main();
+		const auto shape = sel.selType;
+		const auto rectangular = sel.RectangularCopy();
+		const auto paste = co_await content.GetTextAsync();
+		if (!CanPasteText() || pdoc != document || attachment != _documentAttachmentGeneration || revision != _documentRevision ||
+			sel.Main() != main || sel.selType != shape || sel.Count() != ranges.size() || !(sel.RectangularCopy() == rectangular)) co_return;
+		for (size_t index = 0; index < ranges.size(); ++index)
+			if (!(sel.Range(index) == ranges[index])) co_return;
 		PasteText(std::wstring_view(paste));
 	}
 
@@ -3111,8 +6189,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::PasteText(std::wstring_view text)
 	{
-		if (pdoc->IsReadOnly())
-			return;
+		if (!CanPasteText()) return;
 		auto str{ EncodeWString(text) };
 		UndoGroup ug(pdoc);
 		if (!ClearSelection(multiPasteMode == MultiPaste::Each)) return;
@@ -3145,17 +6222,20 @@ namespace Scintilla::Internal {
 		// Windows does not have a primary selection
 		if (_tsfCore)
 		{
-			_editContext.NotifySelectionChanged(winrt::Windows::UI::Text::Core::CoreTextRange{ static_cast<int32_t>(DocPositionToAcp(SelectionStart().Position())), static_cast<int32_t>(DocPositionToAcp(SelectionEnd().Position())) });
+			LONG start = 0, end = 0;
+			if (!TextStoreConversions::TryAcpRange(DocPositionToAcp(SelectionStart().Position()),
+				DocPositionToAcp(SelectionEnd().Position()), start, end)) return;
+			_editContext.NotifySelectionChanged({ start, end });
 		}
 		else
 		{
 			//TSF:  The selection has changed - notify the sink, if there's no lock held.
-			if (_tfTextStoreACPSink && _lock == NONE)
+			if (const auto sink = _tfTextStoreACPSink; sink && _lock == NONE && (_textStoreSinkMask & TS_AS_SEL_CHANGE))
 			{
 #ifdef EnableTsfDebugMessages
 				DebugOut(L"OnSelectionChange\n");
 #endif
-				_tfTextStoreACPSink->OnSelectionChange();
+				sink->OnSelectionChange();
 			}
 		}
 	}
@@ -3205,14 +6285,15 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::NotifyParent(Scintilla::NotificationData scn)
 	{
+		if (_idleFinalized) return;
 		if (_lock != NONE)
 		{
 			// Todo: notification queue might defeat the point of "before" notifications
-			notifyq.push(std::make_unique<NotifyMessage>(static_cast<uptr_t>(GetCtrlID()), scn, _fromNotifyQueue, _deletedUtf16Length));
+			notifyq.push(std::make_unique<NotifyMessage>(static_cast<uptr_t>(GetCtrlID()), scn, _fromNotifyQueue && _shouldNotifyTsf, _pendingTextChange));
 		}
 		else
 		{
-			ProcessNotifyMessage(static_cast<uptr_t>(GetCtrlID()), scn, _shouldNotifyTsf, _deletedUtf16Length);
+			ProcessNotifyMessage(static_cast<uptr_t>(GetCtrlID()), scn, _shouldNotifyTsf, _pendingTextChange);
 		}
 		// Todo: Probably do not need GetCtrlID
 	}
@@ -3256,7 +6337,7 @@ namespace Scintilla::Internal {
 			return std::string(encoded);
 		}
 		// Pivot through wide string
-		std::wstring ws = StringDecode(encoded, CodePageOfDocument());
+		std::wstring ws = DecodeDocumentText(encoded);
 		return StringEncode(ws, CpUtf8);
 	}
 
@@ -3289,7 +6370,12 @@ namespace Scintilla::Internal {
 	{
 		if (!ct.wCallTip.Created())
 		{
-			ct.wCallTip = static_cast<WinUIEditor::Wrapper *>(_mainWrapper->CreateCallTipWindow(rc, get_strong()).get());
+			auto wrapper = std::static_pointer_cast<WinUIEditor::CallTipWrapper>(_mainWrapper->CreateCallTipWindow(rc, get_strong()));
+			wrapper->SetRetired([weak = get_weak()](WinUIEditor::Wrapper const *retired) {
+				if (const auto owner = weak.get()) owner->ForgetCallTipWindow(retired);
+			});
+			_callTipWrapper = std::move(wrapper);
+			ct.wCallTip = _callTipWrapper.get();
 			//ct.wDraw = ...; // Todo: decide if wDraw is needed and/or harmful
 		}
 	}
@@ -3300,6 +6386,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::DpiChanged()
 	{
+		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		const double scale = _mainWrapper->LogicalDpi() / 96.0;
 		// The preferred column is stored in device pixels. Preserve its DIP
@@ -3313,6 +6400,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::SizeChanged()
 	{
+		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		_layoutScrollBars = _mainWrapper->ScrollBarVisibility();
 		ChangeSize();
@@ -3328,6 +6416,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::PointerPressed(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers)
 	{
+		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		if (_lock != NONE)
 		{
@@ -3341,6 +6430,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::RightPointerPressed(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers)
 	{
+		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		if (_lock != NONE)
 		{
@@ -3354,6 +6444,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::PointerMoved(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers, winrt::DUI::PointerPoint const &pointerPoint)
 	{
+		if (_idleFinalized) return;
 		//SetTrackMouseLeaveEvent(true); // WinUI Todo: fix this
 		// Todo: might want to check if actually moved
 		if (_lock != NONE)
@@ -3368,6 +6459,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::PointerReleased(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers)
 	{
+		if (_idleFinalized) return;
 		if (_lock != NONE)
 		{
 			msgq.push(std::make_unique<PointerMessage>(PointerMessage::PointerEventType::PointerReleased, point, timestamp, modifiers));
@@ -3541,6 +6633,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::PointerWheelChanged(int delta, bool horizontal, winrt::Windows::System::VirtualKeyModifiers modifiers)
 	{
+		if (_idleFinalized) return;
 		/*if (!mouseWheelCaptures) {
 			// if the mouse wheel is not captured, test if the mouse
 			// pointer is over the editor window and if not, don't
@@ -3604,10 +6697,12 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::PointerExited()
 	{
+		if (_idleFinalized) return;
 		MouseLeave();
 	}
 
 	void ScintillaWinUI::HorizontalScroll(ScrollEventType event, int value) {
+		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		if (!BeginScrollInteraction(true, false)) return;
 		int xPos = xOffset;
@@ -3643,6 +6738,7 @@ namespace Scintilla::Internal {
 	}
 
 	void ScintillaWinUI::Scroll(ScrollEventType event, double value) {
+		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		if (!BeginScrollInteraction()) return;
 		//DWORD dwStart = timeGetTime();
@@ -3684,6 +6780,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::KeyDown(winrt::Windows::System::VirtualKey key, winrt::Windows::System::VirtualKeyModifiers modifiers, bool const isExtendedKey, bool *handled)
 	{
+		if (_idleFinalized) return;
 		if (_lock != NONE)
 		{
 			msgq.push(std::make_unique<KeyMessage>(KeyMessage::KeyEventType::KeyDown, key, modifiers, isExtendedKey));
@@ -3775,6 +6872,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::RestoreViewport(double horizontalOffset, int64_t documentLine, int64_t subLine, double offset, bool preservePreferredColumn)
 	{
+		if (_idleFinalized) return;
 		if (!std::isfinite(horizontalOffset) || horizontalOffset < 0 ||
 			documentLine < -1 || subLine < 0 || !std::isfinite(offset) || offset < 0)
 			throw winrt::hresult_invalid_argument();
@@ -3819,6 +6917,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::SetVerticalViewport(int64_t row, double offset)
 	{
+		if (_idleFinalized) return;
 		if (row < 0 || !std::isfinite(offset) || offset < 0) throw winrt::hresult_invalid_argument();
 		CancelSmoothScroll();
 		if (!BeginScrollInteraction()) return;
@@ -3829,6 +6928,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::SetDisplayViewport(int64_t row, double leadingOffset, double offset)
 	{
+		if (_idleFinalized) return;
 		if (row < 0 || !std::isfinite(leadingOffset) || leadingOffset < 0 || !std::isfinite(offset) || offset < 0 || Wrapping())
 			throw winrt::hresult_invalid_argument();
 		CancelSmoothScroll();
@@ -4183,27 +7283,49 @@ namespace Scintilla::Internal {
 		winrt::check_hresult(result);
 	}
 
+	Sci::Position ScintillaWinUI::AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept
+	{
+		return pdoc->MovePositionOutsideChar(std::clamp(position, Sci::Position{0}, pdoc->Length()), direction, false);
+	}
+
+	std::wstring ScintillaWinUI::AutomationText(Sci::Position start, Sci::Position end) const
+	{
+		start = AutomationCharacterBoundary(start, 1);
+		end = std::max(start, AutomationCharacterBoundary(end, -1));
+		std::wstring result;
+		std::array<char, 8192> bytes{};
+		while (start < end)
+		{
+			const auto boundary = AutomationCharacterBoundary(start + std::min<Sci::Position>(end - start, bytes.size()), -1);
+			const auto count = boundary - start;
+			pdoc->GetCharRange(bytes.data(), start, count);
+			const auto text = std::string_view(bytes.data(), static_cast<size_t>(count));
+			if (IsUnicodeMode()) TextStoreConversions::AppendUtf16(text, result);
+			else result += DecodeDocumentText(text);
+			start = boundary;
+		}
+		return result;
+	}
+
+	std::wstring ScintillaWinUI::DecodeDocumentText(std::string_view text) const
+	{
+		// Style charsets choose the byte decoder, while SCI_SETCODEPAGE chooses
+		// character boundaries. Code page zero remains one byte per character
+		// even if its font uses a DBCS charset.
+		std::wstring result(TextStoreConversions::CountDocumentUnits(pdoc->dbcsCodePage, text), L'\0');
+		if (!TextStoreConversions::WriteDocumentUtf16(CodePageOfDocument(), pdoc->dbcsCodePage, text, result.data())) winrt::throw_hresult(E_FAIL);
+		return result;
+	}
+
 	UINT ScintillaWinUI::CodePageOfDocument() const noexcept {
+		// An explicit multibyte code page also defines Document's character
+		// boundaries; a style charset must not select a different decoder.
+		if (pdoc->dbcsCodePage) return pdoc->dbcsCodePage;
 		return CodePageFromCharSet(vs.styles[StyleDefault].characterSet, pdoc->dbcsCodePage);
 	}
 
 	sptr_t ScintillaWinUI::GetTextLength() {
-		if (pdoc->dbcsCodePage == 0 || pdoc->dbcsCodePage == CpUtf8) {
-			return pdoc->CountUTF16(0, pdoc->Length());
-		}
-		// Count the number of UTF-16 code units line by line
-		const UINT cpSrc = CodePageOfDocument();
-		const Sci::Line lines = pdoc->LinesTotal();
-		Sci::Position codeUnits = 0;
-		std::string lineBytes;
-		for (Sci::Line line = 0; line < lines; line++) {
-			const Sci::Position start = pdoc->LineStart(line);
-			const Sci::Position width = pdoc->LineStart(line+1) - start;
-			lineBytes.resize(width);
-			pdoc->GetCharRange(lineBytes.data(), start, width);
-			codeUnits += WideCharLenFromMultiByte(cpSrc, lineBytes);
-		}
-		return codeUnits;
+		return DocPositionToAcp(pdoc->Length());
 	}
 
 	sptr_t ScintillaWinUI::GetText(uptr_t wParam, sptr_t lParam) {
@@ -4218,42 +7340,15 @@ namespace Scintilla::Internal {
 			*ptr = L'\0';
 			return 0;
 		}
+		if (wParam > static_cast<uptr_t>((std::numeric_limits<Sci::Position>::max)())) winrt::throw_hresult(E_INVALIDARG);
 		const Sci::Position lengthWanted = wParam - 1;
-		if (IsUnicodeMode()) {
-			Sci::Position sizeRequestedRange = pdoc->GetRelativePositionUTF16(0, lengthWanted);
-			if (sizeRequestedRange < 0) {
-				// Requested more text than there is in the document.
-				sizeRequestedRange = pdoc->Length();
-			}
-			std::string docBytes(sizeRequestedRange, '\0');
-			pdoc->GetCharRange(docBytes.data(), 0, sizeRequestedRange);
-			const size_t uLen = UTF16FromUTF8(docBytes, ptr, lengthWanted);
-			ptr[uLen] = L'\0';
-			return uLen;
-		}
-		// Not Unicode mode
-		// Convert to Unicode using the current Scintilla code page
-		// Retrieve as UTF-16 line by line
-		const UINT cpSrc = CodePageOfDocument();
-		const Sci::Line lines = pdoc->LinesTotal();
-		Sci::Position codeUnits = 0;
-		std::string lineBytes;
-		std::wstring lineAsUTF16;
-		for (Sci::Line line = 0; line < lines && codeUnits < lengthWanted; line++) {
-			const Sci::Position start = pdoc->LineStart(line);
-			const Sci::Position width = pdoc->LineStart(line + 1) - start;
-			lineBytes.resize(width);
-			pdoc->GetCharRange(lineBytes.data(), start, width);
-			const Sci::Position codeUnitsLine = WideCharLenFromMultiByte(cpSrc, lineBytes);
-			lineAsUTF16.resize(codeUnitsLine);
-			const Sci::Position lengthLeft = lengthWanted - codeUnits;
-			WideCharFromMultiByte(cpSrc, lineBytes, lineAsUTF16.data(), lineAsUTF16.length());
-			const Sci::Position lengthToCopy = std::min(lengthLeft, codeUnitsLine);
-			lineAsUTF16.copy(ptr + codeUnits, lengthToCopy);
-			codeUnits += lengthToCopy;
-		}
-		ptr[codeUnits] = L'\0';
-		return codeUnits;
+		auto end = pdoc->GetRelativePositionUTF16(0, lengthWanted);
+		if (end < 0) end = pdoc->Length();
+		const auto text = AutomationText(0, end);
+		if (text.size() > static_cast<size_t>(lengthWanted)) winrt::throw_hresult(E_FAIL);
+		std::copy(text.begin(), text.end(), ptr);
+		ptr[text.size()] = L'\0';
+		return text.size();
 	}
 
 	bool ScintillaWinUI::SetText(std::wstring_view const &text)
@@ -4397,6 +7492,7 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::DragLeave()
 	{
+		if (_idleFinalized) return;
 		try
 		{
 			SetDragPosition(SelectionPosition(Sci::invalidPosition));
@@ -4511,6 +7607,19 @@ namespace Scintilla::Internal {
 		return drag.AsView();
 	}
 
+	void ScintillaWinUI::ListNotify(ListBoxEvent *event)
+	{
+		// The popup child owns only its wrapper. A client notification can drop
+		// the editor owner before the base completion continues after NotifyParent.
+		auto lifetime = get_strong();
+		if (_idleFinalized) return;
+		ScintillaBase::ListNotify(event);
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (event->event == ListBoxEvent::EventType::doubleClick && DiagnosticListNotifyCompletion)
+			DiagnosticListNotifyCompletion(_idleFinalized, ac.Active(), _documentRevision);
+#endif
+	}
+
 	LRESULT ScintillaWinUI::SendMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		if (!_wndProc)
@@ -4541,50 +7650,76 @@ namespace Scintilla::Internal {
 	}
 
 	// We need to tell TSF the document has changed here because no modified event is sent
-	sptr_t ScintillaWinUI::OnSetDocPointer(uptr_t wParam, sptr_t lParam)
+	sptr_t ScintillaWinUI::OnSetDocPointer(uptr_t /*wParam*/, sptr_t lParam)
 	{
-		const auto document{ static_cast<Document *>(static_cast<IDocumentEditable *>(PtrFromSPtr(lParam))) };
-		if (document == pdoc)
-			return 0;
-		if (_journal) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		const auto lifetime = get_strong();
+		auto document = static_cast<Document *>(static_cast<IDocumentEditable *>(PtrFromSPtr(lParam)));
+		auto releasePrevious = [](Document *value) { value->Release(); };
+		if (document) document->AddRef();
+		std::unique_ptr<Document, decltype(releasePrevious)> requestedDocument(document, releasePrevious);
+		CheckDocumentChange();
+		if (document == pdoc) return 0;
+		if (_settingDocumentPointer || _journal) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		_settingDocumentPointer = true;
+		struct ResetAttachment { ScintillaWinUI &view; ~ResetAttachment() noexcept {
+			view._committingDocumentPointer = view._settingDocumentPointer = false;
+		} } reset{*this};
 		++_documentAttachmentGeneration;
 		_scrollSelection.reset();
+		// Both calls publish synchronous host events. Nested attachment changes
+		// are rejected, while ordinary cancellation event ordering is preserved.
 		FinishCoreTextComposition();
+		if (!_idleFinalized) CancelModes();
+		CheckDocumentChange();
+		if (_journal) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		if (document == pdoc) return 0;
 		const auto oldLen{ DocPositionToAcp(pdoc->Length()) };
 		auto previous = pdoc;
 		previous->AddRef();
-		auto releasePrevious = [](Document *value) { value->Release(); };
 		std::unique_ptr<Document, decltype(releasePrevious)> previousOwner(previous, releasePrevious);
-		if (document)
-			document->AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
-		sptr_t ret;
+		// Prepare the default document and its ACP index before the base setter
+		// can publish it. This reference also owns it if preparation fails.
+		std::unique_ptr<Document, decltype(releasePrevious)> createdDocument(nullptr, releasePrevious);
+		if (!document)
+		{
+			auto created = std::make_unique<Document>(DocumentOption::Default);
+			created->AddRef();
+			document = created.release();
+			createdDocument.reset(document);
+		}
+		document->AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+		const auto reconcile = [&]() noexcept
+		{
+			previous->ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
+			_redrawPendingLeadingLayouts = false;
+			_viewportRestore.reset();
+			_displayViewport.reset();
+			_horizontalViewport.reset();
+			_syntaxState.reset();
+			_syntaxMemoryPaused = false;
+			++_documentRevision;
+			_documentSequence = 0;
+			if (!pdoc->IsCollectingUndo()) pdoc->SetUndoCollection(true);
+		};
+		_committingDocumentPointer = true;
+		constexpr sptr_t ret = 0;
 		try
 		{
-			ret = __super::WndProc(Message::SetDocPointer, wParam, lParam);
+			// CancelModes already completed before index acquisition.
+			Editor::SetDocPointer(document);
 		}
 		catch (...)
 		{
-			if (document && pdoc != document) document->ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
+			// SetScrollBars can fail after the base setter has committed pdoc.
+			// Retire the detached document's state before propagating that error.
+			if (pdoc == document) reconcile();
+			else document->ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
 			throw;
 		}
-		previous->ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
-		_redrawPendingLeadingLayouts = false;
-		_viewportRestore.reset();
-		_displayViewport.reset();
-		_horizontalViewport.reset();
-		_syntaxState.reset();
-		_syntaxMemoryPaused = false;
-		++_documentRevision;
-		_documentSequence = 0;
-
-		if (!document)
-		{
-			pdoc->AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
-		}
-		if (!pdoc->IsCollectingUndo())
-		{
-			pdoc->SetUndoCollection(true);
-		}
+		reconcile();
+		_committingDocumentPointer = _settingDocumentPointer = false;
+		if (_idleFinalized) winrt::throw_hresult(RO_E_CLOSED);
+		const auto attachment = _documentAttachmentGeneration;
 		const auto newLen{ DocPositionToAcp(pdoc->Length()) };
 		TS_TEXTCHANGE chg{};
 		chg.acpStart = 0;
@@ -4592,12 +7727,16 @@ namespace Scintilla::Internal {
 			!TextStoreConversions::TryAcp(newLen, chg.acpNewEnd)) return ret;
 		if (_tsfCore)
 		{
-			_editContext.NotifyTextChanged(winrt::Windows::UI::Text::Core::CoreTextRange{ chg.acpStart, chg.acpOldEnd }, chg.acpNewEnd - chg.acpStart, winrt::Windows::UI::Text::Core::CoreTextRange{ static_cast<int32_t>(DocPositionToAcp(SelectionStart().Position())), static_cast<int32_t>(DocPositionToAcp(SelectionEnd().Position())) });
+			const auto context = _editContext;
+			context.NotifyTextChanged(winrt::Windows::UI::Text::Core::CoreTextRange{ chg.acpStart, chg.acpOldEnd }, chg.acpNewEnd - chg.acpStart, winrt::Windows::UI::Text::Core::CoreTextRange{ static_cast<int32_t>(DocPositionToAcp(SelectionStart().Position())), static_cast<int32_t>(DocPositionToAcp(SelectionEnd().Position())) });
 		}
-		else if (_tfTextStoreACPSink && _lock == NONE)
+		else if (const auto sink = _tfTextStoreACPSink; sink && _lock == NONE)
 		{
-			_tfTextStoreACPSink->OnTextChange(0, &chg);
-			_tfTextStoreACPSink->OnSelectionChange(); // Todo: Do we need to notify selection change?
+			const auto sinkGeneration = _textStoreSinkGeneration;
+			if (_textStoreSinkMask & TS_AS_TEXT_CHANGE) sink->OnTextChange(0, &chg);
+			if (!_idleFinalized && pdoc == document && attachment == _documentAttachmentGeneration &&
+				sink == _tfTextStoreACPSink && sinkGeneration == _textStoreSinkGeneration && (_textStoreSinkMask & TS_AS_SEL_CHANGE))
+				sink->OnSelectionChange();
 		}
 
 		return ret;
@@ -4645,6 +7784,23 @@ namespace Scintilla::Internal {
 		}
 		const bool atomicReplacement = pdoc->InAtomicReplacement();
 		const bool modifying = pdoc->ModificationInProgress();
+		if (iMessage == Message::SetILexer)
+		{
+			RequireLexerChange();
+			// Prepare all allocating state before adopting the caller's lexer.
+			DocumentLexState();
+			auto lex = pdoc->GetLexInterface();
+			if (lParam) pdoc->SetStyleStorage(true, false);
+			if (_syntaxState || _syntaxMemoryPaused) {
+				idleStyling = IdleStyling::None;
+				needIdleStyling = false;
+			}
+			_syntaxState.reset();
+			_syntaxMemoryPaused = false;
+			// Ownership transfer is last and noexcept, as in Scintilla's raw API.
+			lex->SetInstance(static_cast<ILexer5 *>(PtrFromSPtr(lParam)));
+			return 0;
+		}
 		if (_readLeases != 0 || modifying)
 		{
 			if (iMessage == Message::SetReadOnly ||
@@ -4713,9 +7869,39 @@ namespace Scintilla::Internal {
 
 		switch (iMessage)
 		{
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 		case Message::PrivateLexerCall:
 		{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (wParam == 0x4e500007) return ProbeTextStoreRead(lParam);
+			if (wParam == 0x4e500008) return ProbeTextStoreLock();
+			if (wParam == 0x4e500009) return ProbeTextStoreBoundaries();
+			if (wParam == 0x4e50000a) return ProbeTextStoreDeferred(lParam);
+			if (wParam == 0x4e50000e)
+			{
+				if (lParam == 2) return ProbeNativeAdmissions();
+				if (lParam == 3) return ProbeTextStoreGeometry();
+				if (lParam == 4) return ProbeTextStoreOutputs();
+				if (lParam >= 5 && lParam <= 13) return ProbeTextStorePostReview(lParam);
+				if (lParam >= 100 && lParam <= 107)
+				{
+					if (_pasteProbeOperation && _pasteProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
+						winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+					_pasteProbeOperation = ProbePasteContentAsync(lParam - 100);
+					return 1;
+				}
+				if (lParam == 200)
+				{
+					if (!_pasteProbeOperation) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+					if (_pasteProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started) return 0;
+					auto operation = std::exchange(_pasteProbeOperation, nullptr);
+					operation.GetResults();
+					return 1;
+				}
+				return ProbeRetiredTextServices(lParam);
+			}
+#endif
+#ifdef _DEBUG
 			// Private debug-only fault injection; absent from release/WinRT API.
 			constexpr uptr_t FailStyleAllocation = 0x4E500001;
 			constexpr uptr_t FailSyntaxAllocation = 0x4E500002;
@@ -4775,6 +7961,7 @@ namespace Scintilla::Internal {
 				if (!restored) winrt::throw_hresult(E_FAIL);
 				return workers * rounds;
 			}
+#endif
 			return __super::WndProc(iMessage, wParam, lParam);
 		}
 #endif
@@ -4785,7 +7972,12 @@ namespace Scintilla::Internal {
 		{
 			// Composition rollback addresses retained undo actions. Finish before
 			// a caller replaces that history or its current/tentative boundaries.
-			FinishCoreTextComposition();
+			const auto attachment = _documentAttachmentGeneration;
+			if (FinishCoreTextComposition())
+			{
+				CheckDocumentChange();
+				if (attachment != _documentAttachmentGeneration) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+			}
 			return __super::WndProc(iMessage, wParam, lParam);
 		}
 		case Message::GetDirectFunction:
@@ -4875,7 +8067,12 @@ namespace Scintilla::Internal {
 		case Message::SetText:
 			if (!pdoc->IsReadOnly() && (iMessage == Message::ClearAll || lParam != 0))
 			{
-				FinishCoreTextComposition();
+				const auto attachment = _documentAttachmentGeneration;
+				if (FinishCoreTextComposition())
+				{
+					CheckDocumentChange();
+					if (attachment != _documentAttachmentGeneration) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+				}
 				_horizontalViewport.reset();
 			}
 			return __super::WndProc(iMessage, wParam, lParam);
@@ -4892,9 +8089,25 @@ namespace Scintilla::Internal {
 		}
 	}
 
+	void ScintillaWinUI::CheckDocumentChange() const
+	{
+		if (_idleFinalized) winrt::throw_hresult(RO_E_CLOSED);
+		if (_readLeases || pdoc->ModificationInProgress() || pdoc->InAtomicReplacement())
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+	}
+
+	void ScintillaWinUI::RequireLexerChange() const
+	{
+		if (_idleFinalized) winrt::throw_hresult(RO_E_CLOSED);
+		// Ordinary readers freeze bytes/undo, not optional UI-thread coloring.
+		// Regex publication additionally captures the document's style policy.
+		if (_committingDocumentPointer || _lexerChangeLeases || pdoc->ModificationInProgress() || pdoc->InAtomicReplacement())
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+	}
+
 	void ScintillaWinUI::AcquireReadLease()
 	{
-		if (pdoc->ModificationInProgress() || pdoc->UndoSequenceDepth() != 0 || pdoc->TentativeActive())
+		if (_committingDocumentPointer || pdoc->ModificationInProgress() || pdoc->UndoSequenceDepth() != 0 || pdoc->TentativeActive())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		if (_readLeases.fetch_add(1, std::memory_order_relaxed) == 0)
 		{
@@ -4988,6 +8201,21 @@ namespace Scintilla::Internal {
 		RefreshStyleData();
 		WrapLines(WrapScope::wsVisible);
 		return VisibleDisplayRows(GetTextRectangle(), vs.lineHeight);
+	}
+
+	std::vector<Range> ScintillaWinUI::AutomationVisibleLineRanges() {
+		const auto [first, end] = AutomationVisibleDisplayRows();
+		std::vector<Range> ranges;
+		// The viewport bounds both allocation and traversal, even if a single
+		// folded interval contains millions of physical document lines.
+		ranges.reserve(static_cast<size_t>(end - first));
+		for (auto display = first; display < end;) {
+			if (pcs->IsDisplayGap(display)) { ++display; continue; }
+			const auto line = pcs->DocFromDisplay(display);
+			display = std::max(display + 1, pcs->DisplayLastFromDoc(line) + 1);
+			ranges.emplace_back(pdoc->LineStart(line), pdoc->LineEnd(line));
+		}
+		return ranges;
 	}
 
 	std::vector<PRectangle> ScintillaWinUI::AutomationRangeRectangles(
@@ -5112,7 +8340,7 @@ namespace Scintilla::Internal {
 		// A query must survive conversion exactly: default substitutions and
 		// best-fit mappings could otherwise find unrelated text. This also
 		// rejects malformed UTF-16 instead of searching for its replacement.
-		if (encoded.empty() || StringDecode(encoded, codePage) != text) return Range(-1, -1);
+		if (encoded.empty() || DecodeDocumentText(encoded) != text) return Range(-1, -1);
 		if (encoded.size() > static_cast<size_t>(std::numeric_limits<Sci::Position>::max()))
 			winrt::throw_hresult(E_INVALIDARG);
 		auto length = static_cast<Sci::Position>(encoded.size());
@@ -5206,8 +8434,9 @@ namespace Scintilla::Internal {
 	std::shared_ptr<WinUIEditor::NativeJournalFile> ScintillaWinUI::ActiveJournalFile() const noexcept { return _journal ? _journal->File() : nullptr; }
 	void ScintillaWinUI::StartJournal(std::shared_ptr<WinUIEditor::NativeJournalFile> file, uint64_t sequence, bool rotate)
 	{
-		if (!file || (rotate ? !_journal || DocumentSequence() != sequence : static_cast<bool>(_journal)) ||
-			pdoc->ModificationInProgress() || pdoc->UndoSequenceDepth() != 0) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		const bool changeEol = pdoc->eolMode != EndOfLine::Cr;
+		if (_committingDocumentPointer || !file || pdoc->dbcsCodePage != CpUtf8 || (rotate ? !_journal || DocumentSequence() != sequence : static_cast<bool>(_journal)) ||
+			pdoc->ModificationInProgress() || pdoc->UndoSequenceDepth() != 0 || (changeEol && _readLeases)) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		_retiringJournals.erase(std::remove_if(_retiringJournals.begin(), _retiringJournals.end(),
 			[](auto const &value) { return value->IsStopped(); }), _retiringJournals.end());
 		// Reserve the prior writer and one future Stop before publication.
@@ -5216,7 +8445,7 @@ namespace Scintilla::Internal {
 		auto next = std::make_shared<WinUIEditor::NativeDocumentJournal>(*pdoc, std::move(file), sequence);
 		if (_journal) _retiringJournals.push_back(_journal->File());
 		_journal = std::move(next);
-		pdoc->eolMode = EndOfLine::Cr;
+		if (changeEol) pdoc->eolMode = EndOfLine::Cr;
 		_documentSequence = sequence;
 	}
 	WinUIEditor::JournalPrefix ScintillaWinUI::AcquireJournalPrefix()
@@ -5308,6 +8537,8 @@ namespace Scintilla::Internal {
 		const auto previousMaximumLineWidth = view.lineWidthMaxSeen;
 		const auto previousWrapPending = wrapPending;
 		const auto previousScrollAfterWrap = scrollToAfterWrap;
+		const bool optionalStyleStorage = pdoc->StyleStorageIsOptional();
+		const bool previousStyleStorage = pdoc->HasStyleStorage();
 		pcs.swap(preparedContraction);
 		try
 		{
@@ -5335,12 +8566,25 @@ namespace Scintilla::Internal {
 		}
 		// Logical publication has completed. Presentation failures cannot turn
 		// committed content into a reported rejected/canceled transaction.
+		if (_idleFinalized) return;
 		lastXChosen.reset();
 		_viewportRestore.reset();
 		_displayViewport.reset();
 		_horizontalViewport.reset();
 		try
 		{
+			// Atomic publication cannot allocate optional styles in its synthetic
+			// callbacks. Reconcile the current admission after commit, including
+			// memory pauses reached while a worker was preparing the candidate.
+			// A generic native lexer keeps its mandatory candidate storage.
+			if (optionalStyleStorage || _syntaxState || _syntaxMemoryPaused)
+			{
+				const bool wantStyles = _syntaxState ? _syntaxState->PauseReason() == EditorSyntaxPauseReason::None :
+					!_syntaxMemoryPaused && (pdoc->StyleStorageIsOptional() ? pdoc->HasStyleStorage() : previousStyleStorage);
+				pdoc->SetStyleStorage(wantStyles);
+				if (pdoc->StyleStorageFailed()) PauseSyntaxForMemory();
+				else if (wantStyles) ResetSyntaxStyles();
+			}
 			view.llc.Deallocate();
 			view.ClearAllTabstops();
 			SetEmptySelection(0);
@@ -5355,18 +8599,32 @@ namespace Scintilla::Internal {
 	CallTipCallback::CallTipCallback(std::shared_ptr<WinUIEditor::Wrapper> const &wrapper, winrt::com_ptr<Scintilla::Internal::ScintillaWinUI> const &scintilla)
 	{
 		_wrapper = wrapper;
+		_surfaceGeneration = wrapper->SurfaceGeneration();
 		_scintilla = scintilla;
 	}
 
 	IFACEMETHODIMP CallTipCallback::UpdatesNeeded()
 	{
+		return TextStoreBoundary([&]() -> HRESULT
+		{
+		if (_scintilla->_idleFinalized) return RO_E_CLOSED;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_scintilla->_textStoreFault == 10) winrt::throw_hresult(E_ABORT);
+		if (_scintilla->_textStoreFault == 11) throw std::bad_alloc();
+#endif
+		if (!_scintilla->IsActiveCallTip(_wrapper.get()) || _surfaceGeneration != _wrapper->SurfaceGeneration()) return S_OK;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		++_scintilla->DiagnosticCallTipSurfaceEntries;
+#endif
+		const auto native = _wrapper->VsisNative();
+		if (!native) return RO_E_CLOSED;
 		ULONG drawingBoundsCount = 0;
-		HRESULT hr = _wrapper->VsisNative()->GetUpdateRectCount(&drawingBoundsCount);
+		HRESULT hr = native->GetUpdateRectCount(&drawingBoundsCount);
 		if (FAILED(hr))
 			return hr;
 
 		std::unique_ptr<RECT[]> drawingBounds{ std::make_unique<RECT[]>(drawingBoundsCount) };
-		hr = _wrapper->VsisNative()->GetUpdateRects(drawingBounds.get(), drawingBoundsCount);
+		hr = native->GetUpdateRects(drawingBounds.get(), drawingBoundsCount);
 		if (FAILED(hr))
 			return hr;
 
@@ -5384,11 +8642,20 @@ namespace Scintilla::Internal {
 		}
 
 		return hr;
+		});
 	}
 
 	void CallTipCallback::DrawBit(RECT const &drawingBounds)
 	{
-		const auto &sisNativeWithD2D{ _wrapper->SisNativeWithD2D() };
+		if (!_scintilla->IsActiveCallTip(_wrapper.get()) || _surfaceGeneration != _wrapper->SurfaceGeneration()) return;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		++_scintilla->DiagnosticCallTipSurfaceEntries;
+#endif
+		const auto sisNativeWithD2D{ _wrapper->SisNativeWithD2D() };
+		const auto deviceLost = [](HRESULT result) noexcept {
+			return result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET ||
+				result == E_SURFACE_CONTENTS_LOST || result == D2DERR_RECREATE_TARGET;
+		};
 
 		winrt::com_ptr<IDXGISurface> surface;
 		POINT surfaceOffset = { 0 };
@@ -5400,7 +8667,7 @@ namespace Scintilla::Internal {
 		//This method returns the point (x,y) offset of the updated target rectangle in the offset
 		//parameter. You use this offset to determine where to draw into inside the IDXGISurface.
 		HRESULT beginDrawHR = sisNativeWithD2D->BeginDraw(drawingBounds, __uuidof(::IDXGISurface), surface.put_void(), &surfaceOffset);
-		if (beginDrawHR == DXGI_ERROR_DEVICE_REMOVED || beginDrawHR == DXGI_ERROR_DEVICE_RESET || beginDrawHR == E_SURFACE_CONTENTS_LOST)
+		if (deviceLost(beginDrawHR))
 		{
 			// For surface lost:
 			// Handles what seems to be a XAML-specific issue https://github.com/Microsoft/Win2D/blob/master/winrt/lib/xaml/CanvasControl.cpp#L199
@@ -5414,21 +8681,17 @@ namespace Scintilla::Internal {
 
 			_wrapper->CreateGraphicsDevices(true);
 			//InvalidateStyleRedraw(); // just Redraw() does not work
+			return;
 		}
-		else
+		winrt::check_hresult(beginDrawHR);
+		SurfaceDrawSession draw{ sisNativeWithD2D.get() };
 		{
-			const auto &d2dDeviceContext{ _wrapper->D2dDeviceContext() };
+			const auto d2dDeviceContext{ _wrapper->D2dDeviceContext() };
 
 			winrt::com_ptr<ID2D1Bitmap1> bitmap;
-			// surface can be null if E_FAIL (got while debugging)
-			// Todo: handle general fail case for above
-			HRESULT hrBitMap = d2dDeviceContext->CreateBitmapFromDxgiSurface(
-				surface.get(), nullptr, bitmap.put());
-			if (FAILED(hrBitMap))
-			{
-				winrt::throw_hresult(hrBitMap);
-			}
-			d2dDeviceContext->BeginDraw();
+			winrt::check_hresult(d2dDeviceContext->CreateBitmapFromDxgiSurface(
+				surface.get(), nullptr, bitmap.put()));
+			draw.BeginD2D(d2dDeviceContext.get());
 			d2dDeviceContext->SetTarget(bitmap.get());
 
 			surfaceOffset.x -= drawingBounds.left;
@@ -5439,13 +8702,11 @@ namespace Scintilla::Internal {
 			d2dDeviceContext->SetTransform(D2D1::Matrix3x2F::Translation(offsetX, offsetY));
 
 			// Constrain the drawing only to the designated portion of the surface
-			d2dDeviceContext->PushAxisAlignedClip(
+			draw.PushClip(
 				D2D1::RectF(
 					static_cast<float>(drawingBounds.left), static_cast<float>(drawingBounds.top),
 					static_cast<float>(drawingBounds.right), static_cast<float>(drawingBounds.bottom)
-				),
-				D2D1_ANTIALIAS_MODE_ALIASED
-			);
+				));
 
 			auto surf{ Scintilla::Internal::Surface::Allocate(Technology::DirectWrite) };
 			surf->Init(d2dDeviceContext.get(), _wrapper.get());
@@ -5458,9 +8719,9 @@ namespace Scintilla::Internal {
 
 			surf->Release();
 
-			d2dDeviceContext->EndDraw();
 		}
-
-		sisNativeWithD2D->EndDraw();
+		const auto result = draw.Finish();
+		if (deviceLost(result)) { _wrapper->CreateGraphicsDevices(true); return; }
+		winrt::check_hresult(result);
 	}
 }

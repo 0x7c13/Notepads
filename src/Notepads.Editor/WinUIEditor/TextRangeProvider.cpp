@@ -7,6 +7,7 @@
 #include "pch.h"
 #include "TextRangeProvider.h"
 #include "EditorWrapper.h"
+#include <utility>
 
 using namespace winrt;
 using namespace Windows::Foundation;
@@ -24,15 +25,9 @@ namespace winrt::WinUIEditor::implementation
 	{
 		int64_t CharacterBoundary(WinUIEditor::Editor const &editor, int64_t position)
 		{
-			const auto length = editor.Length();
-			position = std::clamp(position, int64_t{0}, length);
-			// A range can outlive an edit that puts its old byte offset inside
-			// a UTF-8 scalar. Navigation must never expose a partial character.
-			if (editor.CodePage() == Scintilla::CpUtf8)
-				while (position > 0 && position < length &&
-					Scintilla::Internal::UTF8IsTrailByte(static_cast<unsigned char>(editor.GetCharAt(position))))
-					--position;
-			return position;
+			// The document distinguishes valid multibyte scalars from standalone
+			// bad bytes and applies the same policy to UTF-8 and legacy DBCS.
+			return get_self<implementation::Editor>(editor)->AutomationCharacterBoundary(position, -1);
 		}
 
 		int64_t MoveCharacters(WinUIEditor::Editor const &editor, int64_t position, int32_t count)
@@ -65,6 +60,19 @@ namespace winrt::WinUIEditor::implementation
 			int64_t start;
 			int64_t end;
 		};
+
+		UnitSpan CompleteScalarRange(WinUIEditor::Editor const &editor, int64_t start, int64_t end)
+		{
+			const auto length = editor.Length();
+			start = std::clamp(start, int64_t{0}, length);
+			end = std::clamp(end, start, length);
+			const bool empty = start == end;
+			// Stale byte offsets can fall inside a new scalar. Keep only complete
+			// scalars within the old range, and keep empty ranges empty.
+			start = get_self<implementation::Editor>(editor)->AutomationCharacterBoundary(start, 1);
+			end = empty ? start : std::max(start, CharacterBoundary(editor, end));
+			return {start, end};
+		}
 
 		UnitSpan UnitRange(WinUIEditor::Editor const &editor, int64_t position, TextUnit unit)
 		{
@@ -130,17 +138,32 @@ namespace winrt::WinUIEditor::implementation
 		return make<TextRangeProvider>(_peer, _editor.get(), _rangeStart, _rangeEnd);
 	}
 
+	TextRangeProvider::CompatibleRange TextRangeProvider::TryGetCompatibleRange(ITextRangeProvider const &range,
+		WinUIEditor::Editor const &editor)
+	{
+		if (!editor) return {};
+		auto identity = range.try_as<ITextRangeProviderIdentity>();
+		const auto target = identity ? identity->GetImplementation() : nullptr;
+		if (!target) return {};
+		const auto targetEditor = target->_editor.get();
+		if (!targetEditor || editor != targetEditor) return {};
+		return {std::move(identity), target};
+	}
+
 	bool TextRangeProvider::Compare(ITextRangeProvider const &textRangeProvider)
 	{
-		const auto target{ textRangeProvider.as<TextRangeProvider>() };
-		return _rangeStart == target->_rangeStart && _rangeEnd == target->_rangeEnd;
+		const auto editor = _editor.get();
+		const auto target = TryGetCompatibleRange(textRangeProvider, editor);
+		return target && _rangeStart == target.provider->_rangeStart && _rangeEnd == target.provider->_rangeEnd;
 	}
 
 	int32_t TextRangeProvider::CompareEndpoints(TextPatternRangeEndpoint const &endpoint, ITextRangeProvider const &textRangeProvider, TextPatternRangeEndpoint const &targetEndpoint)
 	{
-		const auto target{ textRangeProvider.as<TextRangeProvider>() };
+		const auto editor = _editor.get();
+		const auto target = TryGetCompatibleRange(textRangeProvider, editor);
+		if (!target) throw hresult_invalid_argument();
 		const auto thisEnd{ endpoint == TextPatternRangeEndpoint::Start ? _rangeStart : _rangeEnd };
-		const auto targetEnd{ targetEndpoint == TextPatternRangeEndpoint::Start ? target->_rangeStart : target->_rangeEnd };
+		const auto targetEnd{ targetEndpoint == TextPatternRangeEndpoint::Start ? target.provider->_rangeStart : target.provider->_rangeEnd };
 		// UIA requires ordering, not a byte distance. Narrowing a 64-bit
 		// difference can reverse that ordering for large documents.
 		return (thisEnd > targetEnd) - (thisEnd < targetEnd);
@@ -248,9 +271,9 @@ namespace winrt::WinUIEditor::implementation
 
 		// Automation ranges can outlive edits. Clamp them to the current document,
 		// and count Unicode characters rather than UTF-8 bytes for maxLength.
-		const auto documentLength{ editor.Length() };
-		const auto start{ std::clamp(_rangeStart, int64_t{ 0 }, documentLength) };
-		auto end{ std::clamp(_rangeEnd, start, documentLength) };
+		const auto bounds = CompleteScalarRange(editor, _rangeStart, _rangeEnd);
+		const auto start = bounds.start;
+		auto end = bounds.end;
 		if (maxLength == 0 || end == start)
 		{
 			return L"";
@@ -259,18 +282,7 @@ namespace winrt::WinUIEditor::implementation
 		{
 			end = std::min(end, MoveCharacters(editor, start, maxLength));
 		}
-		const auto length{ end - start };
-		// SCI_GETTEXTRANGEFULL always writes a trailing NUL, even for an empty
-		// range. The buffer must have one more byte than the requested text.
-		std::string s(static_cast<size_t>(length) + 1, '\0');
-		Scintilla::TextRangeFull range
-		{
-			{ start, end, },
-			s.data(),
-		};
-		editor.GetTextRangeFull(reinterpret_cast<uint64_t>(&range));
-		s.resize(static_cast<size_t>(length));
-		return to_hstring(s);
+		return get_self<implementation::Editor>(editor)->AutomationText(start, end);
 	}
 
 	int32_t TextRangeProvider::Move(TextUnit const &unit, int32_t count)
@@ -338,8 +350,10 @@ namespace winrt::WinUIEditor::implementation
 
 	void TextRangeProvider::MoveEndpointByRange(TextPatternRangeEndpoint const &endpoint, ITextRangeProvider const &textRangeProvider, TextPatternRangeEndpoint const &targetEndpoint)
 	{
-		const auto target{ textRangeProvider.as<TextRangeProvider>() };
-		const auto src{ targetEndpoint == TextPatternRangeEndpoint::Start ? target->_rangeStart : target->_rangeEnd };
+		const auto editor = _editor.get();
+		const auto target = TryGetCompatibleRange(textRangeProvider, editor);
+		if (!target) throw hresult_invalid_argument();
+		const auto src{ targetEndpoint == TextPatternRangeEndpoint::Start ? target.provider->_rangeStart : target.provider->_rangeEnd };
 		if (endpoint == TextPatternRangeEndpoint::Start)
 		{
 			_rangeStart = src;
@@ -366,7 +380,8 @@ namespace winrt::WinUIEditor::implementation
 			throw hresult_error{ E_POINTER };
 		}
 
-		editor.SetSelection(_rangeEnd, _rangeStart);
+		const auto range = CompleteScalarRange(editor, _rangeStart, _rangeEnd);
+		editor.SetSelection(range.end, range.start);
 	}
 
 	void TextRangeProvider::AddToSelection()
@@ -377,7 +392,8 @@ namespace winrt::WinUIEditor::implementation
 			throw hresult_error{ E_POINTER };
 		}
 
-		editor.AddSelection(_rangeEnd, _rangeStart);
+		const auto range = CompleteScalarRange(editor, _rangeStart, _rangeEnd);
+		editor.AddSelection(range.end, range.start);
 	}
 
 	void TextRangeProvider::RemoveFromSelection()
@@ -388,11 +404,12 @@ namespace winrt::WinUIEditor::implementation
 			throw hresult_error{ E_POINTER };
 		}
 
+		const auto range = CompleteScalarRange(editor, _rangeStart, _rangeEnd);
 		const auto count{ editor.Selections() };
 		for (auto i{ 0 }; i < count; i++)
 		{
-			if (_rangeStart == editor.GetSelectionNStart(i)
-				&& _rangeEnd == editor.GetSelectionNEnd(i))
+			if (range.start == editor.GetSelectionNStart(i)
+				&& range.end == editor.GetSelectionNEnd(i))
 			{
 				editor.DropSelectionN(i);
 				return;
@@ -410,7 +427,8 @@ namespace winrt::WinUIEditor::implementation
 
 		// Todo: You would want primary to be the caret and secondary to be anchor rather than start and end
 		// Todo: see if we can honor alignToTop
-		editor.ScrollRange(_rangeEnd, _rangeStart);
+		const auto range = CompleteScalarRange(editor, _rangeStart, _rangeEnd);
+		editor.ScrollRange(range.end, range.start);
 	}
 
 	com_array<IRawElementProviderSimple> TextRangeProvider::GetChildren()

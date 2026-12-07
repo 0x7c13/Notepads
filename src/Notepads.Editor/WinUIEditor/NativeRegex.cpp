@@ -5,6 +5,7 @@
 
 #include "pch.h"
 #include "NativeRegex.h"
+#include "RegexReplacement.h"
 #include <list>
 
 namespace WinUIEditor
@@ -89,22 +90,7 @@ namespace WinUIEditor
 		};
 		std::string CanonicalLiteral(std::wstring_view input)
 		{
-			std::wstring canonical;
-			canonical.reserve(input.size());
-			for (size_t i = 0; i < input.size(); ++i)
-			{
-				auto unit = input[i];
-				if (unit == L'\\' && i + 1 < input.size())
-				{
-					const auto escaped = input[i + 1];
-					if (escaped == L'r' || escaped == L'n' || escaped == L't')
-					{
-						unit = escaped == L't' ? L'\t' : escaped == L'r' ? L'\r' : L'\n';
-						++i;
-					}
-				}
-				canonical.push_back(unit);
-			}
+			const auto canonical = CanonicalReplacementLiteral(input);
 			if (canonical.empty()) return {};
 			auto length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, canonical.data(), static_cast<int>(canonical.size()), nullptr, 0, nullptr, nullptr);
 			if (!length) throw RegexFailure{Status::InvalidReplacement};
@@ -194,26 +180,18 @@ namespace WinUIEditor
 		void Expand(URegularExpression *matcher, SplitText source, std::vector<Token> const &tokens, RegexJob const &job,
 			std::function<void(std::string_view)> const &emit)
 		{
-			bool previousCr = false;
 			std::string buffer;
 			buffer.reserve(65536);
-			auto canonicalEmit = [&](std::string_view bytes, bool logicalSource)
+			auto canonicalEmit = [&](std::string_view bytes)
 			{
-				buffer.clear();
-				for (char byte : bytes)
-				{
-					if (logicalSource && byte == '\r') byte = '\n';
-					if (byte == '\n' && previousCr) { previousCr = false; continue; }
-					previousCr = byte == '\r';
-					buffer.push_back(byte == '\n' ? '\r' : byte);
-				}
+				CanonicalReplacementSource(bytes, buffer);
 				emit(buffer);
 			};
 			UErrorCode error = U_ZERO_ERROR;
 			for (auto const &token : tokens)
 			{
 				job.Check();
-				if (token.kind == Token::Kind::Literal) { canonicalEmit(token.literal, false); continue; }
+				if (token.kind == Token::Kind::Literal) { emit(token.literal); continue; }
 				int64_t start = 0, end = source.Length();
 				if (token.kind == Token::Kind::Prefix) end = uregex_start64(matcher, 0, &error);
 				else if (token.kind == Token::Kind::Suffix) start = uregex_end64(matcher, 0, &error);
@@ -230,7 +208,7 @@ namespace WinUIEditor
 					end = uregex_end64(matcher, group, &error);
 				}
 				CheckIcu(error, job);
-				if (start >= 0) EmitRange(source, start, end, job, [&](auto bytes) { canonicalEmit(bytes, true); });
+				if (start >= 0) EmitRange(source, start, end, job, canonicalEmit);
 			}
 		}
 	}

@@ -58,7 +58,8 @@ DirectWriteAsyncTextCache::Statistics WaitForRaster(const DirectWriteAsyncTextCa
   std::this_thread::sleep_for(std::chrono::milliseconds(1));
   status = cache.Snapshot();
  }
- return status;
+ // Completion can occur after the last poll but before the deadline check.
+ return cache.Snapshot();
 }
 
 void CheckLookaheadRetention(ID2D1Device *device, IDWriteFactory *write, IDWriteTextFormat *format, const std::wstring &text) {

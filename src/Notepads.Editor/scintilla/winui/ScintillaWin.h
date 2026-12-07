@@ -16,7 +16,9 @@
 #include "DisplayLineMap.h"
 #include "SmoothScrollAnimation.h"
 #include "NativeEditorState.h"
+#include "TextStoreConversions.h"
 #include <atomic>
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/WinUIEditor.h>
 
 namespace WinUIEditor { class NativeDocumentJournal; class NativeJournalFile; struct JournalPrefix; }
@@ -24,6 +26,10 @@ namespace WinUIEditor { class SyntaxHighlightingState; }
 
 namespace Scintilla::Internal {
 	namespace TextStoreConversions { struct Replacement; struct TextChangeResult; }
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+	struct TextStoreDeferredProbe;
+	struct TextStoreReadonlyProbe;
+#endif
 	enum class ScrollEventType : int32_t
 	{
 		SmallDecrement = 0,
@@ -102,6 +108,7 @@ namespace Scintilla::Internal {
 			return _viewportRestore.has_value() || (_displayViewport && _displayViewport->pending);
 		}
 		void FocusChanged(bool focused);
+		void ForgetCallTipWindow(WinUIEditor::Wrapper const *wrapper) noexcept;
 		void PointerPressed(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers);
 		void RightPointerPressed(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers);
 		void PointerMoved(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers, winrt::DUI::PointerPoint const &pointerPoint);
@@ -112,6 +119,15 @@ namespace Scintilla::Internal {
 		void Scroll(ScrollEventType event, double value);
 		void KeyDown(winrt::Windows::System::VirtualKey key, winrt::Windows::System::VirtualKeyModifiers modifiers, bool const isExtendedKey, bool *handled);
 		void StopTimers();
+		bool IsAutoCompleteActive() const noexcept { return ac.Active(); }
+		void CancelPopups() noexcept { ac.Cancel(); ct.CallTipCancel(); }
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		bool VisualTimersStoppedForDiagnostics() const {
+			for (const auto &dispatcherTimer : { _caretTimer, _scrollTimer, _widenTimer, _dwellTimer, _idleTimer, _layoutTimer })
+				if (dispatcherTimer.IsEnabled()) return false;
+			return true;
+		}
+#endif
 		void ResumeIdleWork();
 		bool SetVisibleLayoutRetention(bool enabled) noexcept;
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
@@ -137,6 +153,9 @@ namespace Scintilla::Internal {
 		void FinalizeAfterApartmentClosed() noexcept;
 		void AcquireReadLease();
 		void ReleaseReadLease() noexcept;
+		void AcquireLexerChangeLease() noexcept { _lexerChangeLeases.fetch_add(1, std::memory_order_relaxed); }
+		void ReleaseLexerChangeLease() noexcept { _lexerChangeLeases.fetch_sub(1, std::memory_order_acq_rel); }
+		void RequireLexerChange() const;
 		std::unique_ptr<WinUIEditor::EditorStateWriter> CaptureEditorState();
 		void PublishEditorState(WinUIEditor::EditorState state);
 		void ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken);
@@ -154,12 +173,29 @@ namespace Scintilla::Internal {
 		bool IsSelectionFromScroll() const noexcept;
 		Range AutomationUnitRange(Sci::Position position, bool word);
 		Range AutomationFindText(Sci::Position start, Sci::Position end, std::wstring_view text, bool backward, bool ignoreCase);
+		Sci::Position AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept;
+		std::wstring AutomationText(Sci::Position start, Sci::Position end) const;
+		std::wstring DecodeDocumentText(std::string_view text) const;
 		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, std::string_view text, bool matchCase, bool wholeWord);
 		std::pair<Sci::Line, Sci::Line> AutomationVisibleDisplayRows();
+		std::vector<Range> AutomationVisibleLineRanges();
 		std::vector<PRectangle> AutomationRangeRectangles(Sci::Position start, Sci::Position end, bool *clipped = nullptr);
 		PRectangle GutterRectangle() const { return vs.MarginRectangle(GetClientRectangle(), BidirectionalR2L()); }
 		bool HasJournal() const noexcept;
 		bool HasTextStoreLock() const noexcept { return _lock != NONE; }
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		winrt::Windows::Foundation::IAsyncAction ProbeRetireWaitingForUnlock(
+			std::function<winrt::Windows::Foundation::IAsyncAction()> wait, std::function<void()> retire);
+		unsigned int DiagnosticCallTipInputEntries{}, DiagnosticCallTipSurfaceEntries{};
+		bool OwnsCallTipForDiagnostics() const noexcept { return _callTipWrapper && _callTipWrapper.get() == ct.wCallTip.GetID(); }
+		std::function<void(bool, bool, uint64_t)> DiagnosticListNotifyCompletion;
+		WinUIEditor::CallTipWrapper *CallTipForDiagnostics() const noexcept {
+			return static_cast<WinUIEditor::CallTipWrapper *>(ct.wCallTip.GetID());
+		}
+		bool CompletionWindowsRetiredForDiagnostics() const noexcept {
+			return !ac.Active() && !ac.lb->Created() && !ct.wCallTip.Created() && !ct.wDraw.Created();
+		}
+#endif
 		bool IsComposing() const noexcept { return _compositionCount != 0; }
 		void StartJournal(std::shared_ptr<WinUIEditor::NativeJournalFile> file, uint64_t sequence, bool rotate);
 		WinUIEditor::JournalPrefix AcquireJournalPrefix();
@@ -169,8 +205,9 @@ namespace Scintilla::Internal {
 		~ScintillaWinUI();
 		void CharacterReceived(char16_t character);
 		bool ShouldShowContextMenu(winrt::Windows::Foundation::Point const &point);
-		void HandleCallTipClick(winrt::Windows::Foundation::Point const &point);
-		void HandleCallTipPointerMove(winrt::Windows::Foundation::Point const &point);
+		bool IsActiveCallTip(WinUIEditor::Wrapper const *wrapper) const noexcept;
+		void HandleCallTipClick(WinUIEditor::Wrapper const *wrapper, winrt::Windows::Foundation::Point const &point);
+		void HandleCallTipPointerMove(WinUIEditor::Wrapper const *wrapper, winrt::Windows::Foundation::Point const &point);
 
 		sptr_t GetTextLength();
 		sptr_t GetText(uptr_t wParam, sptr_t lParam);
@@ -200,11 +237,16 @@ namespace Scintilla::Internal {
 
 	private:
 		std::atomic<unsigned int> _readLeases{ 0 };
+		std::atomic<unsigned int> _lexerChangeLeases{ 0 };
+		std::shared_ptr<WinUIEditor::CallTipWrapper> _callTipWrapper;
 		std::shared_ptr<WinUIEditor::NativeDocumentJournal> _journal;
 		std::vector<std::shared_ptr<WinUIEditor::NativeJournalFile>> _retiringJournals;
 		uint64_t _documentSequence{};
 		uint64_t _documentRevision{};
 		uint64_t _documentAttachmentGeneration{};
+		bool _settingDocumentPointer{};
+		bool _committingDocumentPointer{};
+		void CheckDocumentChange() const;
 		struct ScrollSelectionStamp { uint64_t attachment, document, selection; };
 		std::optional<ScrollSelectionStamp> _scrollSelection;
 		void MarkSelectionFromScroll() noexcept;
@@ -228,9 +270,12 @@ namespace Scintilla::Internal {
 		void ProcessRightPointerPressedMessage(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers);
 		void ProcessPointerMovedMessage(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers, winrt::DUI::PointerPoint const &pointerPoint);
 		void ProcessPointerReleasedMessage(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers);
-		void ProcessNotifyMessage(uptr_t wParam, NotificationData const &notificationData, bool notifyTsf, Sci::Position deletedUtf16Length);
+		void ProcessNotifyMessage(uptr_t wParam, NotificationData const &notificationData, bool notifyTsf, TextStoreConversions::DocumentTextChange textChange);
 		void NotifyModified(Document *document, DocModification modification, void *userData) override;
-		Sci::Position _deletedUtf16Length{ 0 };
+		TextStoreConversions::DocumentTextChangeWindow _beforeTextChange;
+		TextStoreConversions::DocumentTextChange _pendingTextChange;
+		Document *_beforeTextChangeDocument{};
+		uint64_t _beforeTextChangeAttachment{};
 		void ProcessCharacterReceivedMessage(char16_t character);
 		winrt::DUI::PointerPoint _dragPointer{ nullptr };
 		uint64_t _dragDocumentRevision{};
@@ -248,6 +293,8 @@ namespace Scintilla::Internal {
 		std::queue<std::unique_ptr<IMessage>> notifyq{}; //3000
 		void ProcessQueues();
 		bool _shouldNotifyTsf{ true };
+		struct TextInputNotification;
+		TextInputNotification *_textInputNotification{};
 		bool _fromNotifyQueue{ false };
 		Sci::Position _multiInsert{ 0 };
 		Sci::Position _multiCorrect{ 0 };
@@ -286,14 +333,54 @@ namespace Scintilla::Internal {
 		void OnCompositionCompleted(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextCompositionCompletedEventArgs const &args);
 		void OnInputLanguageChanged(winrt::Windows::UI::Text::Core::CoreTextServicesManager const &, winrt::Windows::Foundation::IInspectable const &);
 		void CompleteCoreTextComposition();
-		bool TsfCoreLock(DWORD lock);
-		void TsfCoreUnlock();
+		bool TsfCoreLock(DWORD lock) noexcept;
+		HRESULT TextStoreWriteAccess() const noexcept;
+		void TsfCoreUnlock(bool deferQueues = false);
+		void ScheduleTextStoreQueues(bool pendingLock = false);
+		void RetireTextStoreQueues() noexcept;
+		HRESULT DispatchTextStoreQueues() noexcept;
+		HRESULT GrantTextStoreLock(DWORD access, HRESULT *sessionResult, bool *delivered = nullptr);
+		bool _textStoreDrainScheduled{}, _drainingTextStoreQueues{}, _processingTextStoreQueues{};
+		unsigned int _requestLockDepth{};
+		winrt::DUX::DispatcherTimer _textStoreQueueTimer{};
+		winrt::DUX::DispatcherTimer::Tick_revoker _textStoreQueueTickRevoker{};
+		// Own only a successfully acquired TSF/CoreText lock. Finish keeps drain
+		// failures visible; destruction protects an exception already in flight.
+		class TextStoreLockSession
+		{
+			ScintillaWinUI *_owner{};
+			bool _deferQueues{}, _previousNotifyOrigin{};
+		public:
+			TextStoreLockSession(ScintillaWinUI &owner, DWORD lock, bool acquire = true, bool deferQueues = false) noexcept;
+			TextStoreLockSession(const TextStoreLockSession &) = delete;
+			TextStoreLockSession &operator=(const TextStoreLockSession &) = delete;
+			~TextStoreLockSession() noexcept;
+			explicit operator bool() const noexcept { return _owner != nullptr; }
+			void Finish();
+		};
+		bool ReadTextRange(LONG start, LONG end, std::wstring &text);
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		sptr_t ProbeTextStoreRead(sptr_t parameter);
+		sptr_t ProbeTextStoreLock();
+		sptr_t ProbeTextStoreBoundaries();
+		sptr_t ProbeTextStoreDeferred(sptr_t mode);
+		sptr_t ProbeRetiredTextServices(sptr_t mode);
+		sptr_t ProbeNativeAdmissions();
+		sptr_t ProbeTextStoreGeometry();
+		sptr_t ProbeTextStoreOutputs();
+		sptr_t ProbeTextStorePostReview(sptr_t mode);
+		winrt::Windows::Foundation::IAsyncAction ProbePasteContentAsync(sptr_t mode);
+		winrt::Windows::Foundation::IAsyncAction _pasteProbeOperation{nullptr};
+		std::shared_ptr<TextStoreDeferredProbe> _textStoreDeferredProbe;
+		std::shared_ptr<TextStoreReadonlyProbe> _textStoreReadonlyProbe;
+		uint8_t _textStoreFault{};
+#endif
 		void SetTextStoreSelection(Sci::Position caretPosition, Sci::Position anchorPosition);
 		bool TryTextStoreReplacement(Sci::Position documentLength, LONG start, LONG end, ULONG length,
 			TextStoreConversions::Replacement &result);
 		HRESULT SetTextWithResult(LONG acpStart, LONG acpEnd, const WCHAR *text, ULONG length,
-			TextStoreConversions::TextChangeResult &result);
-		void FinishCoreTextComposition();
+			TextStoreConversions::TextChangeResult &result, bool trackMultiEcho);
+		bool FinishCoreTextComposition();
 
 		winrt::com_ptr<ITfThreadMgr2> _tfThreadManager{ nullptr };
 		winrt::com_ptr<ITfDocumentMgr> _tfDocumentManager{ nullptr };
@@ -301,6 +388,7 @@ namespace Scintilla::Internal {
 		winrt::com_ptr<IUnknown> _sinkUnk{ nullptr };
 		winrt::com_ptr<ITextStoreACPSink> _tfTextStoreACPSink{ nullptr };
 		DWORD  _textStoreSinkMask{ 0 };
+		uint64_t _textStoreSinkGeneration{}, _activeTextStoreSinkGeneration{};
 		TfEditCookie _tfEditCookie{ 0 };
 		TfClientId _tfClientId{ 0 };
 		unsigned int _compositionCount{ 0 };
@@ -322,7 +410,7 @@ namespace Scintilla::Internal {
 			NONE = 0,
 			READONLY = TS_LF_READ,
 			READWRITE = TS_LF_READWRITE
-		} _lock{ NONE }, _lockAsync{ NONE };
+		} _lock{ NONE }, _lockAsync{ NONE }, _deferredLock{ NONE };
 		IFACEMETHOD(AdviseSink)(const IID &, IUnknown *, DWORD) override;
 		IFACEMETHOD(UnadviseSink)(IUnknown *) override;
 		IFACEMETHOD(RequestLock)(DWORD, HRESULT *) override;
@@ -356,6 +444,7 @@ namespace Scintilla::Internal {
 		std::shared_ptr<::WinUIEditor::MainWrapper> _mainWrapper{ nullptr };
 
 		// Timer implementation
+		bool CanRunVisualTimers() const noexcept;
 		// Todo: Planning to not use XAML APIs on the Scintilla side, so replace DispatcherTimer with something that works outside of XAML
 		// Candidates include DispatcherQueueTimer (not available on 1703) or ThreadPoolTimer, which should work in UWP and WinUI 3
 		// TickReason: caret, scroll, widen, dwell, platform (unused?)
@@ -449,9 +538,12 @@ namespace Scintilla::Internal {
 		virtual void Copy() override;
 		virtual void Paste() override;
 		winrt::fire_and_forget PasteAsync();
+		bool CanPasteText() const noexcept;
+		winrt::Windows::Foundation::IAsyncAction PasteContentAsync(winrt::Windows::ApplicationModel::DataTransfer::DataPackageView content);
 		virtual void ClaimSelection() override;
 		virtual void NotifyChange() override;
 		virtual void NotifyFocus(bool focus) override;
+		void ListNotify(ListBoxEvent *event) override;
 		virtual void NotifyParent(Scintilla::NotificationData scn) override;
 		virtual void CopyToClipboard(const SelectionText &selectedText) override;
 		virtual void SetMouseCapture(bool on) override;
@@ -476,10 +568,14 @@ namespace Scintilla::Internal {
 	{
 	public:
 		CallTipCallback(std::shared_ptr<WinUIEditor::Wrapper> const &wrapper, winrt::com_ptr<Scintilla::Internal::ScintillaWinUI> const &scintilla);
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		void DrawForDiagnostics(RECT const &rectangle) { DrawBit(rectangle); }
+#endif
 	private:
 		winrt::com_ptr<Scintilla::Internal::ScintillaWinUI> _scintilla;
 		IFACEMETHOD(UpdatesNeeded)() override;
 		void DrawBit(RECT const &drawingBounds);
 		std::shared_ptr<::WinUIEditor::Wrapper> _wrapper{ nullptr };
+		uint64_t _surfaceGeneration{};
 	};
 }

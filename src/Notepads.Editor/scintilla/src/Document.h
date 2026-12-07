@@ -598,8 +598,12 @@ public:
 	Sci_Position SCI_METHOD Length() const override { return cb.Length(); }
 	Sci::Position LengthNoExcept() const noexcept { return cb.Length(); }
 	void Allocate(Sci::Position newSize) { cb.Allocate(newSize); }
-	void SetStyleStorage(bool enabled);
+	void SetStyleStorage(bool enabled, bool optional = true);
 	bool HasStyleStorage() const noexcept { return cb.HasStyles(); }
+	bool StyleStorageIsOptional() const noexcept { return cb.StyleStorageIsOptional(); }
+	Scintilla::DocumentOption ReplacementOptions() const noexcept {
+		return Options() | (StyleStorageIsOptional() ? Scintilla::DocumentOption::StylesNone : Scintilla::DocumentOption::Default);
+	}
 	bool StyleStorageFailed() const noexcept { return cb.StyleStorageFailed(); }
 	void PrepareWholeDocumentReplacement(Document &replacement, Sci::Position undoToken = 0) const;
 	void SetReadLease(bool value) noexcept { cb.SetReadLease(value); }

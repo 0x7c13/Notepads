@@ -1,12 +1,24 @@
 #pragma once
 
+#include <unknwn.h>
 #include <winrt/WinUIEditor.h>
 
 namespace winrt::WinUIEditor::implementation
 {
-	struct TextRangeProvider : implements<TextRangeProvider, DUX::Automation::Provider::ITextRangeProvider>
+	struct TextRangeProvider;
+
+	// Native, in-process identity only. The public text-range IID does not
+	// distinguish our implementation from a TextBox or another provider.
+	struct __declspec(uuid("baca40b1-d4c3-490a-bee9-9cd1af9a1133")) ITextRangeProviderIdentity : ::IUnknown
+	{
+		virtual TextRangeProvider *STDMETHODCALLTYPE GetImplementation() noexcept = 0;
+	};
+
+	struct TextRangeProvider : implements<TextRangeProvider, DUX::Automation::Provider::ITextRangeProvider,
+		cloaked<ITextRangeProviderIdentity>>
 	{
 		TextRangeProvider(DUX::Automation::Provider::IRawElementProviderSimple const &peer, WinUIEditor::Editor const &editor, int64_t rangeStart, int64_t rangeEnd);
+		TextRangeProvider *STDMETHODCALLTYPE GetImplementation() noexcept override { return this; }
 
 		DUX::Automation::Provider::ITextRangeProvider Clone();
 		bool Compare(DUX::Automation::Provider::ITextRangeProvider const &textRangeProvider);
@@ -29,6 +41,16 @@ namespace winrt::WinUIEditor::implementation
 
 
 	private:
+		struct CompatibleRange
+		{
+			// Keep the queried private interface alive for every access through
+			// the borrowed implementation pointer, including after this returns.
+			com_ptr<ITextRangeProviderIdentity> identity;
+			TextRangeProvider *provider{};
+			explicit operator bool() const noexcept { return provider != nullptr; }
+		};
+		static CompatibleRange TryGetCompatibleRange(DUX::Automation::Provider::ITextRangeProvider const &range,
+			WinUIEditor::Editor const &editor);
 		DUX::Automation::Provider::IRawElementProviderSimple _peer{ nullptr };
 		weak_ref<WinUIEditor::Editor> _editor{ nullptr };
 		int64_t _rangeStart;

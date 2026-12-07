@@ -712,11 +712,12 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	static unsigned char *UCharPtrFromSPtr(Scintilla::sptr_t lParam) noexcept {
 		return static_cast<unsigned char *>(PtrFromSPtr(lParam));
 	}
-	static std::string_view ViewFromParams(Scintilla::sptr_t lParam, Scintilla::uptr_t wParam) noexcept {
-		if (SPtrFromUPtr(wParam) == -1) {
-			return std::string_view(CharPtrFromSPtr(lParam));
-		}
-		return std::string_view(CharPtrFromSPtr(lParam), wParam);
+	static std::optional<std::string_view> ViewFromParams(Scintilla::sptr_t lParam, Scintilla::uptr_t wParam) noexcept {
+		const Sci::Position length = PositionFromUPtr(wParam);
+		if (length < -1 || (!lParam && length != 0)) return std::nullopt;
+		if (length == 0) return std::string_view{};
+		if (length == -1) return std::string_view(ConstCharPtrFromSPtr(lParam));
+		return std::string_view(ConstCharPtrFromSPtr(lParam), static_cast<size_t>(length));
 	}
 	static void *PtrFromUPtr(Scintilla::uptr_t wParam) noexcept {
 		return reinterpret_cast<void *>(wParam);
@@ -735,7 +736,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 		return SPtrFromUPtr(wParam);
 	}
 	Point PointFromParameters(Scintilla::uptr_t wParam, Scintilla::sptr_t lParam) const noexcept {
-		return Point(static_cast<XYPOSITION>(wParam) - vs.ExternalMarginWidth(), static_cast<XYPOSITION>(lParam));
+		return Point(static_cast<XYPOSITION>(SPtrFromUPtr(wParam)) - vs.ExternalMarginWidth(), static_cast<XYPOSITION>(lParam));
 	}
 
 	static constexpr std::optional<FoldLevel> OptionalFoldLevel(Scintilla::sptr_t lParam) {

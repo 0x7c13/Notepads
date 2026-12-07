@@ -42,8 +42,11 @@ size_t CheckConcurrentDocumentRelease();
 size_t CheckPreparedReplacementDecorations();
 size_t CheckVerticalScrollGeometry();
 size_t CheckUtf8PositionIndex();
+size_t CheckCharacterIndexLifecycle();
+size_t CheckNativeArgumentState();
 size_t CheckTextStoreConversions();
 size_t CheckUtf16EndIndex();
+size_t CheckUtf16RelativePositions();
 size_t CheckTextStoreOvertypeAdmission();
 size_t CheckAsyncSourcePixels();
 
@@ -1209,6 +1212,7 @@ int wmain(int argc, wchar_t **argv) {
         CheckRepresentations(env);
         CheckDetectionAndValidation(env);
         CheckDrawingByteBoundaries(env);
+        CheckDistantPointEdges(env);
         std::cout << "PASS: disjoint selection, style-independent shaping and control representations.\n";
         checks += CheckLineLayoutCache(env.factory.Get(), env.format.Get());
         checks += CheckSelectionDisplayCaret();
@@ -1223,9 +1227,12 @@ int wmain(int argc, wchar_t **argv) {
         std::cout << "PASS: bounded literal search across buffer gaps, directions, case modes and NUL/EOF boundaries.\n";
         checks += CheckVerticalScrollGeometry();
         checks += CheckUtf8PositionIndex();
+        checks += CheckCharacterIndexLifecycle();
+        checks += CheckNativeArgumentState();
         std::cout << "PASS: Unicode position lookup preserves byte geometry with bounded scan work.\n";
         checks += CheckTextStoreConversions();
         checks += CheckUtf16EndIndex();
+        checks += CheckUtf16RelativePositions();
         checks += CheckTextStoreOvertypeAdmission();
         std::cout << "PASS: checked ACP narrowing, selection arithmetic and enclosing screen rectangles.\n";
         std::cout << "PASS: undo/redo caret edges survive grouped replacements, coalesced deletion and container actions.\n";

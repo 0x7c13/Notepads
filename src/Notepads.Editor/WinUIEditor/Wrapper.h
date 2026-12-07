@@ -14,14 +14,18 @@ namespace Scintilla::Internal
 
 namespace WinUIEditor
 {
+	class AutocompletionWrapper;
+
 	class Wrapper
 	{
 		// Outlive this wrapper's private graphics references.
 		std::shared_ptr<ID3D11Device> _d3dLease;
 
 	public:
+		uint64_t SurfaceGeneration() const noexcept { return _surfaceGeneration; }
 		winrt::com_ptr<::IVirtualSurfaceImageSourceNative> VsisNative();
 		void VsisNative(winrt::com_ptr<::IVirtualSurfaceImageSourceNative> const &value);
+		void RetireSurface() noexcept;
 		winrt::com_ptr<::ISurfaceImageSourceNativeWithD2D> SisNativeWithD2D();
 		winrt::com_ptr<::ID2D1DeviceContext> D2dDeviceContext();
 		void TrimDxgiDevice();
@@ -42,12 +46,17 @@ namespace WinUIEditor
 		virtual void Destroy() = 0;
 		void AdjustCallTipPadding(Scintilla::Internal::CallTip &callTip);
 
-		bool TransformToRoot(float &x, float &y) const;
-		bool TransformFromRoot(float &x, float &y) const;
+		bool TransformToRoot(float &x, float &y) const noexcept;
+		bool TransformFromRoot(float &x, float &y) const noexcept;
 		bool TransformToRoot(Scintilla::Internal::PRectangle &rectangle) const noexcept;
 		bool TransformToScreen(Scintilla::Internal::PRectangle &rectangle) const noexcept;
 
-		void ReleaseAutocompletePopup();
+		void ReleaseAutocompletePopup(bool apartmentClosed = false) noexcept;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		bool ProbeAutocompleteCleanup(int failure, bool apartmentClosed);
+		std::shared_ptr<AutocompletionWrapper> AutocompleteForDiagnostics() { return _autocompletionWrapper.lock(); }
+		winrt::DUXC::Primitives::Popup AutocompletePopupForDiagnostics() { return _autocompletionPopup; }
+#endif
 
 		// Font used for arrows in folding column markers. Stored here to allow retrieval from SurfaceD2D
 		// Do not access outside of GetChevronFontFromSurface
@@ -61,6 +70,7 @@ namespace WinUIEditor
 		winrt::weak_ref<winrt::DUXC::Control> _control{ nullptr };
 
 	private:
+		uint64_t _surfaceGeneration{};
 		winrt::com_ptr<IVirtualSurfaceImageSourceNative> _vsisNative{ nullptr };
 		winrt::com_ptr<::ISurfaceImageSourceNativeWithD2D> _sisNativeWithD2D{ nullptr };
 		winrt::com_ptr<::ID2D1DeviceContext> _d2dDeviceContext{ nullptr };
@@ -71,5 +81,9 @@ namespace WinUIEditor
 		bool _hasUac8{ winrt::Windows::Foundation::Metadata::ApiInformation::IsApiContractPresent(L"Windows.Foundation.UniversalApiContract", 8) }; // Todo: Make static
 		bool _hasFcu{ winrt::Windows::Foundation::Metadata::ApiInformation::IsApiContractPresent(L"Windows.Foundation.UniversalApiContract", 5) }; // Todo: Make static
 		winrt::DUXC::Primitives::Popup _autocompletionPopup{ nullptr };
+		std::weak_ptr<AutocompletionWrapper> _autocompletionWrapper;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		int _popupCleanupFault{}, _popupCleanupCalls{};
+#endif
 	};
 }

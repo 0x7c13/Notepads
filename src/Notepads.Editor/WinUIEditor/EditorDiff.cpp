@@ -28,6 +28,7 @@ namespace winrt::WinUIEditor::implementation
 		{
 			try
 			{
+				co_await resume_background();
 				auto result = co_await worker;
 				const auto error = result.Status() == DiffStatus::Canceled ? hresult{HRESULT_FROM_WIN32(ERROR_CANCELLED)} : hresult{S_OK};
 				operation->Finish(std::move(result), error);

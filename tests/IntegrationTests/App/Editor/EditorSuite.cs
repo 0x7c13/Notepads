@@ -122,6 +122,9 @@ internal static partial class EditorSuite
             var initialText = core.GetText();
             var nativeView = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
             var native = nativeView.Editor;
+            if (string.IsNullOrEmpty(arguments) || arguments is "--editor" or "--automation-navigation" or "--native-faults")
+            {
+            }
             if (arguments == "--automation-navigation")
             {
                 await AutomationNavigationTests.RunAsync(log, core);
@@ -148,6 +151,7 @@ internal static partial class EditorSuite
                 await SyntaxHighlightingTests.RunFaultsAsync(log, core);
 #if DEBUG
                 await CheckNativeFinalizedLoadAsync();
+                await CheckNativeStaleLoadAsync();
                 CheckConcurrentNativeReadLeaseRelease();
                 log.AppendLine("PASS: finalized native controls reject blocked and late loads; concurrent native lease cleanup restores document admission.");
                 await CheckNativeFinalizedJournalPreparationAsync();
@@ -228,6 +232,15 @@ internal static partial class EditorSuite
             Check(!nativeView.MouseWheelZoomEnabled, "host owns percentage wheel zoom");
             var standaloneView = new WinUIEditor.EditorBaseControl();
             Check(standaloneView.MouseWheelZoomEnabled, "native wheel zoom stays enabled by default");
+            try
+            {
+                standaloneView.Template = nativeView.Template;
+                Check(standaloneView.Template != null && standaloneView.ApplyTemplate(),
+                    "The actual native control template is applied before tree attachment");
+                Check(!standaloneView.IsLoaded && standaloneView.XamlRoot == null,
+                    "A real native template can be applied before XamlRoot attachment");
+            }
+            finally { standaloneView.Editor.PrivateLexerCall(0x4e50000b, 0); }
             await CheckNativeFinalizerReleaseAsync();
             await CheckDisposeReleasesDocumentAsync();
             log.AppendLine("PASS: V2 native control release from managed finalizers with a live UI dispatcher, and document release on Dispose.");
@@ -843,8 +856,49 @@ internal static partial class EditorSuite
         Check(editor.Length != original.Length, "Concurrent edits reached the live document.");
     }
 
+    private static async Task CheckNativePreservedStylesAsync()
+    {
+        foreach (var tokenBearing in new[] { false, true })
+        {
+            var view = new WinUIEditor.EditorBaseControl();
+            var native = view.Editor;
+            try
+            {
+                native.CodePage = 65001;
+                native.SetText("before");
+                var bytes = Encoding.UTF8.GetBytes("after");
+                using (var stream = await CreateUtf8StreamAsync(bytes))
+                using (var input = stream.GetInputStreamAt(0))
+                {
+                    var load = tokenBearing ? native.LoadUtf8WithUndoTokenAsync(input, (ulong)bytes.Length, 41) :
+                        native.LoadUtf8Async(input, (ulong)bytes.Length, true);
+                    var rejectedLexer = false;
+                    try { native.SetILexer(0); }
+                    catch (Exception error) when (error.HResult == IllegalMethodCall) { rejectedLexer = true; }
+                    await load;
+                    Check(rejectedLexer, "A stream replacement holds the same lexer policy admission through publication");
+                }
+                native.StartStyling(0, 0);
+                native.SetStyling(native.Length, 7);
+                Check(native.GetText(native.Length) == "after" &&
+                    (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0 && native.GetStyleAt(1) == 7,
+                    "Both preserved-undo stream APIs retain generic mandatory style storage: token=" + tokenBearing);
+                native.Undo();
+                Equal("before", native.GetText(native.Length), "Preserved mandatory styles retain the actual text undo operation");
+                native.Redo();
+                Equal("after", native.GetText(native.Length), "Preserved mandatory styles retain the actual text redo operation");
+            }
+            finally
+            {
+                try { native.PrivateLexerCall(0x4e50000b, 0); }
+                finally { GC.KeepAlive(view); }
+            }
+        }
+    }
+
     private static async Task CheckNativeUtf8ContractsAsync()
     {
+        await CheckNativePreservedStylesAsync();
         // One chunk boundary is enough to verify the streaming contract;
         // this fixture makes no engine size/performance claim.
         var fixture = new WinUIEditor.EditorBaseControl();
@@ -1010,93 +1064,138 @@ internal static partial class EditorSuite
 
     private static async Task CheckNativeScrollWidthContractsAsync()
     {
-        // Exercise the component directly, without a host width reset.
-        var fixture = new WinUIEditor.EditorBaseControl();
+        // Exercise the component directly, without a host width reset. Width
+        // re-measurement requires loaded controls and their real visual timers.
+        var host = Window.Current.Content as Panel;
+        Check(host != null, "native width fixtures have the real window panel");
+        var fixture = new WinUIEditor.EditorBaseControl
+        {
+            Width = 500, Height = 150, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
+        };
+        var stylingFixture = new WinUIEditor.EditorBaseControl
+        {
+            Width = 500, Height = 150, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
+        };
+        var fixtureHost = new StackPanel
+        {
+            Width = 500, Height = 300, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
+        };
         var editor = fixture.Editor;
-        editor.ScrollWidthTracking = true;
-        editor.ScrollWidth = 9000;
-        var bytes = Encoding.UTF8.GetBytes("original\rnext");
-        using (var stream = await CreateUtf8StreamAsync(bytes))
-        using (var input = stream.GetInputStreamAt(0))
-            await editor.LoadUtf8Async(input, (ulong)bytes.Length, false);
-        Check(editor.ScrollWidth < 9000, "document attachment retires the previous tracked pixel width");
-        editor.ScrollWidth = 9000;
-        editor.SelectAll();
-        editor.Clear();
-        Check(editor.ScrollWidth == 9000, "native deletion keeps the published width until it is measured again");
-        await Task.Delay(150);
-        Check(editor.ScrollWidth == 1, "native deletion re-measures tracked width even without a host modification handler");
-        editor.PasteText("editable");
-        editor.ScrollWidth = 9000;
-        editor.StyleSetSizeFractional(DefaultStyle, editor.StyleGetSizeFractional(DefaultStyle) + 100);
-        await Task.Delay(150);
-        Check(editor.ScrollWidth < 9000, "native font-size changes retire stale tracked metrics");
-        editor.StyleClearAll();
-        editor.ScrollWidth = 9000;
-        editor.XOffset = 140;
-        var previousOffset = editor.XOffset;
-        editor.StyleSetFore(0, 0x102030);
-        editor.StyleSetBack(0, 0x405060);
-        editor.SetElementColour(WinUIEditor.Element.SelectionBack, unchecked((int)0xFF123456));
-        editor.StyleClearAll();
-        editor.FontQuality = editor.FontQuality;
-        Check(editor.ScrollWidth == 9000 && editor.XOffset == previousOffset,
-            "color-only styles, selection colors, and identical fonts preserve tracked width and horizontal position");
-        Check((editor.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
-            "canonical plain-text stream fixture omits per-byte style storage");
-        var stylingFixture = new WinUIEditor.EditorBaseControl();
         var stylingEditor = stylingFixture.Editor;
-        Check((stylingEditor.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0,
-            "token-width fixture has native style storage");
-        stylingEditor.PasteText("editable");
-        stylingEditor.ScrollWidthTracking = true;
-        stylingEditor.StyleSetSizeFractional(1, 3000);
-        stylingEditor.StyleSetSizeFractional(2, 800);
-        stylingEditor.StartStyling(0, 0);
-        stylingEditor.SetStyling(stylingEditor.Length, 1);
-        Check(stylingEditor.GetStyleAt(0) == 1, "token-width fixture applies the wide-font style");
-        stylingEditor.ScrollWidth = 9000;
-        stylingEditor.StartStyling(0, 0);
-        stylingEditor.SetStyling(stylingEditor.Length, 2);
-        await Task.Delay(150);
-        Check(stylingEditor.GetStyleAt(0) == 2 && stylingEditor.ScrollWidth < 9000,
-            "changing token runs from a wide font to a narrow font retires tracked metrics");
-        stylingEditor.ScrollWidth = 9000;
-        stylingEditor.StyleClearAll();
-        await Task.Delay(150);
-        Check(stylingEditor.ScrollWidth < 9000, "clearing styles with different font metrics retires tracked width");
-        editor.ScrollWidth = 9000;
-        var replacement = Encoding.UTF8.GetBytes("replacement");
-        using (var stream = await CreateUtf8StreamAsync(replacement))
-        using (var input = stream.GetInputStreamAt(0))
-            await editor.LoadUtf8Async(input, (ulong)replacement.Length, true);
-        Check(editor.ScrollWidth < 9000, "undo-preserving publication resets tracked width on the existing document");
-        editor.ScrollWidth = 9000;
-        editor.SelectAll();
-        editor.Clear();
-        editor.ScrollWidth = 9000;
-        await Task.Delay(150);
-        Check(editor.ScrollWidth == 9000, "a fixed width cancels a pending re-measure from the tracking policy");
+        try
+        {
+            await EditorTestLayout.EnsureWindowVisibleAsync(host);
+            // AfterPaintAsync removes each one-shot handler before returning,
+            // including on failure, so finalization cannot retain the delegates.
+            await Task.WhenAll(
+                EditorTestLayout.AfterPaintAsync(editor, () => fixtureHost.Children.Add(fixture)),
+                EditorTestLayout.AfterPaintAsync(stylingEditor, () =>
+                {
+                    fixtureHost.Children.Add(stylingFixture);
+                    host.Children.Add(fixtureHost);
+                }));
+            await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(
+                () => fixture.IsLoaded && fixture.ActualWidth > 0 && fixture.ActualHeight > 0 &&
+                    stylingFixture.IsLoaded && stylingFixture.ActualWidth > 0 && stylingFixture.ActualHeight > 0,
+                "native width fixtures are loaded with measured geometry");
+            editor.ScrollWidthTracking = true;
+            editor.ScrollWidth = 9000;
+            var bytes = Encoding.UTF8.GetBytes("original\rnext");
+            using (var stream = await CreateUtf8StreamAsync(bytes))
+            using (var input = stream.GetInputStreamAt(0))
+                await editor.LoadUtf8Async(input, (ulong)bytes.Length, false);
+            Check(editor.ScrollWidth < 9000, "document attachment retires the previous tracked pixel width");
+            editor.ScrollWidth = 9000;
+            editor.SelectAll();
+            editor.Clear();
+            Check(editor.ScrollWidth == 9000, "native deletion keeps the published width until it is measured again");
+            await Task.Delay(150);
+            Check(editor.ScrollWidth == 1, "native deletion re-measures tracked width even without a host modification handler");
+            editor.PasteText("editable");
+            editor.ScrollWidth = 9000;
+            editor.StyleSetSizeFractional(DefaultStyle, editor.StyleGetSizeFractional(DefaultStyle) + 100);
+            await Task.Delay(150);
+            Check(editor.ScrollWidth < 9000, "native font-size changes retire stale tracked metrics");
+            editor.StyleClearAll();
+            editor.ScrollWidth = 9000;
+            editor.XOffset = 140;
+            var previousOffset = editor.XOffset;
+            editor.StyleSetFore(0, 0x102030);
+            editor.StyleSetBack(0, 0x405060);
+            editor.SetElementColour(WinUIEditor.Element.SelectionBack, unchecked((int)0xFF123456));
+            editor.StyleClearAll();
+            editor.FontQuality = editor.FontQuality;
+            Check(editor.ScrollWidth == 9000 && editor.XOffset == previousOffset,
+                "color-only styles, selection colors, and identical fonts preserve tracked width and horizontal position");
+            Check((editor.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+                "canonical plain-text stream fixture omits per-byte style storage");
+            Check((stylingEditor.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0,
+                "token-width fixture has native style storage");
+            stylingEditor.PasteText("editable");
+            stylingEditor.ScrollWidthTracking = true;
+            stylingEditor.StyleSetSizeFractional(1, 3000);
+            stylingEditor.StyleSetSizeFractional(2, 800);
+            stylingEditor.StartStyling(0, 0);
+            stylingEditor.SetStyling(stylingEditor.Length, 1);
+            Check(stylingEditor.GetStyleAt(0) == 1, "token-width fixture applies the wide-font style");
+            stylingEditor.ScrollWidth = 9000;
+            stylingEditor.StartStyling(0, 0);
+            stylingEditor.SetStyling(stylingEditor.Length, 2);
+            await Task.Delay(150);
+            Check(stylingEditor.GetStyleAt(0) == 2 && stylingEditor.ScrollWidth < 9000,
+                "changing token runs from a wide font to a narrow font retires tracked metrics");
+            stylingEditor.ScrollWidth = 9000;
+            stylingEditor.StyleClearAll();
+            await Task.Delay(150);
+            Check(stylingEditor.ScrollWidth < 9000, "clearing styles with different font metrics retires tracked width");
+            editor.ScrollWidth = 9000;
+            var replacement = Encoding.UTF8.GetBytes("replacement");
+            using (var stream = await CreateUtf8StreamAsync(replacement))
+            using (var input = stream.GetInputStreamAt(0))
+                await editor.LoadUtf8Async(input, (ulong)replacement.Length, true);
+            Check(editor.ScrollWidth < 9000, "undo-preserving publication resets tracked width on the existing document");
+            editor.ScrollWidth = 9000;
+            editor.SelectAll();
+            editor.Clear();
+            editor.ScrollWidth = 9000;
+            await Task.Delay(150);
+            Check(editor.ScrollWidth == 9000, "a fixed width cancels a pending re-measure from the tracking policy");
 
-        editor.ScrollWidthTracking = false;
-        editor.ScrollWidth = 9000;
-        editor.SelectAll();
-        editor.Clear();
-        Check(editor.ScrollWidth == 9000, "native deletion preserves an explicitly fixed scroll width");
-        editor.StyleSetSizeFractional(DefaultStyle, 1100);
-        Check(editor.ScrollWidth == 9000, "font invalidation preserves an explicitly fixed scroll width");
-        using (var stream = await CreateUtf8StreamAsync(bytes))
-        using (var input = stream.GetInputStreamAt(0))
-            await editor.LoadUtf8Async(input, (ulong)bytes.Length, false);
-        Check(editor.ScrollWidth == 9000, "document attachment preserves fixed scroll-width policy");
-        using (var stream = await CreateUtf8StreamAsync(replacement))
-        using (var input = stream.GetInputStreamAt(0))
-            await editor.LoadUtf8Async(input, (ulong)replacement.Length, true);
-        Check(editor.ScrollWidth == 9000, "undo-preserving publication preserves fixed scroll-width policy");
-        editor.ScrollWidthTracking = true;
-        Check(editor.ScrollWidth == 1, "enabling intrinsic tracking retires metrics from the previous fixed-width policy");
-        GC.KeepAlive(fixture);
-        GC.KeepAlive(stylingFixture);
+            editor.ScrollWidthTracking = false;
+            editor.ScrollWidth = 9000;
+            editor.SelectAll();
+            editor.Clear();
+            Check(editor.ScrollWidth == 9000, "native deletion preserves an explicitly fixed scroll width");
+            editor.StyleSetSizeFractional(DefaultStyle, 1100);
+            Check(editor.ScrollWidth == 9000, "font invalidation preserves an explicitly fixed scroll width");
+            using (var stream = await CreateUtf8StreamAsync(bytes))
+            using (var input = stream.GetInputStreamAt(0))
+                await editor.LoadUtf8Async(input, (ulong)bytes.Length, false);
+            Check(editor.ScrollWidth == 9000, "document attachment preserves fixed scroll-width policy");
+            using (var stream = await CreateUtf8StreamAsync(replacement))
+            using (var input = stream.GetInputStreamAt(0))
+                await editor.LoadUtf8Async(input, (ulong)replacement.Length, true);
+            Check(editor.ScrollWidth == 9000, "undo-preserving publication preserves fixed scroll-width policy");
+            editor.ScrollWidthTracking = true;
+            Check(editor.ScrollWidth == 1, "enabling intrinsic tracking retires metrics from the previous fixed-width policy");
+            GC.KeepAlive(fixture);
+            GC.KeepAlive(stylingFixture);
+        }
+        finally
+        {
+            try
+            {
+                try { editor.PrivateLexerCall(0x4e50000b, 0); }
+                finally { stylingEditor.PrivateLexerCall(0x4e50000b, 0); }
+            }
+            finally
+            {
+                host.Children.Remove(fixtureHost);
+            }
+        }
     }
 
     private static void CheckNativeNotificationLifetime()
@@ -1166,8 +1265,182 @@ internal static partial class EditorSuite
         GC.KeepAlive(fixture);
     }
 
+    private static async Task CheckNativeJournalPreparationAdmissionAsync()
+    {
+        foreach (var import in new[] { false, true })
+        foreach (var replaceAll in new[] { false, true })
+            await CheckNativeJournalPreparationCaseAsync(import, replaceAll);
+        await CheckNativeJournalReadLeaseEolAsync();
+        await CheckNativeJournalCodePageAdmissionAsync();
+    }
+
+    private static async Task CheckNativeJournalCodePageAdmissionAsync()
+    {
+        var folder = await ApplicationData.Current.LocalFolder.CreateFolderAsync("native-journal-codepage-" + Guid.NewGuid().ToString("N"));
+        var sourceView = new WinUIEditor.EditorBaseControl();
+        var targetView = new WinUIEditor.EditorBaseControl();
+        var source = sourceView.Editor;
+        var target = targetView.Editor;
+        try
+        {
+            source.CodePage = 65001;
+            source.SetText("journal baseline");
+            var initial = await folder.CreateFileAsync("source.npj");
+            source.StartJournal(initial.Path, 0);
+            using var checkpoint = source.AcquireJournalCheckpoint();
+            await checkpoint.FlushAsync();
+            target.CodePage = 0;
+            target.SetText("journal baseline");
+            var prepared = await folder.CreateFileAsync("prepared.npj");
+            var refused = false;
+            try { await target.StartJournalFromCheckpointAsync(prepared.Path, checkpoint); }
+            catch (Exception error) when (error.HResult == unchecked((int)0x80070057)) { refused = true; }
+            Check(refused, "Journal import rejects an ANSI document before preparation");
+            target.CodePage = 65001;
+            var revision = target.DocumentRevision;
+            var preparation = target.StartJournalFromCheckpointAsync(prepared.Path, checkpoint);
+            // Preparation always leaves this UI turn. Change the code page
+            // before its owner continuation can attach the prepared writer.
+            target.CodePage = 0;
+            refused = false;
+            try { await preparation; }
+            catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { refused = true; }
+            Check(refused && target.CodePage == 0 && target.DocumentRevision == revision &&
+                target.GetText(target.Length) == "journal baseline",
+                "Journal publication rechecks UTF-8 after asynchronous preparation without mutating the document");
+            refused = false;
+            try { using (target.AcquireJournalCheckpoint()) { } }
+            catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { refused = true; }
+            Check(refused, "Rejected code-page publication leaves no active journal");
+        }
+        finally
+        {
+            try { await source.StopJournalAsync(); }
+            finally
+            {
+                try { await target.StopJournalAsync(); }
+                finally
+                {
+                    GC.KeepAlive(sourceView);
+                    GC.KeepAlive(targetView);
+                    await folder.DeleteAsync(StorageDeleteOption.PermanentDelete);
+                }
+            }
+        }
+    }
+
+    private static async Task CheckNativeJournalPreparationCaseAsync(bool import, bool replaceAll)
+    {
+        var folder = await ApplicationData.Current.LocalFolder.CreateFolderAsync("native-journal-admission-" + Guid.NewGuid().ToString("N"));
+        var view = new WinUIEditor.EditorBaseControl();
+        var native = view.Editor;
+        WinUIEditor.EditorJournalCheckpoint checkpoint = null;
+        try
+        {
+            const string source = "{\"ok\":true}";
+            native.CodePage = 65001;
+            native.SetText(source);
+            var initial = await folder.CreateFileAsync("initial.npj");
+            native.StartJournal(initial.Path, 0);
+            if (import)
+            {
+                checkpoint = native.AcquireJournalCheckpoint();
+                await checkpoint.FlushAsync();
+                await native.StopJournalAsync();
+            }
+            var file = await folder.CreateFileAsync("prepared.npj");
+            var revision = native.DocumentRevision;
+            var preparation = import ? native.StartJournalFromCheckpointAsync(file.Path, checkpoint) : native.RotateJournalAsync(file.Path, 0);
+            Task<WinUIEditor.EditorSearchResult> replacing = null, finding = null;
+            var replacement = default(WinUIEditor.EditorSearchResult);
+            var result = default(WinUIEditor.EditorSearchResult);
+            try
+            {
+                // Both preparations unconditionally leave the UI apartment.
+                // Reject mutation while they are held, while preserving live
+                // lexer installation and read-only regex search admission.
+                replacing = native.ReplaceRegexAsync("true", false, "false", 0, false, replaceAll).AsTask();
+                native.SetLexerLanguage("json", new[] { "false null true" }, Array.Empty<string>(), Array.Empty<string>());
+                finding = native.FindRegexAsync("ok", true, 0, false, false, -1).AsTask();
+            }
+            finally
+            {
+                try { await preparation; }
+                finally
+                {
+                    try { if (replacing != null) replacement = await replacing; }
+                    finally { if (finding != null) result = await finding; }
+                }
+            }
+            native.Colourise(0, -1);
+            Check(replacement.Status == WinUIEditor.EditorSearchStatus.Stale && native.GetText(native.Length) == source && native.DocumentRevision == revision,
+                "Held immutable journal preparation rejects mutating regex without attaching a replacement to the wrong writer: import=" + import + ", all=" + replaceAll);
+            Check(native.GetLexerLanguage() == "json" && native.EndStyled == native.Length &&
+                (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0 &&
+                result.Status == WinUIEditor.EditorSearchStatus.Found && result.Start == 2 && result.End == 4 && native.DocumentSequence == 0,
+                "Immutable journal preparation admits real lexer installation and regex search without changing content: import=" + import);
+        }
+        finally
+        {
+            try { await native.StopJournalAsync(); }
+            finally
+            {
+                checkpoint?.Dispose();
+                try { native.PrivateLexerCall(0x4e50000b, 0); }
+                finally
+                {
+                    GC.KeepAlive(view);
+                    await folder.DeleteAsync(StorageDeleteOption.PermanentDelete);
+                }
+            }
+        }
+    }
+
+    private static async Task CheckNativeJournalReadLeaseEolAsync()
+    {
+        var folder = await ApplicationData.Current.LocalFolder.CreateFolderAsync("native-journal-eol-" + Guid.NewGuid().ToString("N"));
+        var view = new WinUIEditor.EditorBaseControl();
+        var native = view.Editor;
+        try
+        {
+            native.CodePage = 65001;
+            native.SetText("leased journal source");
+            native.EOLMode = WinUIEditor.EndOfLine.Lf;
+            var rejectedFile = await folder.CreateFileAsync("rejected.npj");
+            using (var reader = native.AcquireUtf8Reader())
+            {
+                var rejected = false;
+                try { native.StartJournal(rejectedFile.Path, 0); }
+                catch (Exception error) when (error.HResult == IllegalMethodCall) { rejected = true; }
+                Check(rejected && native.EOLMode == WinUIEditor.EndOfLine.Lf && native.ReadOnly,
+                    "Journal attachment cannot change EOL metadata under an actual read lease");
+            }
+            native.EOLMode = WinUIEditor.EndOfLine.Cr;
+            var admittedFile = await folder.CreateFileAsync("admitted.npj");
+            using (var reader = native.AcquireUtf8Reader())
+            {
+                native.StartJournal(admittedFile.Path, 0);
+                using var checkpoint = native.AcquireJournalCheckpoint();
+                Check(native.EOLMode == WinUIEditor.EndOfLine.Cr && native.ReadOnly && checkpoint.CommittedSequence == 0 &&
+                    checkpoint.CommittedDocumentByteLength == (ulong)native.Length,
+                    "Already-canonical journal attachment remains legal without rewriting leased EOL metadata");
+                await native.StopJournalAsync();
+            }
+        }
+        finally
+        {
+            try { await native.StopJournalAsync(); }
+            finally
+            {
+                try { native.PrivateLexerCall(0x4e50000b, 0); }
+                finally { GC.KeepAlive(view); await folder.DeleteAsync(StorageDeleteOption.PermanentDelete); }
+            }
+        }
+    }
+
     private static async Task CheckNativeJournalContractsAsync()
     {
+        await CheckNativeJournalPreparationAdmissionAsync();
         var folder = await ApplicationData.Current.LocalFolder.CreateFolderAsync("native-journal-" + Guid.NewGuid().ToString("N"));
         var fixture = new WinUIEditor.EditorBaseControl();
         var editor = fixture.Editor;
@@ -1931,6 +2204,18 @@ internal static partial class EditorSuite
         var fixture = new WinUIEditor.EditorBaseControl();
         var editor = fixture.Editor;
         editor.EOLMode = WinUIEditor.EndOfLine.Cr;
+        editor.SetText("abc");
+        editor.SetSel(1, 2);
+        var searchedRevision = editor.DocumentRevision;
+        var searchedSelection = editor.SelectionRevision;
+        foreach (var (pattern, expectedStatus) in new[] { ("b", WinUIEditor.EditorSearchStatus.Found),
+            ("missing", WinUIEditor.EditorSearchStatus.NotFound), ("[", WinUIEditor.EditorSearchStatus.InvalidPattern) })
+        {
+            var snapshot = await editor.FindRegexAsync(pattern, true, 0, false, false, -1);
+            Check(snapshot.Status == expectedStatus && snapshot.Revision == searchedRevision && snapshot.SelectionRevision == searchedSelection && searchedSelection != 0 &&
+                editor.DocumentRevision == searchedRevision && editor.SelectionRevision == searchedSelection,
+                "Native regex read results retain the searched document and selection revisions without changing selection");
+        }
         const string counted = "start😀\0\rعربي中文end";
         editor.SetText(string.Empty);
         editor.AddText(Encoding.UTF8.GetByteCount(counted), counted);
@@ -1943,6 +2228,28 @@ internal static partial class EditorSuite
         Equal("a\r\rb", editor.GetText(editor.Length + 1), "captured logical LF does not collapse a following replacement LF");
         editor.Undo();
         Equal("a\rb", editor.GetText(editor.Length + 1), "native regex replacement is one undo action");
+        foreach (var token in new[] { "$1", "${1}", "$&", "$0", "$+" })
+        {
+            editor.SetText("a\rb");
+            var result = await editor.ReplaceRegexAsync("(\\n)", true, "\\r" + token, 0, false, true);
+            Check(result.Status == WinUIEditor.EditorSearchStatus.Found, "newline capture token commits: " + token);
+            Equal("a\r\rb", editor.GetText(editor.Length + 1), "literal CR preserves leading source newline: " + token);
+        }
+        editor.SetText("b");
+        await editor.ReplaceRegexAsync("(a)?b", true, "\\r$1\\n", 0, false, true);
+        Equal("\r\r", editor.GetText(editor.Length + 1), "empty substitution separates literal newline tokens");
+        await editor.ReplaceRegexAsync("\\n+", true, "\\r\\n", 0, false, true);
+        Equal("\r", editor.GetText(editor.Length + 1), "CRLF inside a single literal token still folds");
+        foreach (var (source, pattern, replacement, expected) in new[] {
+            ("a\rb", "a", "\\r$'", "\r\rb\rb"),
+            ("\ra", "a", "\\r$`", "\r\r\r"),
+            ("\rb", "b", "\\r$_", "\r\r\rb") })
+        {
+            editor.SetText(source);
+            var result = await editor.ReplaceRegexAsync(pattern, true, replacement, 0, false, true);
+            Check(result.Status == WinUIEditor.EditorSearchStatus.Found, "Source-range newline substitution commits");
+            Equal(expected, editor.GetText(editor.Length + 1), "Prefix/suffix/entire-source tokens retain independent leading newlines");
+        }
 
         editor.SetText("ab");
         var groups = await editor.ReplaceRegexAsync("(?<x>a)(b)", true, "$1-${x}-$2-$+-$10-${missing}", 0, false, true);
@@ -2093,6 +2400,51 @@ internal static partial class EditorSuite
     private const int FinalizedNativeDocumentLength = 0x4E500004;
     private const int ConcurrentNativeReadLeaseRelease = 0x4E500005;
     private const int NotifyFinalizedNativeFocus = 0x4E500006;
+
+    private static async Task CheckNativeStaleLoadAsync()
+    {
+        foreach (var changeAttachment in new[] { false, true })
+        {
+            var view = new WinUIEditor.EditorBaseControl();
+            var native = view.Editor;
+            using (var seed = new MemoryStream(Encoding.UTF8.GetBytes("original")))
+            using (var input = seed.AsInputStream())
+                await native.LoadUtf8Async(input, (ulong)seed.Length, false);
+            Check((native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+                "The stale replacement starts with optional plain-text styles");
+            using var backend = new FinalizationReadStream(Encoding.UTF8.GetBytes("replacement 😀"));
+            using var heldInput = backend.AsInputStream();
+            var loading = native.LoadUtf8Async(heldInput, (ulong)backend.Length, true).AsTask();
+            try
+            {
+                await backend.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (changeAttachment) native.DocPointer = 0;
+                else native.CodePage = 0;
+                var expectedText = native.GetText(native.Length);
+                var expectedOptions = native.DocumentOptions;
+                var expectedRevision = native.DocumentRevision;
+                var expectedUndo = native.CanUndo();
+                if (changeAttachment)
+                    Check((expectedOptions & WinUIEditor.DocumentOption.StylesNone) == 0,
+                        "A fresh generic attachment retains mandatory style storage before stale publication");
+                backend.Release.TrySetResult();
+                var refused = false;
+                try { await loading.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { refused = true; }
+                Check(refused && native.GetText(native.Length) == expectedText && native.DocumentRevision == expectedRevision &&
+                    native.DocumentOptions == expectedOptions && native.CanUndo() == expectedUndo && native.CodePage == (changeAttachment ? 65001 : 0),
+                    "Undo-preserving load rejects a changed attachment or code page with text, styles and undo intact");
+            }
+            finally
+            {
+                backend.Release.TrySetResult();
+                try { await loading.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { }
+                native.PrivateLexerCall(FinalizeNativeControl, 0);
+                GC.KeepAlive(view);
+            }
+        }
+    }
 
     private static async Task CheckNativeFinalizedLoadAsync()
     {

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <limits>
 
 #include <stdexcept>
 #include <utility>
@@ -2383,6 +2384,7 @@ Sci::Position Editor::FormatRange(Scintilla::Message iMessage, Scintilla::uptr_t
 }
 
 long Editor::TextWidth(uptr_t style, const char *text) {
+	if (!text || style >= vs.styles.size()) return 0;
 	RefreshStyleData();
 	AutoSurface surface(this);
 	if (surface) {
@@ -2559,9 +2561,10 @@ void Editor::InsertCharacter(std::string_view sv, CharacterSource charSource) {
 			// Also treats \0 and naked trail bytes 0x80 to 0xBF as valid
 			// characters representing themselves.
 		} else {
-			unsigned int utf32[1] = { 0 };
-			UTF32FromUTF8(sv, utf32, std::size(utf32));
-			ch = utf32[0];
+			// An IME commit may contain several characters. CharAdded reports
+			// its first character, just as the ASCII path does.
+			const auto firstWidth = UTF8DrawBytes(sv.data(), sv.size());
+			if (firstWidth > 1) ch = UnicodeFromUTF8(sv.substr(0, firstWidth));
 		}
 	}
 	NotifyChar(ch, charSource);
@@ -5042,6 +5045,7 @@ Sci::Position Editor::SearchText(
     sptr_t lParam) {			///< The text to search for.
 
 	const char *txt = ConstCharPtrFromSPtr(lParam);
+	if (!txt) return Sci::invalidPosition;
 	Sci::Position pos = Sci::invalidPosition;
 	Sci::Position lengthFound = strlen(txt);
 	if (!pdoc->HasCaseFolder())
@@ -5089,6 +5093,7 @@ std::string Editor::CaseMapString(const std::string &s, CaseMapping caseMapping)
  * @return The position of the found text, -1 if not found.
  */
 Sci::Position Editor::SearchInTarget(const char *text, Sci::Position length) {
+	if (length < 0 || (!text && length != 0)) return Sci::invalidPosition;
 	Sci::Position lengthFound = length;
 
 	if (!pdoc->HasCaseFolder())
@@ -6731,6 +6736,7 @@ Sci::Line Editor::WrapCount(Sci::Line line) {
 }
 
 void Editor::AddStyledText(const char *buffer, Sci::Position appendLength) {
+	if (!buffer || appendLength < 0) return;
 	// The buffer consists of alternating character bytes and style bytes
 	const Sci::Position textLength = appendLength / 2;
 	std::string text(textLength, '\0');
@@ -6747,6 +6753,14 @@ void Editor::AddStyledText(const char *buffer, Sci::Position appendLength) {
 }
 
 Sci::Position Editor::GetStyledText(char *buffer, Sci::Position cpMin, Sci::Position cpMax) const noexcept {
+	// Out-of-document positions deliberately produce zero-valued cells.
+	// Reject only an unwriteable buffer or a range whose paired byte count overflows.
+	if (!buffer) return 0;
+	if (cpMin < cpMax) {
+		const auto maximum = std::numeric_limits<Sci::Position>::max();
+		if (cpMin < 0 && cpMax > maximum + cpMin) return 0;
+		if (cpMax - cpMin > (maximum - 2) / 2) return 0;
+	}
 	Sci::Position iPlace = 0;
 	for (Sci::Position iChar = cpMin; iChar < cpMax; iChar++) {
 		buffer[iPlace++] = pdoc->CharAt(iChar);
@@ -6759,7 +6773,7 @@ Sci::Position Editor::GetStyledText(char *buffer, Sci::Position cpMin, Sci::Posi
 
 Sci::Position Editor::GetTextRange(char *buffer, Sci::Position cpMin, Sci::Position cpMax) const {
 	const Sci::Position cpEnd = (cpMax == -1) ? pdoc->Length() : cpMax;
-	PLATFORM_ASSERT(cpEnd <= pdoc->Length());
+	if (!buffer || cpMin < 0 || cpEnd < cpMin || cpEnd > pdoc->Length()) return 0;
 	const Sci::Position len = cpEnd - cpMin; 	// No -1 as cpMin and cpMax are referring to inter character positions
 	pdoc->GetCharRange(buffer, cpMin, len);
 	// Spec says copied text is terminated with a NUL
@@ -6821,6 +6835,7 @@ void Editor::StyleSetMessage(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		vs.styles[wParam].visible = lParam != 0;
 		break;
 	case Message::StyleSetInvisibleRepresentation: {
+		if (!lParam) break;
 		const char *utf8 = ConstCharPtrFromSPtr(lParam);
 		char *rep = vs.styles[wParam].invisibleRepresentation;
 		const int classified = UTF8Classify(utf8);
@@ -7020,8 +7035,10 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 	case Message::GetText: {
 			if (lParam == 0)
 				return pdoc->Length();
+			const Sci::Position requested = PositionFromUPtr(wParam);
+			if (requested < 0) return 0;
 			char *ptr = CharPtrFromSPtr(lParam);
-			const Sci_Position len = std::min<Sci_Position>(wParam, pdoc->Length());
+			const Sci::Position len = std::min(requested, pdoc->Length());
 			pdoc->GetCharRange(ptr, 0, len);
 			ptr[len] = '\0';
 			return len;
@@ -7063,6 +7080,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return StringResult(lParam, copySeparator.c_str());
 
 	case Message::SetCopySeparator:
+		if (!lParam) return 0;
 		copySeparator = ConstCharPtrFromSPtr(lParam);
 		break;
 
@@ -7082,9 +7100,12 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		CopyRangeToClipboard(PositionFromUPtr(wParam), lParam);
 		break;
 
-	case Message::CopyText:
-		CopyText(wParam, ConstCharPtrFromSPtr(lParam));
+	case Message::CopyText: {
+		const Sci::Position length = PositionFromUPtr(wParam);
+		if (length < 0 || (!lParam && length != 0)) return 0;
+		CopyText(static_cast<size_t>(length), lParam ? ConstCharPtrFromSPtr(lParam) : "");
 		break;
+	}
 
 	case Message::Paste:
 		Paste();
@@ -7095,11 +7116,13 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		break;
 
 	case Message::ReplaceRectangular: {
+		const Sci::Position length = PositionFromUPtr(wParam);
+		if (length < 0 || (!lParam && length != 0)) return 0;
 		UndoGroup ug(pdoc);
 		if (!sel.Empty()) {
 			if (!ClearSelection()) return 0;
 		}
-		InsertPasteShape(std::string_view(ConstCharPtrFromSPtr(lParam), PositionFromUPtr(wParam)), PasteShape::rectangular);
+		InsertPasteShape(std::string_view(lParam ? ConstCharPtrFromSPtr(lParam) : "", static_cast<size_t>(length)), PasteShape::rectangular);
 		break;
 	}
 
@@ -7129,10 +7152,10 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		break;
 
 	case Message::GetLine: {	// Risk of overwriting the end of the buffer
-			const Sci::Position lineStart =
-				pdoc->LineStart(LineFromUPtr(wParam));
-			const Sci::Position lineEnd =
-				pdoc->LineStart(LineFromUPtr(wParam + 1));
+			const Sci::Line line = LineFromUPtr(wParam);
+			if (line < 0 || line >= pdoc->LinesTotal()) return 0;
+			const Sci::Position lineStart = pdoc->LineStart(line);
+			const Sci::Position lineEnd = pdoc->LineStart(line + 1);
 			// not NUL terminated
 			const Sci::Position len = lineEnd - lineStart;
 			if (lParam == 0) {
@@ -7270,19 +7293,18 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		}
 
 	case Message::ReplaceTarget:
-		PLATFORM_ASSERT(lParam);
-		return ReplaceTarget(ReplaceType::basic, ViewFromParams(lParam, wParam));
+		if (const auto text = ViewFromParams(lParam, wParam)) return ReplaceTarget(ReplaceType::basic, *text);
+		return 0;
 
 	case Message::ReplaceTargetRE:
-		PLATFORM_ASSERT(lParam);
-		return ReplaceTarget(ReplaceType::patterns, ViewFromParams(lParam, wParam));
+		if (const auto text = ViewFromParams(lParam, wParam)) return ReplaceTarget(ReplaceType::patterns, *text);
+		return 0;
 
 	case Message::ReplaceTargetMinimal:
-		PLATFORM_ASSERT(lParam);
-		return ReplaceTarget(ReplaceType::minimal, ViewFromParams(lParam, wParam));
+		if (const auto text = ViewFromParams(lParam, wParam)) return ReplaceTarget(ReplaceType::minimal, *text);
+		return 0;
 
 	case Message::SearchInTarget:
-		PLATFORM_ASSERT(lParam);
 		return SearchInTarget(ConstCharPtrFromSPtr(lParam), PositionFromUPtr(wParam));
 
 	case Message::SetSearchFlags:
@@ -7453,11 +7475,11 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		}
 
 	case Message::ChangeInsertion:
-		PLATFORM_ASSERT(lParam);
 		pdoc->ChangeInsertion(ConstCharPtrFromSPtr(lParam), PositionFromUPtr(wParam));
 		return 0;
 
 	case Message::AppendText:
+		if (!lParam) return 0;
 		pdoc->InsertString(pdoc->Length(),
 			ConstCharPtrFromSPtr(lParam), PositionFromUPtr(wParam));
 		return 0;
@@ -7538,9 +7560,12 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		pdoc->PushUndoActionType(static_cast<int>(wParam), lParam);
 		break;
 
-	case Message::ChangeLastUndoActionText:
-		pdoc->ChangeLastUndoActionText(wParam, CharPtrFromSPtr(lParam));
+	case Message::ChangeLastUndoActionText: {
+		const Sci::Position length = PositionFromUPtr(wParam);
+		if (length < 0 || (!lParam && length != 0)) return 0;
+		pdoc->ChangeLastUndoActionText(static_cast<size_t>(length), lParam ? ConstCharPtrFromSPtr(lParam) : "");
 		break;
+	}
 
 	case Message::GetCaretPeriod:
 		return caret.period;
@@ -7770,8 +7795,10 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			if (lParam == 0) {
 				return lineEnd - lineStart;
 			}
+			const Sci::Position requested = PositionFromUPtr(wParam);
+			if (requested < 0) return 0;
 			char *ptr = CharPtrFromSPtr(lParam);
-			const Sci::Position len = std::min<uptr_t>(lineEnd - lineStart, wParam);
+			const Sci::Position len = std::min(lineEnd - lineStart, requested);
 			pdoc->GetCharRange(ptr, lineStart, len);
 			ptr[len] = '\0';
 			return sel.MainCaret() - lineStart;
@@ -8082,8 +8109,6 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		break;
 
 	case Message::TextWidth:
-		PLATFORM_ASSERT(wParam < vs.styles.size());
-		PLATFORM_ASSERT(lParam);
 		return TextWidth(wParam, ConstCharPtrFromSPtr(lParam));
 
 	case Message::TextHeight:
@@ -8327,6 +8352,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return -1;
 
 	case Message::MarkerDefinePixmap:
+		if (!lParam) return 0;
 		if (wParam <= MarkerMax) {
 			vs.markers[wParam].SetXPM(ConstCharPtrFromSPtr(lParam));
 			vs.CalcLargestMarkerHeight();
@@ -9205,11 +9231,11 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return 0;
 
 	case Message::CreateDocument: {
-			Document *doc = new Document(static_cast<DocumentOption>(lParam));
+			auto doc = std::make_unique<Document>(static_cast<DocumentOption>(lParam));
 			doc->AddRef();
 			doc->Allocate(PositionFromUPtr(wParam));
-			pcs = ContractionStateCreate(pdoc->IsLarge());
-			return SPtrFromPtr(doc->AsDocumentEditable());
+			// An unattached document must not reset the current view's line state.
+			return SPtrFromPtr(doc.release()->AsDocumentEditable());
 		}
 
 	case Message::AddRefDocument:
@@ -9355,12 +9381,14 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return vs.controlCharSymbol;
 
 	case Message::SetRepresentation:
+		if (!wParam || !lParam) return 0;
 		reprs->SetRepresentation(ConstCharPtrFromUPtr(wParam), ConstCharPtrFromSPtr(lParam));
 		// Inline-object widths also affect retained line/selection geometry and wrapping.
 		InvalidateStyleRedraw();
 		break;
 
 	case Message::GetRepresentation: {
+			if (!wParam) return 0;
 			const Representation *repr = reprs->RepresentationFromCharacter(
 				ConstCharPtrFromUPtr(wParam));
 			if (repr) {
@@ -9370,6 +9398,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		}
 
 	case Message::ClearRepresentation:
+		if (!wParam) return 0;
 		reprs->ClearRepresentation(ConstCharPtrFromUPtr(wParam));
 		InvalidateStyleRedraw();
 		break;
@@ -9380,11 +9409,13 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		break;
 
 	case Message::SetRepresentationAppearance:
+		if (!wParam) return 0;
 		reprs->SetRepresentationAppearance(ConstCharPtrFromUPtr(wParam), static_cast<RepresentationAppearance>(lParam));
 		InvalidateStyleRedraw();
 		break;
 
 	case Message::GetRepresentationAppearance: {
+			if (!wParam) return 0;
 			const Representation *repr = reprs->RepresentationFromCharacter(
 				ConstCharPtrFromUPtr(wParam));
 			if (repr) {
@@ -9393,10 +9424,12 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			return 0;
 		}
 	case Message::SetRepresentationColour:
+		if (!wParam) return 0;
 		reprs->SetRepresentationColour(ConstCharPtrFromUPtr(wParam), ColourRGBA(static_cast<int>(lParam)));
 		break;
 
 	case Message::GetRepresentationColour: {
+			if (!wParam) return 0;
 			const Representation *repr = reprs->RepresentationFromCharacter(
 				ConstCharPtrFromUPtr(wParam));
 			if (repr) {
@@ -9471,9 +9504,12 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 	case Message::GetCharacterPointer:
 		return SPtrFromPtr(pdoc->BufferPointer());
 
-	case Message::GetRangePointer:
-		return SPtrFromPtr(pdoc->RangePointer(
-			PositionFromUPtr(wParam), lParam));
+	case Message::GetRangePointer: {
+		const Sci::Position position = PositionFromUPtr(wParam);
+		const Sci::Position length = pdoc->Length();
+		if (position < 0 || position > length || lParam < 0 || lParam > length - position) return 0;
+		return SPtrFromPtr(pdoc->RangePointer(position, lParam));
+	}
 
 	case Message::GetGapPosition:
 		return pdoc->GapPosition();

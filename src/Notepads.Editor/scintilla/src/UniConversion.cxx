@@ -332,10 +332,9 @@ const unsigned char UTF8BytesOfLead[256] = {
 
 // Return both the width of the first character in the string and a status
 // saying whether it is valid or invalid.
-// Most invalid sequences return a width of 1 so are treated as isolated bytes but
-// the non-characters *FFFE, *FFFF and FDD0 .. FDEF return 3 or 4 as they can be
-// reasonably treated as code points in some circumstances. They will, however,
-// not have associated glyphs.
+// Ill-formed sequences return width 1 and are treated as isolated bytes.
+// Unicode noncharacters are well-formed scalars and must survive conversion:
+// https://www.unicode.org/faq/private_use.html
 int UTF8Classify(const unsigned char *us, size_t len) noexcept {
 	// For the rules: http://www.cl.cam.ac.uk/~mgk25/unicode.html#utf-8
 	if (us[0] < 0x80) {
@@ -368,28 +367,12 @@ int UTF8Classify(const unsigned char *us, size_t len) noexcept {
 				// Surrogate
 				return UTF8MaskInvalid | 1;
 			}
-			if ((*us == 0xef) && (us[1] == 0xbf) && (us[2] == 0xbe)) {
-				// U+FFFE non-character - 3 bytes long
-				return UTF8MaskInvalid | 3;
-			}
-			if ((*us == 0xef) && (us[1] == 0xbf) && (us[2] == 0xbf)) {
-				// U+FFFF non-character - 3 bytes long
-				return UTF8MaskInvalid | 3;
-			}
-			if ((*us == 0xef) && (us[1] == 0xb7) && (((us[2] & 0xf0) == 0x90) || ((us[2] & 0xf0) == 0xa0))) {
-				// U+FDD0 .. U+FDEF
-				return UTF8MaskInvalid | 3;
-			}
 			return 3;
 		}
 		break;
 
 	default:
 		if (UTF8IsTrailByte(us[2]) && UTF8IsTrailByte(us[3])) {
-			if (((us[1] & 0xf) == 0xf) && (us[2] == 0xbf) && ((us[3] == 0xbe) || (us[3] == 0xbf))) {
-				// *FFFE or *FFFF non-character
-				return UTF8MaskInvalid | 4;
-			}
 			if (*us == 0xf4) {
 				// Check if encoding a value beyond the last Unicode character 10FFFF
 				if (us[1] > 0x8f) {

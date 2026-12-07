@@ -191,7 +191,8 @@ public:
 	[[nodiscard]] bool IsReadLeaseActive() const noexcept { return readLease; }
 	[[nodiscard]] bool IsLarge() const noexcept;
 	[[nodiscard]] bool HasStyles() const noexcept;
-	[[nodiscard]] bool SetStyleStorage(bool enabled);
+	[[nodiscard]] bool StyleStorageIsOptional() const noexcept { return optionalStyles; }
+	[[nodiscard]] bool SetStyleStorage(bool enabled, bool optional = true);
 	[[nodiscard]] bool StyleStorageFailed() const noexcept { return styleStorageFailed; }
 
 	/// The save point is a marker in the undo stack where the container has stated that

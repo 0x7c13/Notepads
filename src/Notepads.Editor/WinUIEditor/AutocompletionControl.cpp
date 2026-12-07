@@ -36,7 +36,7 @@ namespace winrt::WinUIEditor::implementation
 		const auto suggestions{ GetTemplateChild(L"Suggestions") };
 		if (const auto list{ suggestions.try_as<Selector>() })
 		{
-			_selectionChangedRevoker = list.SelectionChanged(auto_revoke, { this, &AutocompletionControl::OnSelectionChanged });
+			_selectionChangedRevoker = list.SelectionChanged(auto_revoke, { get_weak(), &AutocompletionControl::OnSelectionChanged });
 		}
 	}
 

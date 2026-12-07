@@ -450,6 +450,7 @@ void LineAnnotation::SetStyle(Sci::Line line, int style) {
 }
 
 void LineAnnotation::SetStyles(Sci::Line line, const unsigned char *styles) {
+	if (!styles) return;
 	if (line >= 0) {
 		annotations.EnsureLength(line+1);
 		if (!annotations[line]) {

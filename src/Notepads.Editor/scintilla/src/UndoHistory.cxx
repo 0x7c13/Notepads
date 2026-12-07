@@ -586,9 +586,11 @@ void UndoHistory::PushUndoActionType(int type, Sci::Position position) {
 }
 
 void UndoHistory::ChangeLastUndoActionText(size_t length, const char *text) {
-	assert(actions.lengths.ValueAt(actions.SSize()-1) == 0);
-	actions.lengths.SetValueAt(actions.SSize()-1, length);
-	scraps->Push(text, length);
+	if (actions.SSize() == 0 || (!text && length != 0)) return;
+	const auto action = actions.SSize() - 1;
+	assert(actions.lengths.ValueAt(action) == 0);
+	actions.lengths.SetValueAt(action, length);
+	scraps->Push(text ? text : "", length);
 }
 
 void UndoHistory::AppendLastUndoActionText(std::string_view text) {

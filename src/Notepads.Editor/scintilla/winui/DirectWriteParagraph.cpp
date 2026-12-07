@@ -36,8 +36,8 @@ struct DecodedCharacter {
 	size_t length;
 };
 
-// Share Scintilla's drawing boundaries, including its byte representations for
-// Unicode noncharacters. Font and representation spans use the same policy.
+// Share Scintilla's scalar boundaries, retaining byte representations only for
+// malformed UTF-8. Unicode noncharacters remain intact scalars.
 DecodedCharacter Decode(std::string_view text, size_t offset) noexcept {
 	const auto first = static_cast<unsigned char>(text[offset]);
 	const size_t length = UTF8DrawBytes(text.data() + offset, text.size() - offset);
@@ -177,6 +177,8 @@ public:
 	std::vector<std::vector<VisualCluster>> visualClusters;
 	std::once_flag stopsReady;
 	float textWidth = 0;
+	float hitLeft = 0;
+	float hitRight = 0;
 
 	float DrawOriginX() const noexcept {
 		return options.rtl ? options.trailingPadding : options.leadingPadding;
@@ -296,7 +298,10 @@ public:
 		result = layout->GetMetrics(&metrics);
 		if (FAILED(result)) return result;
 		textWidth = metrics.widthIncludingTrailingWhitespace;
-		if (!std::isfinite(textWidth + options.leadingPadding + options.trailingPadding)) return E_INVALIDARG;
+		hitLeft = metrics.left;
+		hitRight = metrics.left + metrics.widthIncludingTrailingWhitespace;
+		if (!std::isfinite(textWidth + options.leadingPadding + options.trailingPadding) ||
+			!std::isfinite(hitLeft) || !std::isfinite(hitRight)) return E_INVALIDARG;
 		UINT32 count = 0;
 		result = layout->GetLineMetrics(nullptr, 0, &count);
 		if (FAILED(result) && result != E_NOT_SUFFICIENT_BUFFER) return result;
@@ -572,7 +577,17 @@ ParagraphCaret DirectWriteParagraph::HitTest(float x, float y, bool charPosition
 		bool hitTrailing = false;
 		metrics = impl->analyzed->HitPoint(x - impl->DrawOriginX(), hitTrailing);
 		trailing = hitTrailing;
-	} else if (FAILED(impl->layout->HitTestPoint(x - impl->DrawOriginX(), y, &trailing, &inside, &metrics))) return {};
+	} else {
+		// DirectWrite can lose nearest-edge ordering when distances from a
+		// remote point dwarf the glyph advances. Outside the complete text's
+		// advance bounds, the next representable point beyond that edge has
+		// the same nearest character/caret on every row. Keep in-text X and
+		// Y unchanged; EditView retains the original X for virtual space.
+		const auto left = std::nextafter(impl->hitLeft, -std::numeric_limits<float>::infinity());
+		const auto right = std::nextafter(impl->hitRight, std::numeric_limits<float>::infinity());
+		const auto hitX = std::clamp(x - impl->DrawOriginX(), left, right);
+		if (FAILED(impl->layout->HitTestPoint(hitX, y, &trailing, &inside, &metrics))) return {};
+	}
 	if (charPosition) return {impl->BytePosition(metrics.textPosition), false};
 	return {impl->BytePosition(metrics.textPosition + (trailing ? metrics.length : 0)), trailing != FALSE};
 }

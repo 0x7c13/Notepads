@@ -9,10 +9,11 @@
 #include "Wrapper.h"
 #include <utility>
 #include <functional>
+#include <memory>
 
 namespace WinUIEditor
 {
-	class MainWrapper : public Wrapper
+	class MainWrapper : public Wrapper, public std::enable_shared_from_this<MainWrapper>
 	{
 	public:
 		MainWrapper(winrt::DUXC::Control const &control);
@@ -23,10 +24,16 @@ namespace WinUIEditor
 		bool IsEnabled() const noexcept;
 		bool IsDrawingVisible() const noexcept;
 		void SetScrollStarted(std::function<void()> callback) { _scrollStarted = std::move(callback); }
+		void ClearScrollStarted() noexcept { _scrollStarted = nullptr; }
 		void NotifyScrollStarted() { if (_scrollStarted) _scrollStarted(); }
 
 		// Todo: Move to separate XAML class
 		void SetMouseCaptureElement(winrt::DUX::UIElement const &element);
+		void ReleaseMouseCaptureElement(bool apartmentClosed = false) noexcept;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		bool ProbeMouseCaptureCleanup(bool apartmentClosed);
+		bool HasScrollStartedForDiagnostics() const noexcept { return static_cast<bool>(_scrollStarted); }
+#endif
 		void SetCursor(winrt::DCUR cursor);
 
 		void SetScrollBars(winrt::DUX::Controls::Primitives::ScrollBar const &horizontalScrollBar, winrt::DUX::Controls::Primitives::ScrollBar const &verticalScrollBar);
@@ -65,9 +72,15 @@ namespace WinUIEditor
 	private:
 		winrt::DUX::Input::Pointer _lastPointer{ nullptr };
 		winrt::DUX::UIElement _mouseCaptureElement{ nullptr };
+		winrt::DUX::UIElement::PointerPressed_revoker _pointerPressedRevoker;
+		winrt::DUX::UIElement::PointerCaptureLost_revoker _pointerCaptureLostRevoker;
 		winrt::DUX::Controls::Primitives::ScrollBar _horizontalScrollBar{ nullptr };
 		winrt::DUX::Controls::Primitives::ScrollBar _verticalScrollBar{ nullptr };
 		bool _captured{ false };
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		bool _captureCleanupFault{};
+		int _captureCleanupCalls{};
+#endif
 		std::function<void()> _scrollStarted;
 	};
 }

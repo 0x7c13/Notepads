@@ -262,8 +262,8 @@ void Document::SwapPreparedContents(Document &replacement) noexcept {
 	std::swap(styleClock, replacement.styleClock);
 }
 
-void Document::SetStyleStorage(bool enabled) {
-	if (cb.SetStyleStorage(enabled)) {
+void Document::SetStyleStorage(bool enabled, bool optional) {
+	if (cb.SetStyleStorage(enabled, optional)) {
 		endStyled = 0;
 		++styleClock;
 	}
@@ -1030,31 +1030,9 @@ Sci::Position Document::NextPosition(Sci::Position pos, int moveDir) const noexc
 				const int mbsize = IsDBCSDualByteAt(pos) ? 2 : 1;
 				pos = std::min(pos + mbsize, length);
 			} else {
-				// How to Go Backward in a DBCS String
-				// https://msdn.microsoft.com/en-us/library/cc194792.aspx
-				// DBCS-Enabled Programs vs. Non-DBCS-Enabled Programs
-				// https://msdn.microsoft.com/en-us/library/cc194790.aspx
-				if (IsDBCSLeadByteNoExcept(cb.CharAt(pos - 1))) {
-					// Should actually be trail byte
-					if (IsDBCSDualByteAt(pos - 2)) {
-						return pos - 2;
-					}
-					// Invalid byte pair so treat as one byte wide
-					return pos - 1;
-				}
-				// Otherwise, step back until a non-lead-byte is found.
-				Sci::Position posTemp = pos - 1;
-				while (--posTemp >= 0 && IsDBCSLeadByteNoExcept(cb.CharAt(posTemp)))
-					;
-				// Now posTemp+1 must point to the beginning of a character,
-				// so figure out whether we went back an even or an odd
-				// number of bytes and go back 1 or 2 bytes, respectively.
-				const Sci::Position widthLast = ((pos - posTemp) & 1) + 1;
-				if ((widthLast == 2) && (IsDBCSDualByteAt(pos - widthLast))) {
-					return pos - widthLast;
-				}
-				// Byte before pos may be valid character or may be an invalid second byte
-				return pos - 1;
+				// Reuse the forward partition of the ambiguous lead-byte run.
+				// Parity alone fails when a lead (Big5 0x81..0xA0) cannot be a trail.
+				return MovePositionOutsideChar(pos - 1, -1, false);
 			}
 		}
 	} else {
@@ -1157,12 +1135,24 @@ Sci::Position Document::GetRelativePositionUTF16(Sci::Position positionStart, Sc
 	Sci::Position pos = positionStart;
 	if (dbcsCodePage) {
 		const int increment = (characterOffset > 0) ? 1 : -1;
+		if (characterOffset && dbcsCodePage == CpUtf8 && pos > 0 && pos < LengthNoExcept()) {
+			Sci::Position scalarStart = pos, scalarEnd = pos;
+			if (InGoodUTF8(pos, scalarStart, scalarEnd) && scalarEnd - scalarStart == 4 && pos == scalarStart + 2) {
+				// Consume the remaining unit of a midpoint returned by this API
+				// before using scalar-only NextPosition.
+				pos = increment > 0 ? scalarEnd : scalarStart;
+				characterOffset -= increment;
+			}
+		}
 		while (characterOffset != 0) {
 			const Sci::Position posNext = NextPosition(pos, increment);
 			if (posNext == pos)
 				return Sci::invalidPosition;
-			if (std::abs(pos-posNext) > 3)	// 4 byte character = 2*UTF16.
+			if (std::abs(pos-posNext) > 3) { // 4 byte character = 2*UTF16.
+				if (characterOffset == increment)
+					return pos + 2 * increment;
 				characterOffset -= increment;
+			}
 			pos = posNext;
 			characterOffset -= increment;
 		}
@@ -1573,7 +1563,7 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 		return false;
 	if (len <= 0)
 		return false;
-	if ((pos + len) > LengthNoExcept())
+	if (pos > LengthNoExcept() || len > LengthNoExcept() - pos)
 		return false;
 	CheckReadOnly();
 	if (enteredModification != 0) {
@@ -1677,8 +1667,9 @@ Sci::Position Document::InsertString(Sci::Position position, std::string_view sv
 }
 
 void Document::ChangeInsertion(const char *s, Sci::Position length) {
+	if (length < 0 || (!s && length != 0)) return;
+	insertion.assign(s ? s : "", static_cast<size_t>(length));
 	insertionSet = true;
-	insertion.assign(s, length);
 }
 
 int SCI_METHOD Document::AddData(const char *data, Sci_Position length) {
@@ -2714,6 +2705,7 @@ void SCI_METHOD Document::StartStyling(Sci_Position position) {
 }
 
 bool SCI_METHOD Document::SetStyleFor(Sci_Position length, char style) {
+	if (length < 0) return false;
 	if (enteredStyling != 0) {
 		return false;
 	}
@@ -2730,6 +2722,7 @@ bool SCI_METHOD Document::SetStyleFor(Sci_Position length, char style) {
 }
 
 bool SCI_METHOD Document::SetStyles(Sci_Position length, const char *styles) {
+	if (length < 0 || (!styles && length != 0)) return false;
 	if (enteredStyling != 0) {
 		return false;
 	}
@@ -3195,6 +3188,8 @@ Sci::Position Document::BraceMatch(Sci::Position position, Sci::Position /*maxRe
 	const unsigned char chSeek = BraceOpposite(chBrace);
 	if (chSeek == '\0')
 		return -1;
+	const Sci::Position styleBoundary = GetEndStyled();
+	const bool originStyled = position < styleBoundary;
 	const int styBrace = StyleIndexAt(position);
 	int direction = -1;
 	if (AnyOf(chBrace, '(', '[', '{', '<'))
@@ -3211,7 +3206,7 @@ Sci::Position Document::BraceMatch(Sci::Position position, Sci::Position /*maxRe
 	while ((position >= 0) && (position < LengthNoExcept())) {
 		const unsigned char chAtPos = CharAt(position);
 		if (AnyOf(chAtPos, chBrace, chSeek)) {
-			if (((position > GetEndStyled()) || (StyleIndexAt(position) == styBrace)) &&
+			if ((!originStyled || (position >= styleBoundary) || (StyleIndexAt(position) == styBrace)) &&
 				(chAtPos <= maxSafeChar || position == MovePositionOutsideChar(position, direction, false))) {
 				depth += (chAtPos == chBrace) ? 1 : -1;
 				if (depth == 0)

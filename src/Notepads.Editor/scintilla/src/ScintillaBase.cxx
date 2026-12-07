@@ -78,6 +78,7 @@ void ScintillaBase::Finalise() {
 }
 
 void ScintillaBase::InsertCharacter(std::string_view sv, CharacterSource charSource) {
+	if (sv.empty()) return;
 	const bool acActive = ac.Active();
 	const bool isFillUp = acActive && ac.IsFillUpChar(sv[0]);
 	if (!isFillUp) {

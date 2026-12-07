@@ -37,6 +37,7 @@
 #include "Document.h"
 #include "Selection.h"
 #include "TextStoreConversions.h"
+#include "UndoHistory.h"
 
 size_t CheckConcurrentDocumentRelease() {
     using namespace Scintilla;
@@ -206,6 +207,161 @@ size_t CheckTextStoreOvertypeAdmission() {
     return checks;
 }
 
+size_t CheckUtf16RelativePositions() {
+    using namespace Scintilla;
+    using namespace Scintilla::Internal;
+    size_t checks = 0;
+    const auto require = [&](bool valid) {
+        if (!valid) throw std::runtime_error("UTF-16 relative position midpoint regression.");
+        ++checks;
+    };
+    struct Fixture { std::string_view bytes; std::vector<Sci::Position> positions; };
+    for (const auto &fixture : std::array{
+        Fixture{"", {0}}, Fixture{"A", {0, 1}},
+        Fixture{"\xf0\x9f\x98\x80tail", {0, 2, 4, 5, 6, 7, 8}},
+        Fixture{"A\xf0\x9f\x98\x80" "B", {0, 1, 3, 5, 6}},
+        Fixture{"\xef\xbf\xbf" "a", {0, 3, 4}}, Fixture{"\xef\xb7\x90" "a", {0, 3, 4}},
+        Fixture{"\xf0\x9f\xbf\xbf" "a", {0, 2, 4, 5}},
+        Fixture{"\xf0\x9f\x98\x80\xf0\x9f\x98\x80", {0, 2, 4, 6, 8}},
+        Fixture{std::string_view("\xe4\xb8\xad\xf0\x9f\x98\x80\r\n\0z", 11), {0, 3, 5, 7, 8, 9, 10, 11}}}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, fixture.bytes);
+        for (size_t start = 0; start < fixture.positions.size(); ++start) {
+            for (size_t end = 0; end < fixture.positions.size(); ++end) {
+                require(document.GetRelativePositionUTF16(fixture.positions[start],
+                    static_cast<Sci::Position>(end) - static_cast<Sci::Position>(start)) == fixture.positions[end]);
+            }
+            require(document.GetRelativePositionUTF16(fixture.positions[start],
+                static_cast<Sci::Position>(fixture.positions.size())) == Sci::invalidPosition);
+            require(document.GetRelativePositionUTF16(fixture.positions[start],
+                -static_cast<Sci::Position>(fixture.positions.size())) == Sci::invalidPosition);
+        }
+    }
+    return checks;
+}
+
+size_t CheckTextStoreAdjacentBoundaries() {
+    using namespace Scintilla;
+    using namespace Scintilla::Internal;
+    using namespace Scintilla::Internal::TextStoreConversions;
+    size_t checks = 0;
+    const auto require = [&](bool valid) {
+        if (!valid) throw std::runtime_error("Adjacent-byte text-store change regression.");
+        ++checks;
+    };
+    {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "(a)");
+        document.StartStyling(0);
+        document.SetStyleFor(2, 1);
+        require(document.GetEndStyled() == 2);
+        for (const bool explicitStart : {false, true})
+            for (const Sci::Position origin : {Sci::Position{0}, Sci::Position{2}})
+                require(document.BraceMatch(origin, 0, 1, explicitStart) == 2 - origin);
+        document.StartStyling(2);
+        document.SetStyleFor(1, 2);
+        require(document.GetEndStyled() == 3);
+        for (const bool explicitStart : {false, true})
+            for (const Sci::Position origin : {Sci::Position{0}, Sci::Position{2}})
+                require(document.BraceMatch(origin, 0, 1, explicitStart) == -1);
+    }
+    // CP932 0x81 can be both a lead and trail. Backward movement must
+    // retrace the actual forward partition, even at an odd run's last lead.
+    for (const size_t count : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{129}}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(932);
+        document.InsertString(0, std::string(count, '\x81') + '\r');
+        Sci::Position previous = 0;
+        for (Sci::Position at = document.NextPosition(0, 1); at <= document.Length();) {
+            require(document.NextPosition(at, -1) == previous);
+            require(document.MovePositionOutsideChar(previous, 1, false) == previous);
+            if (at == document.Length()) break;
+            previous = at;
+            at = document.NextPosition(at, 1);
+        }
+    }
+    for (const auto raw : {std::string_view("\x81\x81\xa1\r", 4), std::string_view("\x81\xa0\xa1\r", 4)}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(950);
+        document.InsertString(0, raw);
+        Sci::Position previous = 0;
+        for (Sci::Position at = document.NextPosition(0, 1); at <= document.Length();) {
+            require(document.NextPosition(at, -1) == previous);
+            require(document.MovePositionOutsideChar(previous, 1, false) == previous);
+            if (at == document.Length()) break;
+            previous = at;
+            at = document.NextPosition(at, 1);
+        }
+    }
+    struct Observer : DocWatcher {
+        DocumentTextChangeWindow before;
+        DocumentTextChange result;
+        int changes{};
+        void NotifyModified(Document *document, DocModification change, void *) override {
+            if (FlagSet(change.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete))
+                before = DocumentTextChangeWindow::Capture(*document, change.position, change.length,
+                    FlagSet(change.modificationType, ModificationFlags::BeforeInsert),
+                    [&](auto position) { return document->CountUTF16(0, position); });
+            if (FlagSet(change.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) {
+                result = before.Resolve(*document, change.position, change.length,
+                    FlagSet(change.modificationType, ModificationFlags::InsertText));
+                ++changes;
+            }
+        }
+        void NotifyModifyAttempt(Document *, void *) override {}
+        void NotifySavePoint(Document *, void *, bool) override {}
+        void NotifyDeleted(Document *, void *) noexcept override {}
+        void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
+        void NotifyErrorOccurred(Document *, void *, Status) override {}
+        void NotifyGroupCompleted(Document *, void *) noexcept override {}
+    };
+    struct Fixture { int codePage; std::string source; Sci::Position position, removed; std::string inserted; TS_TEXTCHANGE expected; LONG editEnd; };
+    for (const auto &fixture : std::array{
+        Fixture{932, "\x81", 1, 0, "@", {0, 1, 1}, 1},
+        Fixture{932, "\x81 @", 1, 1, "", {0, 3, 1}, 0},
+        Fixture{932, "\x81\x40", 1, 0, " ", {0, 1, 3}, 2},
+        Fixture{932, std::string("\x81 ") + std::string(129, '\x81'), 1, 1, "", {0, 67, 65}, 0},
+        Fixture{CpUtf8, "\xe1\x80", 2, 0, "\xa0", {0, 2, 1}, 1},
+        Fixture{CpUtf8, "\xe1 \x80\xa0", 1, 1, "", {0, 4, 1}, 0},
+        Fixture{CpUtf8, "\xe1\x80\xa0", 1, 0, " ", {0, 1, 4}, 2},
+        Fixture{CpUtf8, "\xe1\x80\xa0", 1, 1, "", {0, 1, 2}, 1},
+        Fixture{CpUtf8, "abc", 1, 0, "\xc3\xa9", {1, 1, 2}, 2},
+        Fixture{CpUtf8, "A\xf0\x9f\x98\x80" "B", 1, 4, "", {1, 3, 1}, 1},
+        Fixture{0, "\x81", 1, 0, "@", {1, 1, 2}, 2}}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(fixture.codePage);
+        document.InsertString(0, fixture.source);
+        const auto decode = [&](std::string_view bytes) {
+            std::wstring text(CountDocumentUnits(fixture.codePage, bytes), L'\0');
+            require(WriteDocumentUtf16(fixture.codePage, bytes, text.data()));
+            return text;
+        };
+        const auto oldText = decode(fixture.source);
+        Observer observer;
+        document.AddWatcher(&observer, nullptr);
+        if (fixture.removed) document.DeleteChars(fixture.position, fixture.removed);
+        else document.InsertString(fixture.position, fixture.inserted);
+        document.RemoveWatcher(&observer, nullptr);
+        std::string raw(static_cast<size_t>(document.Length()), '\0');
+        document.GetCharRange(raw.data(), 0, document.Length());
+        require(raw == fixture.source.substr(0, static_cast<size_t>(fixture.position)) + fixture.inserted +
+            fixture.source.substr(static_cast<size_t>(fixture.position + fixture.removed)));
+        const auto &actual = observer.result;
+        require(observer.changes == 1 && actual.valid && actual.change.acpStart == fixture.expected.acpStart &&
+            actual.change.acpOldEnd == fixture.expected.acpOldEnd && actual.change.acpNewEnd == fixture.expected.acpNewEnd &&
+            actual.editEnd == fixture.editEnd);
+        const auto newText = decode(raw);
+        require(document.CountUTF16(0, document.Length()) == static_cast<Sci::Position>(newText.size()));
+        require(oldText.substr(0, actual.change.acpStart) +
+            newText.substr(actual.change.acpStart, actual.change.acpNewEnd - actual.change.acpStart) +
+            oldText.substr(actual.change.acpOldEnd) == newText);
+        require(actual.editEnd == document.CountUTF16(0, fixture.position + static_cast<Sci::Position>(fixture.inserted.size())));
+    }
+    return checks;
+}
+
 size_t CheckUtf16EndIndex() {
     using namespace Scintilla;
     using namespace Scintilla::Internal;
@@ -218,15 +374,25 @@ size_t CheckUtf16EndIndex() {
     for (const auto fixture : std::array{
         Fixture{"", 0}, Fixture{"a", 1}, Fixture{"one\rtwo\n", 8},
         Fixture{"\xe4\xb8\xad\xf0\x9f\x98\x80" "e\xcc\x81\r\n\xd7\x91", 8},
-        Fixture{"\x80", 1}}) {
+        Fixture{"\x80", 1}, Fixture{"\xef\xbf\xbf" "a", 2}, Fixture{"\xef\xbf\xbf\na", 3},
+        Fixture{"\xef\xb7\x90" "a", 2}, Fixture{"\xf0\x9f\xbf\xbf" "a", 3}}) {
         Document document(DocumentOption::Default);
         document.SetDBCSCodePage(CpUtf8);
         document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
         document.InsertString(0, fixture.bytes);
+        std::string raw(fixture.bytes.size(), '\0');
+        document.GetCharRange(raw.data(), 0, document.Length());
+        require(raw == fixture.bytes);
         document.DeleteUndoHistory();
         const auto checkLength = [&](Sci::Position expected) {
             require(document.IndexLineStart(document.LinesTotal(), LineCharacterIndexType::Utf16) == expected);
             require(document.CountUTF16(0, document.Length()) == expected);
+            Sci::Position previous = 0;
+            for (Sci::Line line = 0; line <= document.LinesTotal(); ++line) {
+                const auto indexed = document.IndexLineStart(line, LineCharacterIndexType::Utf16);
+                require(indexed >= previous && indexed == document.CountUTF16(0, document.LineStart(line)));
+                previous = indexed;
+            }
         };
         checkLength(fixture.units);
         document.InsertString(document.Length(), "\xf0\x9f\x98\x80");
@@ -239,7 +405,7 @@ size_t CheckUtf16EndIndex() {
         checkLength(fixture.units);
         document.ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
     }
-    return checks;
+    return checks + CheckTextStoreAdjacentBoundaries();
 }
 
 size_t CheckPreparedReplacementDecorations() {
@@ -385,6 +551,140 @@ size_t CheckDocumentSearchBounds() {
                 }
             }
         }
+    }
+    return checks;
+}
+
+
+size_t CheckCharacterIndexLifecycle() {
+    using namespace Scintilla;
+    using namespace Scintilla::Internal;
+    size_t checks = 0;
+    const auto require = [&](bool value, const char *message) {
+        if (!value) throw std::runtime_error(message);
+        ++checks;
+    };
+    const auto indexes = LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32;
+    for (const bool large : {false, true}) {
+        for (const bool bornUtf8 : {false, true}) {
+            CellBuffer buffer(false, large);
+            buffer.SetUTF8Substance(bornUtf8);
+            buffer.AllocateLineCharacterIndex(indexes);
+            buffer.SetUTF8Substance(false);
+            bool sequence = false;
+            buffer.InsertString(0, "abc", 3, sequence);
+            buffer.DeleteChars(1, 1, sequence);
+            buffer.SetUTF8Substance(true);
+            require(buffer.LineCharacterIndex() == indexes && buffer.Length() == 2 &&
+                buffer.IndexLineStart(buffer.Lines(), LineCharacterIndexType::Utf16) == 2 &&
+                buffer.IndexLineStart(buffer.Lines(), LineCharacterIndexType::Utf32) == 2,
+                "A legacy-born request or temporary-codepage partial delete lost its UTF index.");
+            buffer.ReleaseLineCharacterIndex(indexes);
+            require(buffer.LineCharacterIndex() == LineCharacterIndexType::None,
+                "A balanced legacy allocation/release retained an extra character-index reference.");
+            buffer.ReleaseLineCharacterIndex(indexes);
+            buffer.AllocateLineCharacterIndex(indexes);
+            require(buffer.LineCharacterIndex() == indexes,
+                "An unmatched release underflowed the next character-index allocation.");
+        }
+        CellBuffer lines(false, large);
+        lines.SetUTF8Substance(true);
+        bool sequence = false;
+        const std::string raw = "a\xc2\x85" "b\n\xf0\x9f\x98\x80z";
+        lines.InsertString(0, raw.data(), static_cast<Sci::Position>(raw.size()), sequence);
+        lines.AllocateLineCharacterIndex(indexes);
+        lines.AllocateLineCharacterIndex(indexes);
+        for (int iteration = 0; iteration < 4; ++iteration) {
+            lines.SetLineEndTypes(LineEndType::Unicode);
+            require(lines.Lines() == 3 && lines.IndexLineStart(1, LineCharacterIndexType::Utf16) == 2 &&
+                lines.IndexLineStart(3, LineCharacterIndexType::Utf16) == 7 &&
+                lines.IndexLineStart(3, LineCharacterIndexType::Utf32) == 6,
+                "A Unicode line-end reset changed valid UTF-16/UTF-32 widths.");
+            lines.SetLineEndTypes(LineEndType::Default);
+            require(lines.Lines() == 2 && lines.IndexLineStart(1, LineCharacterIndexType::Utf16) == 4 &&
+                lines.IndexLineStart(2, LineCharacterIndexType::Utf16) == 7,
+                "A default line-end reset left placeholder widths in the character index.");
+        }
+        lines.ReleaseLineCharacterIndex(indexes);
+        require(lines.LineCharacterIndex() == indexes, "Line-end reset lost another consumer's index reference.");
+        lines.ReleaseLineCharacterIndex(indexes);
+        require(lines.LineCharacterIndex() == LineCharacterIndexType::None,
+            "Line-end reset acquired phantom character-index references.");
+    }
+    return checks;
+}
+
+
+size_t CheckNativeArgumentState() {
+    using namespace Scintilla;
+    using namespace Scintilla::Internal;
+    size_t checks = 0;
+    const auto require = [&](bool value, const char *message) {
+        if (!value) throw std::runtime_error(message);
+        ++checks;
+    };
+    Document styled(DocumentOption::Default);
+    styled.InsertString(0, "abcd");
+    styled.StartStyling(1);
+    require(!styled.SetStyleFor(-1, 3) && styled.GetEndStyled() == 1 && styled.StyleAt(1) == 0,
+        "A negative uniform-style count changed styling position or bytes.");
+    require(!styled.SetStyles(-1, "x") && styled.GetEndStyled() == 1 && styled.StyleAt(1) == 0,
+        "A negative style-buffer count changed styling position or bytes.");
+    require(!styled.SetStyles(1, nullptr) && styled.GetEndStyled() == 1 && styled.SetStyles(0, nullptr) && styled.GetEndStyled() == 1,
+        "Style buffers must reject null positive counts and preserve empty-null no-ops.");
+    styled.MarginSetText(0, "mark"); styled.MarginSetStyle(0, 5);
+    styled.MarginSetStyles(0, nullptr);
+    const auto margin = styled.MarginStyledText(0);
+    require(margin.length == 4 && !margin.multipleStyles && margin.style == 5 && std::string_view(margin.text, 4) == "mark",
+        "A null margin-style buffer changed text or converted its uniform style.");
+    styled.AnnotationSetText(0, "anno"); styled.AnnotationSetStyle(0, 9);
+    styled.AnnotationSetStyles(0, nullptr);
+    const auto annotation = styled.AnnotationStyledText(0);
+    require(annotation.length == 4 && !annotation.multipleStyles && annotation.style == 9 && std::string_view(annotation.text, 4) == "anno",
+        "A null annotation-style buffer changed text or converted its uniform style.");
+    const unsigned char styles[]{1, 2, 3, 4};
+    styled.MarginSetStyles(0, styles); styled.MarginSetStyles(0, nullptr);
+    const auto individual = styled.MarginStyledText(0);
+    require(individual.multipleStyles && std::equal(std::begin(styles), std::end(styles), individual.styles),
+        "A null style buffer changed an existing individual-style array.");
+    UndoHistory history;
+    history.ChangeLastUndoActionText(1, "x");
+    require(history.Actions() == 0, "An empty undo history accepted text without an action.");
+    history.PushUndoActionType(static_cast<int>(ActionType::insert), 0);
+    history.ChangeLastUndoActionText(1, nullptr);
+    require(history.Actions() == 1 && history.Length(0) == 0, "A missing undo-text buffer changed the pending action length.");
+    history.ChangeLastUndoActionText(0, nullptr);
+    require(history.Actions() == 1 && history.Length(0) == 0, "Empty-null undo text did not preserve its zero-length action.");
+    history.ChangeLastUndoActionText(2, "a\0");
+    require(history.Length(0) == 2 && history.Text(0) == std::string_view("a\0", 2), "Counted undo text lost its embedded NUL.");
+    struct Insertion : DocWatcher {
+        int kind;
+        explicit Insertion(int kind_) : kind(kind_) {}
+        void NotifyModified(Document *document, DocModification change, void *) override {
+            if (!FlagSet(change.modificationType, ModificationFlags::InsertCheck)) return;
+            if (kind == 0) document->ChangeInsertion("bad", -1);
+            if (kind == 1) document->ChangeInsertion(nullptr, 1);
+            if (kind == 2) document->ChangeInsertion(nullptr, 0);
+            if (kind == 3) document->ChangeInsertion("X\0Y", 3);
+        }
+        void NotifyModifyAttempt(Document *, void *) override {}
+        void NotifySavePoint(Document *, void *, bool) override {}
+        void NotifyDeleted(Document *, void *) noexcept override {}
+        void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
+        void NotifyErrorOccurred(Document *, void *, Status) override {}
+        void NotifyGroupCompleted(Document *, void *) noexcept override {}
+    };
+    for (int kind = 0; kind != 4; ++kind) {
+        Insertion insertion(kind); // Outlives the document even if an assertion throws.
+        Document document(DocumentOption::Default);
+        document.AddWatcher(&insertion, nullptr);
+        const auto written = document.InsertString(0, "abc", 3);
+        std::string text(static_cast<size_t>(document.Length()), '\0');
+        document.GetCharRange(text.data(), 0, document.Length());
+        const std::string expected = kind < 2 ? "abc" : kind == 2 ? "" : std::string("X\0Y", 3);
+        require(text == expected && written == static_cast<Sci::Position>(expected.size()),
+            "Insertion-check validation changed the original insert or lost valid empty/counting replacement semantics.");
+        document.RemoveWatcher(&insertion, nullptr);
     }
     return checks;
 }

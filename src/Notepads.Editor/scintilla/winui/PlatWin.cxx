@@ -87,11 +87,13 @@ Window::~Window() noexcept = default;
 
 void Window::Destroy() noexcept {
 	const auto wrapper{ reinterpret_cast<WinUIEditor::Wrapper *>(GetID()) };
+	// Closing a XAML popup may synchronously release the owning native window.
+	wid = nullptr;
 	if (wrapper)
 	{
-		wrapper->Destroy();
+		try { wrapper->Destroy(); }
+		catch (...) { /* Platform destruction has no exception channel. */ }
 	}
-	wid = nullptr;
 }
 
 PRectangle Window::GetPosition() const {
