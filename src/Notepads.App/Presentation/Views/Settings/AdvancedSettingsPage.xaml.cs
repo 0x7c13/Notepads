@@ -21,8 +21,8 @@ public sealed partial class AdvancedSettingsPage : Page
     private readonly IReadOnlyCollection<LanguageItem> SupportedLanguages = LanguageUtility.GetSupportedLanguageItems();
 
     private SettingsContext _context;
-    private bool _eventsBound;
-    private bool _refreshingSessionSnapshot;
+    private volatile bool _eventsBound;
+    private readonly SettingsPreferenceCommit _preferenceCommit = new();
 
     public AdvancedSettingsPage()
     {
@@ -38,6 +38,14 @@ public sealed partial class AdvancedSettingsPage : Page
         }
         _context = context ?? throw new ArgumentNullException(nameof(context));
 
+        _preferenceCommit.Run(() => { }, RenderPreferences);
+
+        Loaded += AdvancedSettings_Loaded;
+        Unloaded += AdvancedSettings_Unloaded;
+    }
+
+    private void RenderPreferences()
+    {
         ShowStatusBarToggleSwitch.IsOn = ApplicationPreferences.ShowStatusBar;
         EnableSmartCopyToggleSwitch.IsOn = ApplicationPreferences.IsSmartCopyEnabled;
         EnableSessionSnapshotToggleSwitch.IsOn = ApplicationPreferences.IsSessionSnapshotEnabled;
@@ -46,10 +54,9 @@ public sealed partial class AdvancedSettingsPage : Page
 
         LanguagePicker.SelectedItem = SupportedLanguages.FirstOrDefault(language => language.ID == ApplicationLanguages.PrimaryLanguageOverride);
         RestartPrompt.Visibility = LanguageUtility.CurrentLanguageID == ApplicationLanguages.PrimaryLanguageOverride ? Visibility.Collapsed : Visibility.Visible;
-
-        Loaded += AdvancedSettings_Loaded;
-        Unloaded += AdvancedSettings_Unloaded;
     }
+
+    private void CommitPreference(Action commit) => _preferenceCommit.Run(commit, RenderPreferences);
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -61,7 +68,7 @@ public sealed partial class AdvancedSettingsPage : Page
     {
         if (_eventsBound) return;
         _eventsBound = true;
-        ApplicationPreferences.OnSessionBackupAndRestoreOptionChanged += OnSessionSnapshotPreferenceChanged;
+        ApplicationPreferences.OnSessionSnapshotSettingSynchronized += OnSessionSnapshotPreferenceChanged;
         OnSessionSnapshotPreferenceChanged(null, ApplicationPreferences.IsSessionSnapshotEnabled);
         ShowStatusBarToggleSwitch.Toggled += ShowStatusBarToggleSwitch_Toggled;
         EnableSmartCopyToggleSwitch.Toggled += EnableSmartCopyToggleSwitch_Toggled;
@@ -75,7 +82,7 @@ public sealed partial class AdvancedSettingsPage : Page
     {
         if (!_eventsBound) return;
         _eventsBound = false;
-        ApplicationPreferences.OnSessionBackupAndRestoreOptionChanged -= OnSessionSnapshotPreferenceChanged;
+        ApplicationPreferences.OnSessionSnapshotSettingSynchronized -= OnSessionSnapshotPreferenceChanged;
         ShowStatusBarToggleSwitch.Toggled -= ShowStatusBarToggleSwitch_Toggled;
         EnableSmartCopyToggleSwitch.Toggled -= EnableSmartCopyToggleSwitch_Toggled;
         EnableSessionSnapshotToggleSwitch.Toggled -= EnableSessionBackupAndRestoreToggleSwitch_Toggled;
@@ -86,54 +93,52 @@ public sealed partial class AdvancedSettingsPage : Page
 
     private void EnableSmartCopyToggleSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.IsSmartCopyEnabled = EnableSmartCopyToggleSwitch.IsOn;
+        CommitPreference(() => ApplicationPreferences.IsSmartCopyEnabled = EnableSmartCopyToggleSwitch.IsOn);
     }
 
     private void EnableSessionBackupAndRestoreToggleSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        if (!_refreshingSessionSnapshot && ApplicationPreferences.IsSessionSnapshotEnabled != EnableSessionSnapshotToggleSwitch.IsOn)
-            ApplicationPreferences.IsSessionSnapshotEnabled = EnableSessionSnapshotToggleSwitch.IsOn;
+        CommitPreference(() =>
+        {
+            if (ApplicationPreferences.IsSessionSnapshotEnabled != EnableSessionSnapshotToggleSwitch.IsOn)
+            {
+                BeforeSessionSnapshotChanged();
+                ApplicationPreferences.IsSessionSnapshotEnabled = EnableSessionSnapshotToggleSwitch.IsOn;
+            }
+        });
     }
 
     private async void OnSessionSnapshotPreferenceChanged(object sender, bool enabled)
     {
-        try
-        {
-            await Dispatcher.CallOnUIThreadAsync(() =>
-            {
-                if (!_eventsBound) return;
-                _refreshingSessionSnapshot = true;
-                try { EnableSessionSnapshotToggleSwitch.IsOn = ApplicationPreferences.IsSessionSnapshotEnabled; }
-                finally { _refreshingSessionSnapshot = false; }
-            });
-        }
-        catch (Exception ex)
-        {
-            LoggingService.LogError($"[{nameof(AdvancedSettingsPage)}] Failed to refresh session preference: {ex}");
-        }
+        await this.UpdatePresentationAsync(() => _eventsBound,
+            () => _preferenceCommit.Run(() => { }, RenderPreferences));
     }
 
     private void ShowStatusBarToggleSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.ShowStatusBar = ShowStatusBarToggleSwitch.IsOn;
+        CommitPreference(() => ApplicationPreferences.ShowStatusBar = ShowStatusBarToggleSwitch.IsOn);
     }
 
     private void ExitWhenLastTabClosedToggleSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.ExitWhenLastTabClosed = ExitWhenLastTabClosedToggleSwitch.IsOn;
+        CommitPreference(() => ApplicationPreferences.ExitWhenLastTabClosed = ExitWhenLastTabClosedToggleSwitch.IsOn);
     }
 
     private void AlwaysOpenNewWindowToggleSwitch_Toggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.AlwaysOpenNewWindow = AlwaysOpenNewWindowToggleSwitch.IsOn;
+        CommitPreference(() => ApplicationPreferences.AlwaysOpenNewWindow = AlwaysOpenNewWindowToggleSwitch.IsOn);
     }
 
     private void LanguagePicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var languageId = ((LanguageItem)e.AddedItems.First()).ID;
-
-        RestartPrompt.Visibility = languageId == LanguageUtility.CurrentLanguageID ? Visibility.Collapsed : Visibility.Visible;
-
-        ApplicationLanguages.PrimaryLanguageOverride = languageId;
+        CommitPreference(() =>
+        {
+            if (e.AddedItems.FirstOrDefault() is not LanguageItem language) return;
+            BeforeLanguageOverrideChanged(language.ID);
+            ApplicationLanguages.PrimaryLanguageOverride = language.ID;
+        });
     }
+
+    partial void BeforeLanguageOverrideChanged(string language);
+    partial void BeforeSessionSnapshotChanged();
 }

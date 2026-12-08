@@ -4,7 +4,6 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using Notepads.Infrastructure.Diagnostics;
 using Windows.Globalization;
 
@@ -17,11 +16,11 @@ internal static class SystemFontCatalog
         try
         {
             fonts = Microsoft.Graphics.Canvas.Text.CanvasTextFormat.GetSystemFontFamilies(ApplicationLanguages.Languages);
-            return true;
+            return fonts is { Length: > 0 };
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("FailedToGetSystemFontFamilies", new Dictionary<string, string> { { "Exception", ex.ToString() } });
+            AnalyticsService.TrackEvent("FailedToGetSystemFontFamilies");
             fonts = null;
             return false;
         }

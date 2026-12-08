@@ -118,19 +118,11 @@ public static class EncodingCatalog
             try
             {
                 encodingName = encoding.WebName; // WebName is supported by Encoding.GetEncoding(WebName)
-                AnalyticsService.TrackEvent("EncodingUtility_FoundUnlistedEncoding", new Dictionary<string, string>()
-                {
-                    {"CodePage", encoding.CodePage.ToString()},
-                    {"WebName", encoding.WebName}
-                });
+                AnalyticsService.TrackEvent("EncodingUtility_FoundUnlistedEncoding");
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                AnalyticsService.TrackEvent("EncodingUtility_FailedToGetNameOfUnlistedEncoding", new Dictionary<string, string>()
-                {
-                    {"Exception", ex.ToString()},
-                    {"Message", ex.Message}
-                });
+                AnalyticsService.TrackEvent("EncodingUtility_FailedToGetNameOfUnlistedEncoding");
             }
         }
 
@@ -139,22 +131,11 @@ public static class EncodingCatalog
 
     public static bool Equals(Encoding p, Encoding q)
     {
-        if (p.CodePage == q.CodePage)
-        {
-            if (q is UTF7Encoding ||
-                q is UTF8Encoding ||
-                q is UnicodeEncoding ||
-                q is UTF32Encoding)
-            {
-                return Encoding.Equals(p, q); // To make sure we compare bigEndian and byteOrderMark flags
-            }
-            else
-            {
-                return true;
-            }
-        }
-
-        return false;
+        if (ReferenceEquals(p, q)) return true;
+        if (p == null || q == null) return false;
+        // Document encoding identity is its code page and emitted BOM. Fallback
+        // policy controls error handling, not a different file representation.
+        return p.CodePage == q.CodePage && p.Preamble.SequenceEqual(q.Preamble);
     }
 
     public static Encoding GetEncodingByName(string name)
@@ -209,13 +190,9 @@ public static class EncodingCatalog
             Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
             return Encoding.GetEncoding(name);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("EncodingUtility_FailedToGetEncoding", new Dictionary<string, string>()
-            {
-                {"EncodingName", name},
-                {"Exception", ex.ToString()}
-            });
+            AnalyticsService.TrackEvent("EncodingUtility_FailedToGetEncoding");
         }
 
         return new UTF8Encoding(false);
@@ -235,13 +212,9 @@ public static class EncodingCatalog
             _systemDefaultANSIEncoding = encoding;
             return true;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("EncodingUtility_FailedToGetSystemDefaultANSIEncoding", new Dictionary<string, string>()
-            {
-                { "Message", ex.Message },
-                { "Exception", ex.ToString() },
-            });
+            AnalyticsService.TrackEvent("EncodingUtility_FailedToGetSystemDefaultANSIEncoding");
         }
 
         encoding = null;
@@ -262,13 +235,9 @@ public static class EncodingCatalog
             _currentCultureANSIEncoding = encoding;
             return true;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("EncodingUtility_FailedToGetCurrentCultureANSIEncoding", new Dictionary<string, string>()
-            {
-                { "Message", ex.Message },
-                { "Exception", ex.ToString() },
-            });
+            AnalyticsService.TrackEvent("EncodingUtility_FailedToGetCurrentCultureANSIEncoding");
         }
 
         encoding = null;
@@ -286,21 +255,15 @@ public static class EncodingCatalog
 
         var encodings = new HashSet<Encoding>();
 
-        foreach (var (codePage, encodingName) in ANSIEncodings)
+        foreach (var codePage in ANSIEncodings.Keys)
         {
             try
             {
                 encodings.Add(Encoding.GetEncoding(codePage));
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                AnalyticsService.TrackEvent("EncodingUtility_FailedToGetANSIEncoding", new Dictionary<string, string>()
-                {
-                    { "Message", ex.Message },
-                    { "Exception", ex.ToString() },
-                    { "CodePage", codePage.ToString() },
-                    { "EncodingName", encodingName }
-                });
+                AnalyticsService.TrackEvent("EncodingUtility_FailedToGetANSIEncoding");
             }
         }
 

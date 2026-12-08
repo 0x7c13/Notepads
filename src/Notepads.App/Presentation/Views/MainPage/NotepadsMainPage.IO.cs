@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents.Contracts;
@@ -49,7 +50,7 @@ public sealed partial class NotepadsMainPage
             if (editor != null && NotepadsCore.GetTab(editor) == null) await NotepadsCore.DiscardUnattachedEditorAsync(editor);
             if (_viewClosed || _isAppClosing || NotepadsCore.IsClosing) return;
             var errorDialog = new FileOpenErrorDialog(filePath: null, ex.Message);
-            await DialogManager.OpenDialogAsync(errorDialog, awaitPreviousDialog: false);
+            await OpenFileErrorDialogAsync(errorDialog);
         }
     }
 
@@ -66,7 +67,7 @@ public sealed partial class NotepadsMainPage
         {
             if (_viewClosed || _isAppClosing || NotepadsCore.IsClosing) return;
             var fileOpenErrorDialog = new FileOpenErrorDialog(filePath: null, ex.Message);
-            await DialogManager.OpenDialogAsync(fileOpenErrorDialog, awaitPreviousDialog: false);
+            await OpenFileErrorDialogAsync(fileOpenErrorDialog);
             if (!fileOpenErrorDialog.IsAborted)
             {
                 NotepadsCore.FocusOnSelectedTextEditor();
@@ -113,12 +114,22 @@ public sealed partial class NotepadsMainPage
                     var message = result.Error is SessionFileRecoveryException ?
                         _resourceLoader.GetString("SessionBackup_NotificationMsg_RecoveryIncomplete") : result.Error.Message;
                     var dialog = new FileOpenErrorDialog(file.Path, message);
-                    await DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: false);
+                    await OpenFileErrorDialogAsync(dialog);
                     if (!dialog.IsAborted) NotepadsCore.FocusOnSelectedTextEditor();
                     break;
             }
         }, mayPublish);
     }
+
+    // File failures report the outcome of a nonterminal operation. They wait for
+    // user decisions already on screen and retire with their owning window.
+    private Task<ContentDialogResult?> OpenFileErrorDialogAsync(FileOpenErrorDialog dialog)
+    {
+        FileErrorDialogRequested();
+        return DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: true, _activationLifetime.Token);
+    }
+
+    partial void FileErrorDialogRequested();
 
     internal async Task<bool> OpenMarkdownLinkAsync(StorageFile file, string fragment, bool wikiHeading, Func<bool> isCurrent = null)
     {
@@ -136,10 +147,7 @@ public sealed partial class NotepadsMainPage
         return fragment == null || (selected is TextEditor editor && editor.QueueMarkdownFragment(fragment, wikiHeading));
     }
 
-    // Here we track the file extension opened by user but not supported by Notepads.
-    // This information will be used to on-board new extension support for future release.
-    // Because UWP does not allow user to associate arbitrary file extension with the app.
-    // File name will not and should not be tracked.
+    // Record only that an unsupported extension was opened; no filename or extension is sent.
     private void TrackFileExtensionIfNotSupported(StorageFile file)
     {
         try
@@ -147,14 +155,7 @@ public sealed partial class NotepadsMainPage
             var extension = FileTypeUtility.GetFileExtension(file.Name).ToLower();
             if (!FileExtensionProvider.AllSupportedFileExtensions.Contains(extension))
             {
-                if (string.IsNullOrEmpty(extension))
-                {
-                    extension = "<NoExtension>";
-                }
-                AnalyticsService.TrackEvent("UnsupportedFileExtension", new Dictionary<string, string>()
-                {
-                    { "Extension", extension },
-                });
+                AnalyticsService.TrackEvent("UnsupportedFileExtension");
             }
         }
         catch (Exception)
@@ -315,7 +316,10 @@ public sealed partial class NotepadsMainPage
         catch (Exception ex)
         {
             if (cancellation.IsCancellationRequested || !CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
-            var fileSaveErrorDialog = new FileSaveErrorDialog(file, ex.Message);
+            var message = ex is EncoderFallbackException
+                ? _resourceLoader.GetString("FileSaveErrorDialog_UnrepresentableEncoding")
+                : ex.Message;
+            var fileSaveErrorDialog = new FileSaveErrorDialog(file, message);
             var action = await OpenSaveErrorDialogAsync(fileSaveErrorDialog, cancellation);
             if (action != null && !fileSaveErrorDialog.IsAborted && CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing))
             {
@@ -325,16 +329,8 @@ public sealed partial class NotepadsMainPage
         }
     }
 
-    private static async Task<ContentDialogResult?> OpenSaveErrorDialogAsync(FileSaveErrorDialog dialog, CancellationToken cancellation)
-    {
-        if (cancellation.IsCancellationRequested) return null;
-        try { return await DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: false).WaitAsync(cancellation); }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return null; }
-        finally
-        {
-            if (cancellation.IsCancellationRequested && ReferenceEquals(DialogManager.ActiveDialog, dialog)) dialog.Hide();
-        }
-    }
+    private static Task<ContentDialogResult?> OpenSaveErrorDialogAsync(FileSaveErrorDialog dialog, CancellationToken cancellation) =>
+        DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: false, cancellation);
 
     private bool CanSaveEditor(ITextEditor textEditor, bool allowWhileClosing, bool allowWhileTabClosing) =>
         !_viewClosed && textEditor != null && (!_isAppClosing || allowWhileClosing) &&

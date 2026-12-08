@@ -4,7 +4,6 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using Notepads.Features.Documents.Text;
@@ -13,7 +12,7 @@ using UtfUnknown;
 
 namespace Notepads.Features.Documents.IO;
 
-internal static class DocumentEncodingPolicy
+internal static partial class DocumentEncodingPolicy
 {
     public static bool TryGuessEncoding(Stream stream, out Encoding encoding)
     {
@@ -32,13 +31,9 @@ internal static class DocumentEncodingPolicy
                 AnalyticsService.TrackEvent("UnableToDetectEncoding");
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("TryGuessEncodingFailedWithException", new Dictionary<string, string>()
-            {
-                { "Exception", ex.ToString() },
-                { "Message", ex.Message }
-            });
+            AnalyticsService.TrackEvent("TryGuessEncodingFailedWithException");
         }
 
         return false;
@@ -54,38 +49,30 @@ internal static class DocumentEncodingPolicy
         if (EncodingCatalog.Equals(encoding, Encoding.ASCII)) encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
         // If confidence is above 80%, we should just use it
-        if (confidence > 0.80f && result.Details.Count == 1) return encoding;
+        if (confidence > 0.80f && result.Details.Count == 1) return NormalizeGuessedEncoding(encoding);
 
         // Try find a better match based on User's current Windows ANSI code page
         // Priority: UTF-8 > SystemDefaultANSIEncoding (Codepage: 0) > CurrentCultureANSIEncoding
         if (encoding is not UTF8Encoding)
         {
+            EncodingCatalog.TryGetSystemDefaultANSIEncoding(out var systemDefaultEncoding);
+            EncodingCatalog.TryGetCurrentCultureANSIEncoding(out var currentCultureEncoding);
+            var bestPriority = int.MaxValue;
             foreach (var detail in result.Details)
             {
                 if (detail.Confidence <= 0.5f)
                 {
                     continue;
                 }
-                if (detail.Encoding is UTF8Encoding)
+                var priority = detail.Encoding is UTF8Encoding ? 0 :
+                    systemDefaultEncoding != null && EncodingCatalog.Equals(systemDefaultEncoding, detail.Encoding) ? 1 :
+                    currentCultureEncoding != null && EncodingCatalog.Equals(currentCultureEncoding, detail.Encoding) ? 2 : int.MaxValue;
+                if (priority < bestPriority)
                 {
+                    bestPriority = priority;
                     foundBetterMatch = true;
-                }
-                else if (EncodingCatalog.TryGetSystemDefaultANSIEncoding(out var systemDefaultEncoding)
-                         && EncodingCatalog.Equals(systemDefaultEncoding, detail.Encoding))
-                {
-                    foundBetterMatch = true;
-                }
-                else if (EncodingCatalog.TryGetCurrentCultureANSIEncoding(out var currentCultureEncoding)
-                         && EncodingCatalog.Equals(currentCultureEncoding, detail.Encoding))
-                {
-                    foundBetterMatch = true;
-                }
-
-                if (foundBetterMatch)
-                {
                     encoding = detail.Encoding;
                     confidence = detail.Confidence;
-                    break;
                 }
             }
         }
@@ -100,7 +87,11 @@ internal static class DocumentEncodingPolicy
             encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
         }
 
-        return encoding;
+        return NormalizeGuessedEncoding(encoding);
     }
 
+    // Detection examines a prefix; invalid UTF-8 later in the same source
+    // must reject the candidate and admit a complete ANSI retry.
+    private static Encoding NormalizeGuessedEncoding(Encoding encoding) =>
+        encoding is UTF8Encoding ? new UTF8Encoding(false, true) : encoding;
 }

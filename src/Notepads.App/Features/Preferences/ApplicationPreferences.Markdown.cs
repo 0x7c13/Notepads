@@ -24,7 +24,7 @@ public static partial class ApplicationPreferences
             if (value is not (MarkdownFrontMatterStyle.Table or MarkdownFrontMatterStyle.CodeBlock or MarkdownFrontMatterStyle.Hide))
                 throw new ArgumentOutOfRangeException(nameof(value));
             if (_markdownFrontMatterView == value) return;
-            ApplicationSettingsStore.Write(MarkdownFrontMatterStyleKey, (int)value);
+            PersistPreference(MarkdownFrontMatterStyleKey, (int)value);
             _markdownFrontMatterView = value;
             MarkdownFrontMatterStyleChanged?.Invoke(null, EventArgs.Empty);
         }

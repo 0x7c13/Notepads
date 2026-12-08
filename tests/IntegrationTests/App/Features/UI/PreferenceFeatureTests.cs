@@ -15,6 +15,7 @@ using Notepads.Infrastructure.Settings;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Views.Settings;
 using Windows.ApplicationModel.Resources;
+using Windows.Storage;
 using Windows.UI.Text;
 using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
@@ -33,12 +34,13 @@ internal static partial class PreferenceFeatureTests
         SettingsKey.EditorFontFamilyStr, SettingsKey.EditorFontSizeInt, SettingsKey.EditorFontStyleStr,
         SettingsKey.EditorFontWeightUshort, SettingsKey.EditorDefaultTextWrappingStr,
         SettingsKey.EditorDefaultLineHighlighterViewStateBool, SettingsKey.EditorDefaultDisplayLineNumbersBool,
-        SettingsKey.EditorDefaultLineEndingStr, SettingsKey.EditorDefaultEncodingCodePageInt,
+        SettingsKey.EditorDefaultLineEndingStr, SettingsKey.EditorDefaultEncodingCodePageInt, SettingsKey.EditorDefaultEncodingSetting,
         SettingsKey.EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool, SettingsKey.EditorDefaultDecodingCodePageInt,
         SettingsKey.EditorDefaultTabIndentsInt, SettingsKey.EditorDefaultSearchEngineStr,
-        SettingsKey.EditorCustomMadeSearchUrlStr, SettingsKey.EditorShowStatusBarBool,
-        SettingsKey.EditorEnableSessionBackupAndRestoreBool,
-        SettingsKey.EditorEnableSmartCopyBool, SettingsKey.AlwaysOpenNewWindowBool, SettingsKey.ExitWhenLastTabClosed
+        SettingsKey.EditorCustomMadeSearchUrlStr, ApplicationPreferences.SearchSelectionKey, SettingsKey.EditorShowStatusBarBool,
+        SettingsKey.EditorEnableSessionBackupAndRestoreBool, SettingsKey.EditorSessionSnapshotRevisionStr,
+        SettingsKey.EditorEnableSmartCopyBool, SettingsKey.AlwaysOpenNewWindowBool, SettingsKey.ExitWhenLastTabClosed,
+        "EditorReadingAids", ApplicationPreferences.MarkdownFrontMatterStyleKey
     ];
 
     internal static async Task RunAsync(StringBuilder log)
@@ -52,6 +54,7 @@ internal static partial class PreferenceFeatureTests
         var originalEncoding = original.GetEncoding();
         var originalLineEnding = original.GetLineEnding();
         var settings = await SettingsAsync<TextAndEditorSettingsPage>(host.Page, "TextAndEditor");
+        settings = await CheckSettingsWriteRollbackAsync(host, settings, log);
         Named<ToggleSwitch>(settings, "TextWrappingToggle").IsOn = true;
         Named<ToggleSwitch>(settings, "LineNumbersToggle").IsOn = false;
         Named<ToggleSwitch>(settings, "LineHighlighterToggle").IsOn = false;
@@ -68,6 +71,7 @@ internal static partial class PreferenceFeatureTests
         Named<RadioButton>(settings, "AutoGuessDecodingRadioButton").IsChecked = true;
         Named<RadioButton>(settings, "GoogleRadioButton").IsChecked = true;
         Named<RadioButton>(settings, "BingRadioButton").IsChecked = true;
+        settings = await CheckCustomSearchAsync(host, settings, log);
         CheckRadioGroups(settings);
         await UntilAsync(() => NativePreferencesMatch(original), "Loaded native editor receives font, wrapping and gutter settings.");
         Check(original.GetText() == originalText && original.GetEncoding().CodePage == originalEncoding.CodePage &&
@@ -78,7 +82,8 @@ internal static partial class PreferenceFeatureTests
             (int)ApplicationSettingsStore.Read(SettingsKey.EditorFontSizeInt) == 20 &&
             (ushort)ApplicationSettingsStore.Read(SettingsKey.EditorFontWeightUshort) == 700 &&
             (string)ApplicationSettingsStore.Read(SettingsKey.EditorDefaultLineEndingStr) == "Lf" &&
-            (bool)ApplicationSettingsStore.Read(SettingsKey.EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool),
+            ApplicationSettingsStore.Read(SettingsKey.EditorDefaultEncodingSetting) is ApplicationDataCompositeValue encodingSetting &&
+            encodingSetting["CodePage"] is 65001 && encodingSetting["EmitBom"] is true,
             "Real control events persist compatible typed values in the isolated LocalSettings store.");
         await CloseSettingsAsync(host.Page);
         var added = await NewTabAsync(host.Page);
@@ -187,6 +192,8 @@ internal static partial class PreferenceFeatureTests
 
     internal static async Task RunStoreAsync(StringBuilder log)
     {
+        CheckPreferencePublication(log);
+        CheckCorruptPreferenceValues(log);
         using var snapshot = new StoredPreferences(Keys);
         foreach (var key in Keys) ApplicationSettingsStore.Remove(key);
         ApplicationPreferences.Initialize();
@@ -223,6 +230,29 @@ internal static partial class PreferenceFeatureTests
             ApplicationPreferences.EditorDefaultTabIndents == -1 && !ApplicationPreferences.IsSessionSnapshotEnabled,
             "Legacy wrapping and search-key values retain their original persisted semantics.");
 
+        ApplicationSettingsStore.Write(SettingsKey.EditorDefaultSearchEngineStr, "Custom");
+        foreach (var invalid in new[] { "invalid legacy template", "https://example.test/?q={{0}}",
+            "https://example.test/?q=" + string.Concat(Enumerable.Repeat("{0,999999}", 300)) })
+        {
+            ApplicationSettingsStore.Write(SettingsKey.EditorCustomMadeSearchUrlStr, invalid);
+            ApplicationPreferences.Initialize();
+            Check(ApplicationPreferences.EditorDefaultSearchEngine == SearchEngine.Bing &&
+                ApplicationPreferences.EditorCustomMadeSearchUrl == invalid &&
+                (string)ApplicationSettingsStore.Read(SettingsKey.EditorDefaultSearchEngineStr) == "Custom",
+                "Loading an invalid or query-free legacy Custom preference chooses a usable engine without a settings-page write.");
+        }
+        const string restoredCustomTemplate = "https://example.test/search?q={0}";
+        ApplicationSettingsStore.Write(SettingsKey.EditorCustomMadeSearchUrlStr, restoredCustomTemplate);
+        ApplicationPreferences.Initialize();
+        Check(ApplicationPreferences.EditorDefaultSearchEngine == SearchEngine.Custom &&
+            ApplicationPreferences.EditorCustomMadeSearchUrl == restoredCustomTemplate,
+            "Loading a valid Custom preference retains its committed engine and exact template.");
+
+        ApplicationSettingsStore.Write(SettingsKey.EditorDefaultSearchEngineStr, "999");
+        ApplicationPreferences.Initialize();
+        Check(ApplicationPreferences.EditorDefaultSearchEngine == SearchEngine.Bing,
+            "An undefined numeric search engine cannot reach the built-in URL dictionary.");
+
         ApplicationSettingsStore.Write(SettingsKey.EditorFontSizeInt, "twenty");
         ApplicationSettingsStore.Write(SettingsKey.EditorFontWeightUshort, "bold");
         ApplicationSettingsStore.Write(SettingsKey.EditorFontStyleStr, "not-a-style");
@@ -246,6 +276,8 @@ internal static partial class PreferenceFeatureTests
     internal static Task RunCorruptEncodingAsync(StringBuilder log)
     {
         using var snapshot = new StoredPreferences(Keys);
+        ApplicationPreferences.EditorDefaultEncoding = new UTF8Encoding(true);
+        ApplicationSettingsStore.Remove(SettingsKey.EditorDefaultEncodingSetting);
         foreach (var codePage in new[] { -12345, 65536, 65535 })
         {
             ApplicationSettingsStore.Write(SettingsKey.EditorDefaultEncodingCodePageInt, codePage);
@@ -255,7 +287,25 @@ internal static partial class PreferenceFeatureTests
                 ApplicationPreferences.EditorDefaultEncoding.GetPreamble().Length == 0,
                 "An invalid persisted default encoding must fall back to UTF-8 without BOM: " + codePage);
         }
-        log.AppendLine("PASS: Preferences.CorruptEncoding — malformed persisted code page is contained during startup.");
+        ApplicationSettingsStore.Write(SettingsKey.EditorDefaultEncodingCodePageInt, 1252);
+        ApplicationSettingsStore.Write(SettingsKey.EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool, true);
+        foreach (var value in new object[]
+        {
+            "wrong primitive type",
+            new Windows.Storage.ApplicationDataCompositeValue { ["Version"] = 2, ["CodePage"] = 1252, ["EmitBom"] = true },
+            new Windows.Storage.ApplicationDataCompositeValue { ["Version"] = 1, ["CodePage"] = 1200 },
+            new Windows.Storage.ApplicationDataCompositeValue { ["Version"] = 1, ["CodePage"] = "65001", ["EmitBom"] = true },
+            new Windows.Storage.ApplicationDataCompositeValue { ["Version"] = 1, ["CodePage"] = -12345, ["EmitBom"] = true }
+        })
+        {
+            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultEncodingSetting, value);
+            ApplicationPreferences.Initialize();
+            Check(ApplicationPreferences.EditorDefaultEncoding.CodePage == 65001 &&
+                ApplicationPreferences.EditorDefaultEncoding.GetPreamble().Length == 0 &&
+                ApplicationSettingsStore.Read(SettingsKey.EditorDefaultEncodingSetting) != null,
+                "An invalid authoritative composite uses UTF-8 without BOM and never resurrects legacy scalars.");
+        }
+        log.AppendLine("PASS: Preferences.CorruptEncoding — legacy invalid code pages and invalid/newer authoritative composites cannot revive obsolete settings.");
         return Task.CompletedTask;
     }
 

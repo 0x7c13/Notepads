@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using Notepads.Features.Documents;
 using Notepads.Features.Documents.Contracts;
 using Notepads.Features.Documents.IO;
+using Notepads.Features.Documents.Text;
 using Notepads.Features.Sessions;
 using Notepads.Features.Sessions.Storage;
 using Notepads.Infrastructure.Storage;
@@ -43,6 +44,7 @@ internal static class DocumentWorkflowsTests
         await RecoverUndoDuringSaveAsync(host, log);
         await DeleteUnreadRevisionAsync(host, log);
         await FailedAndCanceledSaveAsync(host, log);
+        await DefaultLegacyEncodingSaveAsync(host, log);
         await SaveAsAndSaveAllAsync(host, log);
         await UnrelatedSaveAsReceiptAsync(host, log);
         await SaveCollisionAsync(host, log);
@@ -255,6 +257,47 @@ internal static class DocumentWorkflowsTests
         }
         finally { editor.TestSaveReaderCaptured = null; }
         log.AppendLine("PASS: a concurrent deletion exceeding 16 MiB replays the original journal prefix without locking input.");
+    }
+
+    private static async Task DefaultLegacyEncodingSaveAsync(FeatureTestHost host, StringBuilder log)
+    {
+        foreach (var codePage in new[] { 1252, 932 })
+        {
+            var encoding = EncodingCatalog.GetAllSupportedANSIEncodings().Single(candidate => candidate.CodePage == codePage);
+            var fallback = encoding.EncoderFallback;
+            var editor = await OpenAsync(host, $"legacy-{codePage}.txt", "old"u8.ToArray());
+            try
+            {
+                var file = editor.EditingFile;
+                var baseline = editor.LastSavedSnapshot;
+                Check(editor.TryChangeEncoding(encoding), "The actual encoding menu entry is available.");
+                editor.TestNativeCore.SelectAll();
+                editor.TypeText("old 中😀");
+                editor.TestNativeCore.SetTextSelectionPosition(1, 3);
+                var saved = 0;
+                editor.FileSaved += (_, _) => saved++;
+                await ThrowsAsync<EncoderFallbackException>(() => editor.SaveContentToFileAndUpdateEditorStateAsync(file),
+                    "A default menu encoder must reject unrepresentable text rather than silently replacing it.");
+                var save = host.Page.TestSaveDocumentAsync(editor);
+                var message = Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView()
+                    .GetString("FileSaveErrorDialog_UnrepresentableEncoding");
+                Check(!string.IsNullOrWhiteSpace(message), "The encoding guidance has a localized resource.");
+                await ChooseDialogAsync(save, "PrimaryButton", message);
+                Check(!await save, "The real save command reports failure after showing the localized encoding guidance.");
+                await BytesAsync(file, "old"u8.ToArray(), "A rejected default legacy save preserves the exact old file.");
+                Check(editor.GetText() == "old 中😀" && editor.IsModified && ReferenceEquals(baseline, editor.LastSavedSnapshot) &&
+                    editor.GetEncoding().CodePage == codePage && saved == 0 && ReferenceEquals(fallback, encoding.EncoderFallback),
+                    "Rejected legacy output preserves Unicode, dirty state, baseline, menu encoding and save events.");
+                Selection(editor, 1, 3, "Rejected default legacy save preserves the selection.");
+                Check(editor.TryChangeEncoding(new UTF8Encoding(true)), "A Unicode encoding remains available after failure.");
+                await editor.SaveContentToFileAndUpdateEditorStateAsync(file);
+                await BytesAsync(file, new byte[] { 0xef, 0xbb, 0xbf }.Concat(Encoding.UTF8.GetBytes("old 中😀")).ToArray(),
+                    "Choosing UTF-8 subsequently commits every original Unicode character.");
+                Check(!editor.IsModified && saved == 1, "Only the successful Unicode save publishes the clean baseline.");
+            }
+            finally { await editor.TestStopFileChecksAsync(); }
+        }
+        log.AppendLine("PASS: default Windows-1252/Shift-JIS saves reject Unicode loss, preserve disk and state, then save successfully with UTF-8.");
     }
 
     private static async Task FailedAndCanceledSaveAsync(FeatureTestHost host, StringBuilder log)

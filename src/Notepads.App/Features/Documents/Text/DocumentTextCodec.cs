@@ -113,7 +113,16 @@ internal static class DocumentTextCodec
                     out var bytesUsed, out var charactersUsed, out complete);
                 offset += bytesUsed;
                 var canonicalCount = endings.Normalize(characters.Span[..charactersUsed], canonicalCharacters.Span);
-                await writer.WriteAsync(canonicalCharacters[..canonicalCount], final && complete, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await writer.WriteAsync(canonicalCharacters[..canonicalCount], final && complete, cancellationToken).ConfigureAwait(false);
+                }
+                catch (EncoderFallbackException error)
+                {
+                    // UTF-7 can emit an unpaired surrogate without invoking
+                    // its decoder fallback. This is invalid source text too.
+                    throw new DecoderFallbackException("The source encoding produced invalid Unicode text.", error);
+                }
                 if (!complete && bytesUsed == 0 && charactersUsed == 0)
                     throw new InvalidDataException("The document decoder could not make progress.");
             }
@@ -135,6 +144,9 @@ internal static class DocumentTextCodec
         ArgumentNullException.ThrowIfNull(requestedEncoding);
         var ending = GetLineEnding(requestedLineEnding);
         requestedEncoding = (Encoding)requestedEncoding.Clone();
+        // A saved baseline must describe the exact text committed to disk.
+        // Replacement and best-fit fallbacks can silently change that text.
+        requestedEncoding.EncoderFallback = EncoderFallback.ExceptionFallback;
         var decoder = CanonicalEncoding.GetDecoder();
         var characterCapacity = CanonicalEncoding.GetMaxCharCount(BufferSize);
         var encodedCharacterCapacity = checked(characterCapacity * 2);

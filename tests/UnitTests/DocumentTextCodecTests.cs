@@ -62,7 +62,13 @@ public sealed class DocumentTextCodecTests
     [MemberData(nameof(SaveCases))]
     public async Task EncodeUsesRequestedEncodingAndEol(string name, LineEnding ending, int readSize)
     {
-        const string text = "\ufeffcontent\0中文 العربية 日本語 😀\rnext\r";
+        var text = name switch
+        {
+            "1252" => "content\0café €\rnext\r",
+            "1256" => "content\0العربية\rnext\r",
+            "932" or "50220" => "content\0日本語\rnext\r",
+            _ => "\ufeffcontent\0中文 العربية 日本語 😀\rnext\r"
+        };
         var encoding = EncodingFor(name);
         var canonical = new UTF8Encoding(false, true).GetBytes(text);
         using var input = new ShortReadStream(canonical, readSize);
@@ -74,6 +80,36 @@ public sealed class DocumentTextCodecTests
         Assert.Equal(canonical.Length, copied);
         input.AssertReadBoundaries();
         Assert.True(input.CanRead && destination.CanWrite, "Save must retain caller-owned streams.");
+    }
+
+    [Theory]
+    [InlineData(1252, "中😀", 1)]
+    [InlineData(1252, "∞", 7)]
+    [InlineData(1252, "ﬁ", 1)]
+    [InlineData(932, "😀", 5)]
+    [InlineData(50220, "😀", 1)]
+    [InlineData(936, "😀", 7)]
+    [InlineData(28591, "Ａ", 1)]
+    public async Task DefaultLegacyEncodersCannotSilentlyReplaceOrBestFit(int codePage, string text, int readSize)
+    {
+        var encoding = Encoding.GetEncoding(codePage);
+        var originalFallback = encoding.EncoderFallback;
+        using var input = new ShortReadStream(new UTF8Encoding(false, true).GetBytes(text), readSize);
+        using var output = new MemoryStream();
+        await Assert.ThrowsAsync<EncoderFallbackException>(() => DocumentTextCodec.EncodeAsync(
+            input, output, encoding, LineEnding.Cr, TestContext.Current.CancellationToken));
+        Assert.Same(originalFallback, encoding.EncoderFallback);
+        Assert.True(input.CanRead && output.CanWrite);
+    }
+
+    [Fact]
+    public async Task UnrepresentableCharacterAfterAFullBufferStillFails()
+    {
+        var canonical = new UTF8Encoding(false, true).GetBytes(new string('a', DocumentTextCodec.BufferSize - 1) + "😀");
+        using var input = new ShortReadStream(canonical, DocumentTextCodec.BufferSize);
+        using var output = new MemoryStream();
+        await Assert.ThrowsAsync<EncoderFallbackException>(() => DocumentTextCodec.EncodeAsync(
+            input, output, Encoding.GetEncoding(1252), LineEnding.Crlf, TestContext.Current.CancellationToken));
     }
 
     public static TheoryData<string, string, int, LineEnding> FixedByteOracles => new()
@@ -270,6 +306,59 @@ public sealed class DocumentTextCodecTests
         if (candidateStreams[0].BytesBeforeDispose == 0)
             throw new Exception("Late failure fixture did not exercise a partially written candidate.");
 
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(DocumentTextCodec.BufferSize)]
+    public async Task Utf7ValidScalarsSurviveStreamingBoundaries(int readSize)
+    {
+#pragma warning disable SYSLIB0001
+        var utf7 = new UTF7Encoding();
+#pragma warning restore SYSLIB0001
+        var text = new string('a', DocumentTextCodec.BufferSize - 1) + "😀中文\r\nend";
+        using var input = new ShortReadStream(utf7.GetBytes(text), readSize);
+        using var output = new MemoryStream();
+        await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, utf7,
+            cancellationToken: TestContext.Current.CancellationToken);
+        EqualBytes(Encoding.UTF8.GetBytes(text.Replace("\r\n", "\r")), output.ToArray(),
+            "UTF-7 supplementary scalars remain valid across source and canonical encoder chunks");
+    }
+
+    [Theory]
+    [InlineData("+2AA-", 1)]
+    [InlineData("+3AA-", 7)]
+    [InlineData("+2AA-", DocumentTextCodec.BufferSize)]
+    public async Task Utf7UnpairedSurrogateIsADecodeFailureAndRetriesWholeSource(string invalid, int readSize)
+    {
+#pragma warning disable SYSLIB0001
+        var utf7 = new UTF7Encoding();
+#pragma warning restore SYSLIB0001
+        var bytes = Encoding.ASCII.GetBytes(new string('a', DocumentTextCodec.BufferSize) + invalid);
+        using (var input = new ShortReadStream(bytes, readSize))
+        using (var output = new MemoryStream())
+        {
+            var error = await Assert.ThrowsAsync<DecoderFallbackException>(() =>
+                DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, utf7,
+                    cancellationToken: TestContext.Current.CancellationToken));
+            Assert.IsType<EncoderFallbackException>(error.InnerException);
+            Assert.True(output.Length > 0, "The malformed scalar occurs after a real published candidate prefix.");
+        }
+        var attempts = 0;
+        var fallback = Encoding.GetEncoding(1252);
+        var decoded = await DocumentTextCodec.RetryDecodeAsync(async encoding =>
+        {
+            ++attempts;
+            using var input = new ShortReadStream(bytes, readSize);
+            using var output = new MemoryStream();
+            await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, encoding,
+                cancellationToken: TestContext.Current.CancellationToken);
+            return output.ToArray();
+        }, utf7, fallback);
+        Assert.Equal(2, attempts);
+        EqualBytes(Encoding.UTF8.GetBytes(fallback.GetString(bytes)), decoded,
+            "Malformed UTF-7 discards its partial canonical candidate and restarts from original byte zero");
     }
 
     [Fact]

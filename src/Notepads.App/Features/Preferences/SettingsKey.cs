@@ -29,6 +29,7 @@ internal static class SettingsKey
     internal static string EditorDefaultLineHighlighterViewStateBool = "EditorDefaultLineHighlighterViewStateBool";
     internal static string EditorDefaultLineEndingStr = "EditorDefaultLineEndingStr";
     internal static string EditorDefaultEncodingCodePageInt = "EditorDefaultEncodingCodePageInt";
+    internal static string EditorDefaultEncodingSetting = "EditorDefaultEncodingSetting";
     internal static string EditorDefaultDecodingCodePageInt = "EditorDefaultDecodingCodePageInt";
     internal static string EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool = "EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool";
     internal static string EditorDefaultTabIndentsInt = "EditorDefaultTabIndentsInt";
@@ -36,6 +37,7 @@ internal static class SettingsKey
     internal static string EditorCustomMadeSearchUrlStr = "EditorCustomMadeSearchUrlStr";
     internal static string EditorShowStatusBarBool = "EditorShowStatusBarBool";
     internal static string EditorEnableSessionBackupAndRestoreBool = "EditorEnableSessionBackupAndRestoreBool";
+    internal static string EditorSessionSnapshotRevisionStr = "EditorSessionSnapshotRevisionStr";
     internal static string EditorDefaultDisplayLineNumbersBool = "EditorDefaultDisplayLineNumbersBool";
     internal static string EditorEnableSmartCopyBool = "EditorEnableSmartCopyBool";
 }

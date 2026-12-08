@@ -29,6 +29,8 @@ public class LanguageItem
     }
 
     public string Name { get; private set; }
+
+    public override string ToString() => Name ?? string.Empty;
 }
 
 public static class LanguageUtility

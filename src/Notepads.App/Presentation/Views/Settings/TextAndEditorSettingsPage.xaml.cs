@@ -5,12 +5,17 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using Notepads.Features.Documents.Contracts;
 using Notepads.Features.Documents.Text;
 using Notepads.Features.Preferences;
 using Notepads.Features.WebSearch;
+using Notepads.Infrastructure.Diagnostics;
+using Notepads.Infrastructure.Settings;
+using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Windows.ApplicationModel.Resources;
 using Windows.UI.Text;
@@ -27,6 +32,8 @@ public sealed partial class FontStyleItem
     public FontStyle FontStyle { get; set; }
 
     public string FontStyleLocalizedName { get; set; }
+
+    public override string ToString() => FontStyleLocalizedName ?? string.Empty;
 }
 
 [WinRT.GeneratedBindableCustomProperty]
@@ -35,13 +42,16 @@ public sealed partial class FontWeightItem
     public FontWeight FontWeight { get; set; }
 
     public string FontWeightLocalizedName { get; set; }
+
+    public override string ToString() => FontWeightLocalizedName ?? string.Empty;
 }
 
 public sealed partial class TextAndEditorSettingsPage : Page
 {
     private readonly ResourceLoader _resourceLoader = ResourceLoader.GetForCurrentView();
 
-    public IReadOnlyCollection<string> AvailableFonts => FontOptions.GetSystemFontFamilies();
+    private IReadOnlyCollection<string> _availableFonts;
+    public IReadOnlyCollection<string> AvailableFonts => _availableFonts ??= FontOptions.GetSystemFontFamilies();
 
     public int[] AvailableFontSizes = FontOptions.PredefinedFontSizes;
 
@@ -96,7 +106,10 @@ public sealed partial class TextAndEditorSettingsPage : Page
     }
 
     private SettingsContext _context;
-    private bool _eventsBound;
+    private volatile bool _eventsBound;
+    private bool _updatingReadingAidsControls;
+    private bool _updatingSearchEngineControls;
+    private readonly SettingsPreferenceCommit _preferenceCommit = new();
 
     public TextAndEditorSettingsPage()
     {
@@ -125,17 +138,25 @@ public sealed partial class TextAndEditorSettingsPage : Page
         }
         _context = context ?? throw new ArgumentNullException(nameof(context));
 
+        _preferenceCommit.Run(() => { }, RenderEditorPreferences);
+
+        RenderSearchEngineControls();
+
+        Loaded += TextAndEditorSettings_Loaded;
+        Unloaded += TextAndEditorSettings_Unloaded;
+    }
+
+    private void RenderEditorPreferences()
+    {
         TextWrappingToggle.IsOn = (ApplicationPreferences.EditorDefaultWordWrap.ToTextWrapping() == TextWrapping.Wrap);
         LineHighlighterToggle.IsOn = ApplicationPreferences.EditorDisplayLineHighlighter;
         LineNumbersToggle.IsOn = ApplicationPreferences.EditorDisplayLineNumbers;
-        WhitespaceToggle.IsOn = ApplicationPreferences.EditorReadingAids.HasFlag(ReadingAids.Whitespace);
-        IndentGuidesToggle.IsOn = ApplicationPreferences.EditorReadingAids.HasFlag(ReadingAids.IndentGuides);
-        BraceMatchingToggle.IsOn = ApplicationPreferences.EditorReadingAids.HasFlag(ReadingAids.Braces);
-        OccurrencesToggle.IsOn = ApplicationPreferences.EditorReadingAids.HasFlag(ReadingAids.Occurrences);
-        FontFamilyPicker.SelectedItem = ApplicationPreferences.EditorFontFamily;
-        FontSizePicker.SelectedItem = ApplicationPreferences.EditorFontSize;
+        RenderReadingAidsControls();
+        FontFamilyPicker.SelectedItem = AvailableFonts.Contains(ApplicationPreferences.EditorFontFamily) ? ApplicationPreferences.EditorFontFamily : null;
+        FontSizePicker.SelectedItem = AvailableFontSizes.Contains(ApplicationPreferences.EditorFontSize) ? ApplicationPreferences.EditorFontSize : null;
         FontStylePicker.SelectedItem = AvailableFontStyles.FirstOrDefault(style => style.FontStyle == ApplicationPreferences.EditorFontStyle.ToFontStyle());
         FontWeightPicker.SelectedItem = AvailableFontWeights.FirstOrDefault(weight => weight.FontWeight.Weight == ApplicationPreferences.EditorFontWeight);
+        FontStylePicker.FontFamily = FontWeightPicker.FontFamily = new FontFamily(ApplicationPreferences.EditorFontFamily);
 
         InitializeLineEndingSettings();
 
@@ -144,12 +165,9 @@ public sealed partial class TextAndEditorSettingsPage : Page
         InitializeDecodingSettings();
 
         InitializeTabIndentationSettings();
-
-        InitializeSearchEngineSettings();
-
-        Loaded += TextAndEditorSettings_Loaded;
-        Unloaded += TextAndEditorSettings_Unloaded;
     }
+
+    private void CommitEditorPreference(Action commit) => _preferenceCommit.Run(commit, RenderEditorPreferences);
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -177,7 +195,7 @@ public sealed partial class TextAndEditorSettingsPage : Page
     {
         if (ApplicationPreferences.EditorDefaultEncoding.CodePage == Encoding.UTF8.CodePage)
         {
-            if (Equals(ApplicationPreferences.EditorDefaultEncoding, new UTF8Encoding(false)))
+            if (EncodingCatalog.Equals(ApplicationPreferences.EditorDefaultEncoding, new UTF8Encoding(false)))
             {
                 Utf8EncodingRadioButton.IsChecked = true;
             }
@@ -186,13 +204,17 @@ public sealed partial class TextAndEditorSettingsPage : Page
                 Utf8BomEncodingRadioButton.IsChecked = true;
             }
         }
-        else if (ApplicationPreferences.EditorDefaultEncoding.CodePage == Encoding.Unicode.CodePage)
+        else if (EncodingCatalog.Equals(ApplicationPreferences.EditorDefaultEncoding, new UnicodeEncoding(false, true)))
         {
             Utf16LeBomEncodingRadioButton.IsChecked = true;
         }
-        else if (ApplicationPreferences.EditorDefaultEncoding.CodePage == Encoding.BigEndianUnicode.CodePage)
+        else if (EncodingCatalog.Equals(ApplicationPreferences.EditorDefaultEncoding, new UnicodeEncoding(true, true)))
         {
             Utf16BeBomEncodingRadioButton.IsChecked = true;
+        }
+        else
+        {
+            foreach (var button in EncodingPanel.Children.OfType<RadioButton>()) button.IsChecked = false;
         }
     }
 
@@ -232,38 +254,30 @@ public sealed partial class TextAndEditorSettingsPage : Page
         }
     }
 
-    private void InitializeSearchEngineSettings()
+    private void RenderSearchEngineControls()
     {
-        switch (ApplicationPreferences.EditorDefaultSearchEngine)
+        _updatingSearchEngineControls = true;
+        try
         {
-            case SearchEngine.Bing:
-                BingRadioButton.IsChecked = true;
-                CustomSearchUrl.IsEnabled = false;
-                break;
-            case SearchEngine.Google:
-                GoogleRadioButton.IsChecked = true;
-                CustomSearchUrl.IsEnabled = false;
-                break;
-            case SearchEngine.DuckDuckGo:
-                DuckDuckGoRadioButton.IsChecked = true;
-                CustomSearchUrl.IsEnabled = false;
-                break;
-            case SearchEngine.Custom:
-                CustomSearchUrlRadioButton.IsChecked = true;
-                CustomSearchUrl.IsEnabled = true;
-                break;
-        }
-
-        if (!string.IsNullOrEmpty(ApplicationPreferences.EditorCustomMadeSearchUrl))
-        {
+            var engine = ApplicationPreferences.EditorDefaultSearchEngine;
+            BingRadioButton.IsChecked = engine == SearchEngine.Bing;
+            GoogleRadioButton.IsChecked = engine == SearchEngine.Google;
+            DuckDuckGoRadioButton.IsChecked = engine == SearchEngine.DuckDuckGo;
+            CustomSearchUrlRadioButton.IsChecked = engine == SearchEngine.Custom;
+            CustomSearchUrl.IsEnabled = engine == SearchEngine.Custom;
             CustomSearchUrl.Text = ApplicationPreferences.EditorCustomMadeSearchUrl;
+            CustomUrlErrorReport.Visibility = engine == SearchEngine.Custom &&
+                !SearchTemplateValidator.IsValidCustomTemplate(CustomSearchUrl.Text) ? Visibility.Visible : Visibility.Collapsed;
         }
+        finally { _updatingSearchEngineControls = false; }
     }
 
     private void TextAndEditorSettings_Loaded(object sender, RoutedEventArgs e)
     {
         if (_eventsBound) return;
         _eventsBound = true;
+        ApplicationPreferences.ReadingAidsChanged += ReadingAids_Changed;
+        RenderReadingAidsControls();
         TextWrappingToggle.Toggled += TextWrappingToggle_OnToggled;
         LineHighlighterToggle.Toggled += LineHighlighterToggle_OnToggled;
         WhitespaceToggle.Toggled += ReadingAids_OnToggled;
@@ -304,6 +318,7 @@ public sealed partial class TextAndEditorSettingsPage : Page
     {
         if (!_eventsBound) return;
         _eventsBound = false;
+        ApplicationPreferences.ReadingAidsChanged -= ReadingAids_Changed;
         TextWrappingToggle.Toggled -= TextWrappingToggle_OnToggled;
         LineHighlighterToggle.Toggled -= LineHighlighterToggle_OnToggled;
         WhitespaceToggle.Toggled -= ReadingAids_OnToggled;
@@ -342,226 +357,252 @@ public sealed partial class TextAndEditorSettingsPage : Page
 
     private void SearchEngineRadioButton_Checked(object sender, RoutedEventArgs e)
     {
-        if (sender is not RadioButton radioButton) return;
-
-        switch (radioButton.Name)
+        if (sender is not RadioButton radioButton || _updatingSearchEngineControls) return;
+        if (ReferenceEquals(radioButton, CustomSearchUrlRadioButton))
         {
-            case "BingRadioButton":
-                ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Bing;
-                OnCustomSearchEngineSelectionChanged(false);
-                break;
-            case "GoogleRadioButton":
-                ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Google;
-                OnCustomSearchEngineSelectionChanged(false);
-                break;
-            case "DuckDuckGoRadioButton":
-                ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.DuckDuckGo;
-                OnCustomSearchEngineSelectionChanged(false);
-                break;
-            case "CustomSearchUrlRadioButton":
-                OnCustomSearchEngineSelectionChanged(true);
-                break;
+            CustomSearchUrl.IsEnabled = true;
+            CustomSearchUrl.Focus(FocusState.Programmatic);
+            CustomSearchUrl.Select(CustomSearchUrl.Text.Length, 0);
+            CustomSearchUrl_TextChanged(null, null);
+            return;
         }
+        _preferenceCommit.Run(() => ApplicationPreferences.EditorDefaultSearchEngine = radioButton.Name switch
+        {
+            "BingRadioButton" => SearchEngine.Bing,
+            "GoogleRadioButton" => SearchEngine.Google,
+            "DuckDuckGoRadioButton" => SearchEngine.DuckDuckGo,
+            _ => ApplicationPreferences.EditorDefaultSearchEngine
+        }, RenderSearchEngineControls);
     }
 
     private void TabBehaviorRadioButton_Checked(object sender, RoutedEventArgs e)
     {
         if (sender is not RadioButton radioButton) return;
 
-        switch (radioButton.Tag)
+        CommitEditorPreference(() =>
         {
-            case "-1":
-                ApplicationPreferences.EditorDefaultTabIndents = -1;
-                break;
-            case "2":
-                ApplicationPreferences.EditorDefaultTabIndents = 2;
-                break;
-            case "4":
-                ApplicationPreferences.EditorDefaultTabIndents = 4;
-                break;
-            case "8":
-                ApplicationPreferences.EditorDefaultTabIndents = 8;
-                break;
-        }
+            switch (radioButton.Tag)
+            {
+                case "-1":
+                    ApplicationPreferences.EditorDefaultTabIndents = -1;
+                    break;
+                case "2":
+                    ApplicationPreferences.EditorDefaultTabIndents = 2;
+                    break;
+                case "4":
+                    ApplicationPreferences.EditorDefaultTabIndents = 4;
+                    break;
+                case "8":
+                    ApplicationPreferences.EditorDefaultTabIndents = 8;
+                    break;
+            }
+            });
     }
 
     private void EncodingRadioButton_Checked(object sender, RoutedEventArgs e)
     {
         if (sender is not RadioButton radioButton) return;
 
-        switch (radioButton.Tag)
+        CommitEditorPreference(() =>
         {
-            case "UTF-8":
-                ApplicationPreferences.EditorDefaultEncoding = new UTF8Encoding(false);
-                break;
-            case "UTF-8-BOM":
-                ApplicationPreferences.EditorDefaultEncoding = new UTF8Encoding(true);
-                break;
-            case "UTF-16 LE BOM":
-                ApplicationPreferences.EditorDefaultEncoding = new UnicodeEncoding(false, true);
-                break;
-            case "UTF-16 BE BOM":
-                ApplicationPreferences.EditorDefaultEncoding = new UnicodeEncoding(true, true);
-                break;
-        }
+            switch (radioButton.Tag)
+            {
+                case "UTF-8":
+                    ApplicationPreferences.EditorDefaultEncoding = new UTF8Encoding(false);
+                    break;
+                case "UTF-8-BOM":
+                    ApplicationPreferences.EditorDefaultEncoding = new UTF8Encoding(true);
+                    break;
+                case "UTF-16 LE BOM":
+                    ApplicationPreferences.EditorDefaultEncoding = new UnicodeEncoding(false, true);
+                    break;
+                case "UTF-16 BE BOM":
+                    ApplicationPreferences.EditorDefaultEncoding = new UnicodeEncoding(true, true);
+                    break;
+            }
+            });
     }
 
     private void DecodingRadioButton_Checked(object sender, RoutedEventArgs e)
     {
         if (sender is not RadioButton radioButton) return;
 
-        switch (radioButton.Tag)
+        CommitEditorPreference(() =>
         {
-            case "Auto":
-                ApplicationPreferences.EditorDefaultDecoding = null;
-                break;
-            case "UTF-8":
-                ApplicationPreferences.EditorDefaultDecoding = new UTF8Encoding(false);
-                break;
-            case "ANSI":
-                if (EncodingCatalog.TryGetSystemDefaultANSIEncoding(out var systemDefaultEncoding))
-                {
-                    ApplicationPreferences.EditorDefaultDecoding = systemDefaultEncoding;
-                }
-                else if (EncodingCatalog.TryGetCurrentCultureANSIEncoding(out var currentCultureEncoding))
-                {
-                    ApplicationPreferences.EditorDefaultDecoding = currentCultureEncoding;
-                }
-                else
-                {
-                    AutoGuessDecodingRadioButton.IsChecked = true;
-                }
-                break;
-        }
+            switch (radioButton.Tag)
+            {
+                case "Auto":
+                    ApplicationPreferences.EditorDefaultDecoding = null;
+                    break;
+                case "UTF-8":
+                    ApplicationPreferences.EditorDefaultDecoding = new UTF8Encoding(false);
+                    break;
+                case "ANSI":
+                    if (TryGetAnsiDecodingEncoding(out var systemDefaultEncoding))
+                    {
+                        ApplicationPreferences.EditorDefaultDecoding = systemDefaultEncoding;
+                    }
+                    else
+                    {
+                        // Commit the accepted fallback in this transaction;
+                        // its final render owns radio synchronization.
+                        ApplicationPreferences.EditorDefaultDecoding = null;
+                    }
+                    break;
+            }
+            });
     }
+
+    private static bool TryGetAnsiDecodingEncoding(out Encoding encoding)
+    {
+        encoding = null;
+        var unavailable = false;
+        BeforeAnsiDecodingLookup(ref unavailable);
+        return !unavailable && (EncodingCatalog.TryGetSystemDefaultANSIEncoding(out encoding) ||
+            EncodingCatalog.TryGetCurrentCultureANSIEncoding(out encoding));
+    }
+
+    static partial void BeforeAnsiDecodingLookup(ref bool unavailable);
 
     private void LineEndingRadioButton_OnChecked(object sender, RoutedEventArgs e)
     {
         if (sender is not RadioButton radioButton) return;
 
-        switch (radioButton.Tag)
+        CommitEditorPreference(() =>
         {
-            case "Crlf":
-                ApplicationPreferences.EditorDefaultLineEnding = LineEnding.Crlf;
-                break;
-            case "Cr":
-                ApplicationPreferences.EditorDefaultLineEnding = LineEnding.Cr;
-                break;
-            case "Lf":
-                ApplicationPreferences.EditorDefaultLineEnding = LineEnding.Lf;
-                break;
-        }
+            switch (radioButton.Tag)
+            {
+                case "Crlf":
+                    ApplicationPreferences.EditorDefaultLineEnding = LineEnding.Crlf;
+                    break;
+                case "Cr":
+                    ApplicationPreferences.EditorDefaultLineEnding = LineEnding.Cr;
+                    break;
+                case "Lf":
+                    ApplicationPreferences.EditorDefaultLineEnding = LineEnding.Lf;
+                    break;
+            }
+            });
     }
 
     private void FontFamilyPicker_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var fontFamily = new FontFamily((string)e.AddedItems.First());
-        ApplicationPreferences.EditorFontFamily = fontFamily.Source;
-        FontStylePicker.FontFamily = fontFamily;
-        FontWeightPicker.FontFamily = fontFamily;
+        CommitEditorPreference(() =>
+        {
+            if (e.AddedItems.FirstOrDefault() is string family)
+                ApplicationPreferences.EditorFontFamily = new FontFamily(family).Source;
+        });
     }
 
     private void FontSizePicker_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        ApplicationPreferences.EditorFontSize = (int)e.AddedItems.First();
+        CommitEditorPreference(() => { if (e.AddedItems.FirstOrDefault() is int size) ApplicationPreferences.EditorFontSize = size; });
     }
 
     private void FontStylePicker_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        ApplicationPreferences.EditorFontStyle = ((FontStyleItem)e.AddedItems.First()).FontStyle.ToFontSlant();
+        CommitEditorPreference(() => { if (e.AddedItems.FirstOrDefault() is FontStyleItem style) ApplicationPreferences.EditorFontStyle = style.FontStyle.ToFontSlant(); });
     }
 
     private void FontWeightPicker_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        ApplicationPreferences.EditorFontWeight = ((FontWeightItem)e.AddedItems.First()).FontWeight.Weight;
+        CommitEditorPreference(() => { if (e.AddedItems.FirstOrDefault() is FontWeightItem weight) ApplicationPreferences.EditorFontWeight = weight.FontWeight.Weight; });
     }
 
     private void TextWrappingToggle_OnToggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.EditorDefaultWordWrap = TextWrappingToggle.IsOn;
+        CommitEditorPreference(() => ApplicationPreferences.EditorDefaultWordWrap = TextWrappingToggle.IsOn);
     }
 
     private void LineHighlighterToggle_OnToggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.EditorDisplayLineHighlighter = LineHighlighterToggle.IsOn;
+        CommitEditorPreference(() => ApplicationPreferences.EditorDisplayLineHighlighter = LineHighlighterToggle.IsOn);
     }
 
     private void ReadingAids_OnToggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.EditorReadingAids =
-            (WhitespaceToggle.IsOn ? ReadingAids.Whitespace : 0) |
-            (IndentGuidesToggle.IsOn ? ReadingAids.IndentGuides : 0) |
-            (BraceMatchingToggle.IsOn ? ReadingAids.Braces : 0) |
-            (OccurrencesToggle.IsOn ? ReadingAids.Occurrences : 0);
+        if (!_eventsBound || _updatingReadingAidsControls || sender is not ToggleSwitch toggle) return;
+        var flag = ReferenceEquals(toggle, WhitespaceToggle) ? ReadingAids.Whitespace :
+            ReferenceEquals(toggle, IndentGuidesToggle) ? ReadingAids.IndentGuides :
+            ReferenceEquals(toggle, BraceMatchingToggle) ? ReadingAids.Braces : ReadingAids.Occurrences;
+        var enabled = toggle.IsOn;
+        CommitEditorPreference(() =>
+        {
+            var current = ApplicationPreferences.EditorReadingAids;
+            ApplicationPreferences.EditorReadingAids = enabled ? current | flag : current & ~flag;
+        });
+    }
+
+    private async void ReadingAids_Changed(object sender, EventArgs args) =>
+        await this.UpdatePresentationAsync(() => _eventsBound, RenderReadingAidsControls);
+
+    private void RenderReadingAidsControls()
+    {
+        _updatingReadingAidsControls = true;
+        try
+        {
+            var aids = ApplicationPreferences.EditorReadingAids;
+            WhitespaceToggle.IsOn = aids.HasFlag(ReadingAids.Whitespace);
+            IndentGuidesToggle.IsOn = aids.HasFlag(ReadingAids.IndentGuides);
+            BraceMatchingToggle.IsOn = aids.HasFlag(ReadingAids.Braces);
+            OccurrencesToggle.IsOn = aids.HasFlag(ReadingAids.Occurrences);
+        }
+        finally { _updatingReadingAidsControls = false; }
     }
 
     private void LineNumbersToggle_Toggled(object sender, RoutedEventArgs e)
     {
-        ApplicationPreferences.EditorDisplayLineNumbers = LineNumbersToggle.IsOn;
+        CommitEditorPreference(() => ApplicationPreferences.EditorDisplayLineNumbers = LineNumbersToggle.IsOn);
+    }
+
+    private bool TryCommitCustomSearchDraft(out bool commitFailed)
+    {
+        commitFailed = false;
+        if (!_eventsBound || _updatingSearchEngineControls || CustomSearchUrlRadioButton.IsChecked != true ||
+            !SearchTemplateValidator.IsValidCustomTemplate(CustomSearchUrl.Text)) return false;
+        try
+        {
+            if (ApplicationPreferences.EditorCustomMadeSearchUrl != CustomSearchUrl.Text ||
+                ApplicationPreferences.EditorDefaultSearchEngine != SearchEngine.Custom)
+                ApplicationPreferences.SetSearchSelection(SearchEngine.Custom, CustomSearchUrl.Text);
+            return true;
+        }
+        catch (Exception error)
+        {
+            LoggingService.LogError($"[{nameof(TextAndEditorSettingsPage)}] Could not save the custom search preference: {error}");
+            commitFailed = true;
+            return false;
+        }
     }
 
     private void CustomSearchUrl_TextChanged(object sender, TextChangedEventArgs e)
     {
-        ApplicationPreferences.EditorCustomMadeSearchUrl = CustomSearchUrl.Text;
-        CustomUrlErrorReport.Visibility = IsValidUrl(CustomSearchUrl.Text) ? Visibility.Collapsed : Visibility.Visible;
+        if (!_eventsBound || _updatingSearchEngineControls) return;
+        var valid = TryCommitCustomSearchDraft(out _);
+        CustomUrlErrorReport.Visibility = CustomSearchUrlRadioButton.IsChecked == true && !valid
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void CustomSearchUrl_LostFocus(object sender, RoutedEventArgs e)
     {
-        if (CustomSearchUrlRadioButton.IsChecked != null &&
-            (IsValidUrl(CustomSearchUrl.Text) && (bool)CustomSearchUrlRadioButton.IsChecked))
+        if (!_eventsBound || _updatingSearchEngineControls || CustomSearchUrlRadioButton.IsChecked != true) return;
+        if (TryCommitCustomSearchDraft(out var commitFailed))
         {
-            ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Custom;
-        }
-        else if (!IsValidUrl(CustomSearchUrl.Text) && ApplicationPreferences.EditorDefaultSearchEngine == SearchEngine.Custom)
-        {
-            ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Bing;
-        }
-
-        CustomUrlErrorReport.Visibility = IsValidUrl(CustomSearchUrl.Text) ? Visibility.Collapsed : Visibility.Visible;
-        ApplicationPreferences.EditorCustomMadeSearchUrl = CustomSearchUrl.Text;
-    }
-
-    private static bool IsValidUrl(string url)
-    {
-        try
-        {
-            if (Uri.TryCreate(url, UriKind.Absolute, out var uriResult) && (uriResult.Scheme == Uri.UriSchemeHttp || uriResult.Scheme == Uri.UriSchemeHttps))
-            {
-                if (string.Format(url, "s") == url)
-                    return false;
-            }
-            else
-            {
-                return false;
-            }
-        }
-        catch (Exception)
-        {
-            return false;
-        }
-        return true;
-    }
-
-    private void OnCustomSearchEngineSelectionChanged(bool selected)
-    {
-        if (selected)
-        {
-            CustomSearchUrl.IsEnabled = true;
-            CustomSearchUrl.Focus(FocusState.Programmatic);
-            CustomSearchUrl.Select(CustomSearchUrl.Text.Length, 0);
-            if (IsValidUrl(CustomSearchUrl.Text))
-            {
-                ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Custom;
-                ApplicationPreferences.EditorCustomMadeSearchUrl = CustomSearchUrl.Text;
-            }
-            CustomSearchUrl_TextChanged(null, null);
-        }
-        else
-        {
-            CustomSearchUrl.IsEnabled = false;
-            CustomSearchUrl.Text = ApplicationPreferences.EditorCustomMadeSearchUrl;
             CustomUrlErrorReport.Visibility = Visibility.Collapsed;
+            return;
         }
+        // A failed write keeps its draft for retry. Invalid edits also stay visible
+        // when a usable custom URL is already committed.
+        if (commitFailed || ApplicationPreferences.EditorDefaultSearchEngine == SearchEngine.Custom &&
+            SearchTemplateValidator.IsValidCustomTemplate(ApplicationPreferences.EditorCustomMadeSearchUrl))
+        {
+            CustomUrlErrorReport.Visibility = Visibility.Visible;
+            return;
+        }
+        _preferenceCommit.Run(() =>
+        {
+            if (ApplicationPreferences.EditorDefaultSearchEngine == SearchEngine.Custom)
+                ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Bing;
+        }, RenderSearchEngineControls);
     }
 }

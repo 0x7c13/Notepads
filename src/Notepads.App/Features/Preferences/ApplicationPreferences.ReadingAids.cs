@@ -25,7 +25,7 @@ public static partial class ApplicationPreferences
         {
             if ((value & ~AllReadingAids) != 0) throw new ArgumentOutOfRangeException(nameof(value));
             if (_readingAids == value) return;
-            ApplicationSettingsStore.Write(ReadingAidsKey, (int)value);
+            PersistPreference(ReadingAidsKey, (int)value);
             _readingAids = value;
             ReadingAidsChanged?.Invoke(null, EventArgs.Empty);
         }

@@ -197,8 +197,7 @@ internal static class ShellWorkflowTests
         var template = ApplicationPreferences.EditorCustomMadeSearchUrl;
         try
         {
-            ApplicationPreferences.EditorDefaultSearchEngine = SearchEngine.Custom;
-            ApplicationPreferences.EditorCustomMadeSearchUrl = "https://search.example.test/?q={0}";
+            ApplicationPreferences.SetSearchSelection(SearchEngine.Custom, "https://search.example.test/?q={0}");
             var editor = await OpenAsync(host, "web-search.txt", Encoding.UTF8.GetBytes("  https://example.test/path?q=one  \rΩ & two"));
             TestLauncher.Reset();
             editor.TestNativeCore.SetTextSelectionPosition(0, 0);
@@ -237,8 +236,7 @@ internal static class ShellWorkflowTests
         finally
         {
             TestLauncher.Reset();
-            ApplicationPreferences.EditorDefaultSearchEngine = engine;
-            ApplicationPreferences.EditorCustomMadeSearchUrl = template;
+            ApplicationPreferences.SetSearchSelection(engine, template);
         }
         log.AppendLine("PASS: shell/web-search selection admission, direct URLs, query escaping, length cap and failure preservation use the outbound launcher boundary.");
     }

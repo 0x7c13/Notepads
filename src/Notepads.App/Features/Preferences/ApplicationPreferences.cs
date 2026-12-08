@@ -10,6 +10,7 @@ using Notepads.Features.Documents.Text;
 using Notepads.Features.WebSearch;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Settings;
+using Windows.Storage;
 
 namespace Notepads.Features.Preferences;
 
@@ -26,19 +27,16 @@ public static partial class ApplicationPreferences
     public static event EventHandler<Encoding> OnDefaultEncodingChanged;
     public static event EventHandler<int> OnDefaultTabIndentsChanged;
     public static event EventHandler<bool> OnStatusBarVisibilityChanged;
+    // User writes request workspace reconciliation; cache synchronization only updates settings UI.
     public static event EventHandler<bool> OnSessionBackupAndRestoreOptionChanged;
+    public static event EventHandler<bool> OnSessionSnapshotSettingSynchronized;
 
     private static string _editorFontFamily;
 
     public static string EditorFontFamily
     {
         get => _editorFontFamily;
-        set
-        {
-            _editorFontFamily = value;
-            OnFontFamilyChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorFontFamilyStr, value);
-        }
+        set => SetPreference(ref _editorFontFamily, value, SettingsKey.EditorFontFamilyStr, value, OnFontFamilyChanged);
     }
 
     private static int _editorFontSize;
@@ -46,12 +44,7 @@ public static partial class ApplicationPreferences
     public static int EditorFontSize
     {
         get => _editorFontSize;
-        set
-        {
-            _editorFontSize = value;
-            OnFontSizeChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorFontSizeInt, value);
-        }
+        set => SetPreference(ref _editorFontSize, value, SettingsKey.EditorFontSizeInt, value, OnFontSizeChanged);
     }
 
     private static FontSlant _editorFontSlant;
@@ -59,12 +52,7 @@ public static partial class ApplicationPreferences
     public static FontSlant EditorFontStyle
     {
         get => _editorFontSlant;
-        set
-        {
-            _editorFontSlant = value;
-            OnFontStyleChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorFontStyleStr, value.ToString());
-        }
+        set => SetPreference(ref _editorFontSlant, value, SettingsKey.EditorFontStyleStr, value.ToString(), OnFontStyleChanged);
     }
 
     private static ushort _editorFontWeight;
@@ -72,12 +60,7 @@ public static partial class ApplicationPreferences
     public static ushort EditorFontWeight
     {
         get => _editorFontWeight;
-        set
-        {
-            _editorFontWeight = value;
-            OnFontWeightChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorFontWeightUshort, value);
-        }
+        set => SetPreference(ref _editorFontWeight, value, SettingsKey.EditorFontWeightUshort, value, OnFontWeightChanged);
     }
 
     private static bool _editorDefaultTextWrapping;
@@ -85,12 +68,7 @@ public static partial class ApplicationPreferences
     public static bool EditorDefaultWordWrap
     {
         get => _editorDefaultTextWrapping;
-        set
-        {
-            _editorDefaultTextWrapping = value;
-            OnDefaultTextWrappingChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultTextWrappingStr, value ? "Wrap" : "NoWrap");
-        }
+        set => SetPreference(ref _editorDefaultTextWrapping, value, SettingsKey.EditorDefaultTextWrappingStr, value ? "Wrap" : "NoWrap", OnDefaultTextWrappingChanged);
     }
 
     private static bool _editorDisplayLineHighlighter;
@@ -98,12 +76,7 @@ public static partial class ApplicationPreferences
     public static bool EditorDisplayLineHighlighter
     {
         get => _editorDisplayLineHighlighter;
-        set
-        {
-            _editorDisplayLineHighlighter = value;
-            OnDefaultLineHighlighterViewStateChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultLineHighlighterViewStateBool, value);
-        }
+        set => SetPreference(ref _editorDisplayLineHighlighter, value, SettingsKey.EditorDefaultLineHighlighterViewStateBool, value, OnDefaultLineHighlighterViewStateChanged);
     }
 
     private static LineEnding _editorDefaultLineEnding;
@@ -111,12 +84,7 @@ public static partial class ApplicationPreferences
     public static LineEnding EditorDefaultLineEnding
     {
         get => _editorDefaultLineEnding;
-        set
-        {
-            _editorDefaultLineEnding = value;
-            OnDefaultLineEndingChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultLineEndingStr, value.ToString());
-        }
+        set => SetPreference(ref _editorDefaultLineEnding, value, SettingsKey.EditorDefaultLineEndingStr, value.ToString(), OnDefaultLineEndingChanged);
     }
 
     private static Encoding _editorDefaultEncoding;
@@ -126,16 +94,18 @@ public static partial class ApplicationPreferences
         get => _editorDefaultEncoding;
         set
         {
-            _editorDefaultEncoding = value;
-
-            if (value is UTF8Encoding)
+            ArgumentNullException.ThrowIfNull(value);
+            // Code page and BOM are one preference. A composite setting commits
+            // atomically; retaining the old scalar keys permits legacy reads
+            // without exposing a half-written pair to the current initializer.
+            var setting = new ApplicationDataCompositeValue
             {
-                ApplicationSettingsStore.Write(SettingsKey.EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool,
-                    Equals(value, new UTF8Encoding(true)));
-            }
-
-            OnDefaultEncodingChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultEncodingCodePageInt, value.CodePage);
+                ["Version"] = 1,
+                ["CodePage"] = value.CodePage,
+                ["EmitBom"] = !value.Preamble.IsEmpty
+            };
+            SetPreference(ref _editorDefaultEncoding, value, SettingsKey.EditorDefaultEncodingSetting,
+                setting, OnDefaultEncodingChanged);
         }
     }
 
@@ -168,12 +138,7 @@ public static partial class ApplicationPreferences
             }
             return _editorDefaultDecoding;
         }
-        set
-        {
-            _editorDefaultDecoding = value;
-            var codePage = value?.CodePage ?? -1;
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultDecodingCodePageInt, codePage);
-        }
+        set => SetPreference(ref _editorDefaultDecoding, value, SettingsKey.EditorDefaultDecodingCodePageInt, value?.CodePage ?? -1);
     }
 
     private static int _editorDefaultTabIndents;
@@ -181,12 +146,7 @@ public static partial class ApplicationPreferences
     public static int EditorDefaultTabIndents
     {
         get => _editorDefaultTabIndents;
-        set
-        {
-            _editorDefaultTabIndents = value;
-            OnDefaultTabIndentsChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultTabIndentsInt, value);
-        }
+        set => SetPreference(ref _editorDefaultTabIndents, value, SettingsKey.EditorDefaultTabIndentsInt, value, OnDefaultTabIndentsChanged);
     }
 
     private static SearchEngine _editorDefaultSearchEngine;
@@ -194,11 +154,7 @@ public static partial class ApplicationPreferences
     public static SearchEngine EditorDefaultSearchEngine
     {
         get => _editorDefaultSearchEngine;
-        set
-        {
-            _editorDefaultSearchEngine = value;
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultSearchEngineStr, value.ToString());
-        }
+        set => SetSearchSelection(value, _editorCustomMadeSearchUrl);
     }
 
     private static string _editorCustomMadeSearchUrl;
@@ -206,11 +162,8 @@ public static partial class ApplicationPreferences
     public static string EditorCustomMadeSearchUrl
     {
         get => _editorCustomMadeSearchUrl;
-        set
-        {
-            _editorCustomMadeSearchUrl = value;
-            ApplicationSettingsStore.Write(SettingsKey.EditorCustomMadeSearchUrlStr, value);
-        }
+        set => SetSearchSelection(_editorDefaultSearchEngine == SearchEngine.Custom &&
+            !SearchTemplateValidator.IsValidCustomTemplate(value) ? SearchEngine.Bing : _editorDefaultSearchEngine, value);
     }
 
     private static bool _showStatusBar;
@@ -218,25 +171,44 @@ public static partial class ApplicationPreferences
     public static bool ShowStatusBar
     {
         get => _showStatusBar;
-        set
-        {
-            _showStatusBar = value;
-            OnStatusBarVisibilityChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorShowStatusBarBool, value);
-        }
+        set => SetPreference(ref _showStatusBar, value, SettingsKey.EditorShowStatusBarBool, value, OnStatusBarVisibilityChanged);
     }
 
-    private static bool _isSessionSnapshotEnabled;
+    private static SessionSnapshotSetting _sessionSnapshotSetting;
+    private static SessionSnapshotSettingStore _sessionSnapshotSettings;
+    private static SessionSnapshotSettingStore SessionSnapshotSettings => _sessionSnapshotSettings ??= new(
+        ApplicationData.Current.LocalFolder.Path, SettingsKey.EditorEnableSessionBackupAndRestoreBool,
+        SettingsKey.EditorSessionSnapshotRevisionStr, ApplicationSettingsStore.Read, ApplicationSettingsStore.Write);
+
+    internal static SessionSnapshotSetting CurrentSessionSnapshotSetting => _sessionSnapshotSetting;
+
+    internal static bool PeekSessionSnapshotEnabled() => SessionSnapshotSettings.Read().Enabled;
 
     public static bool IsSessionSnapshotEnabled
     {
-        get => _isSessionSnapshotEnabled;
+        get => _sessionSnapshotSetting.Enabled;
         set
         {
-            _isSessionSnapshotEnabled = value;
+            ApplySessionSnapshotSetting(SessionSnapshotSettings.Write(value));
             OnSessionBackupAndRestoreOptionChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorEnableSessionBackupAndRestoreBool, value);
         }
+    }
+
+    internal static bool TryRestoreSessionSnapshotSetting(SessionSnapshotSetting expected)
+    {
+        var restored = SessionSnapshotSettings.TryWrite(expected, true, out var current);
+        // A failed comparison must converge this process to the real latest intent,
+        // including a newer OFF whose Boolean value equals our stale cached OFF.
+        ApplySessionSnapshotSetting(current);
+        return restored;
+    }
+
+    private static void ApplySessionSnapshotSetting(SessionSnapshotSetting setting)
+    {
+        var changed = setting != CurrentSessionSnapshotSetting;
+        _sessionSnapshotSetting = setting;
+        // Publication and the mutex are finished before presentation callbacks run.
+        if (changed) OnSessionSnapshotSettingSynchronized?.Invoke(null, setting.Enabled);
     }
 
     private static bool _exitWhenLastTabClosed;
@@ -244,11 +216,7 @@ public static partial class ApplicationPreferences
     public static bool ExitWhenLastTabClosed
     {
         get => _exitWhenLastTabClosed;
-        set
-        {
-            _exitWhenLastTabClosed = value;
-            ApplicationSettingsStore.Write(SettingsKey.ExitWhenLastTabClosed, value);
-        }
+        set => SetPreference(ref _exitWhenLastTabClosed, value, SettingsKey.ExitWhenLastTabClosed, value);
     }
 
     private static bool _alwaysOpenNewWindow;
@@ -256,11 +224,7 @@ public static partial class ApplicationPreferences
     public static bool AlwaysOpenNewWindow
     {
         get => _alwaysOpenNewWindow;
-        set
-        {
-            _alwaysOpenNewWindow = value;
-            ApplicationSettingsStore.Write(SettingsKey.AlwaysOpenNewWindowBool, value);
-        }
+        set => SetPreference(ref _alwaysOpenNewWindow, value, SettingsKey.AlwaysOpenNewWindowBool, value);
     }
 
     private static bool _displayLineNumbers;
@@ -268,12 +232,7 @@ public static partial class ApplicationPreferences
     public static bool EditorDisplayLineNumbers
     {
         get => _displayLineNumbers;
-        set
-        {
-            _displayLineNumbers = value;
-            OnDefaultDisplayLineNumbersViewStateChanged?.Invoke(null, value);
-            ApplicationSettingsStore.Write(SettingsKey.EditorDefaultDisplayLineNumbersBool, value);
-        }
+        set => SetPreference(ref _displayLineNumbers, value, SettingsKey.EditorDefaultDisplayLineNumbersBool, value, OnDefaultDisplayLineNumbersViewStateChanged);
     }
 
     private static bool _isSmartCopyEnabled;
@@ -281,12 +240,27 @@ public static partial class ApplicationPreferences
     public static bool IsSmartCopyEnabled
     {
         get => _isSmartCopyEnabled;
-        set
-        {
-            _isSmartCopyEnabled = value;
-            ApplicationSettingsStore.Write(SettingsKey.EditorEnableSmartCopyBool, value);
-        }
+        set => SetPreference(ref _isSmartCopyEnabled, value, SettingsKey.EditorEnableSmartCopyBool, value);
     }
+
+    // A rejected write must not publish a value that this process cannot restore.
+    private static void SetPreference<T>(ref T field, T value, string key, object storedValue,
+        EventHandler<T> changed = null)
+    {
+        PersistPreference(key, storedValue);
+        field = value;
+        changed?.Invoke(null, value);
+    }
+
+    private static void PersistPreference(string key, object value)
+    {
+        BeforePreferenceWrite(key, value);
+        ApplicationSettingsStore.Write(key, value);
+    }
+
+    // Isolated tests implement this seam; the product has no implementation, so
+    // the compiler removes both its declaration and calls from shipping output.
+    static partial void BeforePreferenceWrite(string key, object value);
 
     public static void Initialize()
     {
@@ -333,30 +307,23 @@ public static partial class ApplicationPreferences
 
     private static void InitializeSessionSnapshotSettings()
     {
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorEnableSessionBackupAndRestoreBool) is bool enableSessionBackupAndRestore)
-        {
-            _isSessionSnapshotEnabled = enableSessionBackupAndRestore;
-        }
-        else
-        {
-            _isSessionSnapshotEnabled = true;
-        }
+        ApplySessionSnapshotSetting(SessionSnapshotSettings.Read());
     }
 
     // Each window is its own process: pick up a change another window stored. Returns whether it changed.
     public static bool RefreshSessionSnapshotSetting()
     {
-        var cached = _isSessionSnapshotEnabled;
+        var cached = CurrentSessionSnapshotSetting;
         InitializeSessionSnapshotSettings();
-        return _isSessionSnapshotEnabled != cached;
+        return CurrentSessionSnapshotSetting != cached;
     }
 
     private static void InitializeLineEndingSettings()
     {
         if (ApplicationSettingsStore.Read(SettingsKey.EditorDefaultLineEndingStr) is string lineEndingStr &&
-            Enum.TryParse(typeof(LineEnding), lineEndingStr, out var lineEnding))
+            Enum.TryParse<LineEnding>(lineEndingStr, out var lineEnding) && Enum.IsDefined(lineEnding))
         {
-            _editorDefaultLineEnding = (LineEnding)lineEnding;
+            _editorDefaultLineEnding = lineEnding;
         }
         else
         {
@@ -407,14 +374,35 @@ public static partial class ApplicationPreferences
     {
         Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
         _editorDefaultEncoding = new UTF8Encoding(false);
-
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorDefaultEncodingCodePageInt) is int encodingCodePage)
+        var rawSetting = ApplicationSettingsStore.Read(SettingsKey.EditorDefaultEncodingSetting);
+        var stored = rawSetting as ApplicationDataCompositeValue;
+        var composite = stored != null && stored.TryGetValue("Version", out var version) && version is int schema && schema == 1 &&
+            stored.TryGetValue("CodePage", out var page) && page is int && stored.TryGetValue("EmitBom", out var bom) && bom is bool;
+        // Presence makes this the authoritative record. An invalid/newer record
+        // cannot revive obsolete pre-migration scalar preferences.
+        if (rawSetting != null && !composite)
+        {
+            LoggingService.LogError($"[{nameof(ApplicationPreferences)}] Invalid or unsupported default encoding setting.");
+            return;
+        }
+        var codePage = composite ? stored["CodePage"] : ApplicationSettingsStore.Read(SettingsKey.EditorDefaultEncodingCodePageInt);
+        if (codePage is int encodingCodePage)
         {
             try
             {
                 var encoding = Encoding.GetEncoding(encodingCodePage);
-                if (encoding is UTF8Encoding)
-                    encoding = new UTF8Encoding(ApplicationSettingsStore.Read(SettingsKey.EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool) is true);
+                var emitBom = composite ? stored["EmitBom"] is true :
+                    ApplicationSettingsStore.Read(SettingsKey.EditorDefaultUtf8EncoderShouldEmitByteOrderMarkBool) is true;
+                if (encoding is UTF8Encoding) encoding = new UTF8Encoding(emitBom);
+                else if (composite)
+                    encoding = encodingCodePage switch
+                    {
+                        1200 => new UnicodeEncoding(false, emitBom),
+                        1201 => new UnicodeEncoding(true, emitBom),
+                        12000 => new UTF32Encoding(false, emitBom),
+                        12001 => new UTF32Encoding(true, emitBom),
+                        _ => encoding
+                    };
                 _editorDefaultEncoding = encoding;
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
@@ -458,7 +446,7 @@ public static partial class ApplicationPreferences
 
     private static void InitializeTabIndentsSettings()
     {
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorDefaultTabIndentsInt) is int tabIndents)
+        if (ApplicationSettingsStore.Read(SettingsKey.EditorDefaultTabIndentsInt) is int tabIndents && tabIndents is -1 or 2 or 4 or 8)
         {
             _editorDefaultTabIndents = tabIndents;
         }
@@ -470,10 +458,27 @@ public static partial class ApplicationPreferences
 
     private static void InitializeSearchEngineSettings()
     {
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorDefaultSearchEngineStr) is string searchEngineStr &&
-            Enum.TryParse(typeof(SearchEngine), searchEngineStr, out var searchEngine))
+        var stored = ApplicationSettingsStore.Read(SearchSelectionKey);
+        if (stored != null)
         {
-            _editorDefaultSearchEngine = (SearchEngine)searchEngine;
+            _editorDefaultSearchEngine = SearchEngine.Bing;
+            _editorCustomMadeSearchUrl = string.Empty;
+            if (stored is ApplicationDataCompositeValue setting && setting.TryGetValue("Version", out var version) && version is int current && current == 1 &&
+                setting.TryGetValue("Engine", out var engineValue) && engineValue is string engineName &&
+                Enum.TryParse(engineName, out SearchEngine engine) && Enum.IsDefined(engine) &&
+                setting.TryGetValue("Template", out var templateValue) && templateValue is string template &&
+                template.Length <= SearchTemplateValidator.MaximumTemplateLength)
+            {
+                _editorCustomMadeSearchUrl = template;
+                if (engine != SearchEngine.Custom || SearchTemplateValidator.IsValidCustomTemplate(template))
+                    _editorDefaultSearchEngine = engine;
+            }
+            return;
+        }
+        if (ApplicationSettingsStore.Read(SettingsKey.EditorDefaultSearchEngineStr) is string searchEngineStr &&
+            Enum.TryParse<SearchEngine>(searchEngineStr, out var searchEngine) && Enum.IsDefined(searchEngine))
+        {
+            _editorDefaultSearchEngine = searchEngine;
         }
         else
         {
@@ -488,11 +493,13 @@ public static partial class ApplicationPreferences
         {
             _editorCustomMadeSearchUrl = string.Empty;
         }
+        if (_editorDefaultSearchEngine == SearchEngine.Custom && !SearchTemplateValidator.IsValidCustomTemplate(_editorCustomMadeSearchUrl))
+            _editorDefaultSearchEngine = SearchEngine.Bing;
     }
 
     private static void InitializeFontSettings()
     {
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorFontFamilyStr) is string fontFamily)
+        if (ApplicationSettingsStore.Read(SettingsKey.EditorFontFamilyStr) is string fontFamily && !string.IsNullOrWhiteSpace(fontFamily))
         {
             _editorFontFamily = fontFamily;
         }
@@ -501,7 +508,8 @@ public static partial class ApplicationPreferences
             _editorFontFamily = "Consolas";
         }
 
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorFontSizeInt) is int fontSize)
+        // Native sizes use 75 fractional units per DIP, with up to 500% zoom.
+        if (ApplicationSettingsStore.Read(SettingsKey.EditorFontSizeInt) is int fontSize && fontSize > 0 && fontSize <= int.MaxValue / 375)
         {
             _editorFontSize = fontSize;
         }
@@ -511,16 +519,16 @@ public static partial class ApplicationPreferences
         }
 
         if (ApplicationSettingsStore.Read(SettingsKey.EditorFontStyleStr) is string fontStyleStr &&
-            Enum.TryParse(typeof(FontSlant), fontStyleStr, out var fontStyle))
+            Enum.TryParse<FontSlant>(fontStyleStr, out var fontStyle) && Enum.IsDefined(fontStyle))
         {
-            _editorFontSlant = (FontSlant)fontStyle;
+            _editorFontSlant = fontStyle;
         }
         else
         {
             _editorFontSlant = FontSlant.Normal;
         }
 
-        if (ApplicationSettingsStore.Read(SettingsKey.EditorFontWeightUshort) is ushort fontWeight)
+        if (ApplicationSettingsStore.Read(SettingsKey.EditorFontWeightUshort) is ushort fontWeight && fontWeight is >= 1 and <= 999)
         {
             _editorFontWeight = fontWeight;
         }

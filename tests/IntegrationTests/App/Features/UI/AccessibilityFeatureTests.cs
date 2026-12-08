@@ -9,6 +9,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Notepads.Presentation.Controls.TextEditor;
+using Notepads.Presentation.Views.Settings;
 using Windows.UI.Xaml;
 using Windows.ApplicationModel.Resources;
 using Windows.UI.Xaml.Automation;
@@ -21,7 +22,7 @@ using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
 namespace NotepadsIntegrationTests;
 
-internal static class AccessibilityFeatureTests
+internal static partial class AccessibilityFeatureTests
 {
     private static AutomationPeer Action(Button button, string name)
     {
@@ -119,6 +120,7 @@ internal static class AccessibilityFeatureTests
             }
             finally { flyout.Opened -= Opened; flyout.Closed -= Closed; }
         }
+        await CheckSettingsNamesAsync(host);
         log.AppendLine("PASS: accessibility/names and real status-button invocation survive recreation; menus and Go To open, close and restore focus.");
     }
 
@@ -145,6 +147,92 @@ internal static class AccessibilityFeatureTests
             await CheckDecorativeButtonTextAsync(button, "Text");
         }
     }
+
+    private static async Task CheckSettingsNamesAsync(FeatureTestHost host)
+    {
+        try
+        {
+            var text = await SettingsAsync<TextAndEditorSettingsPage>(host.Page, "TextAndEditor");
+            foreach (var name in new[] { "TextWrappingToggle", "LineHighlighterToggle", "LineNumbersToggle" }) CheckSwitchName(text, name);
+            CheckInputLabel(text, "FontFamilyPicker", "FontSettingsLabel");
+            CheckInputLabel(text, "FontSizePicker", "FontSettingsLabel");
+            CheckInputLabel(text, "FontStylePicker", "FontStyleSettingsLabel");
+            CheckInputLabel(text, "FontWeightPicker", "FontWeightSettingsLabel");
+            CheckComboBoxItemText(Named<ComboBox>(text, "FontStylePicker"), item => ((FontStyleItem)item).FontStyleLocalizedName);
+            CheckComboBoxItemText(Named<ComboBox>(text, "FontWeightPicker"), item => ((FontWeightItem)item).FontWeightLocalizedName);
+            Check(new FontStyleItem().ToString() == string.Empty && new FontWeightItem().ToString() == string.Empty,
+                "Unconfigured font-choice string representations are empty rather than CLR type names.");
+            CheckInputLabel(text, "CustomSearchUrl", "CustomSearchUrlLabel");
+            var advanced = await SettingsAsync<AdvancedSettingsPage>(host.Page, "Advanced");
+            foreach (var name in new[] { "ShowStatusBarToggleSwitch", "EnableSmartCopyToggleSwitch", "EnableSessionSnapshotToggleSwitch",
+                "AlwaysOpenNewWindowToggleSwitch", "ExitWhenLastTabClosedToggleSwitch" }) CheckSwitchName(advanced, name);
+            CheckInputLabel(advanced, "LanguagePicker", "LanguagePreferenceSettingsTitle");
+            CheckComboBoxItemText(Named<ComboBox>(advanced, "LanguagePicker"), item => ((LanguageItem)item).Name);
+            Check(new LanguageItem().ToString() == string.Empty,
+                "An unconfigured language-choice string representation is empty rather than a CLR type name.");
+            var personalization = await SettingsAsync<PersonalizationSettingsPage>(host.Page, "Personalization");
+            CheckSwitchName(personalization, "AccentColorToggle");
+            CheckInputLabel(personalization, "BackgroundTintOpacitySlider", "TintOpacitySettingsLabel");
+            CheckInputLabel(personalization, "AccentColorPicker", "AccentColorSettingsLabel");
+        }
+        finally { await CloseSettingsAsync(host.Page); }
+    }
+
+    private static void CheckSwitchName(Page page, string name)
+    {
+        var control = Named<ToggleSwitch>(page, name);
+        var peer = FrameworkElementAutomationPeer.CreatePeerForElement(control);
+        var expected = control.OnContent?.ToString();
+        Check(peer != null && !string.IsNullOrWhiteSpace(expected) && peer.GetName() == expected &&
+            peer.GetPattern(PatternInterface.Toggle) is IToggleProvider,
+            "The actual default switch peer exposes its localized setting name independently of its Raw template text: " + name);
+    }
+
+    private static void CheckInputLabel(Page page, string name, string labelName)
+    {
+        var control = Named<FrameworkElement>(page, name);
+        var label = Named<TextBlock>(page, labelName);
+        var peer = FrameworkElementAutomationPeer.CreatePeerForElement(control);
+        Check(peer != null && !string.IsNullOrWhiteSpace(label.Text) && peer.GetName() == label.Text &&
+            ReferenceEquals(AutomationProperties.GetLabeledBy(control), label),
+            "The actual input automation peer is labeled by its existing localized visible title: " + name);
+    }
+
+    private static void CheckComboBoxItemText(ComboBox combo, Func<object, string> localizedCaption)
+    {
+        Check(combo.ItemTemplate != null && string.IsNullOrEmpty(combo.DisplayMemberPath) && combo.IsTextSearchEnabled && !combo.IsDropDownOpen,
+            "The actual Settings choice exercises its existing closed, templated string-fallback path: " + combo.Name);
+        foreach (var item in combo.Items)
+        {
+            var expected = localizedCaption(item);
+            Check(!string.IsNullOrWhiteSpace(expected) && item.ToString() == expected,
+                "Every actual choice supplies its localized display caption to native string conversion: " + combo.Name);
+            // This native item owner has no applied/realized item template. Its
+            // default peer must obtain the label from the actual model content.
+            var unrealized = new ComboBoxItem { Content = item };
+            var itemPeer = new ComboBoxItemAutomationPeer(unrealized);
+            Check(!unrealized.IsLoaded && itemPeer.GetName() == expected,
+                "The actual unrealized item peer exposes the localized model caption, not its CLR type: " + combo.Name);
+        }
+        var peer = FrameworkElementAutomationPeer.CreatePeerForElement(combo);
+        Check(!combo.IsEditable && peer?.GetPattern(PatternInterface.Value) == null,
+            "A non-editable Settings choice exposes Selection rather than the editable Value pattern: " + combo.Name);
+        var selection = peer?.GetPattern(PatternInterface.Selection) as ISelectionProvider;
+        var selected = selection?.GetSelection();
+        Check(combo.SelectedItem != null && selected?.Length == 1,
+            "The actual closed choice exposes exactly its selected item through Selection: " + combo.Name);
+        var selectedPeer = new ProviderPeerAccess(combo).Resolve(selected[0]);
+        var selectedItem = selectedPeer?.GetPattern(PatternInterface.SelectionItem) as ISelectionItemProvider;
+        Check(selectedPeer?.GetName() == localizedCaption(combo.SelectedItem) && selectedItem?.IsSelected == true,
+            "The actual selected-item peer exposes the localized caption independently of the setting Name: " + combo.Name +
+            "; actual=" + selectedPeer?.GetName() + "; expected=" + localizedCaption(combo.SelectedItem));
+    }
+
+    private sealed partial class ProviderPeerAccess(FrameworkElement owner) : FrameworkElementAutomationPeer(owner)
+    {
+        internal AutomationPeer Resolve(IRawElementProviderSimple provider) => PeerFromProvider(provider);
+    }
+
     internal static async Task CheckDecorativeButtonTextAsync(ButtonBase button, params string[] partNames)
     {
         // The replace toggle swaps its string for a FontIcon immediately before
