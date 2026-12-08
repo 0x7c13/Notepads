@@ -61,7 +61,7 @@ internal interface ISessionController : IDisposable
 
     Task<bool> SaveSessionAsync(Action actionAfterSaving = null, CancellationToken cancellationToken = default);
 
-    void StartSessionBackup(bool startImmediately = false);
+    void StartSessionBackup();
 
     void StopSessionBackup();
 
@@ -71,6 +71,7 @@ internal interface ISessionController : IDisposable
     Task DrainAsync();
 
     Task ClearSessionDataAsync();
+    Task ClearSessionDataAsync(CancellationToken cancelBeforeCommit);
 
     Task<bool> PrepareExplicitCloseAsync(IReadOnlyCollection<Guid> editorIds, ICollection<Guid> closed = null);
 

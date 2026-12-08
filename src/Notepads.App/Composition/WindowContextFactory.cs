@@ -25,6 +25,6 @@ internal static class WindowContextFactory
         var service = new SessionService(scope, prefix + "NotepadsSessionData.json", InstanceCatalog.GetLiveInstanceIds);
         return new WindowContext(BootstrapContext.ApplicationName, bootstrap.InstanceId, bootstrap.IsPrimaryInstance,
             scope.OwnerId, dispatcher, service, registry.Register, bootstrap.ReleaseInstanceOwnership,
-            bootstrap.WindowMove, bootstrap.ProtocolScheme);
+            bootstrap.WindowMove, bootstrap.ProtocolScheme, bootstrap.CompleteWindowMove);
     }
 }

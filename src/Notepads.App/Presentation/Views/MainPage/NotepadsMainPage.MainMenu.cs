@@ -94,8 +94,14 @@ public sealed partial class NotepadsMainPage
         MenuPrintAllButton.IsEnabled = PrintManager.IsSupported() && NotepadsCore.HasPrintableTabs();
     }
 
+    private long _openRecentRequest;
+
     private async Task BuildOpenRecentButtonSubItemsAsync()
     {
+        if (_viewClosed) return;
+        var request = ++_openRecentRequest;
+        var recent = await MRUService.GetMostRecentlyUsedListAsync(top: 10);
+        if (_viewClosed || request != _openRecentRequest) return;
         var openRecentSubItem = new MenuFlyoutSubItem
         {
             Text = _resourceLoader.GetString("MainMenu_Button_Open_Recent/Text"),
@@ -105,7 +111,7 @@ public sealed partial class NotepadsMainPage
 
         var MRUFileList = new HashSet<string>();
 
-        foreach (var item in await MRUService.GetMostRecentlyUsedListAsync(top: 10))
+        foreach (var item in recent)
         {
             if (item is StorageFile file)
             {
@@ -126,6 +132,7 @@ public sealed partial class NotepadsMainPage
             }
         }
 
+        if (_viewClosed || request != _openRecentRequest) return;
         var oldOpenRecentSubItem = MainMenuButtonFlyout.Items?.FirstOrDefault(i => i.Name == openRecentSubItem.Name);
         if (oldOpenRecentSubItem != null)
         {

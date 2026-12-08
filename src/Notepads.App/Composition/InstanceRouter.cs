@@ -31,14 +31,19 @@ internal sealed class InstanceRouter(Action<BootstrapContext> startApplication, 
             catch (AbandonedMutexException) { /* A terminated entrant no longer owns the gate. */ }
             try
             {
-                var existing = GetLastActiveInstance();
+                var instances = AppInstance.GetInstances();
+                var familyName = Package.Current.Id.FamilyName;
+                var existing = GetLastActiveInstance(instances.Where(instance => !PendingWindowMove.Exists(familyName, instance.Key)));
                 var newWindow = ApplicationSettingsStore.Read(SettingsKey.AlwaysOpenNewWindowBool) is true;
                 var prelaunch = args is LaunchActivatedEventArgs { PrelaunchActivated: true };
-                var discardPrelaunch = prelaunch && (existing != null || newWindow);
+                var discardPrelaunch = prelaunch && (instances.Count != 0 || newWindow);
                 bootstrap = new BootstrapContext(discardPrelaunch, windowMove, protocolScheme);
                 if (windowMove != null)
                 {
                     target = AppInstance.FindOrRegisterInstanceForKey(windowMove.TransferId.ToString());
+                    // Publish before another ordinary activation can discover
+                    // this registered GUID. Dedicated transfer replays still route.
+                    if (target.IsCurrentInstance) bootstrap.MarkWindowMovePending(familyName);
                 }
                 else if (discardPrelaunch)
                 {
@@ -66,10 +71,9 @@ internal sealed class InstanceRouter(Action<BootstrapContext> startApplication, 
         else target.RedirectActivationTo();
     }
 
-    private static AppInstance GetLastActiveInstance()
+    private static AppInstance GetLastActiveInstance(System.Collections.Generic.IEnumerable<AppInstance> candidates)
     {
-        var instances = AppInstance.GetInstances();
-        if (instances.Count < 2) return instances.FirstOrDefault();
+        var instances = candidates.ToArray();
         // Missing or incorrectly typed last-active metadata must not open a new
         // window while reuse is enabled; it is only a routing hint.
         var active = ApplicationSettingsStore.Read(SettingsKey.ActiveInstanceIdStr) as string;

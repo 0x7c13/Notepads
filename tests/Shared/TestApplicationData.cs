@@ -67,7 +67,7 @@ internal sealed class TestApplicationData
         var command = activation switch
         {
             LaunchActivatedEventArgs launch => launch.Arguments ?? "",
-            { Kind: ActivationKind.Protocol } when protocolArguments != null => protocolArguments,
+            { Kind: ActivationKind.Protocol or ActivationKind.File } when protocolArguments != null => protocolArguments,
             _ => throw new InvalidOperationException("Only explicitly owned test activation is supported.")
         };
         const string prefix = "--test-run ";

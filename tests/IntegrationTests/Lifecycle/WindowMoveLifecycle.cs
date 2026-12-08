@@ -10,7 +10,11 @@ using System.Linq;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Notepads;
 using Notepads.Features.Sessions.Contracts;
+using Notepads.Composition;
+using Notepads.Features.Preferences;
+using Notepads.Infrastructure.Settings;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Views.MainPage;
 using Notepads.Presentation.Workspace.Activation;
@@ -33,6 +37,26 @@ internal static class WindowMoveLifecycle
 
     internal static void Configure()
     {
+        NotepadsMainPage.BeforeWindowMoveImport = async () =>
+        {
+            var root = ApplicationData.Current.LocalFolder.Path;
+            var gate = Path.Combine(root, "pending-move-import-gate.txt");
+            if (!File.Exists(gate)) return;
+            var instance = ((App)Application.Current).TestInstanceKey;
+            if (!PendingWindowMove.Exists(Package.Current.Id.FamilyName, instance))
+                throw new InvalidOperationException("The registered receiver has no pending routing marker.");
+            using var process = Process.GetCurrentProcess();
+            var startTicks = process.StartTime.ToUniversalTime().Ticks;
+            var receipt = Path.Combine(root, $"pending-move-import-{process.Id}-{startTicks:D19}.txt");
+            File.WriteAllText(receipt + ".tmp", ApplicationSettingsStore.Read(SettingsKey.ActiveInstanceIdStr) as string ?? "");
+            File.Move(receipt + ".tmp", receipt);
+            var deadline = DateTime.UtcNow.AddSeconds(60);
+            while (File.Exists(gate))
+            {
+                if (DateTime.UtcNow > deadline) throw new TimeoutException("The lifecycle runner did not release pending import.");
+                await Task.Delay(25);
+            }
+        };
         TestLauncher.DataLaunch = async (uri, options, data) =>
         {
             if (uri.Scheme != "notepads-integration-tests" ||
@@ -57,6 +81,12 @@ internal static class WindowMoveLifecycle
         if (action == "measure-move-state")
         {
             await MeasureCaptureAsync(page);
+        }
+        else if (action == "close-routing-file")
+        {
+            if (page.TestCore.GetSelectedReadyEditor()?.EditingFile?.Name != "pending-routing-file.npdtest")
+                throw new InvalidOperationException("The ordinary file activation did not select its routing fixture.");
+            await page.TestCloseTabAsync(page.TestCore.GetSelectedTab());
         }
         else if (action == "move-last-tab")
         {
@@ -117,7 +147,14 @@ internal static class WindowMoveLifecycle
             var tab = core.GetSelectedTab();
             core.SwitchTo(previous);
             var watch = Stopwatch.StartNew();
-            if (!await core.MoveTabToNewWindowAsync(tab) || core.ContainsTab(tab) || core.GetSelectedTab() != previous)
+            var moved = await core.MoveTabToNewWindowAsync(tab);
+            var selected = core.GetSelectedReadyEditor();
+            // The gated routing case deliberately opens a file during this move.
+            // Its explicit selection may supersede the earlier background tab.
+            var activatedFixture = selected?.EditingFile?.Name == "pending-routing-file.npdtest" &&
+                selected.GetText() == "ordinary activation while a receiver is pending";
+            if (!moved || core.ContainsTab(tab) || !core.ContainsTab(previous) ||
+                core.GetSelectedTab() != previous && !activatedFixture)
                 throw new InvalidOperationException("The real broker move did not commit only the background source tab.");
             MoveMilliseconds = watch.Elapsed.TotalMilliseconds;
             Verified = true;

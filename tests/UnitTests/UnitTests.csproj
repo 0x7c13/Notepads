@@ -21,6 +21,7 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../src/Notepads.App/Composition/PendingWindowMove.cs" />
     <Compile Include="../../src/Notepads.App/Infrastructure/Settings/SessionSnapshotSettingStore.cs" />
     <Compile Include="../../src/Notepads.App/Infrastructure/Settings/SearchTemplateValidator.cs" />
     <Compile Include="../../src/Notepads.App/Presentation/Controls/Dialog/DialogQueue.cs" />

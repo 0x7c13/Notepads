@@ -20,10 +20,12 @@ using Notepads.Presentation.Views.MainPage;
 using Notepads.Presentation.Workspace;
 using NotepadsTestIsolation;
 using Windows.ApplicationModel.Activation;
+using Windows.Storage;
 using Windows.UI.Core;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Media;
+using WinRT;
 
 namespace NotepadsIntegrationTests;
 
@@ -72,7 +74,11 @@ internal static class LifecycleProbe
                 else
                 {
                     BindPage();
-                    await ReadyAsync();
+                    var activatedFile = args.Kind == ActivationKind.File ?
+                        args.As<IFileActivatedEventArgs>().Files.OfType<StorageFile>().LastOrDefault() : null;
+                    if (args.Kind == ActivationKind.File && activatedFile == null)
+                        throw new InvalidOperationException("The file activation probe requires a real incoming StorageFile.");
+                    await ReadyAsync(activatedFile);
                     if (LifecycleProgram.Phase == "--lifecycle-seed") await SeedAsync();
                     Publish(LifecycleProgram.Phase == "--lifecycle-seed" ? "seeded" : "ready");
                 }
@@ -109,15 +115,23 @@ internal static class LifecycleProbe
         };
     }
 
-    private static async Task ReadyAsync()
+    private static async Task ReadyAsync(StorageFile activatedFile = null, Action onReadinessBlocked = null)
     {
         if (_page == null) throw new InvalidOperationException("A real activation did not create the workspace.");
+        if (activatedFile != null)
+        {
+            // A previous document's first paint is already complete on reuse.
+            // Observe the actual activation binding; never open/select it here.
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            while (_page.TestCore.GetSelectedReadyEditor()?.EditingFile?.IsEqual(activatedFile) != true)
+            {
+                if (DateTime.UtcNow > deadline)
+                    throw new TimeoutException("The file activation did not select its incoming StorageFile: " + activatedFile.Name);
+                await Task.Delay(25);
+            }
+        }
         await FirstPaint.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        var frame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        void Rendering(object sender, object args) => frame.TrySetResult(true);
-        CompositionTarget.Rendering += Rendering;
-        try { await frame.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
-        finally { CompositionTarget.Rendering -= Rendering; }
+        await NextFrameAsync();
         // The first XAML render can precede the broker's visibility notification.
         // Observe presentation without activating the window from the test probe.
         var visible = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -131,12 +145,73 @@ internal static class LifecycleProbe
             if (!Window.Current.Visible) await visible.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally { Window.Current.VisibilityChanged -= VisibilityChanged; }
+        // FirstPaint belongs to this process's first selected document. A reused
+        // activation can bind its new editor before that editor's native paint
+        // consumes viewport restoration; one XAML frame does not prove readiness.
+        var readyDeadline = DateTime.UtcNow.AddSeconds(20);
+        while (true)
+        {
+            var editor = _page.TestCore.GetSelectedReadyEditor() as TextEditor;
+            var view = editor == null ? null : (WinUIEditor.EditorBaseControl)((Grid)editor.TestNativeCore.Content).Children[0];
+            var matches = activatedFile == null || editor?.EditingFile?.IsEqual(activatedFile) == true;
+            var enabled = editor?.TestNativeCore.IsEnabled == true;
+            var readOnly = view?.Editor.ReadOnly ?? true;
+            var viewportPending = view?.IsViewportRestorePending ?? true;
+            if (matches && enabled && !readOnly && !viewportPending) break;
+            if (DateTime.UtcNow > readyDeadline)
+                throw new TimeoutException($"The selected native editor did not become ready: matchesIncoming={matches}, " +
+                    $"enabled={enabled}, nativeReadOnly={readOnly}, viewportRestorePending={viewportPending}, " +
+                    $"selectedFile={editor?.EditingFile?.Name ?? "(untitled or absent)"}, incomingFile={activatedFile?.Name ?? "(none)"}.");
+            onReadinessBlocked?.Invoke();
+            await Task.Delay(25);
+        }
         _readyTicks = Stopwatch.GetTimestamp();
-        if (_page.TestCore.GetSelectedReadyEditor() is not TextEditor editor || !editor.TestNativeCore.IsEnabled)
-            throw new InvalidOperationException("The selected editor is not editable.");
-        var view = (WinUIEditor.EditorBaseControl)((Grid)editor.TestNativeCore.Content).Children[0];
-        if (view.Editor.ReadOnly || view.IsViewportRestorePending) throw new InvalidOperationException("The selected native editor is not ready for editing.");
         _page.TestController.StopSessionBackup();
+    }
+
+    private static async Task NextFrameAsync()
+    {
+        var frame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Rendering(object sender, object args) => frame.TrySetResult(true);
+        CompositionTarget.Rendering += Rendering;
+        try { await frame.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        finally { CompositionTarget.Rendering -= Rendering; }
+    }
+
+    private static async Task VerifyReadySelectionWaitAsync()
+    {
+        if (!FirstPaint.Task.IsCompletedSuccessfully || _page.TestCore.GetSelectedReadyEditor() is not TextEditor editor)
+            throw new InvalidOperationException("The readiness regression requires an already painted selected editor.");
+        var view = (WinUIEditor.EditorBaseControl)((Grid)editor.TestNativeCore.Content).Children[0];
+        var readOnly = view.Editor.ReadOnly;
+        if (readOnly || view.IsViewportRestorePending)
+            throw new InvalidOperationException("The readiness regression must start from an editable native document.");
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task readiness = null;
+        try
+        {
+            view.Editor.ReadOnly = true;
+            readiness = ReadyAsync(editor.EditingFile, () => blocked.TrySetResult());
+            await Task.WhenAny(blocked.Task, readiness).WaitAsync(TimeSpan.FromSeconds(10));
+            if (!blocked.Task.IsCompletedSuccessfully || readiness.IsCompleted)
+                throw new InvalidOperationException("Readiness must observe the actual blocked native state before editing is released.",
+                    readiness.Exception?.GetBaseException());
+            view.Editor.ReadOnly = false;
+            await readiness.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            view.Editor.ReadOnly = readOnly;
+            if (readiness is { IsCompletedSuccessfully: false }) _ = ObserveReadinessAsync(readiness);
+        }
+
+        static async Task ObserveReadinessAsync(Task pending)
+        {
+            // ReadyAsync already owns bounded waits. Cleanup observes a late
+            // failure without adding a second timeout or replacing the diagnosis.
+            try { await pending.ConfigureAwait(false); }
+            catch { }
+        }
     }
 
     private static async Task SeedAsync()
@@ -209,7 +284,9 @@ internal static class LifecycleProbe
                                 if (action.StartsWith("stale-active-", StringComparison.Ordinal))
                                     ApplicationSettingsStore.Write(SettingsKey.ActiveInstanceIdStr, Guid.Parse(action.AsSpan("stale-active-".Length)).ToString());
                                 if (action.StartsWith("focus", StringComparison.Ordinal)) Window.Current.Activate();
+                                if (action == "verify-ready-selection") await VerifyReadySelectionWaitAsync();
                                 await WindowMoveLifecycle.CommandAsync(_page, action);
+                                await SessionSnapshotSettingLifecycle.CommandAsync(_page, action);
                                 Publish(action, commandId: commandId);
                             }
                         }
@@ -249,6 +326,11 @@ internal static class LifecycleProbe
             HasWorkspace = app.TestHasWorkspace, Primary = app.TestOwnsPrimaryWorkspace, Visible = Window.Current.Visible,
             ActiveInstance = ApplicationSettingsStore.Read(SettingsKey.ActiveInstanceIdStr) as string,
             Instance = app.TestInstanceKey, ClipboardFlushes = TestClipboard.FlushCount,
+            RoutingReady = app.TestRoutingReady,
+            PendingWindowMove = app.TestPendingWindowMove,
+            SnapshotEnabled = ApplicationPreferences.IsSessionSnapshotEnabled,
+            SnapshotBackupEnabled = _page?.TestSessionBackupEnabled ?? false,
+            SnapshotRevision = ApplicationPreferences.CurrentSessionSnapshotSetting.Revision.ToString("N"),
             FirstPaintTicks = _paintTicks, ReadyTicks = _readyTicks, ActivationTicks = _activationTicks,
             PrivateBytes = process.PrivateMemorySize64, CpuMilliseconds = process.TotalProcessorTime.TotalMilliseconds,
             TextHash = editor == null ? null : Hash(editor.GetText()), Tabs = _page?.TestCore.GetTabCount() ?? 0,
@@ -294,6 +376,11 @@ internal sealed class LifecycleObservation
     public long PrivateBytes { get; set; }
     public double CpuMilliseconds { get; set; }
     public string TextHash { get; set; }
+    public bool RoutingReady { get; set; }
+    public bool PendingWindowMove { get; set; }
+    public bool SnapshotEnabled { get; set; }
+    public bool SnapshotBackupEnabled { get; set; }
+    public string SnapshotRevision { get; set; }
     public int Tabs { get; set; }
     public long FirstVisibleLine { get; set; }
     public bool MoveVerified { get; set; }

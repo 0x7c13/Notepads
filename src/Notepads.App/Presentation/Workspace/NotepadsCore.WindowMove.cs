@@ -21,6 +21,8 @@ namespace Notepads.Presentation.Workspace;
 
 public sealed partial class NotepadsCore
 {
+    internal Func<Task> WindowMoveReceiptPublished { get; set; }
+
     public bool CanMoveTabToNewWindow(WorkspaceTab tab) => !_disposed && !IsClosing && tab != null && ContainsTab(tab) &&
         tab.ReadyEditor is TextEditor { IsMovingToWindow: false } && !_transfers.ContainsKey(tab.Id);
 
@@ -65,7 +67,7 @@ public sealed partial class NotepadsCore
                     {
                         cancellation.ThrowIfCancellationRequested();
                         if (!await WindowMoveStore.IsPendingAsync(token, cancellation))
-                            throw new IOException("The receiving window retired its move request.");
+                            break; // The common fence resolves received, closed/reset and uncertain evidence.
                         await Task.Delay(50, cancellation);
                     }
                 }
@@ -168,6 +170,17 @@ public sealed partial class NotepadsCore
             if (result.Kind != WorkspaceFileOpenKind.Created)
                 throw result.Error ?? new OperationCanceledException("The receiving window was closed.");
         }
-        finally { sourcePin?.Dispose(); }
+        finally
+        {
+            sourcePin?.Dispose();
+            // Source cleanup can run immediately after receipt publication while
+            // this reader still pins state.bin. Whichever side runs last retires it.
+            try
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                await WindowMoveStore.TryCleanupAsync(token, cleanup.Token);
+            }
+            catch (Exception error) { LoggingService.LogException(error); }
+        }
     }
 }

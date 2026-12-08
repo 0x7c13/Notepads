@@ -91,7 +91,8 @@ public sealed partial class App : Application
             return;
         }
 
-        ApplicationSettingsStore.Write(SettingsKey.ActiveInstanceIdStr, _bootstrap.InstanceId.ToString());
+        if (_bootstrap.IsRoutingReady)
+            ApplicationSettingsStore.Write(SettingsKey.ActiveInstanceIdStr, _bootstrap.InstanceId.ToString());
         bool rootFrameCreated = false;
 
         if (Window.Current.Content is not Frame rootFrame)

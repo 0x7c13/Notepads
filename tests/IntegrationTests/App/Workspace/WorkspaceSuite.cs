@@ -91,7 +91,9 @@ internal static class WorkspaceSuite
                 {
                     await WorkspaceStartupTests.RunAsync(log);
                     await WorkspaceActivationTests.RunAsync(log);
+                    await SessionSnapshotSettingTests.RunAsync(log);
                     await DialogQueueTests.RunAsync(log);
+                    await WorkspaceShutdownTests.RunAsync(log);
                 }
             }
             var currentTokens = StorageApplicationPermissions.FutureAccessList.Entries.ToDictionary(entry => entry.Token, entry => entry.Metadata, StringComparer.Ordinal);

@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -46,25 +47,20 @@ public sealed partial class NotepadsMainPage : Page
 
     private bool _loaded = false;
     private bool _startupStarted;
-    private bool _lastTabMovedToAnotherInstance = false;
     private bool _isAppClosing;
     private volatile bool _viewClosed;
     private volatile bool _viewEventsBound;
+    private bool _lifecycleEventsBound;
     private WindowContext _context;
     private SettingsContext _settingsContext;
     private Window _window;
-    private bool _isLastTabCloseInProgress;
     private bool _recoveryFolderDialogOpen;
     private SessionRecoveryOutcome? _lastNotifiedRecoveryOutcome;
     private int _lastNotifiedUnrecoveredCount;
-    private int _closeDecisionCount;
-    private bool _enabledBeforeCloseDecisions;
-    private readonly HashSet<Guid> _closingTextEditors = new();
-    private Task _tabCloseTail = Task.CompletedTask;
 
-    private INotepadsCore _notepadsCore;
+    private NotepadsCore _notepadsCore;
 
-    private INotepadsCore NotepadsCore
+    private NotepadsCore NotepadsCore
     {
         get
         {
@@ -153,11 +149,30 @@ public sealed partial class NotepadsMainPage : Page
         ApplicationPreferences.OnSessionBackupAndRestoreOptionChanged += OnSessionBackupAndRestoreOptionChanged;
 
         Windows.UI.Core.Preview.SystemNavigationManagerPreview.GetForCurrentView().CloseRequested += MainPage_CloseRequested;
+        // Startup may wait on recovery, external-file dialogs or MRU I/O. Window
+        // lifecycle changes must already be observed during those awaits.
+        BindApplicationLifecycleEvents();
     }
 
     private void MainPage_Loaded(object sender, RoutedEventArgs e) => BindViewEvents();
 
     private void MainPage_Unloaded(object sender, RoutedEventArgs e) => UnbindViewEvents();
+
+    private void BindApplicationLifecycleEvents()
+    {
+        if (_lifecycleEventsBound || _viewClosed) return;
+        _lifecycleEventsBound = true;
+        Application.Current.EnteredBackground += App_EnteredBackground;
+        _window.CoreWindow.Activated += CoreWindow_Activated;
+    }
+
+    private void UnbindApplicationLifecycleEvents()
+    {
+        if (!_lifecycleEventsBound) return;
+        _lifecycleEventsBound = false;
+        Application.Current.EnteredBackground -= App_EnteredBackground;
+        _window.CoreWindow.Activated -= CoreWindow_Activated;
+    }
 
     private void BindViewEvents()
     {
@@ -252,6 +267,11 @@ public sealed partial class NotepadsMainPage : Page
     private async void OnWindowClosed(object sender, Windows.UI.Core.CoreWindowEventArgs args) => await DisposeWindowAsync();
 
     private Task _windowDisposal;
+    private sealed record FailedWorkspaceRetirement(ISessionController Sessions, INotepadsCore Core, WindowContext Context, Exception Failure);
+    // Writers already have process roots in SessionScopeLease.Writers. Keep the
+    // remaining reader/native dependency graph rooted after an unproved drain,
+    // even though its disposed participant leaves the live suspension registry.
+    private static readonly ConcurrentBag<FailedWorkspaceRetirement> FailedWorkspaceRetirements = new();
 
     private Task DisposeWindowAsync()
     {
@@ -272,15 +292,17 @@ public sealed partial class NotepadsMainPage : Page
     {
         _viewClosed = true;
         _isAppClosing = true;
+        NotificationCenter.Instance.ClearNotificationDelegate(this);
+        try { StatusNotification?.Retire(); }
+        catch (Exception error) { LoggingService.LogException(error); }
         _activationReady.TrySetResult(false);
         _activationLifetime.Cancel();
         ApplicationPreferences.OnSessionBackupAndRestoreOptionChanged -= OnSessionBackupAndRestoreOptionChanged;
         UnbindViewEvents();
         Loaded -= MainPage_Loaded;
         Unloaded -= MainPage_Unloaded;
-        Application.Current.EnteredBackground -= App_EnteredBackground;
+        UnbindApplicationLifecycleEvents();
         Windows.UI.Core.Preview.SystemNavigationManagerPreview.GetForCurrentView().CloseRequested -= MainPage_CloseRequested;
-        _window.CoreWindow.Activated -= CoreWindow_Activated;
         _window.Closed -= OnWindowClosed;
         var sessions = _sessionManager;
         if (sessions != null)
@@ -293,13 +315,16 @@ public sealed partial class NotepadsMainPage : Page
         {
             if (sessions != null) await sessions.DrainAsync();
             if (_notepadsCore != null) await _notepadsCore.DisposeAsync();
+            if (_context.WindowMove != null) await RetireWindowMoveRequestAsync(_context.WindowMove);
             await _activationTail;
             // Keep OS writer ownership until native journals, drops and
             // captured transfers have all completed their shutdown.
             await _context.Sessions.DisposeAsync();
+            _context.ReleaseInstanceOwnership();
         }
         catch (Exception ex)
         {
+            FailedWorkspaceRetirements.Add(new(sessions, _notepadsCore, _context, ex));
             LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to drain closed workspace: {ex}");
         }
         finally
@@ -354,7 +379,9 @@ public sealed partial class NotepadsMainPage : Page
             {
                 // Queue discovery before the first yield so a simultaneous close
                 // captures the admitted recovery roster. Discovery binds authority.
-                SessionController.IsBackupEnabled = true;
+                // Activation binds before Loaded and can already own a pending
+                // setting or fault fence. Discovery must preserve that authority.
+                if (!SnapshotSettingOwnsBackup) SessionController.IsBackupEnabled = true;
                 await SessionController.LoadLastSessionAsync();
                 if (!await CanContinueAfterCloseAsync()) return;
                 ShowRecoveryOutcome();
@@ -364,21 +391,20 @@ public sealed partial class NotepadsMainPage : Page
                 if (_viewClosed) return;
                 LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to load last session: {ex}");
 
-                AnalyticsService.TrackEvent("SessionManager_FailedToLoadLastSession_SessionDataCorruptedException",
-                    new Dictionary<string, string> { { "Exception", ex.Message } });
+                AnalyticsService.TrackEvent("SessionManager_FailedToLoadLastSession_SessionDataCorruptedException");
+                if (!await CanContinueAfterCloseAsync()) return;
                 NotificationCenter.Instance.PostNotification(
                     _resourceLoader.GetString("SessionBackup_NotificationMsg_RecoveryBlocked"), 7000);
-                var sessionCorruptionErrorDialog = new SessionCorruptionErrorDialog(
-                    recoveryAction: async () => await SessionController.OpenSessionBackupFolderAsync());
-                await DialogManager.OpenDialogAsync(sessionCorruptionErrorDialog, awaitPreviousDialog: false);
+                await OfferRecoveryFolderAsync(recoveryBlocked: false);
             }
             catch (Exception ex) // Catch all other exceptions
             {
                 if (_viewClosed) return;
                 LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to load last session: {ex}");
+                AnalyticsService.TrackEvent("SessionManager_FailedToLoadLastSession_UnhandledException");
+                if (!await CanContinueAfterCloseAsync()) return;
                 NotificationCenter.Instance.PostNotification(
                     _resourceLoader.GetString("SessionBackup_NotificationMsg_RecoveryIncomplete"), 7000);
-                AnalyticsService.TrackEvent("SessionManager_FailedToLoadLastSession_UnhandledException", new Dictionary<string, string>() { { "Exception", ex.Message } });
             }
         }
         else
@@ -386,18 +412,24 @@ public sealed partial class NotepadsMainPage : Page
             try { await SessionController.InitializeAuthorityAsync(); }
             catch (Exception ex)
             {
+                if (_viewClosed) return;
                 LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Recovery authority is unavailable: {ex}");
+                if (!await CanContinueAfterCloseAsync()) return;
                 NotificationCenter.Instance.PostNotification(
                     _resourceLoader.GetString("SessionBackup_NotificationMsg_RecoveryBlocked"), 7000);
             }
         }
 
         if (!await CanContinueAfterCloseAsync()) return;
-        if (ApplicationPreferences.IsSessionSnapshotEnabled)
+        // Convergence or a fault retry owns backup authority across startup's
+        // awaits. A plain startup peek may initialize only an unowned setting.
+        if (!SnapshotSettingOwnsBackup)
         {
-            SessionController.IsBackupEnabled = true;
-            SessionController.StartSessionBackup();
+            var snapshotEnabled = false;
+            if (!ApplicationPreferences.IsSessionSnapshotEnabled || TryPeekSessionSnapshotEnabled(out snapshotEnabled))
+                SessionController.IsBackupEnabled = snapshotEnabled;
         }
+        ReconcileSessionBackupTimer();
 
         _activationReady.TrySetResult(true);
         await _activationTail;
@@ -405,7 +437,7 @@ public sealed partial class NotepadsMainPage : Page
         if (_windowMoveReceiverRetired)
         {
             await DisposeWindowAsync();
-            Application.Current.Exit();
+            ExitApplication();
             return;
         }
         if (!await CanContinueAfterCloseAsync()) return;
@@ -418,6 +450,10 @@ public sealed partial class NotepadsMainPage : Page
             }
             _loaded = true;
         }
+        // A receiver whose consolidation was refused becomes a normal window
+        // only after startup successfully installs its editable fallback tab.
+        if (_context.WindowMove != null && !_context.IsRoutingReady && NotepadsCore.GetSelectedReadyEditor() != null)
+            CompleteWindowMoveRouting();
 
         // Not awaited: collects what crashes, terminal saves and snapshot-off sessions left behind.
         _ = SessionController.RunStartupMaintenanceAsync();
@@ -426,43 +462,74 @@ public sealed partial class NotepadsMainPage : Page
         await BuildOpenRecentButtonSubItemsAsync();
         if (!await CanContinueAfterCloseAsync()) return;
 
-        Application.Current.EnteredBackground -= App_EnteredBackground;
-        Application.Current.EnteredBackground += App_EnteredBackground;
-
-        Window.Current.CoreWindow.Activated -= CoreWindow_Activated;
-        Window.Current.CoreWindow.Activated += CoreWindow_Activated;
+        ReconcileSessionBackupTimer();
     }
+
+    private static async Task<bool> ConsolidateWindowAsync()
+    {
+        var handled = false;
+        BeforeWindowConsolidation(ref handled);
+        return handled || await ApplicationView.GetForCurrentView().TryConsolidateAsync();
+    }
+
+    static partial void BeforeWindowConsolidation(ref bool handled);
+
+    private static void ExitApplication()
+    {
+        var handled = false;
+        BeforeApplicationExit(ref handled);
+        if (!handled) Application.Current.Exit();
+    }
+
+    // The isolated host can observe process exit after the real workspace drain.
+    static partial void BeforeApplicationExit(ref bool handled);
 
     private async void App_EnteredBackground(object sender, Windows.ApplicationModel.EnteredBackgroundEventArgs e)
     {
         var deferral = e.GetDeferral();
+        try { await SaveSessionOnEnteredBackgroundAsync(); }
+        finally { deferral.Complete(); }
+    }
+
+    private async Task SaveSessionOnEnteredBackgroundAsync()
+    {
+        var failuresAtEntry = _sessionBackupFailureNotificationCount;
+        var settingGeneration = _snapshotSettingRequest.Generation;
         try
         {
             if (_viewClosed || _isAppClosing || _isLastTabCloseInProgress) return;
             // A window hidden without being activated still holds the setting it last read.
-            if (ApplicationPreferences.RefreshSessionSnapshotSetting())
+            if (!TryRefreshSessionSnapshotSetting(out var changed)) return;
+            if (changed || _snapshotSettingRetryPending)
             {
-                SessionController.IsBackupEnabled = ApplicationPreferences.IsSessionSnapshotEnabled;
                 // Turned off elsewhere: clear as activation would, before the app can suspend.
-                if (!ApplicationPreferences.IsSessionSnapshotEnabled)
-                    await ApplySessionSnapshotSettingAsync(false, offerRecoveryFolder: false);
+                await ApplySessionSnapshotSettingAsync(SnapshotSettingNotificationPolicy.Automatic);
             }
+            // A deferred intent is waiting for the user's modal decision. Do
+            // not retain an OS background deferral while waiting for that dialog.
+            if (_snapshotSettingDeferred) return;
+            if (_snapshotSettingRunning) await _snapshotSettingTask;
+            if (_viewClosed || _isAppClosing || _isLastTabCloseInProgress) return;
+            settingGeneration = _snapshotSettingRequest.Generation;
             if (ApplicationPreferences.IsSessionSnapshotEnabled && SessionController.IsBackupEnabled &&
                 !await SessionController.SaveSessionAsync())
             {
-                if (!_viewClosed) ShowSessionBackupFailureNotification();
+                if (CanReportBackgroundBackupFailure(settingGeneration) &&
+                    failuresAtEntry == _sessionBackupFailureNotificationCount) ShowSessionBackupFailureNotification();
             }
         }
         catch (Exception ex)
         {
             LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to back up session in the background: {ex.Message}");
-            if (!_viewClosed) ShowSessionBackupFailureNotification();
-        }
-        finally
-        {
-            deferral.Complete();
+            if (CanReportBackgroundBackupFailure(settingGeneration) &&
+                failuresAtEntry == _sessionBackupFailureNotificationCount) ShowSessionBackupFailureNotification();
         }
     }
+
+    private bool CanReportBackgroundBackupFailure(long settingGeneration) =>
+        !_viewClosed && !_isAppClosing && !_isLastTabCloseInProgress &&
+        settingGeneration == _snapshotSettingRequest.Generation &&
+        ApplicationPreferences.IsSessionSnapshotEnabled && _sessionManager?.IsBackupEnabled == true;
 
     private void CoreWindow_Activated(Windows.UI.Core.CoreWindow sender, Windows.UI.Core.WindowActivatedEventArgs args)
     {
@@ -470,10 +537,7 @@ public sealed partial class NotepadsMainPage : Page
         {
             LoggingService.LogInfo($"[{nameof(NotepadsMainPage)}] CoreWindow Deactivated.", consoleOnly: true);
             NotepadsCore.GetSelectedReadyEditor()?.StopCheckingFileStatus();
-            if (ApplicationPreferences.IsSessionSnapshotEnabled)
-            {
-                SessionController.StopSessionBackup();
-            }
+            UpdateSessionBackupForActivation(active: false);
         }
         else if (args.WindowActivationState == Windows.UI.Core.CoreWindowActivationState.PointerActivated ||
                  args.WindowActivationState == Windows.UI.Core.CoreWindowActivationState.CodeActivated)
@@ -481,21 +545,12 @@ public sealed partial class NotepadsMainPage : Page
             LoggingService.LogInfo($"[{nameof(NotepadsMainPage)}] CoreWindow Activated.", consoleOnly: true);
             // Publish on the activation thread: queued background writes can
             // finish out of order after the user has already switched windows.
-            ApplicationSettingsStore.Write(SettingsKey.ActiveInstanceIdStr, _context.InstanceId.ToString());
+            if (_context.IsRoutingReady)
+                ApplicationSettingsStore.Write(SettingsKey.ActiveInstanceIdStr, _context.InstanceId.ToString());
             ApplicationPreferences.RefreshReadingAids();
             ApplicationPreferences.RefreshMarkdownFrontMatterStyle();
             NotepadsCore.GetSelectedReadyEditor()?.StartCheckingFileStatusPeriodically();
-            if (!_isAppClosing && !_isLastTabCloseInProgress)
-            {
-                // Each window is its own process. A pending close keeps the setting it started with,
-                // and a close that starts before the posted update runs already sees the new value.
-                if (ApplicationPreferences.RefreshSessionSnapshotSetting())
-                {
-                    SessionController.IsBackupEnabled = ApplicationPreferences.IsSessionSnapshotEnabled;
-                    _ = ApplySessionSnapshotSettingAsync(ApplicationPreferences.IsSessionSnapshotEnabled, offerRecoveryFolder: false);
-                }
-                if (ApplicationPreferences.IsSessionSnapshotEnabled) SessionController.StartSessionBackup();
-            }
+            UpdateSessionBackupForActivation(active: true);
         }
     }
 
@@ -523,173 +578,12 @@ public sealed partial class NotepadsMainPage : Page
         }
     }
 
-    private async void MainPage_CloseRequested(object sender, Windows.UI.Core.Preview.SystemNavigationCloseRequestedPreviewEventArgs e)
-    {
-        var deferral = e.GetDeferral();
-        try { e.Handled = !await RequestWindowCloseAsync(); }
-        finally { deferral.Complete(); }
-    }
-
-    private async Task<bool> RequestWindowCloseAsync()
-    {
-        if (_viewClosed || _isAppClosing || _isLastTabCloseInProgress || _closingTextEditors.Count > 0) return false;
-        var closeDecision = _windowCloseDecision = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        var closeApproved = false;
-        var retainSessionOnClose = false;
-        var wasEnabled = IsEnabled;
-        try
-        {
-            await EvaluateCloseAsync();
-        }
-        catch (Exception ex)
-        {
-            closeApproved = false;
-            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to finish closing the window: {ex.Message}");
-            if (!_viewClosed && ApplicationPreferences.IsSessionSnapshotEnabled) ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-        }
-        try
-        {
-            if (!_viewClosed && closeApproved && !retainSessionOnClose)
-            {
-                var closed = new HashSet<Guid>();
-                try
-                {
-                    closeApproved = await SessionController.PrepareExplicitCloseAsync(
-                        NotepadsCore.GetTabs().Select(tab => tab.Id).ToArray(), closed);
-                }
-                finally
-                {
-                    // A committed Closed row must leave membership even if a later decision fails.
-                    foreach (var tab in NotepadsCore.GetTabs().Where(tab => closed.Contains(tab.Id)))
-                        NotepadsCore.DeleteTab(tab);
-                }
-                if (!closeApproved)
-                {
-                    closeApproved = NotepadsCore.GetTabCount() == 0;
-                    if (!closeApproved) ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-                }
-            }
-            if (!_viewClosed && closeApproved && _sessionManager != null)
-            {
-                // Confirmed explicit closes must also stop suspension captures during shutdown.
-                // A veto or failed drain restores backup in the common cancellation path below.
-                SessionController.IsBackupEnabled = false;
-                await _sessionManager.DrainAsync();
-            }
-        }
-        catch (Exception ex)
-        {
-            closeApproved = false;
-            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to commit window closure: {ex}");
-            if (!_viewClosed) ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-        }
-        finally
-        {
-            try
-            {
-                if (!_viewClosed)
-                {
-                    if (closeApproved)
-                    {
-                        IsEnabled = false;
-                        _context.ReleaseInstanceOwnership();
-                    }
-                    else
-                    {
-                        // Loaded can append .LOG text: restore input before promoting parked editors.
-                        foreach (var tab in NotepadsCore.GetTabs()) tab.ResumeSaves();
-                        IsEnabled = wasEnabled;
-                        _isAppClosing = false;
-                        NotepadsCore.IsClosing = false;
-                        SessionController.ResumeRestoration();
-                        if (ApplicationPreferences.IsSessionSnapshotEnabled)
-                        {
-                            SessionController.IsBackupEnabled = true;
-                            SessionController.StartSessionBackup();
-                        }
-                        NotepadsCore.FocusOnSelectedTextEditor();
-                    }
-                }
-            }
-            finally { closeDecision.TrySetResult(!closeApproved && !_viewClosed); }
-        }
-        return closeApproved;
-
-        async Task EvaluateCloseAsync()
-        {
-            if (ApplicationPreferences.RefreshSessionSnapshotSetting())
-                SessionController.IsBackupEnabled = ApplicationPreferences.IsSessionSnapshotEnabled;
-            // Secondary snapshots protect against interruption, not an explicit user close.
-            // Only the primary workspace is retained for the next ordinary launch.
-            retainSessionOnClose = _context.IsPrimaryInstance && ApplicationPreferences.IsSessionSnapshotEnabled;
-            _isAppClosing = true;
-            NotepadsCore.IsClosing = true;
-            SessionController.PauseRestoration();
-            HideAllOpenFlyouts();
-            IsEnabled = false;
-            SessionController.StopSessionBackup();
-
-            // A receipt/adoption already publishing must install its document before
-            // the close decision examines the roster. Keep demand loading available for Save All.
-            await SessionController.WaitForSessionOperationsAsync();
-            if (_viewClosed) return;
-
-            await Task.WhenAll(NotepadsCore.GetTabs().Where(tab => tab.ReadyEditor != null)
-                .Select(tab => tab.ReadyEditor.WaitForDocumentOperationsAsync()));
-            if (_viewClosed) return;
-            if (retainSessionOnClose)
-            {
-                closeApproved = await SessionController.SaveSessionAsync(() => { SessionController.IsBackupEnabled = false; });
-                if (!_viewClosed && !closeApproved) ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-                return;
-            }
-            if (!NotepadsCore.HasTabsRequiringSave())
-            {
-                closeApproved = true;
-                return;
-            }
-
-            var saveAndExit = false;
-            var discardAndExit = false;
-            var dialog = new AppCloseSaveReminderDialog(
-                saveAndExitAction: () => { saveAndExit = true; },
-                discardAndExitAction: () =>
-                {
-                    discardAndExit = true;
-                    foreach (var tab in NotepadsCore.GetTabs()) tab.SuspendSaves();
-                },
-                cancelAction: () => { });
-            if (NotepadsCore.GetTabs().Any(tab => tab.ReadyEditor == null))
-            {
-                dialog.Title = _resourceLoader.GetString("WorkspaceTab_CloseUnloadedTitle");
-                dialog.Content = _resourceLoader.GetString("WorkspaceTab_WindowCloseUnloaded");
-            }
-            var result = await DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: false);
-            if (_viewClosed || result == null || dialog.IsAborted) return;
-            if (discardAndExit) { closeApproved = true; return; }
-            if (!saveAndExit) return;
-
-            var savedAll = true;
-            foreach (var tab in NotepadsCore.GetTabs())
-            {
-                if (!NotepadsCore.ContainsTab(tab)) continue;
-                var editor = await SessionController.EnsureLoadedAsync(tab, allowWhileClosing: true);
-                if (editor == null || !await SaveAsync(editor, saveAs: false, ignoreUnmodifiedDocument: true,
-                    rebuildOpenRecentItems: false, allowWhileClosing: true))
-                {
-                    savedAll = false;
-                    break;
-                }
-            }
-            if (_viewClosed) return;
-            closeApproved = savedAll && !NotepadsCore.HasTabsRequiringSave();
-            if (!closeApproved) await BuildOpenRecentButtonSubItemsAsync();
-        }
-    }
+    private long _sessionBackupFailureNotificationCount;
 
     // Only a vetoed user action offers the recovery folder; automatic saves would repeat it on every failure.
     private void ShowSessionBackupFailureNotification(bool offerRecoveryFolder = false)
     {
+        ++_sessionBackupFailureNotificationCount;
         if (_sessionManager?.IsRecoveryBlocked != true)
         {
             NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("SessionBackup_NotificationMsg_SaveFailed"), 3500);
@@ -704,16 +598,34 @@ public sealed partial class NotepadsMainPage : Page
         }
     }
 
-    private async Task OfferRecoveryFolderAsync()
+    private async Task OfferRecoveryFolderAsync(bool recoveryBlocked = true, bool awaitPreviousDialog = true)
     {
-        // A bulk tab close vetoes every tab; show one dialog, not one per tab.
+        // Startup and close/reset failures share one modal owner, including
+        // while startup is awaiting the user's recovery decision.
+        if (_viewClosed || _recoveryFolderDialogOpen) return;
         _recoveryFolderDialogOpen = true;
         try
         {
             await DialogManager.OpenDialogAsync(new SessionCorruptionErrorDialog(
-                async () => await SessionController.OpenSessionBackupFolderAsync(), recoveryBlocked: true), awaitPreviousDialog: true);
+                () => _ = OpenRecoveryFolderAsync(), recoveryBlocked), awaitPreviousDialog, _activationLifetime.Token);
+        }
+        catch (OperationCanceledException) when (_activationLifetime.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to offer the recovery folder: {error.Message}");
         }
         finally { _recoveryFolderDialogOpen = false; }
+    }
+
+    private async Task OpenRecoveryFolderAsync()
+    {
+        if (_viewClosed || _activationLifetime.IsCancellationRequested) return;
+        try { await SessionController.OpenSessionBackupFolderAsync(); }
+        catch (OperationCanceledException) when (_activationLifetime.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to open the recovery folder: {error.Message}");
+        }
     }
 
     private void OnRecoveryStateChanged(object sender, EventArgs e)
@@ -723,7 +635,7 @@ public sealed partial class NotepadsMainPage : Page
 
     private void OnRestorationBackupFailed(object sender, EventArgs e)
     {
-        if (!_viewClosed && !_isAppClosing && ReferenceEquals(sender, _sessionManager))
+        if (ReferenceEquals(sender, _sessionManager) && CanReportBackgroundBackupFailure(_snapshotSettingRequest.Generation))
             ShowSessionBackupFailureNotification();
     }
 
@@ -759,32 +671,15 @@ public sealed partial class NotepadsMainPage : Page
         }
     }
 
-    private async void OnSessionBackupAndRestoreOptionChanged(object sender, bool isSessionBackupAndRestoreEnabled) =>
-        await ApplySessionSnapshotSettingAsync(isSessionBackupAndRestoreEnabled, offerRecoveryFolder: true);
-
-    private async Task ApplySessionSnapshotSettingAsync(bool isSessionBackupAndRestoreEnabled, bool offerRecoveryFolder)
+    private async void OnSessionBackupAndRestoreOptionChanged(object sender, bool _)
     {
-        await Dispatcher.CallOnUIThreadAsync(async () =>
+        try { await ApplySessionSnapshotSettingAsync(SnapshotSettingNotificationPolicy.UserAction); }
+        catch (Exception error)
         {
-            if (_viewClosed || _isAppClosing) return;
-            if (isSessionBackupAndRestoreEnabled)
-            {
-                SessionController.IsBackupEnabled = true;
-                SessionController.StartSessionBackup(startImmediately: true);
-            }
-            else
-            {
-                SessionController.IsBackupEnabled = false;
-                SessionController.StopSessionBackup();
-                try { await SessionController.ClearSessionDataAsync(); }
-                catch (Exception ex)
-                {
-                    LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Recovery could not be disabled durably: {ex}");
-                    ApplicationPreferences.IsSessionSnapshotEnabled = true;
-                    ShowSessionBackupFailureNotification(offerRecoveryFolder);
-                }
-            }
-        });
+            // Scheduling can fail independently of the convergence worker when
+            // a setting event arrives as its dispatcher retires.
+            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Could not dispatch session snapshot setting: {error}");
+        }
     }
 
     private static void UpdateApplicationTitle(ITextEditor activeTextEditor)
@@ -812,88 +707,6 @@ public sealed partial class NotepadsMainPage : Page
         }
     }
 
-    private async void OnTabClosed(object sender, WorkspaceTab tab)
-    {
-        if (_viewClosed || _isAppClosing || _isLastTabCloseInProgress || NotepadsCore.GetTabCount() != 0) return;
-
-        _isLastTabCloseInProgress = true;
-        BeginTabCloseOperation();
-        var isExiting = false;
-        try
-        {
-            var exitWhenClosed = _lastTabMovedToAnotherInstance || ApplicationPreferences.ExitWhenLastTabClosed;
-            if (exitWhenClosed)
-            {
-                NotepadsCore.IsClosing = true;
-                SessionController.PauseRestoration();
-                IsEnabled = false;
-                if (ApplicationPreferences.IsSessionSnapshotEnabled) SessionController.StopSessionBackup();
-            }
-
-            if (ApplicationPreferences.IsSessionSnapshotEnabled)
-            {
-                // The replacement untitled tab still needs periodic backups
-                // when the user keeps the window open after the last tab closes.
-                var saved = await SessionController.SaveSessionAsync(() =>
-                {
-                    if (exitWhenClosed) SessionController.IsBackupEnabled = false;
-                });
-                if (_viewClosed) return;
-                if (!saved)
-                {
-                    ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-                    exitWhenClosed = false;
-                }
-            }
-
-            // Another activation may have opened a document while I/O yielded.
-            if (NotepadsCore.GetTabCount() != 0) return;
-
-            if (exitWhenClosed)
-            {
-                if (_sessionManager != null) await _sessionManager.DrainAsync();
-                if (_viewClosed || NotepadsCore.GetTabCount() != 0) return;
-                if (!await ApplicationView.GetForCurrentView().TryConsolidateAsync())
-                {
-                    AnalyticsService.TrackEvent("FailedToConsolidateOnExit");
-                }
-
-                isExiting = true;
-                Application.Current.Exit();
-            }
-            else
-            {
-                NotepadsCore.IsClosing = false;
-                await CreateNewTextEditorAsync();
-            }
-        }
-        catch (Exception ex)
-        {
-            if (_viewClosed) return;
-            NotepadsCore.IsClosing = false;
-            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to finish closing the last tab: {ex.Message}");
-            if (ApplicationPreferences.IsSessionSnapshotEnabled) ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-            if (NotepadsCore.GetTabCount() == 0)
-                await CreateNewTextEditorAsync();
-        }
-        finally
-        {
-            _isLastTabCloseInProgress = false;
-            if (!isExiting && !_viewClosed)
-            {
-                _lastTabMovedToAnotherInstance = false;
-                NotepadsCore.IsClosing = false;
-                if (ApplicationPreferences.IsSessionSnapshotEnabled)
-                {
-                    SessionController.IsBackupEnabled = true;
-                    SessionController.StartSessionBackup();
-                }
-                NotepadsCore.FocusOnSelectedTextEditor();
-            }
-            EndTabCloseOperation(restore: !isExiting);
-        }
-    }
-
     private void OnTextEditorFileModificationStateChanged(ITextEditor textEditor)
     {
         if (textEditor.FileModificationState == FileModificationState.Modified)
@@ -915,133 +728,6 @@ public sealed partial class NotepadsMainPage : Page
             SetupStatusBar(textEditor);
         }
         NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileSaved"), 1500);
-    }
-
-    private void OnTextEditorMovedToAnotherAppInstance(object sender, ITextEditor textEditor)
-    {
-        if (NotepadsCore.GetTabCount() == 1)
-        {
-            _lastTabMovedToAnotherInstance = true;
-        }
-        NotepadsCore.DeleteTab(NotepadsCore.GetTab(textEditor));
-    }
-
-    private async void OnTabClosing(object sender, WorkspaceTab tab) => await RequestTabCloseAsync(tab);
-
-    private async Task RequestTabCloseAsync(WorkspaceTab tab)
-    {
-        if (_viewClosed || _isAppClosing || tab == null || !_closingTextEditors.Add(tab.Id)) return;
-        // Bulk close requests share one dialog owner through saving and errors,
-        // rather than only serializing the initial reminder dialogs.
-        var previous = _tabCloseTail;
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _tabCloseTail = completion.Task;
-        try
-        {
-            BeginTabCloseOperation();
-            if (tab.ReadyEditor is TextEditor movingEditor) movingEditor.CancelWindowMove();
-            await previous.WaitAsync(_activationLifetime.Token);
-            if (_viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-            var editor = tab.ReadyEditor;
-            if (editor != null) await editor.WaitForDocumentOperationsAsync();
-            if (_viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-            if (editor != null && !ApplicationPreferences.ExitWhenLastTabClosed &&
-                NotepadsCore.GetTabCount() == 1 && !editor.IsModified && editor.EditingFile == null) return;
-            if (editor != null && !editor.IsModified)
-            {
-                await CloseTabWithRecoveryDecisionAsync(tab);
-                return;
-            }
-
-            var saveBeforeClosing = false;
-            var discardChanges = false;
-            var dialog = new SetCloseSaveReminderDialog(tab.EditingFilePath ?? tab.Title,
-                saveAction: () => { saveBeforeClosing = true; },
-                skipSavingAction: () => { discardChanges = true; tab.SuspendSaves(); });
-            if (editor == null)
-            {
-                dialog.Title = _resourceLoader.GetString("WorkspaceTab_CloseUnloadedTitle");
-                dialog.Content = string.Format(_resourceLoader.GetString("WorkspaceTab_CloseUnloaded"), tab.EditingFilePath ?? tab.Title);
-            }
-            dialog.Opened += (s, a) =>
-            {
-                if (NotepadsCore.ContainsTab(tab)) NotepadsCore.SwitchTo(tab);
-            };
-
-            var result = await DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: true);
-            if (result == null || dialog.IsAborted || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-            if (discardChanges)
-            {
-                await CloseTabWithRecoveryDecisionAsync(tab, discardChanges: true);
-            }
-            else if (saveBeforeClosing)
-            {
-                editor = await SessionController.EnsureLoadedAsync(tab, allowWhileClosing: true);
-                if (editor == null && NotepadsCore.ContainsTab(tab))
-                    NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 3500);
-                if (editor != null && await SaveAsync(editor, saveAs: false, ignoreUnmodifiedDocument: true, allowWhileTabClosing: true) &&
-                    !_isAppClosing && NotepadsCore.ContainsTab(tab) && !editor.IsModified)
-                    await CloseTabWithRecoveryDecisionAsync(tab);
-            }
-        }
-        catch (OperationCanceledException) when (_viewClosed) { }
-        catch (Exception ex)
-        {
-            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to close a tab: {ex.Message}");
-        }
-        finally
-        {
-            try
-            {
-                tab.ResumeSaves();
-                _closingTextEditors.Remove(tab.Id);
-                EndTabCloseOperation();
-                if (_closeDecisionCount == 0 && !_viewClosed && !_isAppClosing && !_isLastTabCloseInProgress)
-                    NotepadsCore.FocusOnSelectedTextEditor();
-            }
-            finally { completion.TrySetResult(); }
-        }
-    }
-
-    private async Task CloseTabWithRecoveryDecisionAsync(WorkspaceTab tab, bool discardChanges = false)
-    {
-        BeginTabCloseOperation();
-        try
-        {
-            tab.SuspendSaves();
-            if (tab.ReadyEditor is ITextEditor editor) await editor.WaitForDocumentOperationsAsync();
-            if (_viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-            if (!discardChanges && (tab.ReadyEditor == null || tab.IsModified))
-            {
-                NotificationCenter.Instance.PostNotification(
-                    _resourceLoader.GetString("SessionBackup_NotificationMsg_DocumentChangedDuringClose"), 3500);
-                return;
-            }
-            if (!await SessionController.PrepareExplicitCloseAsync(new[] { tab.Id }))
-            {
-                ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-                return;
-            }
-            if (!_viewClosed && !_isAppClosing && NotepadsCore.ContainsTab(tab)) NotepadsCore.DeleteTab(tab);
-        }
-        finally { EndTabCloseOperation(); }
-    }
-
-    private void BeginTabCloseOperation()
-    {
-        if (_closeDecisionCount++ != 0) return;
-        _enabledBeforeCloseDecisions = IsEnabled;
-        SessionController.PauseRestoration();
-        IsEnabled = false;
-    }
-
-    private void EndTabCloseOperation(bool restore = true)
-    {
-        if (--_closeDecisionCount == 0 && restore && !_viewClosed && !_isAppClosing)
-        {
-            IsEnabled = _enabledBeforeCloseDecisions;
-            SessionController.ResumeRestoration();
-        }
     }
 
     private void OnMainPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)

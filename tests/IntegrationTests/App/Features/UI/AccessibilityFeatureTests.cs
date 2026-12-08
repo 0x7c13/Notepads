@@ -43,7 +43,9 @@ internal static partial class AccessibilityFeatureTests
         Action(Named<Button>(page, "NewSetButton"), Named<MenuFlyoutItem>(page, "MenuCreateNewButton").Text);
 
         var originalTab = host.Core.GetSelectedTab();
+        await CheckPathContextAsync(host, saved: true);
         var newTab = await NewTabAsync(page, toolbar: true);
+        await CheckPathContextAsync(host, saved: false);
         var close = Descendants(page.TestContainer(newTab)).OfType<Button>().Single(button => button.Name == "CloseButton");
         Action(close, resources.GetString("Tab_ContextFlyout_CloseButtonDisplayText"));
         Invoke(close);
@@ -122,6 +124,66 @@ internal static partial class AccessibilityFeatureTests
         }
         await CheckSettingsNamesAsync(host);
         log.AppendLine("PASS: accessibility/names and real status-button invocation survive recreation; menus and Go To open, close and restore focus.");
+    }
+
+    private static async Task CheckPathContextAsync(FeatureTestHost host, bool saved)
+    {
+        var page = host.Page;
+        var button = Named<Button>(page, "PathIndicatorButton");
+        await UntilAsync(() => button.IsLoaded && button.ActualHeight > 0, "The path context target is laid out.");
+        var flyout = Named<MenuFlyout>(page, "PathIndicatorFlyout");
+        var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Opened(object sender, object args) => opened.TrySetResult(true);
+        void Closed(object sender, object args) => closed.TrySetResult(true);
+        flyout.Opened += Opened;
+        flyout.Closed += Closed;
+        try
+        {
+            // Show the context menu directly: a right-click does not run Button.Click.
+            flyout.ShowAt(button);
+            await opened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            foreach (var name in new[] { "CopyFullPath", "OpenContainingFolder", "FileRename" })
+                Check(!string.IsNullOrWhiteSpace(Named<MenuFlyoutItem>(page, "PathIndicatorFlyout" + name + "FlyoutItem").Text),
+                    "Context-menu actions have localized labels without a preceding left click: " + name);
+            Check(Named<MenuFlyoutItem>(page, "PathIndicatorFlyoutReloadFileFromDiskFlyoutItem").IsEnabled == saved &&
+                Named<MenuFlyoutItem>(page, "PathIndicatorFlyoutCopyFullPathFlyoutItem").IsEnabled == saved &&
+                Named<MenuFlyoutItem>(page, "PathIndicatorFlyoutOpenContainingFolderFlyoutItem").IsEnabled == saved &&
+                Named<MenuFlyoutItem>(page, "PathIndicatorFlyoutFileRenameFlyoutItem").IsEnabled,
+                "Context-menu availability follows the current saved file or untitled draft.");
+            if (!saved)
+            {
+                var editor = host.Core.GetSelectedReadyEditor();
+                const string title = "renamed status draft.txt";
+                var renamed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void Renamed(object sender, EventArgs args) => renamed.TrySetResult();
+                editor.FileRenamed += Renamed;
+                try
+                {
+                    Invoke(Named<MenuFlyoutItem>(page, "PathIndicatorFlyoutFileRenameFlyoutItem"));
+                    TextBox input = null;
+                    await UntilAsync(() =>
+                    {
+                        if (ActiveVisibleDialog() is not Notepads.Presentation.Controls.Dialog.FileRenameDialog { IsLoaded: true } dialog)
+                            return false;
+                        var inputs = Descendants(dialog).OfType<TextBox>().ToArray();
+                        if (inputs.Length == 0) return false;
+                        Check(inputs.Length == 1, "The actual rename dialog has exactly one editable filename field.");
+                        input = inputs[0];
+                        return input.IsLoaded && input.IsEnabled && input.ActualHeight > 0;
+                    }, "Invoking Rename for an untitled draft presents the real rename dialog.");
+                    input.Text = title;
+                    await ChooseDialogAsync(renamed.Task, "PrimaryButton");
+                    Check(editor.EditingFile == null && editor.DisplayTitle == title && !editor.IsModified &&
+                        Named<TextBlock>(page, "PathIndicator").Text == title,
+                        "Status-bar Rename updates an untitled draft's title without creating a file or changing its text.");
+                }
+                finally { editor.FileRenamed -= Renamed; }
+            }
+            flyout.Hide();
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally { flyout.Hide(); flyout.Opened -= Opened; flyout.Closed -= Closed; }
     }
 
     internal static async Task CheckFindIconsAsync(Notepads.Presentation.Controls.FindAndReplace.FindAndReplaceControl find)

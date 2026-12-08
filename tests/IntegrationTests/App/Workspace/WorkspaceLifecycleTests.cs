@@ -240,6 +240,29 @@ internal static class WorkspaceLifecycleTests
         await ChooseDialogAsync(cancelClose, "CloseButton", Names[2]);
         Check(core.ContainsTab(tabs[2]) && tabs[2].ReadyEditor == null && page.IsEnabled,
             "Cancel did not preserve and re-enable an unloaded dirty tab.");
+        // A close-only read of another window's OFF must preserve lazy Cancel:
+        // it is not a request to materialize the pending recovery roster.
+        var closeOnlySource = tabs[2].RecoverySource;
+        Guid closeOnlyEpoch;
+        using (await SessionRecoveryTransaction.EnterAsync())
+            closeOnlyEpoch = (await SessionRecoveryCatalog.ReadScopeAsync(owner)).Stamp.EpochId;
+        var external = new SessionSnapshotSettingStore(ApplicationData.Current.LocalFolder.Path,
+            SettingsKey.EditorEnableSessionBackupAndRestoreBool, SettingsKey.EditorSessionSnapshotRevisionStr,
+            ApplicationSettingsStore.Read, ApplicationSettingsStore.Write);
+        external.Write(false);
+        try
+        {
+            var offCancel = page.TestCloseTabAsync(tabs[2]);
+            await ChooseDialogAsync(offCancel, "CloseButton", Names[2]);
+            Check(core.ContainsTab(tabs[2]) && tabs[2].ReadyEditor == null &&
+                ReferenceEquals(closeOnlySource, tabs[2].RecoverySource) && !page.TestController.IsBackupEnabled,
+                "Close-only external OFF must disable backup while Cancel preserves the exact pending source without loading.");
+            using (await SessionRecoveryTransaction.EnterAsync())
+                Check((await SessionRecoveryCatalog.ReadScopeAsync(owner)).Stamp.EpochId == closeOnlyEpoch,
+                    "Close-only external OFF must not start a Reset before the user chooses how to close pending content.");
+        }
+        finally { external.Write(true); }
+
         var cleanSource = tabs[4].RecoverySource;
         Check(!tabs[4].IsModified, "The missing-grant test no longer has clean pending metadata.");
         await ChooseDialogAsync(page.TestCloseTabAsync(tabs[4]), "CloseButton", Names[4]);

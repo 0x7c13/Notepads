@@ -237,22 +237,36 @@ public sealed partial class NotepadsCore : INotepadsCore
     }
 
     private bool _isEditorPresentationPaused;
+    private bool _isClosePresentationPaused;
+    internal bool IsClosePresentationPaused
+    {
+        get => _isClosePresentationPaused;
+        set
+        {
+            _isClosePresentationPaused = value;
+            if (value) ParkUnpresentedEditors();
+        }
+    }
+
     public bool IsEditorPresentationPaused
     {
-        get => _isEditorPresentationPaused;
+        get => _isEditorPresentationPaused || _isClosePresentationPaused;
         set
         {
             if (_isEditorPresentationPaused == value) return;
             _isEditorPresentationPaused = value;
-            if (!value) return;
-            // A background Ready editor may be in an off-tree host. A close
-            // dialog can select that tab while input is disabled; defer its
-            // first Loaded (.LOG and polling) until presentation resumes.
-            foreach (var tab in GetTabs())
-                if (tab.ReadyEditor != null && !tab.HasBeenPresented &&
-                    GetTabSetsViewItem(tab)?.Content is ContentControl host)
-                    host.Content = CreatePendingContent(tab);
+            if (value) ParkUnpresentedEditors();
         }
+    }
+
+    private void ParkUnpresentedEditors()
+    {
+        // Native demand loading may continue while a close disables input.
+        // Keep its first visual Loaded (.LOG and polling) behind both fences.
+        foreach (var tab in GetTabs())
+            if (tab.ReadyEditor != null && !tab.HasBeenPresented &&
+                GetTabSetsViewItem(tab)?.Content is ContentControl host)
+                host.Content = CreatePendingContent(tab);
     }
 
     private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color) => await UpdateAccentPresentationAsync();
@@ -349,7 +363,16 @@ public sealed partial class NotepadsCore : INotepadsCore
     public void ResumeEditorPresentation()
     {
         if (_disposed || IsClosing || IsEditorPresentationPaused) return;
-        foreach (var tab in GetTabs())
+        var tabs = GetTabs();
+        // Committed admission during close can precede the first item Loaded.
+        // Restore selection synchronously, preserving an existing selection or
+        // the same pending-index intent used by SetsView's initial fallback.
+        if (GetSelectedTab() == null && tabs.Length != 0)
+        {
+            var index = _sets.SelectedIndex;
+            SwitchTo(tabs[index >= 0 && index < tabs.Length ? index : 0]);
+        }
+        foreach (var tab in tabs)
             if (tab.ReadyEditor is ITextEditor editor && GetTabSetsViewItem(tab)?.Content is ContentControl host &&
                 !ReferenceEquals(host.Content, editor)) host.Content = editor;
     }

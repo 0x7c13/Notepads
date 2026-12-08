@@ -24,6 +24,8 @@ internal sealed partial class SessionController
 
     private WorkspaceTab[] LiveTabs() => _notepadsCore.GetTabs().Where(tab => tab.State != WorkspaceTabState.Closed).ToArray();
 
+    internal Func<Task> BeforeSessionPublication { get; set; }
+
     private async Task<bool> SaveSessionCoreAsync(Action actionAfterSaving, CancellationToken cancellation)
     {
         var capture = new SessionCapture();
@@ -80,6 +82,7 @@ internal sealed partial class SessionController
                 entries.Add(new CaptureEntry(tab, editor, source, tab.RepresentationVersion,
                     _editorRevisions.GetOrAdd(tab.Id, 0), document));
             }
+            if (BeforeSessionPublication != null) await BeforeSessionPublication();
             var result = await Task.Run(() => _service.SaveAsync(capture, cancellation));
             if (!result.Succeeded) return false;
             _maintenanceDue |= result.Changed;
@@ -113,8 +116,7 @@ internal sealed partial class SessionController
         catch (Exception ex)
         {
             LoggingService.LogError($"[{nameof(SessionController)}] Failed to save session: {ex}");
-            AnalyticsService.TrackEvent("SessionManager_FailedToSaveSessionMetaData",
-                new Dictionary<string, string> { { "Exception", ex.Message } });
+            AnalyticsService.TrackEvent("SessionManager_FailedToSaveSessionMetaData");
             return false;
         }
         finally
@@ -143,36 +145,60 @@ internal sealed partial class SessionController
         };
     }
 
-    public async Task ClearSessionDataAsync()
+    // Isolated hosts can hold either side of reset admission without changing its
+    // cancellation contract. Once admitted, an epoch change must finish reconciling.
+    internal Func<Task> BeforeRecoveryReset { get; set; }
+    internal Func<Task> RecoveryResetAdmitted { get; set; }
+
+    public Task ClearSessionDataAsync() => ClearSessionDataAsync(CancellationToken.None);
+
+    public async Task ClearSessionDataAsync(CancellationToken cancelBeforeCommit)
     {
         var pausedBefore = _restorationPaused;
         try
         {
+            cancelBeforeCommit.ThrowIfCancellationRequested();
             if (_restorationPaused || _notepadsCore.IsClosing)
                 throw new InvalidOperationException("Recovery settings cannot change while the workspace is closing.");
-            if (_restoreRequested) await LoadLastSessionAsync();
+            if (_restoreRequested) await LoadLastSessionAsync().WaitAsync(cancelBeforeCommit);
             // Resolve outside session serialization: the worker's completion must
             // itself enter that coordinator. Failure cannot erase a pending source.
             foreach (var tab in LiveTabs())
-                if (await EnsureLoadedAsync(tab) == null) throw new InvalidOperationException("Recovery cannot be disabled while a document cannot be loaded.");
+                if (await EnsureLoadedAsync(tab).WaitAsync(cancelBeforeCommit) == null)
+                    throw new InvalidOperationException("Recovery cannot be disabled while a document cannot be loaded.");
+            cancelBeforeCommit.ThrowIfCancellationRequested();
             PauseRestoration();
             _restoreLifetime.Cancel();
             SignalRestoration();
-            await _restoreWorker;
+            // A worker failure does not retire an admitted checkpoint. Drain
+            // both before ResumeRestoration can replace their lifetime token.
+            await Task.WhenAll(_restoreWorker, _restoreCheckpointWork);
             ThrowIfRestoreDrainFailed();
-            await _restoreCheckpointWork;
+            cancelBeforeCommit.ThrowIfCancellationRequested();
             await _sessionOperations.RunAsync(async cancellation =>
             {
+                if (BeforeRecoveryReset != null) await BeforeRecoveryReset();
+                cancelBeforeCommit.ThrowIfCancellationRequested();
                 if (_disposed || _notepadsCore.IsClosing)
                     throw new InvalidOperationException("The workspace started closing before recovery settings could change.");
                 if (LiveTabs().Any(tab => tab.ReadyEditor == null))
                     throw new InvalidOperationException("A document appeared during reset and must be loaded before recovery can be disabled.");
                 var unadmitted = _recoveryAdmission is RecoveryAdmission.Pending or RecoveryAdmission.Archiving;
                 if (unadmitted) await DiscoverRecoveryPlanAsync(cancellation);
+                cancelBeforeCommit.ThrowIfCancellationRequested();
                 var sources = unadmitted ? _restorePlan.Sources :
                     (IEnumerable<RecoveryDocumentSource>)_imports.Select(tab => tab.RecoverySource).Where(source => source != null).ToArray();
                 var before = _service.CurrentStamp;
-                try { await Task.Run(() => _service.ClearSessionDataAsync(sources, cancellation)); }
+                // Settings may change after this boundary. Finish any admitted
+                // reset with the session lifetime token, then apply the newer intent.
+                try
+                {
+                    await Task.Run(async () =>
+                    {
+                        if (RecoveryResetAdmitted != null) await RecoveryResetAdmitted();
+                        await _service.ClearSessionDataAsync(sources, cancellation);
+                    });
+                }
                 finally
                 {
                     // The reset intent may have committed even if completing its

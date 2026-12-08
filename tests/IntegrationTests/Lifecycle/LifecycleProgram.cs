@@ -34,7 +34,15 @@ internal static partial class LifecycleProgram
         try { Run(args); }
         catch (Exception error)
         {
-            File.WriteAllText(Path.Combine(ApplicationData.Current.LocalFolder.Path, $"lifecycle-start-error-{Environment.ProcessId}.txt"), error.ToString());
+            try
+            {
+                File.WriteAllText(Path.Combine(ApplicationData.Current.LocalFolder.Path, $"lifecycle-start-error-{Environment.ProcessId}.txt"), error.ToString());
+            }
+            catch
+            {
+                // Startup can fail before isolated storage exists. Diagnostic
+                // failures must not replace the original activation exception.
+            }
             throw;
         }
     }
@@ -44,14 +52,14 @@ internal static partial class LifecycleProgram
         EntryTicks = Stopwatch.GetTimestamp();
         var activation = Windows.ApplicationModel.AppInstance.GetActivatedEventArgs();
         string protocolArguments = null;
-        if (activation.Kind == Windows.ApplicationModel.Activation.ActivationKind.Protocol)
+        if (activation.Kind is Windows.ApplicationModel.Activation.ActivationKind.Protocol or Windows.ApplicationModel.Activation.ActivationKind.File)
         {
             // Direct protocol activation has no launch arguments. The exclusive
             // runner must explicitly authorize this run in its copied layout.
             var marker = Path.Combine(Windows.ApplicationModel.Package.Current.InstalledLocation.Path, "ProtocolTestRun.txt");
             var run = File.ReadAllText(marker);
             if (!Guid.TryParseExact(run, "N", out var id) || id == Guid.Empty)
-                throw new InvalidDataException("Protocol activation requires an explicit test run.");
+                throw new InvalidDataException("External activation requires an explicit test run.");
             protocolArguments = "--test-run " + run + " --lifecycle-protocol";
         }
         TestApplicationData.InitializeFromActivation(protocolArguments);
@@ -86,10 +94,11 @@ internal static partial class LifecycleProgram
         if (bootstrap.WindowMove != null)
         {
             using var process = Process.GetCurrentProcess();
-            var marker = Path.Combine(ApplicationData.Current.LocalFolder.Path, $"move-entry-{process.Id}.json");
+            var startTicks = process.StartTime.ToUniversalTime().Ticks;
+            var marker = Path.Combine(ApplicationData.Current.LocalFolder.Path, $"move-entry-{process.Id}-{startTicks:D19}.json");
             File.WriteAllText(marker + ".tmp", JsonSerializer.Serialize(new LifecycleMoveEntry
             {
-                ProcessId = process.Id, StartTicks = process.StartTime.ToUniversalTime().Ticks,
+                ProcessId = process.Id, StartTicks = startTicks,
                 TransferId = bootstrap.InstanceId.ToString("N")
             }, LifecycleJsonContext.Default.LifecycleMoveEntry));
             File.Move(marker + ".tmp", marker);
@@ -104,7 +113,12 @@ internal static partial class LifecycleProgram
             WindowMoveLifecycle.Configure();
             CoreApplication.Exiting += (_, _) =>
             {
+                SessionSnapshotSettingLifecycle.ObserveExit();
                 using var process = Process.GetCurrentProcess();
+                if (bootstrap.WindowMove != null && !bootstrap.IsRoutingReady)
+                    File.WriteAllLines(Path.Combine(ApplicationData.Current.LocalFolder.Path, $"retired-pending-{process.Id}.txt"),
+                        [process.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                            PendingWindowMove.Exists(Windows.ApplicationModel.Package.Current.Id.FamilyName, bootstrap.InstanceId.ToString()).ToString()]);
                 File.WriteAllText(Path.Combine(ApplicationData.Current.LocalFolder.Path, $"framework-exiting-{process.Id}.txt"),
                     process.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
             };

@@ -10,6 +10,9 @@ public sealed partial class App
     internal bool TestHasWorkspace => _windowContext != null;
     internal bool TestOwnsPrimaryWorkspace => _bootstrap.IsPrimaryInstance;
     internal string TestInstanceKey => _bootstrap.InstanceId.ToString();
+    internal bool TestRoutingReady => _bootstrap.IsRoutingReady;
+    internal bool TestPendingWindowMove => Notepads.Composition.PendingWindowMove.Exists(
+        Windows.ApplicationModel.Package.Current.Id.FamilyName, TestInstanceKey);
     internal static int TestPresentationRequests { get; private set; }
     internal static System.Threading.Tasks.Task TestPresentActivation(System.Threading.Tasks.Task activation) =>
         PresentActivation(activation, false, TestPresentWindow);

@@ -140,7 +140,6 @@ internal sealed partial class SessionController
         catch (OperationCanceledException) when (_disposed || _notepadsCore.IsClosing) { }
         if (!_disposed && IsBackupEnabled && !_notepadsCore.IsClosing)
         {
-            StartSessionBackup();
             RequestRestorationCheckpoint();
         }
         return _notepadsCore.GetTabCount();
@@ -243,7 +242,7 @@ internal sealed partial class SessionController
                 if (!tab.BeginLoading()) continue;
                 await RestoreTabAsync(tab);
                 ReportRecoveryState();
-                await _dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
+                if (!await _dispatcher.TryRunAsync(CoreDispatcherPriority.Low, () => { }).AsTask(_restoreLifetime.Token)) return;
             }
         }
         catch (OperationCanceledException) when (_restoreLifetime.IsCancellationRequested) { }
@@ -256,13 +255,17 @@ internal sealed partial class SessionController
         }
     }
 
-    private async Task WaitForPromotionAsync(CancellationToken cancellation)
+    private async Task WaitForPromotionAsync(RecoveryDocumentSource source, CancellationToken cancellation)
     {
         // A closing save may demand another tab while this row has finished. Let
         // it finish offscreen too, so the single worker can reach the demand.
         while ((_restorationPaused || _notepadsCore.IsClosing) && _demands.Count == 0)
             await _restorationChanged.Task.WaitAsync(cancellation);
         cancellation.ThrowIfCancellationRequested();
+        // A demand may let an owned row finish offscreen so the single worker can
+        // reach the requested tab. It cannot authorize adopting an unseen import.
+        if ((_restorationPaused || _notepadsCore.IsClosing) && !source.IsOwned)
+            throw new OperationCanceledException("Import adoption is paused while an owned document is demanded.", cancellation);
     }
 
     private void ReportRecoveryState()
@@ -324,7 +327,7 @@ internal sealed partial class SessionController
                 tab.MarkClosed();
                 return;
             }
-            await WaitForPromotionAsync(token);
+            await WaitForPromotionAsync(source, token);
             candidate = _notepadsCore.CreateTextEditor(tab.Id, prepared.EditingFile,
                 prepared.FileNamePlaceholder, allowWhileClosing: _demands.Count != 0);
             if (prepared.Checkpoint != null)
@@ -343,11 +346,16 @@ internal sealed partial class SessionController
             if (BeforeRestorePromotion != null) await BeforeRestorePromotion(source, candidate, token);
             while (!installed)
             {
-                await WaitForPromotionAsync(token);
+                await WaitForPromotionAsync(source, token);
                 var rejected = false;
                 await _sessionOperations.RunAsync(async lifetime =>
                 {
                     token.ThrowIfCancellationRequested();
+                    if ((_restorationPaused || _notepadsCore.IsClosing) && !source.IsOwned)
+                    {
+                        rejected = true;
+                        return;
+                    }
                     if ((_restorationPaused || _notepadsCore.IsClosing) && _demands.Count == 0) return;
                     if (_restorePlan == null || !SessionRecoveryAuthority.SameEpoch(_restorePlan.ExpectedStamp, _service.CurrentStamp) ||
                         tab.State != WorkspaceTabState.Loading || (source.IsOwned && !_notepadsCore.ContainsTab(tab)))
@@ -422,7 +430,7 @@ internal sealed partial class SessionController
         while (_restoreCheckpointRequested && !_disposed && IsBackupEnabled && !_notepadsCore.IsClosing && !_restorationPaused)
         {
             _restoreCheckpointRequested = false;
-            await _dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
+            if (!await YieldRestorationCheckpointAsync()) return;
             if (!_disposed && !_notepadsCore.IsClosing && !_restorationPaused)
             {
                 var saved = await SaveSessionAsync();
@@ -430,11 +438,33 @@ internal sealed partial class SessionController
                     !_restorationBackupFailureReported)
                 {
                     _restorationBackupFailureReported = true;
-                    RestorationBackupFailed?.Invoke(this, EventArgs.Empty);
+                    // Failure notification is presentation work. A subscriber
+                    // cannot turn a reported backup failure into a native drain failure.
+                    try { RestorationBackupFailed?.Invoke(this, EventArgs.Empty); }
+                    catch (Exception error) { LoggingService.LogException(error); }
                 }
             }
         }
     }
+
+    private async Task<bool> YieldRestorationCheckpointAsync()
+    {
+        var cancellation = _restoreLifetime.Token;
+        Func<CancellationToken, Task<bool>> yield = async token =>
+            await _dispatcher.TryRunAsync(CoreDispatcherPriority.Low, () => { }).AsTask(token);
+        OverrideRestorationCheckpointYield(ref yield);
+        try { return await yield(cancellation).WaitAsync(cancellation) && !cancellation.IsCancellationRequested; }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return false; }
+        catch (Exception error)
+        {
+            // This bounded phase has not called SaveSessionAsync or acquired a
+            // capture. Rejecting its empty UI yield abandons only this attempt.
+            LoggingService.LogException(error);
+            return false;
+        }
+    }
+
+    partial void OverrideRestorationCheckpointYield(ref Func<CancellationToken, Task<bool>> yield);
 
     private void TryReleaseRestorePlan()
     {

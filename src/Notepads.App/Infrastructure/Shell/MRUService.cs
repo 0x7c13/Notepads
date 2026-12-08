@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
 using Windows.Storage;
@@ -22,12 +23,9 @@ public static class MRUService
                 .Add(item, string.Empty, RecentStorageItemVisibility.AppAndSystem);
             return true;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("MRUService_FailedToAddStorageItemToMRU", new Dictionary<string, string>()
-            {
-                { "Exception", ex.ToString() }
-            });
+            AnalyticsService.TrackEvent("MRUService_FailedToAddStorageItemToMRU");
             return false;
         }
     }
@@ -35,18 +33,21 @@ public static class MRUService
     public static async Task<IList<IStorageItem>> GetMostRecentlyUsedListAsync(int top = 10)
     {
         IList<IStorageItem> items = new List<IStorageItem>();
+        if (top <= 0) return items;
 
         try
         {
             var mru = Windows.Storage.AccessCache.StorageApplicationPermissions.MostRecentlyUsedList;
-
-            for (int i = 0; i < mru.Entries.Count; i++)
+            // The package-wide list can shift or clear while GetItemAsync yields.
+            // Resolve the identities observed at entry, never live indices.
+            var tokens = mru.Entries.Select(entry => entry.Token).ToArray();
+            foreach (var token in tokens)
             {
-                if (i >= top) break;
+                if (items.Count >= top) break;
 
                 try
                 {
-                    items.Add(await mru.GetItemAsync(mru.Entries[i].Token, AccessCacheOptions.SuppressAccessTimeUpdate));
+                    items.Add(await mru.GetItemAsync(token, AccessCacheOptions.SuppressAccessTimeUpdate));
                 }
                 catch (Exception)
                 {
@@ -56,12 +57,9 @@ public static class MRUService
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("MRUService_FailedToGetMRU", new Dictionary<string, string>()
-            {
-                { "Exception", ex.ToString() }
-            });
+            AnalyticsService.TrackEvent("MRUService_FailedToGetMRU");
         }
 
         return items;
@@ -73,12 +71,9 @@ public static class MRUService
         {
             Windows.Storage.AccessCache.StorageApplicationPermissions.MostRecentlyUsedList.Clear();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("MRUService_FailedToClearMRU", new Dictionary<string, string>()
-            {
-                { "Exception", ex.ToString() }
-            });
+            AnalyticsService.TrackEvent("MRUService_FailedToClearMRU");
         }
     }
 }

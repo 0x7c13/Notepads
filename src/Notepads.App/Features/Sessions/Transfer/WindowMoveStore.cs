@@ -117,7 +117,8 @@ internal static class WindowMoveStore
             var evidence = await ReadEvidenceAsync(token, cleanupCancellation);
             // Retirement races receipt publication under this same admission. It
             // is independent of content cleanup, including when evidence is corrupt.
-            File.Delete(RequestPath(token));
+            try { File.Delete(RequestPath(token)); }
+            catch (DirectoryNotFoundException) { } // Export may never have created the transient directory.
             return evidence;
         }
     }
@@ -125,7 +126,7 @@ internal static class WindowMoveStore
     internal static async Task<bool> IsPendingAsync(TransferToken token, CancellationToken cancellation)
     {
         using (await SessionRecoveryTransaction.EnterAsync(cancellation))
-            return File.Exists(RequestPath(token));
+            return File.Exists(RequestPath(token)) && await ReadEvidenceAsync(token, cancellation) == WindowMoveEvidence.Absent;
     }
 
     internal static async Task TryCleanupAsync(TransferToken token, CancellationToken cancellation)

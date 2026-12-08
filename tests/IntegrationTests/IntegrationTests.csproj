@@ -122,6 +122,7 @@
   <ItemGroup Condition="('$(IntegrationHost)' == 'App' or '$(IntegrationHost)' == 'Lifecycle')">
     <Compile Include="App\**\*.cs" Exclude="App\App.Host.cs;App\Program.cs" />
     <Compile Include="App\App.Host.cs;App\Program.cs" Condition="'$(IntegrationHost)' == 'App'" />
+    <Compile Include="$(NotepadsSourceRoot)\Composition\BootstrapContext.cs" Condition="'$(IntegrationHost)' == 'App'" />
   </ItemGroup>
   <PropertyGroup Condition="'$(IntegrationHost)' == 'Lifecycle'">
     <StartupObject>NotepadsIntegrationTests.LifecycleProgram</StartupObject>

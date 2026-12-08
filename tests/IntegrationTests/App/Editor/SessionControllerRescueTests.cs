@@ -27,7 +27,71 @@ internal static partial class SessionControllerTests
         await VerifyPartiallyAdoptedRescueRestartAsync();
         await VerifyClosingRescueDiscoveryRetryAsync();
         await VerifyFailedRescueRestartAsync();
+        await VerifyCloseDemandDoesNotAdoptParkedRescueAsync();
         log.AppendLine("PASS: hidden rescues survive partial restoration, recover once and honor durable close.");
+        log.AppendLine("PASS: a closing demand releases a parked rescue attempt without adopting or retiring its unseen document.");
+    }
+
+    private static async Task VerifyCloseDemandDoesNotAdoptParkedRescueAsync()
+    {
+        var owner = Guid.NewGuid();
+        var registry = new SessionRegistry();
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string rescuedText = null;
+        try
+        {
+            await CreateRescueWorkspaceAsync(owner, registry);
+            await using (var host = new ControllerHost(owner, registry))
+            {
+                host.Controller.IsBackupEnabled = false;
+                var promotions = 0;
+                host.Controller.BeforeRestorePromotion = async (source, editor, cancellation) =>
+                {
+                    if (++promotions != 2) return;
+                    rescuedText = ((FakeTextEditor)editor).Text;
+                    parked.TrySetResult();
+                    await release.Task.WaitAsync(cancellation);
+                };
+                await host.Controller.LoadLastSessionAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await parked.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                var original = host.Core.GetSelectedTab();
+                var ownedText = ((FakeTextEditor)original.ReadyEditor).Text;
+                host.Controller.IsBackupEnabled = true;
+                SessionTestProtocol.Check(await host.Controller.SaveSessionAsync(), "The mixed owned/rescue fixture checkpoints its visible document.");
+                host.Controller.IsBackupEnabled = false;
+                using var demandPlan = await host.Service.DiscoverRecoveryAsync();
+                var ownedSource = demandPlan.Sources.Single(source => source.IsOwned && source.Id == original.Id);
+                host.Core.DeleteTab(original);
+                var demanded = new WorkspaceTab(ownedSource);
+                host.Core.OpenTab(demanded);
+                host.Core.IsClosing = true;
+                host.Controller.PauseRestoration();
+                var loading = host.Controller.EnsureLoadedAsync(demanded, allowWhileClosing: true);
+                release.TrySetResult();
+                var loaded = await loading.WaitAsync(TimeSpan.FromSeconds(15));
+                SessionTestProtocol.Check(loaded is FakeTextEditor editor && editor.Text == ownedText &&
+                    host.Core.GetTabCount() == 1 && host.Core.GetSelectedTab() == demanded &&
+                    host.Controller.TestPendingImports.Length == 1 &&
+                    host.Controller.TestPendingImports[0].State == WorkspaceTabState.Pending,
+                    "An unrelated owned close demand must load without adopting the parked unseen rescue or blocking the single restore worker.");
+                SessionTestProtocol.Check(await host.Controller.PrepareExplicitCloseAsync(new[] { demanded.Id }),
+                    "Only the visible demanded document is closed durably.");
+                host.Core.DeleteTab(demanded);
+            }
+            await using var restarted = new ControllerHost(owner, registry);
+            restarted.Controller.IsBackupEnabled = false;
+            await restarted.Controller.LoadLastSessionAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await restarted.Controller.WaitForRestorationAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            SessionTestProtocol.Check(restarted.Core.GetTabCount() == 1 &&
+                ((FakeTextEditor)restarted.Core.GetSelectedReadyEditor()).Text == rescuedText,
+                "The next launch recovers the untouched rescue exactly once after the explicitly closed owned document stays closed.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await SessionTestProtocol.CleanupAsync(owner);
+        }
     }
 
     private static async Task VerifyPartiallyAdoptedRescueRestartAsync()

@@ -185,7 +185,36 @@ internal static class ShellWorkflowTests
                 "Clear Recently Opened must rebuild the actual menu as disabled and empty.");
             Check((await MRUService.GetMostRecentlyUsedListAsync()).Count == 0 && host.Core.GetTabCount() == count + 1,
                 "Clearing recents must clear the declared list boundary without closing document tabs.");
+            MRUService.SeedForTest(first, second);
+            await host.Page.TestBuildOpenRecentAsync();
+            var release = new TaskCompletionSource<IList<IStorageItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task older = null;
+            try
+            {
+                MRUService.ReadOverride = _ =>
+                {
+                    MRUService.ReadOverride = null;
+                    return release.Task;
+                };
+                older = host.Page.TestBuildOpenRecentAsync();
+                Check(!older.IsCompleted, "The older menu rebuild must be held inside the declared MRU read boundary.");
+                FeatureUI.Invoke(host.Page.TestOpenRecentMenu.Items.OfType<MenuFlyoutItem>().Last());
+                await UntilAsync(() => !host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0,
+                    "A newer Clear command must publish the empty recent menu while the old read is held.");
+                release.TrySetResult(new IStorageItem[] { first, second });
+                await older.WaitAsync(TimeSpan.FromSeconds(10));
+                Check(!host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0 &&
+                    (await MRUService.GetMostRecentlyUsedListAsync()).Count == 0,
+                    "A late older MRU read cannot resurrect entries after the newer Clear command has published.");
+            }
+            finally
+            {
+                MRUService.ReadOverride = null;
+                release.TrySetResult(Array.Empty<IStorageItem>());
+                if (older != null) await older;
+            }
             log.AppendLine("PASS: shell/open-recent filters ordered file entries, opens/reuses actual tabs and clears only the recent list.");
+            log.AppendLine("PASS: a held older MRU rebuild cannot overwrite the menu published by a newer Clear command.");
         }
         finally { MRUService.ClearAll(); }
     }

@@ -396,7 +396,7 @@
                         <FontIcon x:Name="FileModificationStateIndicatorIcon" Foreground="{ThemeResource SystemControlForegroundAccentBrush}"/>
                     </Viewbox>
                     <Button.ContextFlyout>
-                        <MenuFlyout x:Name="FileModifiedOutsideFlyout" Placement="TopEdgeAlignedLeft" Closing="StatusBarFlyout_OnClosing">
+                        <MenuFlyout x:Name="FileModifiedOutsideFlyout" Placement="TopEdgeAlignedLeft" Opening="StatusContextFlyout_OnOpening" Closing="StatusBarFlyout_OnClosing">
                             <MenuFlyoutItem x:Name="FileModifiedOutsideFlyoutReloadFileFromDiskFlyoutItem"
                                             x:Uid="TextEditor_FileModifiedOutsideIndicator_MenuFlyoutItem_ReloadFileFromDisk"
                                             Tag="ReloadFileFromDisk"
@@ -427,7 +427,7 @@
                            Padding ="4,4,8,4"
                            AutomationProperties.AccessibilityView="Raw"/>
                 <Button.ContextFlyout>
-                    <MenuFlyout x:Name="PathIndicatorFlyout" Placement="TopEdgeAlignedLeft" Closing="StatusBarFlyout_OnClosing">
+                    <MenuFlyout x:Name="PathIndicatorFlyout" Placement="TopEdgeAlignedLeft" Opening="StatusContextFlyout_OnOpening" Closing="StatusBarFlyout_OnClosing">
                         <MenuFlyoutItem x:Name="PathIndicatorFlyoutReloadFileFromDiskFlyoutItem"
                                         x:Uid="TextEditor_FileModifiedOutsideIndicator_MenuFlyoutItem_ReloadFileFromDisk"
                                         Tag="ReloadFileFromDisk"
@@ -486,7 +486,7 @@
                            AutomationProperties.AccessibilityView="Raw"
                            />
                 <Button.ContextFlyout>
-                    <MenuFlyout x:Name="ModificationFlyout" Placement="TopEdgeAlignedRight" Closing="StatusBarFlyout_OnClosing">
+                    <MenuFlyout x:Name="ModificationFlyout" Placement="TopEdgeAlignedRight" Opening="StatusContextFlyout_OnOpening" Closing="StatusBarFlyout_OnClosing">
                         <MenuFlyoutItem x:Name="PreviewTextChangesFlyoutItem"
                                         KeyboardAcceleratorTextOverride="Alt+D"
                                         x:Uid="TextEditor_ModificationIndicator_MenuFlyoutItem_PreviewTextChanges"
@@ -531,7 +531,7 @@
                 <TextBlock x:Name="FontZoomIndicator" Style="{StaticResource StatusBarTextBlockStyle}"
                            AutomationProperties.AccessibilityView="Raw"/>
                 <Button.ContextFlyout>
-                    <Flyout x:Name="FontZoomIndicatorFlyout" Placement="TopEdgeAlignedRight" Closing="StatusBarFlyout_OnClosing">
+                    <Flyout x:Name="FontZoomIndicatorFlyout" Placement="TopEdgeAlignedRight" Opened="FontZoomIndicatorFlyout_OnOpened" Closing="StatusBarFlyout_OnClosing">
                         <StackPanel Width="224">
                             <Grid Height="34">
                                 <Grid.Resources>

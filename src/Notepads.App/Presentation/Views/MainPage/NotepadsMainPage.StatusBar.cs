@@ -113,15 +113,14 @@ public sealed partial class NotepadsMainPage
         }
     }
 
-    private async void OnStatusBarVisibilityChanged(object sender, bool visible)
-    {
-        if (!_viewEventsBound) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
+    private async void OnStatusBarVisibilityChanged(object sender, bool visible) => await UpdateStatusBarPresentationAsync();
+
+    private Task UpdateStatusBarPresentationAsync() =>
+        this.UpdatePresentationAsync(() => _viewEventsBound, () =>
         {
-            if (!_viewEventsBound) return;
-            if (ApplicationView.GetForCurrentView().ViewMode != ApplicationViewMode.CompactOverlay) ShowHideStatusBar(visible);
+            if (ApplicationView.GetForCurrentView().ViewMode != ApplicationViewMode.CompactOverlay)
+                ShowHideStatusBar(ApplicationPreferences.ShowStatusBar);
         });
-    }
 
     private static string FileStatusMessageKey(FileModificationState state) => state switch
     {
@@ -242,7 +241,7 @@ public sealed partial class NotepadsMainPage
                     {
                         if (!CanReloadEditor(selectedTextEditor)) return;
                         var errorDialog = new FileOpenErrorDialog(selectedTextEditor.EditingFilePath, ex.Message);
-                        await DialogManager.OpenDialogAsync(errorDialog, awaitPreviousDialog: false);
+                        await OpenFileErrorDialogAsync(errorDialog);
                     }
                 }
                 break;
@@ -252,29 +251,26 @@ public sealed partial class NotepadsMainPage
     private bool CanReloadEditor(ITextEditor editor) =>
         CanSaveEditor(editor, allowWhileClosing: false, allowWhileTabClosing: false);
 
-    private async void ReloadFileFromDiskAsync(object sender, RoutedEventArgs e)
-    {
-        var selectedEditor = NotepadsCore.GetSelectedReadyEditor();
+    private async void ReloadFileFromDiskAsync(object sender, RoutedEventArgs e) =>
+        await ReloadEditorAsync(NotepadsCore.GetSelectedReadyEditor());
 
-        if (CanReloadEditor(selectedEditor) && selectedEditor.EditingFile != null &&
-            selectedEditor.FileModificationState != FileModificationState.RenamedMovedOrDeleted)
+    private async Task ReloadEditorAsync(ITextEditor editor, Encoding encoding = null,
+        DocumentDecodingMode decodingMode = DocumentDecodingMode.ConfiguredDefault)
+    {
+        if (!CanReloadEditor(editor) || editor.EditingFile == null ||
+            editor.FileModificationState == FileModificationState.RenamedMovedOrDeleted) return;
+        try
         {
-            try
-            {
-                await selectedEditor.ReloadFromEditingFileAsync();
-                if (!CanReloadEditor(selectedEditor)) return;
-                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileReloaded"), 1500);
-            }
-            catch (Exception ex)
-            {
-                if (!CanReloadEditor(selectedEditor)) return;
-                var fileOpenErrorDialog = new FileOpenErrorDialog(selectedEditor.EditingFilePath, ex.Message);
-                await DialogManager.OpenDialogAsync(fileOpenErrorDialog, awaitPreviousDialog: false);
-                if (!fileOpenErrorDialog.IsAborted && CanReloadEditor(selectedEditor))
-                {
-                    NotepadsCore.FocusOnSelectedTextEditor();
-                }
-            }
+            await editor.ReloadFromEditingFileAsync(encoding, decodingMode);
+            if (!CanReloadEditor(editor)) return;
+            NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileReloaded"), 1500);
+        }
+        catch (Exception ex)
+        {
+            if (!CanReloadEditor(editor)) return;
+            var dialog = new FileOpenErrorDialog(editor.EditingFilePath, ex.Message);
+            await OpenFileErrorDialogAsync(dialog);
+            if (!dialog.IsAborted && CanReloadEditor(editor)) NotepadsCore.FocusOnSelectedTextEditor();
         }
     }
 
@@ -299,6 +295,7 @@ public sealed partial class NotepadsMainPage
 
     private async void OpenContainingFolderAsync(object sender, RoutedEventArgs e)
     {
+        if (_viewClosed || _activationLifetime.IsCancellationRequested) return;
         var selectedEditor = NotepadsCore.GetSelectedReadyEditor();
         if (selectedEditor?.EditingFile == null) return;
 
@@ -315,7 +312,7 @@ public sealed partial class NotepadsMainPage
     private async void RenameFileAsync(object sender, RoutedEventArgs e)
     {
         var selectedEditor = NotepadsCore.GetSelectedReadyEditor();
-        if (selectedEditor?.EditingFile == null) return;
+        if (!CanReloadEditor(selectedEditor)) return;
         await RenameFileAsync(selectedEditor);
     }
 
@@ -433,20 +430,6 @@ public sealed partial class NotepadsMainPage
     {
         NotepadsCore.FocusOnSelectedTextEditor();
 
-        PathIndicatorFlyoutCopyFullPathFlyoutItem.Text = _resourceLoader.GetString("Tab_ContextFlyout_CopyFullPathButtonDisplayText");
-        PathIndicatorFlyoutOpenContainingFolderFlyoutItem.Text = _resourceLoader.GetString("Tab_ContextFlyout_OpenContainingFolderButtonDisplayText");
-        PathIndicatorFlyoutFileRenameFlyoutItem.Text = _resourceLoader.GetString("Tab_ContextFlyout_RenameButtonDisplayText");
-
-        if (selectedEditor.FileModificationState == FileModificationState.RenamedMovedOrDeleted ||
-            (selectedEditor.EditingFile != null && FileStorage.IsFileReadOnly(selectedEditor.EditingFile)))
-        {
-            PathIndicatorFlyoutFileRenameFlyoutItem.IsEnabled = false;
-        }
-        else
-        {
-            PathIndicatorFlyoutFileRenameFlyoutItem.IsEnabled = true;
-        }
-
         if (selectedEditor.FileModificationState == FileModificationState.Untouched)
         {
             if (selectedEditor.EditingFile != null)
@@ -470,8 +453,37 @@ public sealed partial class NotepadsMainPage
 
     private void ModificationIndicatorClicked(ITextEditor selectedEditor)
     {
-        PreviewTextChangesFlyoutItem.IsEnabled = selectedEditor.Mode != TextEditorMode.DiffPreview;
         ModificationIndicatorButton?.ContextFlyout.ShowAt(ModificationIndicatorButton);
+    }
+
+    private void StatusContextFlyout_OnOpening(object sender, object args)
+    {
+        var editor = NotepadsCore.GetSelectedReadyEditor();
+        var file = editor?.EditingFile;
+        var available = editor != null && CanReloadEditor(editor);
+        var present = file != null && editor.FileModificationState != FileModificationState.RenamedMovedOrDeleted;
+        if (ReferenceEquals(sender, PathIndicatorFlyout))
+        {
+            PathIndicatorFlyoutCopyFullPathFlyoutItem.Text = _resourceLoader.GetString("Tab_ContextFlyout_CopyFullPathButtonDisplayText");
+            PathIndicatorFlyoutOpenContainingFolderFlyoutItem.Text = _resourceLoader.GetString("Tab_ContextFlyout_OpenContainingFolderButtonDisplayText");
+            PathIndicatorFlyoutFileRenameFlyoutItem.Text = _resourceLoader.GetString("Tab_ContextFlyout_RenameButtonDisplayText");
+            PathIndicatorFlyoutReloadFileFromDiskFlyoutItem.IsEnabled = available && present;
+            PathIndicatorFlyoutCopyFullPathFlyoutItem.IsEnabled = available && !string.IsNullOrEmpty(file?.Path);
+            PathIndicatorFlyoutOpenContainingFolderFlyoutItem.IsEnabled = available && present && !string.IsNullOrEmpty(file.Path);
+            PathIndicatorFlyoutFileRenameFlyoutItem.IsEnabled = available &&
+                editor.FileModificationState != FileModificationState.RenamedMovedOrDeleted &&
+                (file == null || !FileStorage.IsFileReadOnly(file));
+        }
+        else if (ReferenceEquals(sender, FileModifiedOutsideFlyout))
+        {
+            FileModifiedOutsideFlyoutReloadFileFromDiskFlyoutItem.IsEnabled = available && present;
+        }
+        else if (ReferenceEquals(sender, ModificationFlyout))
+        {
+            PreviewTextChangesFlyoutItem.IsEnabled = available && editor.IsModified && editor.Mode != TextEditorMode.DiffPreview;
+            foreach (var item in ModificationFlyout.Items.OfType<MenuFlyoutItem>())
+                if (item.Tag as string == "RevertAllChanges") item.IsEnabled = available && editor.IsModified;
+        }
     }
 
     private async void DiffPreviewAccelerator_OnInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -495,8 +507,10 @@ public sealed partial class NotepadsMainPage
     private void FontZoomIndicatorClicked(ITextEditor _)
     {
         FontZoomIndicatorButton?.ContextFlyout.ShowAt(FontZoomIndicatorButton);
-        FontZoomIndicatorFlyout.Opened += (sflyout, eflyout) => ToolTipService.SetToolTip(RestoreDefaultZoom, null);
     }
+
+    private void FontZoomIndicatorFlyout_OnOpened(object sender, object args) =>
+        ToolTipService.SetToolTip(RestoreDefaultZoom, null);
 
     private void LineEndingIndicatorClicked(ITextEditor _)
     {
@@ -561,11 +575,11 @@ public sealed partial class NotepadsMainPage
         // Add suggested ANSI encodings
         var appAndSystemANSIEncodings = new HashSet<Encoding>();
 
-        if (EncodingCatalog.TryGetSystemDefaultANSIEncoding(out var systemDefaultANSIEncoding))
+        if (EncodingCatalog.TryGetSystemDefaultANSIEncoding(out var systemDefaultANSIEncoding) && systemDefaultANSIEncoding is not UTF8Encoding)
         {
             appAndSystemANSIEncodings.Add(systemDefaultANSIEncoding);
         }
-        if (EncodingCatalog.TryGetCurrentCultureANSIEncoding(out var currentCultureANSIEncoding))
+        if (EncodingCatalog.TryGetCurrentCultureANSIEncoding(out var currentCultureANSIEncoding) && currentCultureANSIEncoding is not UTF8Encoding)
         {
             appAndSystemANSIEncodings.Add(currentCultureANSIEncoding);
         }
@@ -634,29 +648,7 @@ public sealed partial class NotepadsMainPage
             FlowDirection = FlowDirection.LeftToRight,
         };
         autoGuessEncodingItem.Click += async (sender, args) =>
-        {
-            var selectedTextEditor = NotepadsCore.GetSelectedReadyEditor();
-            var file = selectedTextEditor?.EditingFile;
-            if (file == null || !CanReloadEditor(selectedTextEditor) ||
-                selectedTextEditor.FileModificationState == FileModificationState.RenamedMovedOrDeleted) return;
-
-            try
-            {
-                await selectedTextEditor.ReloadFromEditingFileAsync(decodingMode: DocumentDecodingMode.AutoDetect);
-                if (!CanReloadEditor(selectedTextEditor)) return;
-                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileReloaded"), 1500);
-            }
-            catch (Exception ex)
-            {
-                if (!CanReloadEditor(selectedTextEditor)) return;
-                var fileOpenErrorDialog = new FileOpenErrorDialog(selectedTextEditor.EditingFilePath, ex.Message);
-                await DialogManager.OpenDialogAsync(fileOpenErrorDialog, awaitPreviousDialog: false);
-                if (!fileOpenErrorDialog.IsAborted && CanReloadEditor(selectedTextEditor))
-                {
-                    NotepadsCore.FocusOnSelectedTextEditor();
-                }
-            }
-        };
+            await ReloadEditorAsync(NotepadsCore.GetSelectedReadyEditor(), decodingMode: DocumentDecodingMode.AutoDetect);
         return autoGuessEncodingItem;
     }
 
@@ -673,28 +665,7 @@ public sealed partial class NotepadsMainPage
             FontSize = EncodingMenuFlyoutItemFontSize
         };
         reopenWithEncodingItem.Click += async (sender, args) =>
-        {
-            var selectedTextEditor = NotepadsCore.GetSelectedReadyEditor();
-            if (CanReloadEditor(selectedTextEditor))
-            {
-                try
-                {
-                    await selectedTextEditor.ReloadFromEditingFileAsync(encoding);
-                    if (!CanReloadEditor(selectedTextEditor)) return;
-                    NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileReloaded"), 1500);
-                }
-                catch (Exception ex)
-                {
-                    if (!CanReloadEditor(selectedTextEditor)) return;
-                    var fileOpenErrorDialog = new FileOpenErrorDialog(selectedTextEditor.EditingFilePath, ex.Message);
-                    await DialogManager.OpenDialogAsync(fileOpenErrorDialog, awaitPreviousDialog: false);
-                    if (!fileOpenErrorDialog.IsAborted && CanReloadEditor(selectedTextEditor))
-                    {
-                        NotepadsCore.FocusOnSelectedTextEditor();
-                    }
-                }
-            }
-        };
+            await ReloadEditorAsync(NotepadsCore.GetSelectedReadyEditor(), encoding);
         reopenWithEncoding.Items?.Add(reopenWithEncodingItem);
 
         var saveWithEncodingItem = new MenuFlyoutItem()

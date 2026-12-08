@@ -4,12 +4,15 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using Notepads.Features.Sessions.Contracts;
 using Windows.ApplicationModel;
 
 namespace Notepads.Composition;
 
+[SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable",
+    Justification = "App owns bootstrap lifetime. WindowContext releases instance ownership after drain; pending receiver markers remain until routing is ready or the process exits.")]
 internal sealed class BootstrapContext(bool discardPrelaunch = false, TransferToken windowMove = null, string protocolScheme = "notepads")
 {
     public const string ApplicationName = "Notepads";
@@ -18,6 +21,9 @@ internal sealed class BootstrapContext(bool discardPrelaunch = false, TransferTo
     internal string ProtocolScheme { get; } = protocolScheme;
     public bool DiscardPrelaunch { get; } = discardPrelaunch;
     private Mutex _instanceOwnership;
+    private PendingWindowMove _pendingWindowMove;
+    internal bool IsRoutingReady => WindowMove == null || _windowMoveReady;
+    private bool _windowMoveReady;
     public bool IsPrimaryInstance { get; private set; }
 
     public void AcquireInstanceOwnership()
@@ -31,4 +37,13 @@ internal sealed class BootstrapContext(bool discardPrelaunch = false, TransferTo
     }
 
     public void ReleaseInstanceOwnership() => Interlocked.Exchange(ref _instanceOwnership, null)?.Dispose();
+
+    internal void MarkWindowMovePending(string familyName) =>
+        _pendingWindowMove = new PendingWindowMove(familyName, InstanceId);
+
+    internal void CompleteWindowMove()
+    {
+        _windowMoveReady = true;
+        Interlocked.Exchange(ref _pendingWindowMove, null)?.Dispose();
+    }
 }

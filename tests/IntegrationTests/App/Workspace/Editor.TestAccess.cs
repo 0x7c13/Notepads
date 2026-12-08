@@ -8,6 +8,7 @@ namespace Notepads.Presentation.Workspace
     public sealed partial class NotepadsCore
     {
         internal int TestOwnedEditorCount => _ownedEditors.Count;
+        internal void TestTrackShutdownWork(System.Threading.Tasks.Task work) => TrackWorkAsync(work, requiresShutdownProof: true);
         internal global::Notepads.Controls.TabDragStartingEventArgs TestBeginTabTransfer(System.Guid operation, WorkspaceTab tab)
         {
             var args = new global::Notepads.Controls.TabDragStartingEventArgs(operation, tab, new Windows.ApplicationModel.DataTransfer.DataPackage());

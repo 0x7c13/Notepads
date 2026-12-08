@@ -15,7 +15,7 @@ public sealed class WindowContext
     internal WindowContext(string applicationName, Guid instanceId, bool isPrimaryInstance, Guid documentOwnerId,
         CoreDispatcher dispatcher, SessionService sessions,
         Func<ISessionPersistenceParticipant, IDisposable> registerSession, Action releaseInstanceOwnership,
-        TransferToken windowMove = null, string protocolScheme = "notepads")
+        TransferToken windowMove = null, string protocolScheme = "notepads", Action completeWindowMove = null)
     {
         ApplicationName = applicationName;
         InstanceId = instanceId;
@@ -27,6 +27,8 @@ public sealed class WindowContext
         ReleaseInstanceOwnership = releaseInstanceOwnership;
         WindowMove = windowMove?.Clone();
         ProtocolScheme = protocolScheme;
+        _completeWindowMove = completeWindowMove;
+        IsRoutingReady = windowMove == null;
     }
 
     public string ApplicationName { get; }
@@ -39,6 +41,13 @@ public sealed class WindowContext
     internal Action ReleaseInstanceOwnership { get; }
     internal TransferToken WindowMove { get; }
     internal string ProtocolScheme { get; }
+    private readonly Action _completeWindowMove;
+    internal bool IsRoutingReady { get; private set; }
+    internal void CompleteWindowMove()
+    {
+        _completeWindowMove?.Invoke();
+        IsRoutingReady = true;
+    }
 }
 
 internal sealed class WorkspaceNavigation

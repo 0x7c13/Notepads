@@ -10,6 +10,7 @@ using Notepads.Features.Documents.Text;
 using Notepads.Features.Sessions.Contracts;
 using Notepads.Features.Sessions.Storage;
 using Notepads.Features.Sessions.Transfer;
+using Notepads.Infrastructure.Diagnostics;
 using Notepads.Presentation.Controls.TextEditor;
 using Windows.Storage;
 
@@ -66,5 +67,12 @@ public sealed partial class NotepadsCore
             file?.Name, file?.Path);
         await TransferRecoveryStore.CreateReceiptAsync(token, rootId, _context.InstanceId,
             descriptor, recovery, file, expectedStamp, windowMove: windowMove);
+        if (windowMove != null && WindowMoveReceiptPublished != null)
+        {
+            // Receipt publication is final. A diagnostic observer cannot veto
+            // the installation it already authorized, including on cancellation.
+            try { await WindowMoveReceiptPublished(); }
+            catch (Exception error) { LoggingService.LogException(error); }
+        }
     }
 }

@@ -50,7 +50,7 @@ internal sealed partial class SessionController : ISessionController, ISessionPe
     private readonly ConcurrentDictionary<Guid, long> _editorRevisions = new();
     private readonly HashSet<ITextEditor> _trackedEditors = new();
     private readonly SessionService _service;
-    private bool _disposed;
+    private volatile bool _disposed;
     // Maintenance state is only touched on the UI thread: saves, the startup pass and the timer's UI step.
     private bool _startupMaintenanceQueued;
     private bool _maintenanceDue;
@@ -116,14 +116,19 @@ internal sealed partial class SessionController : ISessionController, ISessionPe
             {
                 var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var started = 0;
-                var dispatched = _dispatcher.RunAsync(CoreDispatcherPriority.Low, async () =>
+                var dispatched = _dispatcher.TryRunAsync(CoreDispatcherPriority.Low, async () =>
                 {
                     Interlocked.Exchange(ref started, 1);
                     try { completion.TrySetResult(await SaveSessionAsync(actionAfterSaving, cancellationToken)); }
                     catch (Exception ex) { completion.TrySetException(ex); }
                 });
-                try { await dispatched.AsTask(cancellationToken); }
-                catch (OperationCanceledException) when (Volatile.Read(ref started) != 0)
+                try
+                {
+                    await dispatched.AsTask(cancellationToken);
+                    if (Volatile.Read(ref started) == 0)
+                        completion.TrySetResult(false);
+                }
+                catch (Exception) when (Volatile.Read(ref started) != 0)
                 {
                     // Once capture has started, await its commit outcome. A
                     // deadline cannot turn a durable publication into failure.
@@ -164,8 +169,9 @@ internal sealed partial class SessionController : ISessionController, ISessionPe
                 finally
                 {
                     foreach (var id in confirmed) closed?.Add(id);
-                    var retired = succeeded ? editorIds : (IEnumerable<Guid>)confirmed;
-                    foreach (var tab in _notepadsCore.GetTabs().Where(tab => retired.Contains(tab.Id))) tab.MarkClosed();
+                    // Only a committed durable Closed row may retire a live tab
+                    // before the remaining shutdown drain has succeeded.
+                    foreach (var tab in _notepadsCore.GetTabs().Where(tab => confirmed.Contains(tab.Id))) tab.MarkClosed();
                     SignalRestoration();
                 }
             });
@@ -178,19 +184,18 @@ internal sealed partial class SessionController : ISessionController, ISessionPe
         }
     }
 
-    public void StartSessionBackup(bool startImmediately = false)
+    public void StartSessionBackup()
     {
         if (_disposed) return;
         if (_timer == null)
         {
-            LoggingService.LogInfo($"[{nameof(SessionController)}] Session backup process started (StartImmediately = {startImmediately}).");
+            LoggingService.LogInfo($"[{nameof(SessionController)}] Session backup process started.");
 
             Timer timer = new Timer(obj => BeginTimerSave());
 
             if (Interlocked.CompareExchange(ref _timer, timer, null) == null)
             {
-                var delay = startImmediately ? TimeSpan.Zero : SaveInterval;
-                timer.Change(delay, SaveInterval);
+                timer.Change(SaveInterval, SaveInterval);
             }
             else
             {
@@ -347,28 +352,28 @@ internal sealed partial class SessionController : ISessionController, ISessionPe
         PauseRestoration();
         _restoreLifetime.Cancel();
         SignalRestoration();
-        await _restoreWorker;
-        ThrowIfRestoreDrainFailed();
-        await _restoreCheckpointWork;
         Task timerWork;
         lock (_timerSync) timerWork = _timerWork;
-        await timerWork;
-        await _sessionOperations.WaitForIdleAsync();
+        try { await Task.WhenAll(_restoreWorker, _restoreCheckpointWork, timerWork); }
+        finally { await _sessionOperations.WaitForIdleAsync(); }
+        ThrowIfRestoreDrainFailed();
     }
 
     private async Task CompleteDisposalAsync()
     {
-        await _restoreWorker;
-        ThrowIfRestoreDrainFailed();
-        await _restoreCheckpointWork;
         Task timerWork;
         lock (_timerSync) timerWork = _timerWork;
-        await timerWork;
-        await _sessionOperations.Completion;
+        try
+        {
+            // A failed native retirement still owes every admitted session
+            // operation its complete unwind before the core can be disposed.
+            await Task.WhenAll(_restoreWorker, _restoreCheckpointWork, timerWork, _sessionOperations.Completion);
+        }
+        finally { _registration.Dispose(); }
+        ThrowIfRestoreDrainFailed();
         _restorePlan?.Dispose();
         _restorePlan = null;
         _restoreLifetime.Dispose();
-        _registration.Dispose();
     }
 
     public void Dispose()

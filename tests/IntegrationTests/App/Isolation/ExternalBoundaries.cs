@@ -15,8 +15,9 @@ namespace Notepads.Infrastructure.Shell
     {
         private static readonly List<IStorageItem> Items = [];
         public static bool TryAdd(IStorageItem item) { Items.Remove(item); Items.Insert(0, item); return true; }
+        internal static Func<int, Task<IList<IStorageItem>>> ReadOverride;
         public static Task<IList<IStorageItem>> GetMostRecentlyUsedListAsync(int top = 10) =>
-            Task.FromResult<IList<IStorageItem>>(Items.Take(top).ToArray());
+            ReadOverride?.Invoke(top) ?? Task.FromResult<IList<IStorageItem>>(Items.Take(top).ToArray());
         public static void ClearAll() => Items.Clear();
         // Seed only the OS list boundary; production menu filtering and commands still run.
         internal static void SeedForTest(params IStorageItem[] items)
