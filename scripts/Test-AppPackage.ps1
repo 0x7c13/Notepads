@@ -10,7 +10,7 @@ $architectures = [Collections.Generic.HashSet[string]]::new([StringComparer]::Or
 
 . (Join-Path $PSScriptRoot 'DevBuildTools.ps1')
 
-function Test-Package($Archive, [string] $Name, [bool] $StoreUpload) {
+function Test-Package($Archive, [string] $Name, [bool] $StoreUpload, $SymbolPackages) {
     $entry = $Archive.GetEntry('AppxManifest.xml')
     if (!$entry) { throw "Missing manifest: $Name" }
     $reader = [IO.StreamReader]::new($entry.Open())
@@ -26,6 +26,7 @@ function Test-Package($Archive, [string] $Name, [bool] $StoreUpload) {
     $architecture = $identity.GetAttribute('ProcessorArchitecture')
     $null = $architectures.Add($architecture)
     if ($Archive.GetEntry('Notepads.exe')) {
+        if ($null -ne $SymbolPackages) { $SymbolPackages.Add([IO.Path]::GetFileNameWithoutExtension($Name)) }
         $dependencies = @($manifest.Package.Dependencies.PackageDependency.Name)
         $hasVCLibs = 'Microsoft.VCLibs.140.00' -in $dependencies -or 'Microsoft.VCLibs.140.00.Debug' -in $dependencies
         if ('Microsoft.UI.Xaml.2.8' -notin $dependencies -or
@@ -44,6 +45,20 @@ function Test-Package($Archive, [string] $Name, [bool] $StoreUpload) {
         if (!@($Archive.Entries | Where-Object {
             $_.FullName -like 'ThirdPartyNotices/Notepads.Markdown/*/*' -and $_.Name -like '*LICENSE*'
         }).Count) { throw "Missing Markdown third-party notices: $Name" }
+        foreach ($required in @('README.txt', 'Inventory.json',
+            'Microsoft.Windows.CsWinRT/LICENSE', 'Microsoft.Windows.CsWinRT/NOTICE.txt',
+            'Microsoft.UI.Xaml/license.txt', 'Microsoft.Web.WebView2/LICENSE.txt', 'Microsoft.Web.WebView2/NOTICE.txt',
+            'CommunityToolkit.Common/License.md', 'CommunityToolkit.Common/ThirdPartyNotices.txt',
+            'Microsoft.Services.Store.Engagement/License.rtf', 'Microsoft.Services.Store.Engagement/Redist.txt',
+            'UTF.Unknown/README.md', 'UTF.Unknown/MPL-1.1.txt', 'UTF.Unknown/gpl-2.0.txt', 'UTF.Unknown/lgpl-2.1.txt',
+            'Win2D.uwp/win2d.uwp.nuspec', 'Win2D.uwp/Win2d.githash.txt', 'Win2D.uwp/BINARY-LICENSE-STATUS.txt',
+            'CommunityToolkit.Uwp.Extensions/License.md', 'CommunityToolkit.Uwp.Converters/License.md',
+            'CommunityToolkit.Uwp.Helpers/License.md', 'WindowsCommunityToolkit.Source/License.md')) {
+            $notice = $Archive.GetEntry('ThirdPartyNotices/App/' + $required)
+            if (!$notice -or $notice.Length -eq 0) {
+                throw "Missing or empty application third-party notice ${required}: $Name"
+            }
+        }
         $metadata = [IO.MemoryStream]::new()
         try {
             $input = $Archive.GetEntry('Notepads.Markdown.winmd').Open()
@@ -64,25 +79,60 @@ function Test-Package($Archive, [string] $Name, [bool] $StoreUpload) {
     Write-Output "PASS: $Name contains native executables and libraries without managed assemblies or CoreCLR."
 }
 
-function Test-Archive($Archive, [string] $Name, [bool] $StoreUpload = $false) {
-    $StoreUpload = $StoreUpload -or $Name -match '\.(msixupload|appxupload)$'
-    if ($Archive.GetEntry('AppxManifest.xml')) { Test-Package $Archive $Name $StoreUpload }
+function Test-PublishingSymbols($Entry) {
+    $stream = $Entry.Open()
+    try { $symbols = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read) }
+    catch {
+        $stream.Dispose()
+        throw "Invalid publishing symbols archive $($Entry.FullName): $_"
+    }
+    try {
+        foreach ($required in @('Notepads.pdb', 'WinUIEditor.pdb', 'Notepads.Markdown.pdb')) {
+            $matches = @($symbols.Entries | Where-Object Name -ieq $required)
+            if ($matches.Count -ne 1 -or $matches[0].Length -eq 0) {
+                throw "Missing, empty or ambiguous publishing symbol ${required}: $($Entry.FullName)"
+            }
+        }
+    } finally { $symbols.Dispose() }
+    Write-Output "PASS: $($Entry.FullName) contains application, editor and Markdown publishing symbols."
+}
+
+function Test-Archive($Archive, [string] $Name, [bool] $StoreUpload = $false, $SymbolPackages = $null) {
+    $publishing = $Name -match '\.(msixupload|appxupload)$'
+    $StoreUpload = $StoreUpload -or $publishing
+    if ($publishing) { $SymbolPackages = [Collections.Generic.List[string]]::new() }
+    if ($publishing -and $Archive.GetEntry('AppxManifest.xml')) {
+        throw "Publishing upload must contain nested packages, not a root AppxManifest.xml: $Name"
+    }
+    if ($Archive.GetEntry('AppxManifest.xml')) { Test-Package $Archive $Name $StoreUpload $SymbolPackages }
     else {
         $packages = @($Archive.Entries | Where-Object { $_.Name -match '\.(msixbundle|appxbundle|msix|appx)$' })
         if (!$packages.Count) { throw "No packages found in $Name." }
-        if ($Name -match '\.(msixupload|appxupload)$' -and !($Archive.Entries | Where-Object { $_.Name -match '\.(appxsym|msixsym)$' })) {
+        $symbolArchives = @($Archive.Entries | Where-Object { $_.Name -match '\.(appxsym|msixsym)$' })
+        if ($publishing -and !$symbolArchives.Count) {
             throw "Missing publishing symbols: $Name"
         }
         foreach ($entry in $packages) {
             $package = [IO.Compression.ZipArchive]::new($entry.Open(), [IO.Compression.ZipArchiveMode]::Read)
-            try { Test-Archive $package $entry.Name $StoreUpload } finally { $package.Dispose() }
+            try { Test-Archive $package $entry.Name $StoreUpload $SymbolPackages } finally { $package.Dispose() }
+        }
+        if ($publishing) {
+            if ($SymbolPackages.Count -eq 0) { throw "No Notepads application package found in publishing upload: $Name" }
+            # The SDK names each architecture's symbol archive after its main
+            # application package. Never combine PDB names across architectures.
+            foreach ($stem in $SymbolPackages) {
+                $matches = @($symbolArchives | Where-Object { [IO.Path]::GetFileNameWithoutExtension($_.Name) -ieq $stem })
+                if ($matches.Count -ne 1) { throw "Missing or ambiguous publishing symbols for ${stem}: $Name" }
+                Test-PublishingSymbols $matches[0]
+            }
         }
     }
 }
 
-$archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
+$resolvedPackage = Resolve-DevFileSystemPath $Path
+$archive = [IO.Compression.ZipFile]::OpenRead($resolvedPackage)
 try {
-    Test-Archive $archive ([IO.Path]::GetFileName($Path))
+    Test-Archive $archive ([IO.Path]::GetFileName($resolvedPackage))
 } finally { $archive.Dispose() }
 
 if ($ExpectedArchitectures -and !$architectures.SetEquals($ExpectedArchitectures)) {

@@ -18,20 +18,20 @@ $null = Assert-TestBuildIdentity App Release $Platform
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
 foreach ($helper in @('PackagedAppDriver', 'EditorDragInput', 'OwnedWindowActivation')) {
-    if (!($helper -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot "$helper.cs") }
+    if (!($helper -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot "$helper.cs")) }
 }
 if (!('EditorAutomationInput' -as [type])) {
     $references = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Point].Assembly.Location)
     $references += @([System.Drawing.Bitmap].Assembly.GetReferencedAssemblies() |
         Where-Object Name -Like 'System.Private.Windows.*' | ForEach-Object { [Reflection.Assembly]::Load($_).Location })
-    Add-Type -Path (Join-Path $PSScriptRoot 'EditorAutomationInput.cs') -ReferencedAssemblies $references
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'EditorAutomationInput.cs')) -ReferencedAssemblies $references
 }
 if (!('TabDragRasterCapture' -as [type])) {
-    $references = @((Get-ChildItem (Join-Path $PSHOME 'ref/*.dll')).FullName +
+    $references = @((Get-ChildItem -Force -LiteralPath ('FileSystem::' + (Join-Path $PSHOME 'ref')) -Filter '*.dll' -File).FullName +
         [System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Point].Assembly.Location)
     $references += @([System.Drawing.Bitmap].Assembly.GetReferencedAssemblies() |
         Where-Object Name -Like 'System.Private.Windows.*' | ForEach-Object { [Reflection.Assembly]::Load($_).Location })
-    Add-Type -Path (Join-Path $PSScriptRoot 'TabDragRasterCapture.cs') -ReferencedAssemblies ($references | Select-Object -Unique)
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'TabDragRasterCapture.cs')) -ReferencedAssemblies ($references | Select-Object -Unique)
 }
 $session = $peer = $driver = $null
 $settings = $null
@@ -40,6 +40,8 @@ $raster = $null
 $handles = @{}
 $results = [Collections.Generic.List[object]]::new()
 $checks = 0
+$primaryFailure = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 function Check([bool] $Condition, [string] $Message) {
     if (!$Condition) { throw $Message }
     $script:checks++
@@ -106,7 +108,7 @@ function Finish-Motion([string] $Name, [string] $Order, [int] $Source, [bool] $A
     1..6 | ForEach-Object { $null = Invoke-EditorTestCommand $session 'tabs-frame' }
     $trace = State
     @{ release = $release; releaseSampleMilliseconds = $releaseSampleMilliseconds; minimumHeaderWidth = $minimumWidth; frames = $frames } | ConvertTo-Json -Depth 6 |
-        Set-Content -LiteralPath (Join-Path $session.Root "$Name-raster.json")
+        Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root "$Name-raster.json"))
     Check ($trace.tabOrder -eq $Order) "$Name did not commit its expected roster."
     $after = @($frames | Where-Object Milliseconds -GT $release.Milliseconds)
     Check ($after.Count -ge 3) 'Release raster must contain several actual screen samples.'
@@ -263,7 +265,7 @@ function Capture-BottomShadow([string] $Name, $Slot, [double] $Scale) {
             $count++
         }
         $sample = @{ above = $above / $count; bottom = $bottom / $count; contrast = ($above - $bottom) / $count }
-        $sample | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root "$Name-bottom.json")
+        $sample | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root "$Name-bottom.json"))
         return $sample
     }
     finally { $bitmap.Dispose() }
@@ -282,12 +284,20 @@ function Test-EdgeShadows([string] $Mode, [int] $Count, [string] $Label) {
         $forward = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
             [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, 'SetsScrollForwardButton'))
         $driver.Begin($session.ProcessId, $arrow.X, $arrow.Y, $false)
+        $arrowFailed = $false
         try {
             $deadline = [DateTime]::UtcNow.AddSeconds(8)
             while ($forward.Current.IsEnabled -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
             Check (!$forward.Current.IsEnabled) 'The overflow arrow reaches the actual end of the rail'
         }
-        finally { $driver.End($session.ProcessId, $arrow.X, $arrow.Y) }
+        catch { $arrowFailed = $true; throw }
+        finally {
+            try { $driver.End($session.ProcessId, $arrow.X, $arrow.Y) }
+            catch {
+                if (!$arrowFailed) { throw }
+                Write-Warning "Could not release overflow scroll arrow after failure: $_"
+            }
+        }
     }
     $start = Point (Header $last)
     $driver.Begin($session.ProcessId, $start.X, $start.Y, $false)
@@ -340,13 +350,14 @@ function Test-EdgeShadows([string] $Mode, [int] $Count, [string] $Label) {
     Finish $Label
 }
 try {
+    do {
     $session = Start-EditorTestSession -Platform $Platform
     $run = [Guid]::NewGuid().ToString('N')
     $identity = Start-IsolatedTestProcess $session "--interactive-test $run"
     $peer = @{ ProcessIdentity = $identity; ProcessId = $identity.Id; Sequence = 0;
         Channel = (Join-Path $session.RunRoot "InteractiveTests/$run"); Root = $session.Root }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while (!(Test-Path -LiteralPath (Join-Path $peer.Channel 'ready.txt'))) {
+    while (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $peer.Channel 'ready.txt')))) {
         Assert-EditorTestAlive $peer
         if ($watch.Elapsed.TotalSeconds -gt 30) { throw 'Owned peer did not become ready.' }
         Start-Sleep -Milliseconds 25
@@ -370,7 +381,8 @@ try {
             Test-EdgeShadows $mode 12 "OverflowShadows-$mode-$scale"
         }
     }
-    if ($ShadowsOnly) { return }
+    # Exit the test body without bypassing post-finally error propagation.
+    if ($ShadowsOnly) { break }
 
     Ready
     $start = Point (Header 2)
@@ -496,7 +508,7 @@ try {
         $pressedHeader = Header $case.source
         @{ mode = $case.mode; source = $case.source; start = $start; destination = $destination;
             before = $sourceHeader; after = $pressedHeader } | ConvertTo-Json -Depth 4 |
-            Set-Content -LiteralPath (Join-Path $session.Root "AlignedRelease-$($case.source)-$($case.mode)-input.json")
+            Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root "AlignedRelease-$($case.source)-$($case.mode)-input.json"))
         Check ([Math]::Abs($pressedHeader.Top - $sourceHeader.Top) -lt 1 -and
             [Math]::Abs($pressedHeader.Height - $sourceHeader.Height) -lt 1) 'Selection moved the measured rail band.'
         $driver.MoveTo($destination.X, $start.Y, 12)
@@ -605,8 +617,16 @@ try {
             $previewWidth = $during.WidestChangedBand($before, $minimumBand)
         } while ([Math]::Abs($previewWidth - $slotWidth) -gt 4 -and $watch.Elapsed.TotalSeconds -lt 2)
         $driver.Escape()
+        $escapeFailed = $false
         try { $state = Wait-State { param($s) $s.tabCompletions -eq '1' } 'Windows Escape did not complete' }
-        finally { $driver.ReleaseEscape() }
+        catch { $escapeFailed = $true; throw }
+        finally {
+            try { $driver.ReleaseEscape() }
+            catch {
+                if (!$escapeFailed) { throw }
+                Write-Warning "Could not release Escape key after failure: $_"
+            }
+        }
         $driver.End($session.ProcessId, $targetX, $targetY)
         Check ([Math]::Abs($previewWidth - $slotWidth) -le 4) "$name showed $previewWidth pixels of a $slotWidth pixel tab."
         Check ($state.tabOrder -eq '0,1,2' -and $state.tabResult -eq 'None' -and $state.tabPublished -eq '0') 'External cancellation must retain the draft and its order.'
@@ -684,25 +704,31 @@ try {
     $state = Wait-State { param($s) $s.tabOrder -eq '1,2' -and $s.tabCompletions -eq '1' } 'Acknowledged cross-window move did not retire the source'
     Check ($state.tabPublished -eq '1') 'Cross-window move did not exercise the durable data provider.'
     Finish 'CrossWindowReceiptMove'
+    } while ($false)
 }
 catch {
+    $primaryFailure = $_
     if ($session) {
-        $_ | Out-String | Set-Content -LiteralPath (Join-Path $session.Root 'tab-dragging-error.txt')
+        try {
+            $primaryFailure | Out-String | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'tab-dragging-error.txt'))
+        }
+        catch { Write-Warning "Could not write tab-dragging-error.txt: $_" }
         foreach ($owner in @($session, $peer)) {
             if (!$owner) { continue }
             try {
-                State $owner | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root "failure-state-$($owner.ProcessId).json")
+                State $owner | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root "failure-state-$($owner.ProcessId).json"))
             }
             catch { Write-Warning "Could not capture workspace state: $_" }
         }
-        $appResult = Join-Path $session.RunRoot 'results.txt'
-        if (Test-Path -LiteralPath $appResult) { Copy-Item -LiteralPath $appResult -Destination (Join-Path $session.Root 'tab-failure-results.txt') }
+        try {
+            $appResult = Join-Path $session.RunRoot 'results.txt'
+            if (Test-Path -LiteralPath ('FileSystem::' + $appResult)) { Copy-Item -LiteralPath ('FileSystem::' + $appResult) -Destination ('FileSystem::' + (Join-Path $session.Root 'tab-failure-results.txt')) }
+        }
+        catch { Write-Warning "Could not copy tab-failure-results.txt: $_" }
     }
-    Write-Host ($_ | Out-String)
-    throw
+    Write-Host ($primaryFailure | Out-String)
 }
 finally {
-    $cleanupErrors = [Collections.Generic.List[string]]::new()
     if ($raster) { try { $raster.Finish() } catch { $cleanupErrors.Add($_.ToString()) } }
     if ($driver) {
         try {
@@ -730,18 +756,29 @@ finally {
     if ($session) {
         try {
             @{ checks = $checks; cases = $results } | ConvertTo-Json -Depth 8 |
-                Set-Content -LiteralPath (Join-Path $session.Root 'tab-dragging.json') -Encoding utf8
+                Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'tab-dragging.json')) -Encoding utf8
             Write-Host "Tab dragging evidence: $($session.Root)"
-            if ($peer) {
+        }
+        catch { $cleanupErrors.Add($_.ToString()) }
+        if ($peer) {
+            try {
                 $null = Invoke-EditorTestCommand $peer 'exit'
                 if (!$peer.ProcessIdentity.Process.WaitForExit(10000)) { throw 'Owned peer did not exit.' }
                 Assert-IsolatedTestExit $peer.ProcessIdentity
                 Close-IsolatedTestProcess $session $peer.ProcessIdentity
             }
+            catch { $cleanupErrors.Add($_.ToString()) }
         }
-        catch { $cleanupErrors.Add($_.ToString()) }
-        finally { try { Stop-EditorTestSession $session } catch { $cleanupErrors.Add($_.ToString()) } }
+        try { Stop-EditorTestSession $session } catch { $cleanupErrors.Add($_.ToString()) }
     }
-    foreach ($process in $handles.Values) { $process.Dispose() }
-    if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
+    foreach ($process in $handles.Values) {
+        try { $process.Dispose() } catch { $cleanupErrors.Add($_.ToString()) }
+    }
 }
+if ($primaryFailure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional tab-dragging cleanup failure: $cleanupError"
+    }
+    throw $primaryFailure
+}
+if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }

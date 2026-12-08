@@ -14,18 +14,25 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'EditorTestSession.ps1')
 . (Join-Path $PSScriptRoot 'TestBuildIdentity.ps1')
+# Admit explicit caller syntax once. Later consumers retain this native value;
+# forwarding it qualified prevents the isolated owner from remapping C again.
+$sourceDirectory = ''
+if ($SourceLayout) {
+    $sourceDirectory = Resolve-FileSystemDirectoryPath $SourceLayout 'SourceLayout requires a filesystem directory.'
+    $SourceLayout = 'FileSystem::' + $sourceDirectory
+}
 if (!$SourceLayout) { $null = Assert-TestBuildIdentity App Release $Platform }
 $null = Assert-TestBuildIdentity DragPeer Release $Platform
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
-if (!('EditorDragInput' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'EditorDragInput.cs') }
-if (!('OwnedWindowActivation' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs') }
+if (!('EditorDragInput' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'EditorDragInput.cs')) }
+if (!('OwnedWindowActivation' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs')) }
 if (!('EditorAutomationInput' -as [type])) {
     $drawingReferences = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Point].Assembly.Location)
     $drawingReferences += @([System.Drawing.Bitmap].Assembly.GetReferencedAssemblies() |
         Where-Object Name -Like 'System.Private.Windows.*' | ForEach-Object { [Reflection.Assembly]::Load($_).Location })
-    Add-Type -Path (Join-Path $PSScriptRoot 'EditorAutomationInput.cs') -ReferencedAssemblies $drawingReferences
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'EditorAutomationInput.cs')) -ReferencedAssemblies $drawingReferences
 }
 
 $script:session = $null
@@ -74,7 +81,7 @@ function Assert-PeerAlive {
         throw 'Desktop peer process identity changed.'
     }
     $fatal = Join-Path $script:peer.Channel 'fatal.txt'
-    if (Test-Path -LiteralPath $fatal) { throw (Read-EditorTestFile $fatal) }
+    if (Test-Path -LiteralPath ('FileSystem::' + $fatal)) { throw (Read-EditorTestFile $fatal) }
 }
 function Wait-PeerIdentity {
     # Process.Start supplies the owned process handle immediately, but Windows
@@ -116,7 +123,7 @@ function Read-KeyValues([string] $Path) {
     return $result
 }
 function Write-Atomic([string] $Path, [string] $Value) {
-    if (Test-Path -LiteralPath $Path) { throw "Refusing to reuse a protocol file: $Path" }
+    if (Test-Path -LiteralPath ('FileSystem::' + $Path)) { throw "Refusing to reuse a protocol file: $Path" }
     [IO.File]::WriteAllText($Path + '.tmp', $Value, $script:utf8)
     [IO.File]::Move($Path + '.tmp', $Path)
 }
@@ -128,7 +135,7 @@ function Invoke-PeerCommand([string] $Command, [int] $TimeoutSeconds = 5, [DateT
     $response = Join-Path $script:peer.Channel "response-$id.txt"
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     if ($DeadlineUtc -lt $deadline) { $deadline = $DeadlineUtc }
-    while (!(Test-Path -LiteralPath $response)) {
+    while (!(Test-Path -LiteralPath ('FileSystem::' + $response))) {
         Assert-DragAlive
         if ([DateTime]::UtcNow -ge $deadline) { throw "Desktop peer command timed out: $Command" }
         Start-Sleep -Milliseconds 20
@@ -150,10 +157,13 @@ function Event-Path([string] $Side, [string] $Event) {
 function Wait-DragEvent([string] $Side, [string] $Event, [int] $TimeoutSeconds = 5) {
     $path = Event-Path $Side $Event
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-    while (!(Test-Path -LiteralPath $path)) {
+    while (!(Test-Path -LiteralPath ('FileSystem::' + $path))) {
         Assert-DragAlive
         if ([DateTime]::UtcNow -ge $deadline) {
-            Write-DragTrace 'event-timeout' @{ side = $Side; event = $Event; peerFiles = @(Get-ChildItem -LiteralPath $script:peer.Channel -File | Select-Object -ExpandProperty Name) }
+            try {
+                Write-DragTrace 'event-timeout' @{ side = $Side; event = $Event; peerFiles = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $script:peer.Channel) -File | Select-Object -ExpandProperty Name) }
+            }
+            catch { Write-Warning "Could not write event-timeout trace: $_" }
             throw "Real $Side event '$Event' was not observed. Delayed/preflight/cache ordering is unproven; this case does not count as coverage."
         }
         Start-Sleep -Milliseconds 20
@@ -163,13 +173,13 @@ function Wait-DragEvent([string] $Side, [string] $Event, [int] $TimeoutSeconds =
 }
 function Release-Gate([string] $Event, [string] $Value = 'ok') {
     $path = Event-Path 'peer' $Event
-    if (!(Test-Path -LiteralPath $path)) { Write-Atomic $path $Value }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $path))) { Write-Atomic $path $Value }
     Write-DragTrace 'gate-released' @{ gate = $Event; value = $Value }
 }
 function Assert-DataStillBlocked($Request) {
     Assert-DragTrue ($Request.ContainsKey('requestId')) 'Blocked request has an independent request ID'
     $path = Event-Path 'peer' 'events.tsv'
-    $entries = if (Test-Path -LiteralPath $path) { Read-EditorTestFile $path -AsLines -CompleteLinesOnly } else { @() }
+    $entries = if (Test-Path -LiteralPath ('FileSystem::' + $path)) { Read-EditorTestFile $path -AsLines -CompleteLinesOnly } else { @() }
     $entered = $false
     $finished = $false
     foreach ($line in $entries) {
@@ -181,7 +191,7 @@ function Assert-DataStillBlocked($Request) {
     }
     Assert-DragTrue $entered 'Timeline confirms the requested payload entered GetData'
     Assert-DragTrue (!$finished) 'Payload GetData is still blocked before mutation/release'
-    Assert-DragTrue (!(Test-Path -LiteralPath (Event-Path 'peer' 'source-completed'))) 'Source has not completed while the payload is blocked'
+    Assert-DragTrue (!(Test-Path -LiteralPath ('FileSystem::' + (Event-Path 'peer' 'source-completed')))) 'Source has not completed while the payload is blocked'
 }
 function Assert-DataReleased($Request, [bool] $Failure) {
     $entries = Read-EditorTestFile (Event-Path 'peer' 'events.tsv') -AsLines -CompleteLinesOnly
@@ -253,7 +263,7 @@ function Wait-PeerTargetReady($Points, [bool] $Copy) {
         Assert-DragAlive
         $script:inputDriver.RequireCursorAt([uint32]$Points.TargetPid, $Points.Target.X, $Points.Target.Y)
         $script:inputDriver.RequireHeldMouse()
-        if (Test-Path -LiteralPath (Event-Path 'editor' 'editor-drag-completed')) {
+        if (Test-Path -LiteralPath ('FileSystem::' + (Event-Path 'editor' 'editor-drag-completed'))) {
             throw 'Editor source completed before the desktop receiver acknowledged this held drag.'
         }
         $entered = $false
@@ -271,7 +281,7 @@ function Wait-PeerTargetReady($Points, [bool] $Copy) {
             Assert-DragEqual (State-Bool $target.targetDropped) $false 'Mouse remains held before the receiver Drop callback'
             $script:inputDriver.RequireCursorAt([uint32]$Points.TargetPid, $Points.Target.X, $Points.Target.Y)
             $script:inputDriver.RequireHeldMouse()
-            if (Test-Path -LiteralPath (Event-Path 'editor' 'editor-drag-completed')) {
+            if (Test-Path -LiteralPath ('FileSystem::' + (Event-Path 'editor' 'editor-drag-completed'))) {
                 throw 'Editor source completed while checking desktop receiver readiness.'
             }
             if ((State-Bool $target.targetHovering) -and [int]$target.targetProvisional -eq $expectedEffect -and
@@ -366,10 +376,19 @@ function Start-RealDrag($Fixture, [bool] $Copy, [bool] $Cancel, [bool] $Hold = $
         $script:inputDriver.Escape()
         # Wait for the real drag loop to observe Escape before releasing the
         # mouse; an immediate button-up can otherwise win the input race.
+        $escapeFailed = $false
         try {
             if ($Fixture.Direction -eq 'incoming') { $null = Wait-DragEvent 'peer' 'source-completed' }
             else { $null = Wait-DragEvent 'editor' 'editor-drag-completed' }
-        } finally { $script:inputDriver.ReleaseEscape() }
+        }
+        catch { $escapeFailed = $true; throw }
+        finally {
+            try { $script:inputDriver.ReleaseEscape() }
+            catch {
+                if (!$escapeFailed) { throw }
+                Write-Warning "Could not release Escape key after failure: $_"
+            }
+        }
     }
     $script:inputDriver.End([uint32]$points.TargetPid, $points.Target.X, $points.Target.Y)
     Write-DragTrace 'pointer-released' @{ copyModifier = $Copy; escapeAfterStart = $Cancel }
@@ -641,12 +660,12 @@ function Test-OutgoingDelayed([string] $Name, [string] $Mutation) {
     Start-RealDrag $fixture $false $false
     $captured = Wait-DragEvent 'peer' 'target-drop-entered'
     Assert-DragEqual (Decode-Text $captured.received64) (Normalize-Text $script:payload) 'Delayed receiver already captured the original payload'
-    Assert-DragTrue (!(Test-Path -LiteralPath (Event-Path 'editor' 'editor-drag-completed'))) 'Editor source is still awaiting receiver completion'
+    Assert-DragTrue (!(Test-Path -LiteralPath ('FileSystem::' + (Event-Path 'editor' 'editor-drag-completed')))) 'Editor source is still awaiting receiver completion'
     $waiting = Editor-Command 'state'
     Assert-DragEqual (Decode-Text $waiting.text64) $fixture.EditorText 'Outgoing source responds unchanged while receiver is gated'
     Assert-DragTrue ([int]$waiting.dragStarted -gt 0) 'Outgoing mutation follows a real editor drag start'
     $mutated = Mutate-PendingEditor $Mutation $fixture
-    Assert-DragTrue (!(Test-Path -LiteralPath (Event-Path 'peer' 'target-completed'))) 'Receiver has not completed before mutation acknowledgement'
+    Assert-DragTrue (!(Test-Path -LiteralPath ('FileSystem::' + (Event-Path 'peer' 'target-completed')))) 'Receiver has not completed before mutation acknowledgement'
     Release-Gate 'release-drop'
     $state = Complete-RealDrag $fixture
     Assert-DragEqual ([int]$state.Peer.targetEffect) 2 'Delayed receiver actually accepts Move'
@@ -666,7 +685,8 @@ function Stop-OwnedPeer {
     if (!$script:peer.IdentityReady) {
         # A startup failure may precede path availability. Kill only the exact
         # Process.Start handle; never reopen or terminate an unverified PID.
-        Write-DragTrace 'stop-initializing-peer' @{ pid = $script:peer.ProcessId; expectedPath = $script:peer.Path }
+        try { Write-DragTrace 'stop-initializing-peer' @{ pid = $script:peer.ProcessId; expectedPath = $script:peer.Path } }
+        catch { Write-Warning "Could not write stop-initializing-peer trace: $_" }
         $script:peerProcess.Kill()
         if (!$script:peerProcess.WaitForExit(5000)) { throw 'Initializing owned desktop peer did not exit.' }
         return
@@ -691,7 +711,8 @@ function Stop-PressedDragSource {
         $source.Kill()
         if (!$source.WaitForExit(5000)) { throw 'The exact owned drag source did not exit; emergency mouse release was refused.' }
     }
-    Write-DragTrace 'drag-source-exited-before-mouse-release' @{ pid = $sourceId }
+    try { Write-DragTrace 'drag-source-exited-before-mouse-release' @{ pid = $sourceId } }
+    catch { Write-Warning "Could not write drag-source-exited trace: $_" }
     return $source
 }
 
@@ -719,11 +740,13 @@ if (!$Case -or @($Case | Where-Object { ![string]::IsNullOrWhiteSpace($_) }).Cou
 $selected = @($matrix | Where-Object { $name = $_.Name; @($Case | Where-Object { $name -like $_ }).Count -gt 0 })
 if (!$selected.Count) { throw "No matrix case matches '$($Case -join ', ')'. Available: $($matrix.Name -join ', ')" }
 $failure = $null
+$summary = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 try {
     $repo = Split-Path $PSScriptRoot -Parent
     $runtime = 'win-' + $Platform.ToLowerInvariant()
     $peerExe = [IO.Path]::GetFullPath((Join-Path $repo "tests\IntegrationTests\Support\DragDrop.Peer\bin\Release\net10.0-windows\$runtime\DragDrop.Peer.exe"))
-    if (!(Test-Path -LiteralPath $peerExe)) { throw "Publish DragDrop.Peer for $runtime first. Missing $peerExe" }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $peerExe))) { throw "Publish DragDrop.Peer for $runtime first. Missing $peerExe" }
     $script:session = Start-EditorTestSession -Platform $Platform -SourceLayout $SourceLayout
     Write-Output "Evidence: $($script:session.Root)"
     $script:editorProcess = [IsolatedTestProcess]::new($script:session.ProcessId)
@@ -733,21 +756,21 @@ try {
         throw 'The retained editor handle does not match the owned session process.'
     }
     $nativeBuild = Join-Path $repo "src\_buildUwp\editor-diagnostics\$Platform\Release\WinUIEditor\bin\Notepads.Editor\WinUIEditor.dll"
-    if ($SourceLayout) {
-        $sourceNative = @(Get-ChildItem -LiteralPath ([IO.Path]::GetFullPath($SourceLayout)) -Filter WinUIEditor.dll -File -Recurse)
+    if ($sourceDirectory) {
+        $sourceNative = @(Get-ChildItem -LiteralPath ('FileSystem::' + $sourceDirectory) -Filter WinUIEditor.dll -File -Recurse -Force)
         Assert-DragEqual $sourceNative.Count 1 'The explicit source layout contains exactly one native editor'
         $nativeBuild = $sourceNative[0].FullName
     }
-    $nativeLayout = @(Get-ChildItem -LiteralPath $script:session.Layout -Filter WinUIEditor.dll -File -Recurse)
+    $nativeLayout = @(Get-ChildItem -LiteralPath ('FileSystem::' + $script:session.Layout) -Filter WinUIEditor.dll -File -Recurse -Force)
     Assert-DragEqual $nativeLayout.Count 1 'The owned layout contains exactly one native editor'
-    $buildHash = (Get-FileHash -LiteralPath $nativeBuild -Algorithm SHA256).Hash
-    Assert-DragEqual (Get-FileHash -LiteralPath $nativeLayout[0].FullName -Algorithm SHA256).Hash $buildHash 'Deployed native editor matches the selected source build'
+    $buildHash = (Get-FileHash -LiteralPath ('FileSystem::' + $nativeBuild) -Algorithm SHA256).Hash
+    Assert-DragEqual (Get-FileHash -LiteralPath ('FileSystem::' + $nativeLayout[0].FullName) -Algorithm SHA256).Hash $buildHash 'Deployed native editor matches the selected source build'
     @($nativeBuild, $nativeLayout[0].FullName, $peerExe, [IO.Path]::ChangeExtension($peerExe, '.dll')) |
-        ForEach-Object { Get-FileHash -LiteralPath $_ -Algorithm SHA256 } |
-        Select-Object Path, Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:session.Root 'binary-hashes.json') -Encoding UTF8
+        ForEach-Object { Get-FileHash -LiteralPath ('FileSystem::' + $_) -Algorithm SHA256 } |
+        Select-Object Path, Hash | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $script:session.Root 'binary-hashes.json')) -Encoding UTF8
     $channel = Join-Path $script:session.Root 'peer'
-    if (Test-Path -LiteralPath $channel) { throw 'Peer channel unexpectedly exists; refusing to reuse it.' }
-    New-Item -ItemType Directory -Path $channel | Out-Null
+    if (Test-Path -LiteralPath ('FileSystem::' + $channel)) { throw 'Peer channel unexpectedly exists; refusing to reuse it.' }
+    New-Item -ItemType Directory -Path ('FileSystem::' + $channel) | Out-Null
     # CreateNoWindow hides a console without hiding the peer's intentional Form.
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $peerExe
@@ -756,7 +779,7 @@ try {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
-        if (!('CiDesktopPeer' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'CiDesktopPeer.cs') }
+        if (!('CiDesktopPeer' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'CiDesktopPeer.cs')) }
         $script:peerProcess = [CiDesktopPeer]::Start($start.FileName, $start.Arguments, $start.WorkingDirectory)
     }
     else { $script:peerProcess = [Diagnostics.Process]::Start($start) }
@@ -765,10 +788,10 @@ try {
     Wait-PeerIdentity
     Assert-PeerAlive
     Assert-DragTrue ($script:peer.ProcessId -ne $script:session.ProcessId) 'Drag crosses distinct independently owned processes'
-    $script:peer | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:session.Root 'peer-session.json') -Encoding UTF8
+    $script:peer | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $script:session.Root 'peer-session.json')) -Encoding UTF8
     $ready = Join-Path $channel 'ready.txt'
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    while (!(Test-Path -LiteralPath $ready)) {
+    while (!(Test-Path -LiteralPath ('FileSystem::' + $ready))) {
         Assert-DragAlive
         if ([DateTime]::UtcNow -ge $deadline) { throw 'Desktop peer did not become ready.' }
         Start-Sleep -Milliseconds 25
@@ -804,18 +827,24 @@ try {
             throw
         }
     }
-    Write-Output "PASS: $($selected.Count)/$($matrix.Count) cross-process matrix cases selected, $script:checks assertions. Evidence: $($script:session.Root)"
+    $summary = "PASS: $($selected.Count)/$($matrix.Count) cross-process matrix cases selected, $script:checks assertions. Evidence: $($script:session.Root)"
 }
-catch { $failure = $_; Write-DragTrace 'failure' $_.ToString() }
+catch {
+    $failure = $_
+    try { Write-DragTrace 'failure' $failure.ToString() }
+    catch { Write-Warning "Could not write drag failure trace: $_" }
+}
 finally {
-    $cleanupErrors = [Collections.Generic.List[string]]::new()
     # Escape may not be observed when a window vanishes or an STA is blocked.
     # In that case, source exit is the completion oracle before emergency UP.
     if ($script:inputDriver) {
         try {
             if ($script:inputDriver.HasMousePress) {
                 try { $script:inputDriver.Activate($script:inputDriver.SourceProcessId); $script:inputDriver.Escape() }
-                catch { Write-DragTrace 'cleanup-escape-unavailable' $_.ToString() }
+                catch {
+                    try { Write-DragTrace 'cleanup-escape-unavailable' $_.ToString() }
+                    catch { $cleanupErrors.Add("Writing cleanup-escape-unavailable trace failed: $_") }
+                }
                 $exitedSource = Stop-PressedDragSource
                 $script:inputDriver.ReleaseOwnedInput($exitedSource)
             } else { $script:inputDriver.ReleaseOwnedInput() }
@@ -829,22 +858,32 @@ finally {
             foreach ($gate in @('release-data', 'release-drop')) {
                 try {
                     $path = Join-Path $script:peer.Channel "$caseId.$gate"
-                    if (!(Test-Path -LiteralPath $path)) { Write-Atomic $path 'fail' }
+                    if (!(Test-Path -LiteralPath ('FileSystem::' + $path))) { Write-Atomic $path 'fail' }
                 } catch { $cleanupErrors.Add($_.ToString()) }
             }
         }
     }
     try { Stop-OwnedPeer } catch { $cleanupErrors.Add($_.ToString()) }
-    if ($script:peerProcess) { $script:peerProcess.Dispose() }
+    if ($script:peerProcess) { try { $script:peerProcess.Dispose() } catch { $cleanupErrors.Add($_.ToString()) } }
     if ($script:inputDriver) { try { $script:inputDriver.Dispose() } catch { $cleanupErrors.Add($_.ToString()) } }
     if ($script:session) {
-        $report = [ordered]@{ platform = $Platform; fullMatrix = $matrix.Count; selected = $selected.Count; assertions = $script:checks; cases = $script:reports.ToArray(); failure = $(if ($failure) { $failure.ToString() } else { $null }); cleanupErrors = $cleanupErrors.ToArray() }
-        try { $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $script:session.Root 'drag-results.json') -Encoding UTF8 }
-        finally { try { Stop-EditorTestSession $script:session } catch { $cleanupErrors.Add($_.ToString()) } }
+        try {
+            $report = [ordered]@{ platform = $Platform; fullMatrix = $matrix.Count; selected = $selected.Count; assertions = $script:checks; cases = $script:reports.ToArray(); failure = $(if ($failure) { $failure.ToString() } else { $null }); cleanupErrors = $cleanupErrors.ToArray() }
+            $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $script:session.Root 'drag-results.json')) -Encoding UTF8
+        }
+        catch { $cleanupErrors.Add($_.ToString()) }
+        try { Stop-EditorTestSession $script:session } catch { $cleanupErrors.Add($_.ToString()) }
         # Session cleanup retains the package channel under commands/.
-        [IO.File]::WriteAllText((Join-Path $script:session.Root 'drag-cleanup-errors.txt'), ($cleanupErrors -join "`r`n"), $script:utf8)
+        try { [IO.File]::WriteAllText((Join-Path $script:session.Root 'drag-cleanup-errors.txt'), ($cleanupErrors -join "`r`n"), $script:utf8) }
+        catch { $cleanupErrors.Add($_.ToString()) }
     }
-    if ($script:editorProcess) { $script:editorProcess.Dispose() }
-    if ($cleanupErrors.Count -gt 0 -and !$failure) { $failure = 'Drag cleanup failed: ' + ($cleanupErrors -join '; ') }
+    if ($script:editorProcess) { try { $script:editorProcess.Dispose() } catch { $cleanupErrors.Add($_.ToString()) } }
 }
-if ($failure) { throw $failure }
+if ($failure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional drag-drop cleanup failure: $cleanupError"
+    }
+    throw $failure
+}
+if ($cleanupErrors.Count) { throw ('Drag cleanup failed: ' + ($cleanupErrors -join '; ')) }
+Write-Output $summary

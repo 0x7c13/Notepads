@@ -11,23 +11,25 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $runRoot = Join-Path $repo ("artifacts/ci/$Platform/" + [Guid]::NewGuid().ToString('N'))
 $packageRoot = Join-Path $runRoot 'packages'
-$null = New-Item -ItemType Directory -Path $packageRoot -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $packageRoot) -Force
 $report = [ordered]@{ Platform = $Platform; Configuration = 'Production'; Status = 'RUNNING'; Error = $null; Packages = @() }
 $priorPath = $env:PATH
+$primaryFailure = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 
 function Invoke-BuildStep([string] $Name, [string] $Executable, [string[]] $Arguments) {
     $log = Join-Path $runRoot "$Name.log"
     Write-Host "$Name ($Platform): $log"
-    & $Executable @Arguments *> $log
+    & $Executable @Arguments *>&1 | Out-File -LiteralPath ('FileSystem::' + $log)
     if ($LASTEXITCODE -ne 0) {
-        Get-Content -LiteralPath $log -Tail 60 | Write-Host
+        Get-Content -LiteralPath ('FileSystem::' + $log) -Tail 60 | Write-Host
         throw "$Name failed with exit code $LASTEXITCODE. See $log"
     }
 }
 
 try {
     $before = Get-TestSourceHashes Product
-    $before | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $runRoot 'sources.json')
+    $before | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $runRoot 'sources.json'))
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $installation = & $vswhere -latest -products '*' -version '[18.0,19.0)' -property installationPath
     if ($LASTEXITCODE -ne 0 -or !$installation) { throw 'Visual Studio 2026 18.0 or later with UWP/native tools is required by .NET SDK 10.0.404.' }
@@ -57,29 +59,52 @@ try {
     Invoke-BuildStep Architecture dotnet @((Join-Path $repo 'tests/IntegrationTests/bin/Headless/Release/net10.0/NotepadsIntegrationTests.Headless.dll'),
         '--architecture', $assembly[0])
 
-    $uploads = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File | Where-Object Extension -in '.msixupload', '.appxupload')
+    $uploads = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $packageRoot) -Recurse -File | Where-Object Extension -in '.msixupload', '.appxupload')
     if ($uploads.Count -ne 1) { throw "Expected exactly one fresh upload package; found $($uploads.Count)." }
-    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path $uploads[0].FullName -ExpectedArchitectures @($Platform) |
-        Tee-Object -FilePath (Join-Path $runRoot 'Package.log')
+    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path ('FileSystem::' + $uploads[0].FullName) -ExpectedArchitectures @($Platform) |
+        Tee-Object -LiteralPath ('FileSystem::' + (Join-Path $runRoot 'Package.log'))
     $report.Packages = @($uploads | ForEach-Object {
-        [ordered]@{ Name = $_.Name; Length = $_.Length; Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+        [ordered]@{ Name = $_.Name; Length = $_.Length; Sha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $_.FullName) -Algorithm SHA256).Hash }
     })
     $null = Build-DevDocumentAssetBroker $msbuild $repo $Platform (Join-Path $packageRoot 'DocumentAssets')
-    $offline = & (Join-Path $PSScriptRoot 'New-OfflinePackage.ps1') -PackageRoot $packageRoot -Platform $Platform `
-        -OutputDirectory (Join-Path $runRoot 'offline') -AsDirectory
-    & (Join-Path $repo 'src/Notepads.Markdown/scripts/Test-FixedAssets.ps1') -Check Licenses -DeploymentRoot (Join-Path $offline "App/$Platform") |
-        Tee-Object -FilePath (Join-Path $runRoot 'MarkdownLicenses.log')
+    $offline = & (Join-Path $PSScriptRoot 'New-OfflinePackage.ps1') -PackageRoot ('FileSystem::' + $packageRoot) -Platform $Platform `
+        -OutputDirectory ('FileSystem::' + (Join-Path $runRoot 'offline')) -AsDirectory
+    & (Join-Path $repo 'src/Notepads.Markdown/scripts/Test-FixedAssets.ps1') -Check Licenses -DeploymentRoot ('FileSystem::' + (Join-Path $offline "App/$Platform")) |
+        Tee-Object -LiteralPath ('FileSystem::' + (Join-Path $runRoot 'MarkdownLicenses.log'))
     $report['OfflineDirectory'] = $offline
-    if ($env:GITHUB_OUTPUT) { "offline-path=$offline" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
+    if ($env:GITHUB_OUTPUT) { "offline-path=$offline" | Add-Content -LiteralPath ('FileSystem::' + $env:GITHUB_OUTPUT) }
     $report.Status = 'PASS'
 }
-catch { $report.Status = 'FAIL'; $report.Error = $_.ToString(); throw }
+catch {
+    $primaryFailure = $_
+    $report.Status = 'FAIL'
+    $report.Error = $primaryFailure.ToString()
+}
 finally {
     $env:PATH = $priorPath
-    $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $runRoot 'results.json')
+    try {
+        $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $runRoot 'results.json'))
+    }
+    catch {
+        $cleanupErrors.Add("Writing results.json failed: $_")
+        if (!$primaryFailure) {
+            $report.Status = 'FAIL'
+            $report.Error = $_.ToString()
+        }
+    }
     if ($env:GITHUB_STEP_SUMMARY) {
-        "Native AOT / ${Platform}: $($report.Status). Production upload package and ready-to-install offline artifact; no publication." |
-            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+        try {
+            "Native AOT / ${Platform}: $($report.Status). Production upload package and ready-to-install offline artifact; no publication." |
+                Add-Content -LiteralPath ('FileSystem::' + $env:GITHUB_STEP_SUMMARY)
+        }
+        catch { $cleanupErrors.Add("Writing GITHUB_STEP_SUMMARY failed: $_") }
     }
     Write-Host "Build report: $runRoot"
 }
+if ($primaryFailure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional CI build report failure: $cleanupError"
+    }
+    throw $primaryFailure
+}
+if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }

@@ -16,8 +16,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'DisplayScaleSettings.ps1')
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-if (!('PackagedAppDriver' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'PackagedAppDriver.cs') }
-if (!('OwnedWindowActivation' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs') }
+if (!('PackagedAppDriver' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'PackagedAppDriver.cs')) }
+if (!('OwnedWindowActivation' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs')) }
 if (!('DisplayDpiEnvironment' -as [type])) {
     Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
@@ -65,7 +65,8 @@ function Wait-Dpi([double] $Scale, $Before) {
         if (Test-DpiReady $state $Before $Scale) { return $state }
         Start-Sleep -Milliseconds 50
     } while ([DateTime]::UtcNow -lt $deadline)
-    $state | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root 'dpi-timeout.json') -Encoding UTF8
+    try { $state | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'dpi-timeout.json')) -Encoding UTF8 }
+    catch { Write-Warning "Could not write dpi-timeout.json: $_" }
     throw "Windows, XAML, native DPI/geometry events and painting did not converge to scale $Scale."
 }
 
@@ -98,6 +99,7 @@ $restoreNeeded = $false
 $script:checks = 0
 $script:observations = [Collections.Generic.List[object]]::new()
 $failure = $null
+$summary = $null
 $cleanupErrors = [Collections.Generic.List[string]]::new()
 $displayRecord = [ordered]@{ CurrentScaleOnly = [bool] $CurrentScaleOnly; OriginalPercent = $null; LastRequestedPercent = $null; Restoration = 'NotRequired' }
 try {
@@ -106,7 +108,7 @@ try {
         $settings = Open-DisplayScaleSettings
         Assert-DisplayScaleAvailable $settings
     }
-    if ($PreflightOnly) { Write-Output "PASS: Windows offers standard display scaling; original=$($settings.Original)%. No setting changed." }
+    if ($PreflightOnly) { $summary = "PASS: Windows offers standard display scaling; original=$($settings.Original)%. No setting changed." }
     else {
         $null = Assert-TestBuildIdentity App Release $Platform
         $session = Start-EditorTestSession -Platform $Platform
@@ -114,10 +116,10 @@ try {
         $original = if ($settings) { $settings.Original } else { $null }
         $displayRecord.OriginalPercent = $original
         $displayRecord |
-            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root 'display-settings.json') -Encoding UTF8
+            ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'display-settings.json')) -Encoding UTF8
         @('NotepadsIntegrationTests.exe', 'WinUIEditor.dll') | ForEach-Object {
-            Get-FileHash -LiteralPath (Join-Path $session.Layout $_) -Algorithm SHA256
-        } | Select-Object Path, Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root 'dpi-binary-hashes.json') -Encoding UTF8
+            Get-FileHash -LiteralPath ('FileSystem::' + (Join-Path $session.Layout $_)) -Algorithm SHA256
+        } | Select-Object Path, Hash | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'dpi-binary-hashes.json')) -Encoding UTF8
         $foregroundAcquired = $false
         foreach ($rtl in @($false, $true)) {
             foreach ($mode in @('Unwrapped', 'Wrapped', 'Diff')) {
@@ -151,7 +153,7 @@ try {
                     $restoreNeeded = $true # Selection can succeed even if a later UIA acknowledgement fails.
                     $displayRecord.LastRequestedPercent = $percent
                     $displayRecord.Restoration = 'Pending'
-                    $displayRecord | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root 'display-settings.json') -Encoding UTF8
+                    $displayRecord | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'display-settings.json')) -Encoding UTF8
                     Set-DisplayScalePercent $settings $percent
                     $null = Wait-Dpi ($percent / 100.0) $before
                     $state = Validate-Dpi $ranges "RTL=$rtl $mode $percent%"
@@ -163,7 +165,7 @@ try {
                 Write-Output "PASS: RTL=$rtl $mode ($($scales.Count) requested system scales)."
             }
         }
-        Write-Output "PASS: $script:checks DPI checks. CurrentScaleOnly=$CurrentScaleOnly."
+        $summary = "PASS: $script:checks DPI checks. CurrentScaleOnly=$CurrentScaleOnly."
     }
 }
 catch { $failure = $_ }
@@ -174,16 +176,22 @@ finally {
             Assert-Dpi ((Get-DisplayScalePercent $settings) -eq $settings.Original) 'Original Windows scale was restored.'
             $displayRecord.Restoration = 'Verified'
             $displayRecord |
-                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root 'display-settings.json') -Encoding UTF8
+                ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'display-settings.json')) -Encoding UTF8
         }
         catch { $cleanupErrors.Add("Restoring Windows scale failed; original=$($settings.Original)%: $_") }
     }
     try { Close-DisplayScaleSettings $settings } catch { $cleanupErrors.Add($_.ToString()) }
     if ($session) {
-        try { $script:observations | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $session.Root 'dpi-observations.json') -Encoding UTF8 }
+        try { $script:observations | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'dpi-observations.json')) -Encoding UTF8 }
         catch { $cleanupErrors.Add($_.ToString()) }
         try { Stop-EditorTestSession $session } catch { $cleanupErrors.Add($_.ToString()) }
     }
 }
-if ($cleanupErrors.Count) { throw "$failure`n$($cleanupErrors -join "`n")" }
-if ($failure) { throw $failure }
+if ($failure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional DPI cleanup failure: $cleanupError"
+    }
+    throw $failure
+}
+if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
+Write-Output $summary

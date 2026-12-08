@@ -3,11 +3,16 @@
 #  See LICENSE.txt in the project root for license information.
 # ---------------------------------------------------------------------------------------------
 
+#requires -Version 7.4
 param([string] $StringsRoot = (Join-Path $PSScriptRoot '../src/Notepads.App/Strings'))
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+# Explicit input is a PowerShell path; the script-root default is already native.
+if (!$PSBoundParameters.ContainsKey('StringsRoot')) { $StringsRoot = 'FileSystem::' + $StringsRoot }
+$StringsRoot = Resolve-FileSystemDirectoryPath $StringsRoot 'StringsRoot requires a filesystem directory.'
 $resourceFiles = @('Resources.resw', 'Settings.resw', 'Manifest.resw')
 $formatItem = [regex]::new('(?<!\{)\{[0-9]+(?:,-?[0-9]+)?(?::[^{}]+)?\}(?!\})')
-$sharedValues = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'Localization.SharedValues.psd1')
+$sharedValues = Import-PowerShellDataFile -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'Localization.SharedValues.psd1'))
 $catalogue = @{}
 # Only these controls use fixed action captions. Future stateful switches may
 # legitimately have different on/off text and are not covered by this contract.
@@ -46,7 +51,7 @@ function Read-Resources([string] $Path) {
     return ,$result
 }
 
-$locales = @(Get-ChildItem -LiteralPath $StringsRoot -Directory)
+$locales = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $StringsRoot) -Directory)
 $fileCount = 0
 $entryCount = 0
 foreach ($fileName in $resourceFiles) {

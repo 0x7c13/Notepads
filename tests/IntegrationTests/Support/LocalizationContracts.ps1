@@ -6,15 +6,18 @@
 param([string] $EvidenceRoot = '')
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
 $checker = Join-Path $repo 'scripts/Test-Localization.ps1'
-if (!$EvidenceRoot) { $EvidenceRoot = Join-Path $repo ('artifacts/localization-contracts/' + [Guid]::NewGuid().ToString('N')) }
+if (!$EvidenceRoot) { $EvidenceRoot = 'FileSystem::' + (Join-Path $repo ('artifacts/localization-contracts/' + [Guid]::NewGuid().ToString('N'))) }
+# Anchor explicit caller syntax before any fixture changes either working directory.
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
 $fixtureRoot = Join-Path $EvidenceRoot ('Strings-' + [Guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $fixtureRoot -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $fixtureRoot) -Force
 foreach ($locale in @('en-US', 'zh-CN', 'fr-FR', 'de-DE')) {
-    Copy-Item -LiteralPath (Join-Path $repo "src/Notepads.App/Strings/$locale") -Destination $fixtureRoot -Recurse
+    Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo "src/Notepads.App/Strings/$locale")) -Destination ('FileSystem::' + $fixtureRoot) -Recurse
 }
 $checks = [Collections.Generic.List[string]]::new()
-& $checker -StringsRoot $fixtureRoot | Out-Null
+& $checker -StringsRoot ('FileSystem::' + $fixtureRoot) | Out-Null
 $checks.Add('Accept complete translations, Chinese reference and reviewed shared words')
 
 function Test-Rejection([string] $Name, [string] $File, [string] $Message, [scriptblock] $Change) {
@@ -25,7 +28,7 @@ function Test-Rejection([string] $Name, [string] $File, [string] $Message, [scri
         if ($after -ceq $before) { throw "Fixture did not change for $Name" }
         [IO.File]::WriteAllText($path, $after, [Text.UTF8Encoding]::new($false))
         $failure = $null
-        try { & $checker -StringsRoot $fixtureRoot | Out-Null } catch { $failure = $_ }
+        try { & $checker -StringsRoot ('FileSystem::' + $fixtureRoot) | Out-Null } catch { $failure = $_ }
         if (!$failure -or $failure.Exception.Message -notlike $Message) {
             throw "$Name did not fail with the expected guard ($Message): $failure"
         }
@@ -100,7 +103,7 @@ try {
             [Security.SecurityElement]::Escape($stateLabels[$locale][1]) + "</value></data>`r`n"
         [IO.File]::WriteAllText($path, $text.Replace('</root>', $entries + '</root>'), [Text.UTF8Encoding]::new($false))
     }
-    & $checker -StringsRoot $fixtureRoot | Out-Null
+    & $checker -StringsRoot ('FileSystem::' + $fixtureRoot) | Out-Null
     $checks.Add('Accept distinct captions for a future stateful switch')
 }
 finally {
@@ -142,6 +145,47 @@ Test-Rejection 'Recovery folder action mislabeled as Close' 'zh-CN/Resources.res
     $close = ($document.root.data | Where-Object name -CEQ 'SessionCorruptionErrorDialog_CloseButtonText').value
     Replace-Value $text 'SessionCorruptionErrorDialog_PrimaryButtonText' $close
 }
-& $checker -StringsRoot $fixtureRoot | Out-Null
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json')
+& $checker -StringsRoot ('FileSystem::' + $fixtureRoot) | Out-Null
+# The caller's PowerShell location, provider and drive syntax must select the
+# baseline used by the actual checker, independently of the process cwd.
+& {
+    $oldLocation = Get-Location
+    $oldProcess = [Environment]::CurrentDirectory
+    $processRoot = [IO.Path]::Combine([IO.Path]::GetFullPath($EvidenceRoot), 'different-process-cwd')
+    [void][IO.Directory]::CreateDirectory($processRoot)
+    $drive = 'LocalizationFixture' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    $created = $false
+    try {
+        Set-Location -LiteralPath ('FileSystem::' + [IO.Path]::GetFullPath($EvidenceRoot))
+        [Environment]::CurrentDirectory = $processRoot
+        New-PSDrive -Name $drive -PSProvider FileSystem -Root ([IO.Path]::GetFullPath($EvidenceRoot)) -Scope Local | Out-Null
+        $created = $true
+        foreach ($inputPath in @([IO.Path]::GetFileName($fixtureRoot), ('FileSystem::' + [IO.Path]::GetFileName($fixtureRoot)), ('FileSystem::.\' + [IO.Path]::GetFileName($fixtureRoot)), ('Microsoft.PowerShell.Core\FileSystem::' + [IO.Path]::GetFileName($fixtureRoot)), ('FileSystem::' + $drive + ':' + [IO.Path]::GetFileName($fixtureRoot)), ('FileSystem::' + $fixtureRoot), ($drive + ':\' + [IO.Path]::GetFileName($fixtureRoot)))) {
+            & $checker -StringsRoot $inputPath | Out-Null
+            $checks.Add('Actual localization checker resolves relative/provider/PSDrive baseline independently of process cwd: ' + $inputPath)
+        }
+        $failure = $null
+        try { & $checker -StringsRoot 'Env:\TEMP' | Out-Null } catch { $failure = $_ }
+        if (!$failure -or $failure.Exception.Message -notlike '*requires a filesystem*') { throw 'Localization accepted a non-filesystem root.' }
+        $checks.Add('Localization rejects non-filesystem provider inputs before .NET resource IO')
+        $shadow = [IO.Path]::Combine([IO.Path]::GetFullPath($EvidenceRoot), 'shadow-drive')
+        [void][IO.Directory]::CreateDirectory($shadow)
+        & {
+            New-PSDrive -Name C -PSProvider FileSystem -Root $shadow -Scope Local | Out-Null
+            try {
+                & $checker | Out-Null
+                $checks.Add('Actual localization script-root default remains native under shadow C')
+                & $checker -StringsRoot ('FileSystem::' + $fixtureRoot) | Out-Null
+                $checks.Add('Actual localization resource enumeration retains resolved physical paths under shadow C')
+            }
+            finally { Remove-PSDrive -Name C -Scope Local -Force }
+        }
+    }
+    finally {
+        if ($created) { Remove-PSDrive -Name $drive -Scope Local -Force }
+        Set-Location -LiteralPath $oldLocation.Path
+        [Environment]::CurrentDirectory = $oldProcess
+    }
+}
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json'))
 Write-Output "PASS localization contracts: $($checks.Count) checks; fixtures: $fixtureRoot"

@@ -7,7 +7,15 @@
 param([string] $RepoRoot = (Join-Path $PSScriptRoot '..'))
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+. (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+if ($PSBoundParameters.ContainsKey('RepoRoot')) {
+    $RepoRoot = Resolve-FileSystemDirectoryPath $RepoRoot 'RepoRoot requires a filesystem directory.'
+}
+else {
+    # The default comes from this native script location, not user PS syntax.
+    $RepoRoot = Resolve-FileSystemDirectoryPath ('FileSystem::' + $RepoRoot) 'RepoRoot requires a filesystem directory.'
+}
+if ($RepoRoot.Length -gt [IO.Path]::GetPathRoot($RepoRoot).Length) { $RepoRoot = $RepoRoot.TrimEnd('\', '/') }
 $sourceExtensions = @('.cs', '.c', '.cpp', '.cxx', '.h', '.hpp', '.idl', '.inc', '.ps1', '.psm1', '.rs')
 $xmlExtensions = @('.xaml', '.csproj', '.vcxproj', '.props', '.targets')
 
@@ -26,7 +34,7 @@ foreach ($path in (($raw -join "`n").Split([char]0, [StringSplitOptions]::Remove
 if (!$files.Count) { throw 'Header check selected no repository files.' }
 $policyPath = 'tests/IntegrationTests/Support/HeaderPolicy.json'
 if (!$files.Contains($policyPath)) { throw "Header policy is missing or ignored: $policyPath" }
-$policy = Get-Content -LiteralPath (Join-Path $RepoRoot $policyPath) -Raw | ConvertFrom-Json
+$policy = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $RepoRoot $policyPath)) -Raw | ConvertFrom-Json
 $registered = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $preserved = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 $ownedXml = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

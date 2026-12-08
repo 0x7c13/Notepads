@@ -11,9 +11,17 @@ param(
     [ValidateSet('Auto', 'x86', 'x64', 'ARM64')][string] $Platform = 'Auto'
 )
 $ErrorActionPreference = 'Stop'
+# PS7 parents can pass their module search paths to a Windows PowerShell child.
+# Resolve verification commands from this engine before reading untrusted bundles.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    Import-Module ('FileSystem::' + ((Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -replace '([`*?\[\]])', '`$1')) -Force
+    Import-Module ('FileSystem::' + ((Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -replace '([`*?\[\]])', '`$1')) -Force
+}
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'This package requires Windows.' }
 $root = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
-$info = Get-Content -LiteralPath (Join-Path $root 'bundle.json') -Raw | ConvertFrom-Json
+Push-Location -LiteralPath ('FileSystem::' + $root)
+try {
+$info = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'bundle.json')) -Raw | ConvertFrom-Json
 if ($info.Format -ne 1 -or !$info.Files -or !$info.Platforms) { throw 'Invalid offline bundle metadata.' }
 $listed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
@@ -25,22 +33,24 @@ foreach ($file in $info.Files) {
     }
     $path = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $file.Path))
     if (!$path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or !$listed.Add($path) -or
-        !(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $file.Sha256) {
+        !(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf) -or (Get-FileHash -LiteralPath ('FileSystem::' + $path) -Algorithm SHA256).Hash -ine $file.Sha256) {
         throw "Offline bundle is incomplete or damaged: $($file.Path). Extract the entire ZIP again."
     }
 }
-foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File) {
+foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + $root) -Recurse -File -Force) {
     if ($file.FullName -ine (Join-Path $root 'bundle.json') -and !$listed.Contains($file.FullName)) {
         throw "Offline bundle contains an unlisted file: $($file.Name). Extract to a new folder."
     }
 }
+$helper = Join-Path $root 'DevBuildTools.ps1'
+if (!$listed.Contains($helper)) { throw 'Offline bundle does not list its required verified helper.' }
 . (Join-Path $root 'DevBuildTools.ps1')
 $hostPlatform = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($Platform -eq 'Auto') {
     $Platform = $hostPlatform
-    if ($Platform -notin $info.Platforms -and 'x86' -in $info.Platforms) { $Platform = 'x86' }
-    elseif ($Platform -eq 'Arm64' -and $Platform -notin $info.Platforms -and
+    if ($Platform -eq 'Arm64' -and $Platform -notin $info.Platforms -and
         [Environment]::OSVersion.Version.Build -ge 22000 -and 'x64' -in $info.Platforms) { $Platform = 'x64' }
+    elseif ($Platform -notin $info.Platforms -and 'x86' -in $info.Platforms) { $Platform = 'x86' }
 }
 if ($Platform -notin $info.Platforms) { throw "This ZIP does not include $Platform. Included: $($info.Platforms -join ', ')." }
 if (!$CheckOnly -and $Platform -ine $hostPlatform -and $Platform -ne 'x86' -and
@@ -49,7 +59,7 @@ if (!$CheckOnly -and $Platform -ine $hostPlatform -and $Platform -ne 'x86' -and
 }
 $layout = Join-Path $root "App/$platform"
 $dependencies = Join-Path $root "Dependencies/$platform"
-[xml]$manifest = Get-Content -LiteralPath (Join-Path $layout 'AppxManifest.xml') -Raw
+[xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $layout 'AppxManifest.xml')) -Raw
 Assert-DevManifest $manifest $platform '19282JackieLiu.Notepads-Beta'
 $bridge = $manifest.Package.Applications.Application.Extensions.ChildNodes |
     Where-Object Category -eq 'windows.fullTrustProcess'
@@ -81,3 +91,4 @@ if (!$NoLaunch) {
     Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList (ConvertTo-DevProcessArgument "shell:AppsFolder\$appId") -WindowStyle Hidden
     Write-Host 'Launch requested. You can also open Notepads from the Start menu.'
 }
+} finally { Pop-Location }

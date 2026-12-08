@@ -6,6 +6,7 @@
 # Verification is read-only. Hosted CI explicitly opts into installing the checked-in policy.
 param([switch] $InstallMissing, [string] $ModuleRoot = (Join-Path $PSScriptRoot '../src/Notepads.Markdown'))
 $ErrorActionPreference = 'Stop'
+if (!$PSBoundParameters.ContainsKey('ModuleRoot')) { $ModuleRoot = 'FileSystem::' + $ModuleRoot }
 . (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/RustToolchain.ps1')
 $rustPolicy = Read-MarkdownRustPolicy $ModuleRoot
 $policy = $rustPolicy.Text
@@ -35,7 +36,7 @@ if ($channel -notmatch '^\d+\.\d+\.\d+$' -or $profile -notin @('minimal', 'defau
 $rustup = Get-Command rustup.exe -ErrorAction SilentlyContinue
 if (!$rustup) {
     $rustup = Join-Path $env:USERPROFILE '.cargo/bin/rustup.exe'
-    if (!(Test-Path -LiteralPath $rustup -PathType Leaf)) { throw 'Install rustup before verifying the Markdown Rust toolchain.' }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $rustup) -PathType Leaf)) { throw 'Install rustup before verifying the Markdown Rust toolchain.' }
 }
 if ($InstallMissing) {
     & $rustup toolchain install $channel --profile $profile --component ($components -join ',') --target ($targets -join ',')

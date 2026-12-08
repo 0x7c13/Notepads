@@ -45,9 +45,9 @@ function Start-EditorTestSession {
         $session.ProcessId = $identity.Id
         $session.ProcessStartTicks = $identity.StartTicks
         @{ RunId = $session.RunId; ProcessId = $identity.Id; ProcessStartTicks = $identity.StartTicks; Layout = $session.Layout; Channel = $session.Channel } |
-            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $session.Root 'session.json') -Encoding utf8
+            ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'session.json')) -Encoding utf8
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-        while (!(Test-Path -LiteralPath (Join-Path $session.Channel 'ready.txt'))) {
+        while (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $session.Channel 'ready.txt')))) {
             Assert-EditorTestAlive $session
             if ([DateTime]::UtcNow -ge $deadline) { throw "Interactive editor startup timed out: $($session.Root)" }
             Start-Sleep -Milliseconds 100
@@ -57,7 +57,7 @@ function Start-EditorTestSession {
     catch {
         $failure = $_
         try { Stop-EditorTestSession $session }
-        catch { throw "Interactive startup failed: $failure`nCleanup failed: $_" }
+        catch { Write-Warning "Additional interactive startup cleanup failure: $_" }
         throw $failure
     }
 }
@@ -70,7 +70,7 @@ function Assert-EditorTestAlive {
 function Assert-EditorTestNoFatalError {
     param([hashtable] $Session)
     $fatal = Join-Path $Session.Channel 'fatal.txt'
-    if (Test-Path -LiteralPath $fatal) { throw (Read-EditorTestFile $fatal) }
+    if (Test-Path -LiteralPath ('FileSystem::' + $fatal)) { throw (Read-EditorTestFile $fatal) }
 }
 
 function Invoke-EditorTestCommand {
@@ -83,13 +83,13 @@ function Invoke-EditorTestCommand {
     [IO.File]::Move($commandPath + '.tmp', $commandPath)
     $response = Join-Path $Session.Channel "response-$id.txt"
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-    while (!(Test-Path -LiteralPath $response)) {
+    while (!(Test-Path -LiteralPath ('FileSystem::' + $response))) {
         Assert-EditorTestNoFatalError $Session
         if (!(Get-IsolatedTestProcess $Session.ProcessIdentity)) {
             # Exit may publish its atomic acknowledgement between the response
             # check and process check. Only this command's final ACK permits
             # consuming the response; shutdown still validates the exit code.
-            if ($Command -ceq 'exit' -and (Test-Path -LiteralPath $response)) { break }
+            if ($Command -ceq 'exit' -and (Test-Path -LiteralPath ('FileSystem::' + $response))) { break }
             throw "Isolated editor process exited. Evidence: $($Session.Root)"
         }
         if ([DateTime]::UtcNow -gt $deadline) { throw "Interactive command timed out: $Command" }
@@ -121,16 +121,16 @@ function Stop-EditorTestSession {
             }
             catch { $errors.Add($_.ToString()) }
         }
-        if ($Session.Channel -and (Test-Path -LiteralPath $Session.Channel)) {
+        if ($Session.Channel -and (Test-Path -LiteralPath ('FileSystem::' + $Session.Channel))) {
             try {
                 $evidence = Join-Path $Session.Root 'commands'
-                New-Item -ItemType Directory -Path $evidence -Force | Out-Null
-                Get-ChildItem -LiteralPath $Session.Channel -File | Copy-Item -Destination $evidence -Force
+                New-Item -ItemType Directory -Path ('FileSystem::' + $evidence) -Force | Out-Null
+                Get-ChildItem -Force -LiteralPath ('FileSystem::' + $Session.Channel) -File | Copy-Item -Destination ('FileSystem::' + $evidence) -Force
                 # Cleanup runs in a fresh process and replaces results.txt.
                 # Preserve any unhandled exception from the interactive host first.
                 $results = Join-Path $Session.RunRoot 'results.txt'
-                if (Test-Path -LiteralPath $results) {
-                    Copy-Item -LiteralPath $results -Destination (Join-Path $Session.Root 'interactive-results.txt')
+                if (Test-Path -LiteralPath ('FileSystem::' + $results)) {
+                    Copy-Item -LiteralPath ('FileSystem::' + $results) -Destination ('FileSystem::' + (Join-Path $Session.Root 'interactive-results.txt'))
                 }
             }
             catch { $errors.Add($_.ToString()) }

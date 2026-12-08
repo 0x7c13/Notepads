@@ -8,9 +8,13 @@
 param([string] $EvidenceRoot = '', [string] $NativeProjectPath = '')
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-if (!$NativeProjectPath) { $NativeProjectPath = Join-Path $repo 'src/Notepads.Markdown/windows/Notepads.Markdown/Notepads.Markdown.vcxproj' }
-if (!$EvidenceRoot) { $EvidenceRoot = Join-Path $repo ('artifacts/markdown-build-contracts/' + [Guid]::NewGuid().ToString('N')) }
-$root = [IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'shell fixture with spaces'))
+. (Join-Path $repo 'scripts/DevBuildTools.ps1')
+$dotnet = Get-Command dotnet.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+if (!$NativeProjectPath) { $NativeProjectPath = 'FileSystem::' + (Join-Path $repo 'src/Notepads.Markdown/windows/Notepads.Markdown/Notepads.Markdown.vcxproj') }
+$NativeProjectPath = Resolve-DevFileSystemPath $NativeProjectPath
+if (!$EvidenceRoot) { $EvidenceRoot = 'FileSystem::' + (Join-Path $repo ('artifacts/markdown-build-contracts/' + [Guid]::NewGuid().ToString('N'))) }
+$EvidenceRoot = Resolve-DevFileSystemPath $EvidenceRoot
+$root = [IO.Path]::GetFullPath((Join-Path $EvidenceRoot 'shell fixture [literal] with spaces'))
 [IO.Directory]::CreateDirectory((Join-Path $root 'module/scripts')) | Out-Null
 $stub = @'
 param([string] $Target, [string] $TargetDirectory, [string] $StagedLibrary,
@@ -43,7 +47,7 @@ $utilityImports = @($buildAst.FindAll({ param($node)
 if ($parseErrors.Count -or $utilityImports.Count -ne 1) { throw 'Expected one engine-local Utility module initialization in the native build script.' }
 $stub = $stub.Replace('__UTILITY_IMPORT__', $utilityImports[0].Extent.Text)
 [IO.File]::WriteAllText((Join-Path $root 'module/scripts/Build-Rust.ps1'), $stub, [Text.UTF8Encoding]::new($true))
-[xml]$project = Get-Content -LiteralPath $NativeProjectPath -Raw
+[xml]$project = Get-Content -LiteralPath ('FileSystem::' + $NativeProjectPath) -Raw
 $targets = @($project.Project.Target | Where-Object Name -eq 'BuildNotepadsMarkdownRust')
 if ($targets.Count -ne 1 -or @($targets[0].Exec).Count -ne 1) { throw 'Expected one native Rust build command.' }
 $checks = [Collections.Generic.List[string]]::new()
@@ -91,7 +95,7 @@ foreach ($diagnostics in @('false', 'true')) {
         [IO.File]::WriteAllText((Join-Path $root ('shell-' + $diagnostics + '.log')), $log)
         if ($process.ExitCode -ne 0) { throw "Native Rust command failed without PowerShell 7: $log" }
     } finally { $process.Dispose() }
-    $receipt = Get-Content -LiteralPath (Join-Path $root ('native-' + $diagnostics + '.dll.json')) -Raw | ConvertFrom-Json
+    $receipt = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $root ('native-' + $diagnostics + '.dll.json'))) -Raw | ConvertFrom-Json
     if ($receipt.Target -cne $properties.NotepadsMarkdownRustTarget -or
         $receipt.TargetDirectory -cne ($properties.NotepadsMarkdownRustTargetDir + '.') -or
         $receipt.StagedLibrary -cne $properties.NotepadsMarkdownRustLibrary -or
@@ -123,7 +127,14 @@ public static class BrokerBuildFixture {
 }
 "@
 $fakeBuild = Join-Path $Root 'fixture-msbuild.exe'
-if (!(Test-Path -LiteralPath $fakeBuild)) { Add-Type -TypeDefinition $source -OutputAssembly $fakeBuild -OutputType ConsoleApplication }
+if (!(Test-Path -LiteralPath $fakeBuild)) {
+    # Compile straight to the bracketed native target. Add-Type's output path
+    # has wildcard semantics; Framework csc already backs the argv contracts.
+    $fixtureSource = Join-Path $Root 'fixture-msbuild.cs'
+    [IO.File]::WriteAllText($fixtureSource, $source, [Text.UTF8Encoding]::new($true))
+    & (Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe') /nologo /target:exe "/out:$fakeBuild" $fixtureSource
+    if ($LASTEXITCODE -ne 0 -or ![IO.File]::Exists($fakeBuild)) { throw 'Cannot compile the exact inert broker fixture executable.' }
+}
 $env:NOTEPADS_MSBUILD_FIXTURE_ARGS = Join-Path $Root 'broker-build-arguments.txt'
 $checkout = Join-Path $Root 'checkout with spaces'
 $output = Join-Path $Root 'broker output with spaces'
@@ -166,7 +177,8 @@ catch {
 $brokerProbePath = Join-Path $root 'broker-build-probe.ps1'
 [IO.File]::WriteAllText($brokerProbePath, $brokerProbe, [Text.UTF8Encoding]::new($true))
 & (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe') -NoLogo -NoProfile -ExecutionPolicy Bypass `
-    -File $brokerProbePath -Root $root -BuildTools (Join-Path $repo 'scripts/DevBuildTools.ps1') *> (Join-Path $root 'broker-build-probe.log')
+    -File $brokerProbePath -Root $root -BuildTools (Join-Path $repo 'scripts/DevBuildTools.ps1') *>&1 |
+    Out-File -LiteralPath ('FileSystem::' + (Join-Path $root 'broker-build-probe.log'))
 if ($LASTEXITCODE -ne 0) { throw "PS5 broker build boundary failed; see $root/broker-build-probe.log" }
 $checks.Add('Windows PowerShell 5.1 preserves spaced broker build argv, logs stderr and rejects nonzero exits, launch failures and log failures')
 & {
@@ -197,9 +209,13 @@ $checks.Add('Windows PowerShell 5.1 preserves spaced broker build argv, logs std
         @{ Name = 'production-x86'; Configuration = 'Production'; Platform = 'x86'; Variant = 'production'; Properties = @('/p:Configuration=Production', '/p:Platform=x86') }
     )) {
         $propertyLog = Join-Path $root ('managed-properties-' + $case.Name + '.json')
-        & dotnet msbuild $managedProject /nologo "/getProperty:$propertyNames" "/p:NotepadsMarkdownBuildRoot=$buildRoot\" @($case.Properties) *> $propertyLog
-        if ($LASTEXITCODE -ne 0) { throw "Managed Markdown property evaluation failed: $propertyLog" }
-        $evaluated = (Get-Content -LiteralPath $propertyLog -Raw | ConvertFrom-Json).Properties
+        $arguments = @('msbuild', $managedProject, '/nologo', "/getProperty:$propertyNames",
+            "/p:NotepadsMarkdownBuildRoot=$buildRoot\") + @($case.Properties)
+        $evaluation = Invoke-DevNativeCapture $dotnet.Source $arguments $repo
+        [IO.File]::WriteAllText($propertyLog, $evaluation.Stdout)
+        [IO.File]::WriteAllText($propertyLog + '.stderr.txt', $evaluation.Stderr)
+        if ($evaluation.ExitCode -ne 0) { throw "Managed Markdown property evaluation failed: $propertyLog" }
+        $evaluated = ($evaluation.Stdout | ConvertFrom-Json).Properties
         $projectRoot = Join-Path $buildRoot ('managed/' + $case.Variant + '/ManagedProbe')
         $obj = [IO.Path]::GetFullPath((Join-Path $projectRoot 'obj')) + '\'
         $bin = [IO.Path]::GetFullPath((Join-Path $projectRoot 'bin')) + '\'
@@ -220,9 +236,12 @@ $checks.Add('Windows PowerShell 5.1 preserves spaced broker build argv, logs std
     $nativeProbe = Join-Path $root 'NativeProbe.vcxproj'
     [IO.File]::WriteAllText($nativeProbe, '<Project><Import Project="' + [Security.SecurityElement]::Escape($directoryProps) + '" /></Project>')
     $nativeLog = Join-Path $root 'native-properties.json'
-    & dotnet msbuild $nativeProbe /nologo /getProperty:BaseIntermediateOutputPath,MSBuildProjectExtensionsPath,BaseOutputPath *> $nativeLog
-    if ($LASTEXITCODE -ne 0) { throw "Native Markdown property evaluation failed: $nativeLog" }
-    $nativeProperties = (Get-Content -LiteralPath $nativeLog -Raw | ConvertFrom-Json).Properties
+    $evaluation = Invoke-DevNativeCapture $dotnet.Source @('msbuild', $nativeProbe, '/nologo',
+        '/getProperty:BaseIntermediateOutputPath,MSBuildProjectExtensionsPath,BaseOutputPath') $repo
+    [IO.File]::WriteAllText($nativeLog, $evaluation.Stdout)
+    [IO.File]::WriteAllText($nativeLog + '.stderr.txt', $evaluation.Stderr)
+    if ($evaluation.ExitCode -ne 0) { throw "Native Markdown property evaluation failed: $nativeLog" }
+    $nativeProperties = ($evaluation.Stdout | ConvertFrom-Json).Properties
     if ($nativeProperties.BaseIntermediateOutputPath -or $nativeProperties.MSBuildProjectExtensionsPath -or $nativeProperties.BaseOutputPath) {
         throw 'Managed Markdown output paths leaked into a native project.'
     }
@@ -237,9 +256,11 @@ foreach ($case in @(
     @{ Configuration = 'Production'; Diagnostics = 'true'; Reject = $true }
 )) {
     $guardLog = Join-Path $root ('consumer-' + $case.Configuration + '-' + $case.Diagnostics + '.log')
-    & dotnet msbuild $guardProject /nologo /t:ValidateNotepadsMarkdownConsumerConfiguration `
-        "/p:Configuration=$($case.Configuration)" "/p:NotepadsMarkdownEnableDiagnostics=$($case.Diagnostics)" *> $guardLog
-    if (($LASTEXITCODE -ne 0) -ne $case.Reject -or
+    $evaluation = Invoke-DevNativeCapture $dotnet.Source @('msbuild', $guardProject, '/nologo',
+        '/t:ValidateNotepadsMarkdownConsumerConfiguration', "/p:Configuration=$($case.Configuration)",
+        "/p:NotepadsMarkdownEnableDiagnostics=$($case.Diagnostics)") $repo
+    [IO.File]::WriteAllText($guardLog, $evaluation.Stdout + $evaluation.Stderr)
+    if (($evaluation.ExitCode -ne 0) -ne $case.Reject -or
         ($case.Reject -and [IO.File]::ReadAllText($guardLog) -notlike '*Production packages cannot enable Notepads.Markdown diagnostics*')) {
         throw "The Markdown consumer configuration guard changed: $guardLog"
     }
@@ -252,9 +273,10 @@ foreach ($case in @(
     [IO.Directory]::CreateDirectory((Join-Path $policyRoot 'scripts')) | Out-Null
     [IO.File]::WriteAllText((Join-Path $policyRoot 'rust-toolchain.toml'), "[toolchain]" + [Environment]::NewLine + 'channel = "9.8.7"')
     $testEntry = Join-Path $policyRoot 'scripts/Test-Rust.ps1'
-    Copy-Item -LiteralPath (Join-Path $repo 'src/Notepads.Markdown/scripts/Test-Rust.ps1') -Destination $testEntry
+    Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'src/Notepads.Markdown/scripts/Test-Rust.ps1')) -Destination ('FileSystem::' + $testEntry)
     $rustHelper = Join-Path $repo 'src/Notepads.Markdown/scripts/RustToolchain.ps1'
-    Copy-Item -LiteralPath $rustHelper -Destination (Join-Path $policyRoot 'scripts/RustToolchain.ps1')
+    Copy-Item -LiteralPath ('FileSystem::' + $rustHelper) -Destination ('FileSystem::' + (Join-Path $policyRoot 'scripts/RustToolchain.ps1'))
+    [IO.File]::Copy((Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1'), (Join-Path $policyRoot 'scripts/FileSystemPaths.ps1'))
     . $rustHelper
     $buildText = [IO.File]::ReadAllText($buildScriptPath)
     $policyStatements = @($buildAst.FindAll({ param($node)
@@ -296,7 +318,7 @@ foreach ($case in @(
                 $failure = $null
                 $TargetDirectory = Join-Path $policyRoot ($entry + '-' + $fixtureMode)
                 try {
-                    if ($entry -eq 'test') { & $testEntry -Layer Svg -TargetDirectory $TargetDirectory | Out-Null }
+                    if ($entry -eq 'test') { & $testEntry -Layer Svg -TargetDirectory ('FileSystem::' + $TargetDirectory) | Out-Null }
                     else {
                         $moduleRoot = $policyRoot
                         $Target = 'x86_64-pc-windows-msvc'
@@ -315,6 +337,65 @@ foreach ($case in @(
                 }
                 $checks.Add('Actual Rust entry pins the policy channel and restores inherited overrides: ' + $entry + '/' + $fixtureMode)
             }
+        }
+
+        # Exercise actual Test-Rust.ps1 inherited CARGO_TARGET_DIR admission and restore
+        # under divergent PowerShell and process working directories.
+        $cargoEnvLocation = Join-Path $policyRoot 'cargo-env-ps-location'
+        $cargoEnvProcess = Join-Path $policyRoot 'cargo-env-process-cwd'
+        $cargoEnvCanonical = Join-Path $policyRoot 'cargo-env-canonical'
+        foreach ($cargoDir in @($cargoEnvLocation, $cargoEnvProcess)) { [void][IO.Directory]::CreateDirectory($cargoDir) }
+        $cargoEnvProcDriveRoot = [IO.Path]::GetPathRoot($cargoEnvProcess)
+        $cargoEnvProcDriveLetter = $cargoEnvProcDriveRoot.Substring(0, 1)
+        $cargoEnvOldLoc = Get-Location
+        $cargoEnvOldProc = [Environment]::CurrentDirectory
+        try {
+            Set-Location -LiteralPath ('FileSystem::' + $cargoEnvLocation)
+            [Environment]::CurrentDirectory = $cargoEnvProcess
+            $fixtureMode = 'success'
+            foreach ($cargoCase in @(
+                @{ Name = 'relative'; Input = 'env-rel-target'; Expected = [IO.Path]::Combine($cargoEnvProcess, 'env-rel-target') },
+                @{ Name = 'root-relative'; Input = '\env-root-target'; Expected = ($cargoEnvProcDriveRoot + 'env-root-target') },
+                @{ Name = 'drive-relative'; Input = ($cargoEnvProcDriveLetter + ':env-drive-target'); Expected = [IO.Path]::Combine($cargoEnvProcess, 'env-drive-target') },
+                @{ Name = 'extended-dos'; Input = ('\\?\' + $cargoEnvCanonical); Expected = $cargoEnvCanonical }
+            )) {
+                $env:RUSTUP_TOOLCHAIN = 'ambient-contract-override'
+                $env:CARGO_TARGET_DIR = $cargoCase.Input
+                $before = $invocations.Count
+                & $testEntry -Layer Svg | Out-Null
+                if ($invocations.Count -ne $before + 1 -or
+                    $invocations[$before].TargetDirectory -cne $cargoCase.Expected -or
+                    $env:CARGO_TARGET_DIR -cne $cargoCase.Input -or
+                    $env:RUSTUP_TOOLCHAIN -cne 'ambient-contract-override') {
+                    throw "Test-Rust inherited CARGO_TARGET_DIR ($($cargoCase.Name)) lost native process semantics or failed to restore env."
+                }
+                $checks.Add('Actual Test-Rust resolves and restores inherited native CARGO_TARGET_DIR: ' + $cargoCase.Name)
+            }
+            foreach ($badCargoEnv in @('//?/C:/foo/../bar', '//?/C:/target', '   ')) {
+                $env:CARGO_TARGET_DIR = $badCargoEnv
+                $before = $invocations.Count
+                $badCargoErr = $null
+                try { & $testEntry -Layer Svg | Out-Null } catch { $badCargoErr = $_ }
+                if (!$badCargoErr -or $badCargoErr.Exception.Message -notlike '*CARGO_TARGET_DIR requires a native filesystem path*' -or
+                    $invocations.Count -ne $before -or $env:CARGO_TARGET_DIR -cne $badCargoEnv) {
+                    throw "Test-Rust failed to reject invalid CARGO_TARGET_DIR before Cargo invocation: [$badCargoEnv]"
+                }
+                $checks.Add('Actual Test-Rust rejects malformed/whitespace CARGO_TARGET_DIR before Cargo: ' + $badCargoEnv)
+            }
+            $env:CARGO_TARGET_DIR = '//?/C:/foo/../bar'
+            $before = $invocations.Count
+            $explicitOverrideTarget = Join-Path $policyRoot 'explicit-override-target'
+            & $testEntry -Layer Svg -TargetDirectory ('FileSystem::' + $explicitOverrideTarget) | Out-Null
+            if ($invocations.Count -ne $before + 1 -or
+                $invocations[$before].TargetDirectory -cne $explicitOverrideTarget -or
+                $env:CARGO_TARGET_DIR -cne '//?/C:/foo/../bar') {
+                throw 'Test-Rust explicit -TargetDirectory did not override and restore ambient CARGO_TARGET_DIR.'
+            }
+            $checks.Add('Actual Test-Rust explicit -TargetDirectory overrides invalid ambient CARGO_TARGET_DIR and restores it')
+        }
+        finally {
+            Set-Location -LiteralPath $cargoEnvOldLoc.Path
+            [Environment]::CurrentDirectory = $cargoEnvOldProc
         }
     } finally { $env:RUSTUP_TOOLCHAIN = $priorToolchain; $env:CARGO_TARGET_DIR = $priorTarget }
 }
@@ -356,5 +437,114 @@ foreach ($case in @(
     $checks.Add('Actual physical Markdown failure cleanup binds the clipboard API without touching the clipboard')
 }
 
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'checks.json') -Encoding utf8
+# Read the exact policy helper against different PowerShell/process cwd trees.
+& {
+    $policyFixture = [IO.Path]::Combine($root, 'provider-policy')
+    $locationRoot = [IO.Path]::Combine($policyFixture, 'location')
+    $processRoot = [IO.Path]::Combine($policyFixture, 'process')
+    foreach ($directory in @($locationRoot, $processRoot)) { [void][IO.Directory]::CreateDirectory([IO.Path]::Combine($directory, 'module')) }
+    [IO.File]::WriteAllText([IO.Path]::Combine($locationRoot, 'module/rust-toolchain.toml'), 'channel = "1.2.3"')
+    [IO.File]::WriteAllText([IO.Path]::Combine($processRoot, 'module/rust-toolchain.toml'), 'channel = "9.8.7"')
+    $oldLocation = Get-Location
+    $oldProcess = [Environment]::CurrentDirectory
+    $drive = 'RustPolicyFixture' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    $created = $false
+    try {
+        Set-Location -LiteralPath ('FileSystem::' + $locationRoot)
+        [Environment]::CurrentDirectory = $processRoot
+        New-PSDrive -Name $drive -PSProvider FileSystem -Root $locationRoot -Scope Local | Out-Null
+        $created = $true
+        Set-Location -LiteralPath ($drive + ':\')
+        # Keep only this fixture-owned drive's root cache relative to its root.
+        (Get-PSDrive -Name $drive).CurrentLocation = ''
+        if ((Read-MarkdownRustPolicy 'module').Channel -cne '1.2.3') { throw 'An ordinary bracketed cwd produced an escaped native policy filename.' }
+        $checks.Add('Rust policy retains ordinary bracketed cwd relative filesystem semantics in this engine')
+        Set-Location -LiteralPath ('FileSystem::' + $locationRoot)
+        (Get-PSDrive -Name $drive).CurrentLocation = ''
+        foreach ($inputPath in @('module', 'FileSystem::module', 'FileSystem::.\module', 'Microsoft.PowerShell.Core\FileSystem::module', ('FileSystem::' + $drive + ':module'), ('FileSystem::' + [IO.Path]::Combine($locationRoot, 'module')), ($drive + ':\module'))) {
+            if ((Read-MarkdownRustPolicy $inputPath).Channel -cne '1.2.3') { throw 'Rust policy read a process-cwd or different-provider baseline.' }
+            $checks.Add('Actual Rust policy reads the PowerShell-selected relative/provider/PSDrive native file: ' + $inputPath)
+        }
+        $literalTickRoot = [IO.Path]::Combine($locationRoot, 'tick`[1]')
+        $unescapedTickRoot = [IO.Path]::Combine($locationRoot, 'tick[1]')
+        foreach ($directory in @($literalTickRoot, $unescapedTickRoot)) { [void][IO.Directory]::CreateDirectory($directory) }
+        [IO.File]::WriteAllText([IO.Path]::Combine($literalTickRoot, 'rust-toolchain.toml'), 'channel = "2.3.4"')
+        [IO.File]::WriteAllText([IO.Path]::Combine($unescapedTickRoot, 'rust-toolchain.toml'), 'channel = "9.8.7"')
+        if ((Read-MarkdownRustPolicy ('FileSystem::' + $literalTickRoot)).Channel -cne '2.3.4') { throw 'A literal backtick was treated as a wildcard escape and read another policy.' }
+        $checks.Add('Rust policy preserves a real literal-backtick directory independently of its unescaped sibling')
+        $policyFunction = (Get-Command Read-MarkdownRustPolicy).ScriptBlock.Ast
+        $admissionStatements = @()
+        foreach ($statement in $policyFunction.Body.EndBlock.Statements) {
+            if ($statement -is [Management.Automation.Language.AssignmentStatementAst] -and $statement.Left -is [Management.Automation.Language.VariableExpressionAst] -and $statement.Left.VariablePath.UserPath -ceq 'text') { break }
+            $admissionStatements += $statement.Extent.Text
+        }
+        $admitHome = [scriptblock]::Create('param([string] $ModuleRoot)' + [Environment]::NewLine + ($admissionStatements -join [Environment]::NewLine) + [Environment]::NewLine + '$nativeRoot')
+        $policyHomePath = & $admitHome '~'
+        if ([IO.Path]::GetFullPath($policyHomePath) -ine [IO.Path]::GetFullPath((Get-PSProvider FileSystem).Home)) { throw 'Native directory admission changed provider Home expansion.' }
+        $checks.Add('Actual Rust directory admission preserves provider Home without reading or writing Home files')
+        $failure = $null
+        try { Read-MarkdownRustPolicy 'Env:\TEMP' | Out-Null } catch { $failure = $_ }
+        if (!$failure -or $failure.Exception.Message -notlike '*requires a filesystem*') { throw 'Rust policy accepted a non-filesystem ModuleRoot.' }
+        $checks.Add('Rust policy rejects other providers before native IO')
+        $nativeModule = [IO.Path]::Combine($locationRoot, 'module')
+        $shadow = [IO.Path]::Combine($policyFixture, 'shadow')
+        [void][IO.Directory]::CreateDirectory($shadow)
+        & {
+            New-PSDrive -Name C -PSProvider FileSystem -Root $shadow -Scope Local | Out-Null
+            try {
+                # Execute the exact initializer prefix through policy admission;
+                # stop before any rustup discovery/install/native command.
+                $initializePath = Join-Path $repo 'scripts/Initialize-RustToolchain.ps1'
+                $initializeText = [IO.File]::ReadAllText($initializePath)
+                $initializeAst = [Management.Automation.Language.Parser]::ParseInput($initializeText, [ref]$null, [ref]$null)
+                $policyRead = @($initializeAst.FindAll({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                    $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and $node.Left.VariablePath.UserPath -ceq 'rustPolicy' }, $false))
+                if ($policyRead.Count -ne 1) { throw 'Missing actual initializer policy prefix.' }
+                $entryRoot = [IO.Path]::Combine($policyFixture, 'initializer-repository')
+                $entryScripts = [IO.Path]::Combine($entryRoot, 'scripts')
+                $entryModule = [IO.Path]::Combine($entryRoot, 'src/Notepads.Markdown')
+                foreach ($directory in @($entryScripts, [IO.Path]::Combine($entryModule, 'scripts'), [IO.Path]::Combine($shadow, 'module'))) { [void][IO.Directory]::CreateDirectory($directory) }
+                [IO.File]::Copy((Join-Path $repo 'src/Notepads.Markdown/scripts/RustToolchain.ps1'), [IO.Path]::Combine($entryModule, 'scripts/RustToolchain.ps1'))
+                [IO.File]::Copy((Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1'), [IO.Path]::Combine($entryModule, 'scripts/FileSystemPaths.ps1'))
+                [IO.File]::WriteAllText([IO.Path]::Combine($entryModule, 'rust-toolchain.toml'), 'channel = "1.2.3"')
+                [IO.File]::WriteAllText([IO.Path]::Combine($shadow, 'module/rust-toolchain.toml'), 'channel = "9.8.7"')
+                $entryPath = [IO.Path]::Combine($entryScripts, 'Initialize-RustPolicy-Prefix.ps1')
+                [IO.File]::WriteAllText($entryPath, $initializeText.Substring(0, $policyRead[0].Extent.EndOffset) + [Environment]::NewLine + '$rustPolicy.Channel')
+                if ((& $entryPath) -cne '1.2.3') { throw 'The initializer native default was mapped through shadow C.' }
+                $checks.Add('Actual initializer default policy remains physical under a shadow native drive')
+                if ((& $entryPath -ModuleRoot 'C:\module') -cne '9.8.7') { throw 'An explicit user policy path lost its PSDrive mapping.' }
+                $checks.Add('Actual initializer explicit user ModuleRoot retains its single PSDrive mapping')
+                if ((& $entryPath -ModuleRoot ('FileSystem::' + $entryModule)) -cne '1.2.3') { throw 'An explicit native initializer policy was remapped.' }
+                $checks.Add('Actual initializer explicit provider-native ModuleRoot remains native')
+                foreach ($relative in @('src/Notepads.Markdown/scripts/Build-Rust.ps1', 'src/Notepads.Markdown/scripts/Test-Rust.ps1')) {
+                    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo $relative), [ref]$null, [ref]$null)
+                    $assignment = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+                        $n.Left -is [Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -ceq 'rustPolicy' }, $false))
+                    if ($assignment.Count -ne 1) { throw 'Missing actual native-producer Rust policy admission.' }
+                    $moduleRoot = $nativeModule
+                    . ([scriptblock]::Create($assignment[0].Extent.Text))
+                    if ($rustPolicy.Channel -cne '1.2.3') { throw 'A known native Markdown producer was mapped through C again.' }
+                    $checks.Add('Actual known-native Rust policy caller bypasses a shadow drive once: ' + $relative)
+                    $move = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Push-Location' }, $false))
+                    if ($move.Count -ne 1) { throw 'Missing unique actual native Rust location boundary.' }
+                    $moved = $false
+                    try {
+                        . ([scriptblock]::Create($move[0].Extent.Text))
+                        $moved = $true
+                        if ([IO.Path]::GetFullPath((Get-Location).ProviderPath) -ine [IO.Path]::GetFullPath($nativeModule)) { throw 'A native Rust working location was expanded or mapped through the shadow drive.' }
+                        $checks.Add('Actual Rust location command selects the exact bracketed physical module under shadow C: ' + $relative)
+                    }
+                    finally { if ($moved) { Pop-Location } }
+                }
+            }
+            finally { Remove-PSDrive -Name C -Scope Local -Force }
+        }
+    }
+    finally {
+        if ($created) { Remove-PSDrive -Name $drive -Scope Local -Force }
+        Set-Location -LiteralPath $oldLocation.Path
+        [Environment]::CurrentDirectory = $oldProcess
+    }
+}
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'checks.json')) -Encoding utf8
 Write-Output "PASS: Markdown build shell contracts ($($checks.Count) checks); private evidence: $root"

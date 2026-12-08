@@ -40,7 +40,7 @@ function Run-Case([string] $Name, [scriptblock] $Body) {
     finally {
         $item.Assertions = $script:assertions - $before
         $item.Milliseconds = $timer.ElapsedMilliseconds
-        ConvertTo-Json -InputObject @($Cases.ToArray()) -Depth 5 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'cases.json')
+        ConvertTo-Json -InputObject @($Cases.ToArray()) -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'cases.json'))
     }
 }
 
@@ -223,7 +223,7 @@ try {
     }
 
     $fixtures = Join-Path $EvidenceRoot 'files'
-    $null = New-Item -ItemType Directory -Path $fixtures
+    $null = New-Item -ItemType Directory -Path ('FileSystem::' + $fixtures)
     $firstFile = Join-Path $fixtures 'activation-first.txt'
     $secondFile = Join-Path $fixtures 'activation-second.txt'
     [IO.File]::WriteAllText($firstFile, 'first file Ω', [Text.UTF8Encoding]::new($false))
@@ -247,7 +247,7 @@ try {
         }
         Check ([IO.File]::ReadAllText($closeFile) -ceq $diskText) 'The close fixture must retain unsaved edits instead of saving them to disk.'
         [ordered]@{ Count = $tabCount; Texts = $tabTexts } |
-            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'normal-close-tabs.json')
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'normal-close-tabs.json'))
         Expect-Text $main 'close recovery é العربية 😀'
         Close-All
         Check ([IO.File]::ReadAllText($closeFile) -ceq $diskText) 'Normal close must checkpoint dirty text without saving the file.'
@@ -444,8 +444,8 @@ try {
         $expectedState = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Packages/$($Installed.PackageFamilyName)/LocalState"))
         Check ([IO.Path]::GetFullPath($LocalState) -eq $expectedState) 'Refusing an unexpected migration fixture directory.'
         Check (@(Get-AppWindows).Count -eq 0) 'Migration seed requires a stopped package.'
-        Remove-Item -LiteralPath $expectedState -Recurse -Force
-        $null = New-Item -ItemType Directory -Path $expectedState
+        Remove-Item -LiteralPath ('FileSystem::' + $expectedState) -Recurse -Force
+        $null = New-Item -ItemType Directory -Path ('FileSystem::' + $expectedState)
         $ids = @([Guid]::NewGuid().ToString(), [Guid]::NewGuid().ToString())
         $script:legacyTexts = @('V1 pending UTF-8 Ω😀', 'V1 pending UTF-16 世界 é')
         $records = for ($index = 0; $index -lt 2; $index++) {
@@ -464,7 +464,7 @@ try {
             }
         }
         @{ Version = 1; SelectedTextEditor = $ids[1]; TextEditors = @($records); TabScrollViewerHorizontalOffset = 0 } |
-            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $expectedState 'NotepadsSessionData.json') -Encoding utf8
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $expectedState 'NotepadsSessionData.json')) -Encoding utf8
         $script:main = Launch-One
         Expect-Text $main $legacyTexts[1]
         $null = Wait-Until { @(Get-Tabs $main).Count -ge 2 } 'complete V1 imported tab roster'
@@ -516,17 +516,17 @@ catch {
                     Id = $_.Current.AutomationId; Name = $_.Current.Name; Class = $_.Current.ClassName; Offscreen = $_.Current.IsOffscreen }
             }
         }
-        ConvertTo-Json -InputObject @($tree) -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'uia-failure.json')
+        ConvertTo-Json -InputObject @($tree) -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'uia-failure.json'))
         $foreground = $elementType::FromHandle([PackagedAppDriver]::ForegroundWindow())
         $foreground.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
             [ordered]@{ Pid = $_.Current.ProcessId; Type = $_.Current.ControlType.ProgrammaticName;
                 Id = $_.Current.AutomationId; Name = $_.Current.Name; Class = $_.Current.ClassName; Offscreen = $_.Current.IsOffscreen }
-        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'foreground-uia-failure.json')
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'foreground-uia-failure.json'))
         $desktop = $elementType::RootElement.FindAll($descendants, [Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
             [ordered]@{ Pid = $_.Current.ProcessId; Type = $_.Current.ControlType.ProgrammaticName
                 Id = $_.Current.AutomationId; Name = $_.Current.Name; Class = $_.Current.ClassName; Offscreen = $_.Current.IsOffscreen }
         }
-        ConvertTo-Json -InputObject @($desktop) -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'desktop-uia-failure.json')
+        ConvertTo-Json -InputObject @($desktop) -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'desktop-uia-failure.json'))
     }
     catch { Write-Warning "UIA failure dump unavailable: $_" }
     throw

@@ -8,9 +8,12 @@ param([string] $EvidenceRoot = '')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
 $checker = Join-Path $repo 'scripts/Test-Headers.ps1'
-if (!$EvidenceRoot) { $EvidenceRoot = Join-Path $repo ('artifacts/header-contracts/' + [Guid]::NewGuid().ToString('N')) }
-New-Item -ItemType Directory -Path $EvidenceRoot -Force | Out-Null
+if (!$EvidenceRoot) { $EvidenceRoot = 'FileSystem::' + (Join-Path $repo ('artifacts/header-contracts/' + [Guid]::NewGuid().ToString('N'))) }
+# Anchor explicit caller syntax before any fixture changes either working directory.
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force | Out-Null
 $caseCount = 0
 $banner = @'
 // ---------------------------------------------------------------------------------------------
@@ -24,7 +27,7 @@ $foreign = "// Copyright 2001, Other Author.`n// Licensed under this fixture's M
 
 function Write-Fixture([string] $Path, [string] $Text, [bool] $Bom = $false) {
     $full = Join-Path $script:fixture $Path
-    New-Item -ItemType Directory -Path (Split-Path $full) -Force | Out-Null
+    New-Item -ItemType Directory -Path ('FileSystem::' + (Split-Path $full)) -Force | Out-Null
     [IO.File]::WriteAllText($full, $Text, [Text.UTF8Encoding]::new($Bom))
 }
 function Digest([string] $Text) {
@@ -33,7 +36,7 @@ function Digest([string] $Text) {
 function Invoke-Contract([string] $Name, [string] $ExpectedError, [scriptblock] $Change) {
     $script:caseCount++
     $script:fixture = Join-Path $EvidenceRoot $Name
-    New-Item -ItemType Directory -Path $script:fixture -Force | Out-Null
+    New-Item -ItemType Directory -Path ('FileSystem::' + $script:fixture) -Force | Out-Null
     & git -C $script:fixture init -q
     if ($LASTEXITCODE) { throw 'Cannot initialize private header fixture.' }
     Write-Fixture 'LICENSE.txt' "Fixture MIT license.`n"
@@ -55,10 +58,10 @@ function Invoke-Contract([string] $Name, [string] $ExpectedError, [scriptblock] 
     $failure = $null
     try {
         # Deliberately run from outside the fixture: the checker must honor -RepoRoot.
-        $result = & $checker -RepoRoot $script:fixture
-        $result | Set-Content (Join-Path $script:fixture 'check.log') -Encoding utf8
+        $result = & $checker -RepoRoot ('FileSystem::' + $script:fixture)
+        $result | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $script:fixture 'check.log')) -Encoding utf8
     }
-    catch { $failure = $_.Exception.Message; $failure | Set-Content (Join-Path $script:fixture 'check.log') -Encoding utf8 }
+    catch { $failure = $_.Exception.Message; $failure | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $script:fixture 'check.log')) -Encoding utf8 }
     if ($ExpectedError) {
         if (!$failure -or !$failure.Contains($ExpectedError)) {
             throw "Header contract '$Name' expected '$ExpectedError', got '$failure'."
@@ -216,7 +219,7 @@ Invoke-Contract 'module-vendor-budget-remains-owned' 'src/Markdown/crates/markdo
 }
 # Check the actual policy too: these upstream files place indented notices after
 # a block comment. A short hash range once protected only their description.
-$actualPolicy = Get-Content (Join-Path $PSScriptRoot 'HeaderPolicy.json') -Raw | ConvertFrom-Json
+$actualPolicy = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'HeaderPolicy.json')) -Raw | ConvertFrom-Json
 foreach ($suffix in @('cxx', 'h')) {
     $actualPath = "src/Notepads.Editor/scintilla/winui/ScintillaWin.$suffix"
     $actualHeader = @($actualPolicy.preserved.headers | Where-Object { $actualPath -in $_.paths })
@@ -234,25 +237,33 @@ foreach ($suffix in @('cxx', 'h')) {
 }
 Invoke-Contract 'runner-propagates-failure' 'own.cs:1:' {
     Write-Fixture 'own.cs' 'class MissingHeader { }'
-    foreach ($name in @('Test.ps1', 'Test-Headers.ps1', 'TestBuildIdentity.ps1')) {
+    foreach ($name in @('Test.ps1', 'Test-Headers.ps1', 'TestBuildIdentity.ps1', 'DevBuildTools.ps1')) {
         Write-Fixture "scripts/$name" ([IO.File]::ReadAllText((Join-Path $repo "scripts/$name")))
     }
+    # Preserve the real runner dependency and its original module notice policy.
+    $runnerModule = 'src/Notepads.Markdown'
+    Write-Fixture "$runnerModule/scripts/FileSystemPaths.ps1" ([IO.File]::ReadAllText((Join-Path $repo "$runnerModule/scripts/FileSystemPaths.ps1")))
+    $runnerModuleLicense = "$runnerModule/LICENSE"
+    $runnerModuleTerms = [IO.File]::ReadAllText((Join-Path $repo $runnerModuleLicense))
+    Write-Fixture $runnerModuleLicense $runnerModuleTerms
+    $script:policy.licenses += @{ path = $runnerModuleLicense; sha256 = (Digest ($runnerModuleTerms.Replace("`r`n", "`n"))) }
+    $script:policy.sourceModules = @(@{ path = $runnerModule; license = $runnerModuleLicense; licenseName = 'LICENSE file'; allowCompactBanner = $true })
     Write-Fixture 'tests/IntegrationTests/Support/HeaderPolicy.json' ($script:policy | ConvertTo-Json -Depth 8)
     $runnerLog = Join-Path $script:fixture 'runner.log'
     & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File (Join-Path $script:fixture 'scripts/Test.ps1') `
-        -Suite Integration -Group Headers *> $runnerLog
-    if ($LASTEXITCODE -eq 0 -or !(Get-Content -LiteralPath $runnerLog -Raw).Contains('own.cs:1:')) {
+        -Suite Integration -Group Headers *>&1 | Out-File -LiteralPath ('FileSystem::' + $runnerLog)
+    if ($LASTEXITCODE -eq 0 -or !(Get-Content -LiteralPath ('FileSystem::' + $runnerLog) -Raw).Contains('own.cs:1:')) {
         throw 'Runner did not exit with the actual header failure.'
     }
-    $reports = @(Get-ChildItem -LiteralPath (Join-Path $script:fixture 'artifacts/test-runs') -Filter results.json -Recurse)
+    $reports = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + (Join-Path $script:fixture 'artifacts/test-runs')) -Filter results.json -Recurse)
     if ($reports.Count -ne 1) { throw 'Runner did not publish exactly one report.' }
-    $report = Get-Content -LiteralPath $reports[0].FullName -Raw | ConvertFrom-Json
+    $report = Get-Content -LiteralPath ('FileSystem::' + $reports[0].FullName) -Raw | ConvertFrom-Json
     if ($report.Name -ne 'Headers' -or $report.Status -ne 'FAIL') { throw 'Runner did not record Headers as FAIL.' }
 }
 $notRoot = Join-Path $EvidenceRoot 'not-a-git-root'
-New-Item -ItemType Directory -Path $notRoot -Force | Out-Null
+New-Item -ItemType Directory -Path ('FileSystem::' + $notRoot) -Force | Out-Null
 $rootFailure = $null
-try { & $checker -RepoRoot $notRoot | Out-Null }
+try { & $checker -RepoRoot ('FileSystem::' + $notRoot) | Out-Null }
 catch { $rootFailure = $_.Exception.Message }
 if (!$rootFailure -or !$rootFailure.Contains('requires a Git working-tree root')) { throw 'Checker silently used an ancestor repository.' }
 $caseCount++

@@ -22,21 +22,22 @@ if (!$LeaseProbe -and $TestArguments.Count -eq 0) { throw 'No integration phases
 if ('--long-line-scroll-external' -in $TestArguments) { throw 'Use --long-line-scroll with -LongLineInputPath for an external input.' }
 if ($LongLineInputPath) {
     if ($LeaseProbe -or '--long-line-scroll' -notin $TestArguments) { throw '-LongLineInputPath requires the --long-line-scroll phase.' }
-    if (!(Test-Path -LiteralPath $LongLineInputPath -PathType Leaf)) { throw "Long-line input file is missing: $LongLineInputPath" }
-    $LongLineInputPath = (Resolve-Path -LiteralPath $LongLineInputPath).Path
+    $LongLineInputPath = Resolve-FileSystemLeafPath $LongLineInputPath ("Long-line input file is missing: $LongLineInputPath")
 }
 $session = $null
+$primaryFailure = $null
+$cleanupError = $null
 try {
     $session = Start-IsolatedTestPackage -Platform $Platform -Configuration $Configuration `
         -SourceLayout $SourceLayout -ExpectedRegistration $ExpectedRegistration
     if ($LongLineInputPath) {
-        $sourceHash = (Get-FileHash -LiteralPath $LongLineInputPath -Algorithm SHA256).Hash
+        $sourceHash = (Get-FileHash -LiteralPath ('FileSystem::' + $LongLineInputPath) -Algorithm SHA256).Hash
         $stagedInput = Join-Path $session.RunRoot 'long-line-input.html'
-        Copy-Item -LiteralPath $LongLineInputPath -Destination $stagedInput
-        $stagedHash = (Get-FileHash -LiteralPath $stagedInput -Algorithm SHA256).Hash
+        Copy-Item -LiteralPath ('FileSystem::' + $LongLineInputPath) -Destination ('FileSystem::' + $stagedInput)
+        $stagedHash = (Get-FileHash -LiteralPath ('FileSystem::' + $stagedInput) -Algorithm SHA256).Hash
         if ($stagedHash -cne $sourceHash) { throw 'Long-line input changed while staging.' }
         @{ Source = $LongLineInputPath; Staged = $stagedInput; Sha256 = $stagedHash } | ConvertTo-Json |
-            Set-Content -LiteralPath (Join-Path $session.Root 'long-line-input.json') -Encoding utf8
+            Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'long-line-input.json')) -Encoding utf8
     }
     if ($LeaseProbe) { Invoke-LeaseProbe $session -TimeoutSeconds $TimeoutSeconds }
     else {
@@ -47,4 +48,15 @@ try {
         }
     }
 }
-finally { if ($session) { Complete-IsolatedTestPackage $session } }
+catch { $primaryFailure = $_ }
+finally {
+    if ($session) {
+        try { Complete-IsolatedTestPackage $session }
+        catch { $cleanupError = $_ }
+    }
+}
+if ($primaryFailure) {
+    if ($cleanupError) { Write-Warning "Additional isolated package cleanup failure: $cleanupError" }
+    throw $primaryFailure
+}
+if ($cleanupError) { throw $cleanupError }

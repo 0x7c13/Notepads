@@ -14,19 +14,21 @@ $ErrorActionPreference = 'Stop'
 if (!$SourceLayout) { $null = Assert-TestBuildIdentity App Release $Platform }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 foreach ($helper in @('PackagedAppDriver', 'OwnedWindowActivation', 'MarkdownClipboardLease')) {
-    if (!($helper -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot "$helper.cs") }
+    if (!($helper -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot "$helper.cs")) }
 }
 if (!('EditorAutomationInput' -as [type])) {
     $references = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Point].Assembly.Location)
     $references += @([System.Drawing.Bitmap].Assembly.GetReferencedAssemblies() |
         Where-Object Name -Like 'System.Private.Windows.*' | ForEach-Object { [Reflection.Assembly]::Load($_).Location })
-    Add-Type -Path (Join-Path $PSScriptRoot 'EditorAutomationInput.cs') -ReferencedAssemblies $references
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'EditorAutomationInput.cs')) -ReferencedAssemblies $references
 }
 $session = $null
 $clipboard = $null
 $ownedClipboardText = $null
 $copyAttempted = $false
 $checks = 0
+$primaryFailure = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 $report = [ordered]@{ Status = 'RUNNING'; Platform = $Platform; Cases = [Collections.Generic.List[string]]::new(); Error = $null; ClipboardRestored = $false }
 
 function Check([bool] $Condition, [string] $Message) {
@@ -42,7 +44,7 @@ function Wait-State([scriptblock] $Predicate, [string] $Message) {
         if (& $Predicate $state) { return $state }
         Start-Sleep -Milliseconds 25
     } while ([DateTime]::UtcNow -lt $deadline)
-    $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $session.Root 'markdown-state-failure.json') -Encoding utf8
+    $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'markdown-state-failure.json')) -Encoding utf8
     throw $Message
 }
 function Current($State) {
@@ -100,7 +102,7 @@ function Capture([string] $Name) {
     $bottom = [int][Math]::Floor([Math]::Max($sourceBounds.Bottom, $previewBounds.Bottom)) - 4
     @{ Source = $sourceBounds; Preview = $previewBounds;
         Capture = @{ Left = $left; Top = $top; Width = $right - $left; Height = $bottom - $top } } |
-        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $session.Root "$Name-bounds.json") -Encoding utf8
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root "$Name-bounds.json")) -Encoding utf8
     $path = Join-Path $session.Root "$Name.png"
     $null = [EditorAutomationInput]::Capture([uint32]$session.ProcessId,
         $left, $top, ($right - $left), ($bottom - $top), $path)
@@ -207,11 +209,9 @@ try {
     $clipboard = $null
     $null = Invoke-EditorTestCommand $session 'markdown-stop'
     $report.Status = 'PASS'
-    Write-Output "PASS Markdown physical input: $($report.Cases.Count) cases, $checks assertions. Evidence: $($session.Root)"
 }
-catch { $report.Status = 'FAIL'; $report.Error = $_.ToString(); throw }
+catch { $primaryFailure = $_; $report.Status = 'FAIL'; $report.Error = $primaryFailure.ToString() }
 finally {
-    $cleanupErrors = [Collections.Generic.List[string]]::new()
     if ($clipboard) {
         try {
             if ($copyAttempted) {
@@ -223,15 +223,29 @@ finally {
         catch { $cleanupErrors.Add('Clipboard recovery: ' + $_.ToString()) }
         try { $clipboard.Dispose() }
         catch { $cleanupErrors.Add('Clipboard cleanup: ' + $_.ToString()) }
-        $report.ClipboardRestored = $clipboard.Restored
+        try { $report.ClipboardRestored = $clipboard.Restored }
+        catch { $cleanupErrors.Add('Clipboard state: ' + $_.ToString()) }
     }
     if ($session) {
         try { Stop-EditorTestSession $session }
         catch { $cleanupErrors.Add('Host cleanup: ' + $_.ToString()) }
         $report['Checks'] = $checks
         $report['CleanupErrors'] = @($cleanupErrors)
-        if ($cleanupErrors.Count) { $report.Status = 'FAIL' }
-        $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $session.Root 'markdown-keyboard-results.json') -Encoding utf8
+        if ($primaryFailure -or $cleanupErrors.Count) { $report.Status = 'FAIL' }
+        try {
+            $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'markdown-keyboard-results.json')) -Encoding utf8
+        }
+        catch {
+            $report.Status = 'FAIL'
+            $cleanupErrors.Add('Results file: ' + $_.ToString())
+        }
     }
-    if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
 }
+if ($primaryFailure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional Markdown cleanup failure: $cleanupError"
+    }
+    throw $primaryFailure
+}
+if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
+Write-Output "PASS Markdown physical input: $($report.Cases.Count) cases, $checks assertions. Evidence: $($session.Root)"

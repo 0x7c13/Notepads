@@ -13,25 +13,45 @@ param(
     [switch] $NoInstall
 )
 $ErrorActionPreference = 'Stop'
+# A known-folder default is native; explicit arguments retain PSDrive semantics.
+if (!$PSBoundParameters.ContainsKey('OutputDirectory')) { $OutputDirectory = 'FileSystem::' + $OutputDirectory }
 . (Join-Path $PSScriptRoot 'DevBuildTools.ps1')
 . (Join-Path $PSScriptRoot 'TestBuildIdentity.ps1')
-$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$OutputDirectory = Resolve-DevFileSystemPath $OutputDirectory
+if ($PackageRoot.Count) { $PackageRoot = @($PackageRoot | ForEach-Object { Resolve-DevFileSystemPath $_ }) }
+$repo = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..'))
+Push-Location -LiteralPath ('FileSystem::' + $repo)
+try {
 $sourceHashes = Get-TestSourceHashes Product
 if (@($Platform | Select-Object -Unique).Count -ne $Platform.Count -or
     ($PackageRoot.Count -and $PackageRoot.Count -ne $Platform.Count)) {
     throw 'Supply unique platforms and, when reusing CI builds, one package root per platform in the same order.'
 }
+function Assert-OfflinePackageSources([string] $Root) {
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $Root) -PathType Container)) {
+        throw 'Reused CI package root is missing or not a directory.'
+    }
+    $receipt = Join-Path (Split-Path $Root -Parent) 'sources.json'
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $receipt) -PathType Leaf)) { throw 'Reused CI packages require their source fingerprint receipt.' }
+    $recorded = Get-Content -LiteralPath ('FileSystem::' + $receipt) -Raw -Force | ConvertFrom-Json
+    $properties = @($recorded.PSObject.Properties)
+    if ($properties.Count -ne $sourceHashes.Count -or @($properties | Where-Object { !$sourceHashes.Contains($_.Name) -or $sourceHashes[$_.Name] -cne $_.Value }).Count) {
+        throw 'Reused CI packages do not match the current product sources.'
+    }
+}
+foreach ($packages in $PackageRoot) { Assert-OfflinePackageSources $packages }
+
 $commit = (& git -C $repo rev-parse --short HEAD)
 if ($LASTEXITCODE) { throw 'Cannot identify the source commit.' }
 $buildId = [Guid]::NewGuid().ToString('N')
 $run = Join-Path $repo "artifacts/offline/$buildId"
 $bundle = if ($AsDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $run 'Notepads-V2-Offline' }
-if (Test-Path -LiteralPath $bundle) { throw 'Offline output already exists. Choose a new directory to avoid mixing builds.' }
-$null = New-Item -ItemType Directory -Path $bundle -Force
-$null = New-Item -ItemType Directory -Path $run -Force
+if (Test-Path -LiteralPath ('FileSystem::' + $bundle)) { throw 'Offline output already exists. Choose a new directory to avoid mixing builds.' }
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $bundle) -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $run) -Force
 
 function Get-ProductionPayload([string] $Root, [string] $Architecture) {
-    $uploads = @(Get-ChildItem -LiteralPath $Root -Recurse -File | Where-Object Extension -in '.msixupload', '.appxupload')
+    $uploads = @(Get-ChildItem -LiteralPath ('FileSystem::' + $Root) -Recurse -File -Force | Where-Object Extension -in '.msixupload', '.appxupload')
     if ($uploads.Count -ne 1) { throw 'Expected exactly one fresh Production upload package.' }
     $archive = [IO.Compression.ZipFile]::OpenRead($uploads[0].FullName)
     try {
@@ -63,13 +83,8 @@ foreach ($architecture in $Platform | Select-Object -Unique) {
     if ($PackageRoot) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $packages = $PackageRoot[[array]::IndexOf($Platform, $architecture)]
-        $receipt = Join-Path (Split-Path ([IO.Path]::GetFullPath($packages)) -Parent) 'sources.json'
-        if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) { throw 'Reused CI packages require their source fingerprint receipt.' }
-        $recorded = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
-        $properties = @($recorded.PSObject.Properties)
-        if ($properties.Count -ne $sourceHashes.Count -or @($properties | Where-Object { $sourceHashes[$_.Name] -ne $_.Value }).Count) {
-            throw 'Reused CI packages do not match the current product sources.'
-        }
+        # Revalidate immediately before consuming reused artifacts as well.
+        Assert-OfflinePackageSources $packages
         $payload = Get-ProductionPayload $packages $architecture
         $layout = Join-Path $run "app-$architecture"
         Expand-DevArchive $payload $layout
@@ -79,22 +94,22 @@ foreach ($architecture in $Platform | Select-Object -Unique) {
         $build = & (Join-Path $PSScriptRoot 'Run-Dev.ps1') -Platform $architecture -Configuration Production -BuildOnly -PassThru -NoInstall:$NoInstall
     }
     if (!$build.Layout -or $build.Platform -ne $architecture) { throw 'The development build did not return a matching layout.' }
-    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path $build.Package -ExpectedArchitectures @($architecture) | Write-Host
+    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path ('FileSystem::' + $build.Package) -ExpectedArchitectures @($architecture) | Write-Host
     $app = Join-Path $bundle "App/$architecture"
     $frameworks = Join-Path $bundle "Dependencies/$architecture"
-    $null = New-Item -ItemType Directory -Path $frameworks -Force
-    Copy-Item -LiteralPath $build.Layout -Destination $app -Recurse
+    $null = New-Item -ItemType Directory -Path ('FileSystem::' + $frameworks) -Force
+    Copy-Item -LiteralPath ('FileSystem::' + $build.Layout) -Destination ('FileSystem::' + $app) -Recurse
     if ($PackageRoot) {
         Add-DevDocumentAssetBroker $app (Join-Path $packages 'DocumentAssets/Notepads.DocumentAssets.exe')
     }
-    [xml]$manifest = Get-Content -LiteralPath (Join-Path $app 'AppxManifest.xml') -Raw
+    [xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $app 'AppxManifest.xml')) -Raw
     Assert-DevManifest $manifest $architecture '19282JackieLiu.Notepads-Beta'
     if ($builds.Count -and $manifest.Package.Identity.Version -ne $version) { throw 'Offline architectures must have the same version.' }
     $version = $manifest.Package.Identity.Version
     $number = 0
     foreach ($dependency in $manifest.Package.Dependencies.PackageDependency) {
         $path = Find-DevFrameworkPackage $dependency $build.PackageRoot $architecture
-        Copy-Item -LiteralPath $path -Destination (Join-Path $frameworks ("$number-" + [IO.Path]::GetFileName($path)))
+        Copy-Item -LiteralPath ('FileSystem::' + $path) -Destination ('FileSystem::' + (Join-Path $frameworks ("$number-" + [IO.Path]::GetFileName($path))))
         $number++
     }
     $builds += $build
@@ -103,9 +118,9 @@ $after = Get-TestSourceHashes Product
 if ($sourceHashes.Count -ne $after.Count -or @($sourceHashes.Keys | Where-Object { $sourceHashes[$_] -ne $after[$_] }).Count) {
     throw 'Product sources changed during packaging; do not distribute mixed builds.'
 }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'DevBuildTools.ps1') -Destination $bundle
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Offline.ps1') -Destination (Join-Path $bundle 'Install.ps1')
-Copy-Item -LiteralPath (Join-Path $repo 'LICENSE.txt') -Destination $bundle
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'DevBuildTools.ps1')) -Destination ('FileSystem::' + $bundle)
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'Install-Offline.ps1')) -Destination ('FileSystem::' + (Join-Path $bundle 'Install.ps1'))
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'LICENSE.txt')) -Destination ('FileSystem::' + $bundle)
 $launcher = @'
 @echo off
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1"
@@ -150,13 +165,14 @@ Standard uninstallation can remove this development app's data; export/save work
 Send the source ID, Windows version, architecture and exact error when reporting bugs.
 "@
 [IO.File]::WriteAllText((Join-Path $bundle 'README.txt'), $instructions, [Text.UTF8Encoding]::new($true))
-$files = @(Get-ChildItem -LiteralPath $bundle -Recurse -File | Sort-Object FullName | ForEach-Object {
-    [ordered]@{ Path = $_.FullName.Substring($bundle.Length + 1).Replace('\', '/'); Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+$bundleRoot = $bundle.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+$files = @(Get-ChildItem -LiteralPath ('FileSystem::' + $bundle) -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
+    [ordered]@{ Path = $_.FullName.Substring($bundleRoot.Length).Replace('\', '/'); Sha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $_.FullName) -Algorithm SHA256).Hash }
 })
 $info = [ordered]@{ Format = 1; Version = $manifest.Package.Identity.Version; Commit = $commit; Platforms = @($builds.Platform); Files = $files }
-$info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $bundle 'bundle.json') -Encoding utf8
-$sourceHashes | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $run 'sources.json') -Encoding utf8
-$builds | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $run 'builds.json') -Encoding utf8
+$info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $bundle 'bundle.json')) -Encoding utf8
+$sourceHashes | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $run 'sources.json')) -Encoding utf8
+$builds | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $run 'builds.json')) -Encoding utf8
 
 # CI validates all three architectures on its x64 runner without deploying them.
 foreach ($architecture in $Platform | Select-Object -Unique) {
@@ -164,12 +180,13 @@ foreach ($architecture in $Platform | Select-Object -Unique) {
 }
 if ($AsDirectory) { Write-Output $bundle; return }
 
-$null = New-Item -ItemType Directory -Path $OutputDirectory -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $OutputDirectory) -Force
 $name = 'Notepads-V2-Offline-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $commit + '.zip'
 $zip = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) $name
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($bundle, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
-$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+$hash = (Get-FileHash -LiteralPath ('FileSystem::' + $zip) -Algorithm SHA256).Hash
 [IO.File]::WriteAllText(($zip + '.sha256'), "$hash  $name`r`n", [Text.Encoding]::ASCII)
 Write-Output "Offline package: $zip"
 Write-Output "SHA-256: $hash"
+} finally { Pop-Location }

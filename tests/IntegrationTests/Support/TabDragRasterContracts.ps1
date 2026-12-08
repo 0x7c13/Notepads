@@ -7,17 +7,19 @@
 param([Parameter(Mandatory)] [string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 Add-Type -AssemblyName System.Drawing
 if (!('TabDragRasterCapture' -as [type]) -or !('EditorInkSnapshot' -as [type])) {
-    $references = @((Get-ChildItem (Join-Path $PSHOME 'ref/*.dll')).FullName +
+    $references = @((Get-ChildItem -Force -LiteralPath ('FileSystem::' + (Join-Path $PSHOME 'ref')) -Filter '*.dll' -File).FullName +
         [Drawing.Bitmap].Assembly.Location, [Drawing.Point].Assembly.Location)
     $references += @([Drawing.Bitmap].Assembly.GetReferencedAssemblies() |
         Where-Object Name -Like 'System.Private.Windows.*' | ForEach-Object { [Reflection.Assembly]::Load($_).Location })
     foreach ($helper in @(@{ File = 'TabDragRasterCapture'; Type = 'TabDragRasterCapture' },
                          @{ File = 'EditorAutomationInput'; Type = 'EditorInkSnapshot' })) {
         if (!($helper.Type -as [type])) {
-            Add-Type -Path (Join-Path $repo "scripts/$($helper.File).cs") -ReferencedAssemblies ($references | Select-Object -Unique)
+            Add-Type -LiteralPath ('FileSystem::' + (Join-Path $repo "scripts/$($helper.File).cs")) -ReferencedAssemblies ($references | Select-Object -Unique)
         }
     }
 }
@@ -79,5 +81,5 @@ foreach ($case in @(
     if ($width -ne $case.Width) { throw "$($case.Name) measured $width px, expected $($case.Width) px." }
     $checks.Add($case.Name)
 }
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json') -Encoding utf8
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json')) -Encoding utf8
 Write-Output "PASS: Tab drag raster contracts ($($checks.Count) checks)"

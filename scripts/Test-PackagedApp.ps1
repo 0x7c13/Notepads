@@ -16,15 +16,16 @@ if (![Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0 -
     throw 'Packaged app tests require an interactive x64 Windows desktop.'
 }
 $repo = Split-Path $PSScriptRoot -Parent
-$sourcePackage = (Resolve-Path -LiteralPath $PackagePath).Path
+. (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$sourcePackage = Resolve-FileSystemLeafPath $PackagePath 'Packaged app tests require a filesystem package file.'
 if ([IO.Path]::GetExtension($sourcePackage) -notin '.msixupload', '.appxupload') {
     throw 'Supply the Production upload package from Build-CI.ps1.'
 }
 $root = Join-Path $repo ('artifacts/packaged-app/' + [Guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $root
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $root)
 $report = [ordered]@{
     Status = 'RUNNING'; Source = $sourcePackage
-    SourceSha256 = (Get-FileHash -LiteralPath $sourcePackage -Algorithm SHA256).Hash
+    SourceSha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $sourcePackage) -Algorithm SHA256).Hash
     Package = $null; Cases = [Collections.Generic.List[object]]::new()
     Error = $null; CleanupErrors = [Collections.Generic.List[string]]::new()
 }
@@ -33,7 +34,8 @@ $trusted = $null
 $installed = $null
 $driver = $null
 $registeredByTest = $false
-Start-Transcript -LiteralPath (Join-Path $root 'driver.log') | Out-Null
+$primaryFailure = $null
+Start-Transcript -LiteralPath ('FileSystem::' + (Join-Path $root 'driver.log')) | Out-Null
 
 function Read-ZipXml($Archive, [string] $Name) {
     $entry = $Archive.GetEntry($Name)
@@ -60,7 +62,7 @@ function Get-PayloadHashes($Archive) {
 }
 
 try {
-    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path $sourcePackage -ExpectedArchitectures x64
+    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path ('FileSystem::' + $sourcePackage) -ExpectedArchitectures x64
     $archive = [IO.Compression.ZipFile]::OpenRead($sourcePackage)
     try {
         $bundles = @($archive.Entries | Where-Object Name -Match '\.(msixbundle|appxbundle)$')
@@ -85,7 +87,7 @@ try {
         finally { $payload.Dispose() }
     }
     finally { $archive.Dispose() }
-    [xml]$sourceManifest = Get-Content -LiteralPath (Join-Path $repo 'src/Notepads.App/Package.appxmanifest')
+    [xml]$sourceManifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $repo 'src/Notepads.App/Package.appxmanifest'))
     $identity = $manifest.Package.Identity
     if ($identity.Name -ne $sourceManifest.Package.Identity.Name -or
         $identity.Publisher -ne $sourceManifest.Package.Identity.Publisher -or
@@ -95,7 +97,7 @@ try {
     if (@(Get-AppxPackage -AllUsers -Name $identity.Name).Count -or @(Get-Process Notepads -ErrorAction SilentlyContinue).Count) {
         throw 'A pre-existing Notepads package/process must never be used or removed by this test.'
     }
-    $priorData = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Packages') -Directory |
+    $priorData = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + (Join-Path $env:LOCALAPPDATA 'Packages')) -Directory |
         Where-Object Name -Like ($identity.Name + '_*'))
     if ($priorData.Count) { throw 'Pre-existing Notepads package data must never be used as a fixture.' }
 
@@ -104,8 +106,8 @@ try {
     $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $identity.Publisher `
         -KeyExportPolicy NonExportable -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(2)
     $publicCertificate = Join-Path $root 'test-signing.cer'
-    $null = Export-Certificate -Cert $certificate -FilePath $publicCertificate
-    $trusted = Import-Certificate -FilePath $publicCertificate -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+    $null = Export-Certificate -Cert $certificate -FilePath ('FileSystem::' + $publicCertificate)
+    $trusted = Import-Certificate -FilePath ('FileSystem::' + $publicCertificate) -CertStoreLocation Cert:\LocalMachine\TrustedPeople
     $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin/10.0.26100.0/x64'
     & (Join-Path $sdkBin 'signtool.exe') sign /fd SHA256 /sha1 $certificate.Thumbprint /s My $bundle
     if ($LASTEXITCODE -ne 0) { throw "Bundle signing failed: $LASTEXITCODE" }
@@ -122,21 +124,21 @@ try {
         }
     }
     finally { $archive.Dispose() }
-    Add-AppxPackage -Path $bundle
+    Add-AppxPackage -Path (ConvertTo-FileSystemAppxPath $bundle)
     $registeredByTest = $true
     $registrations = @(Get-AppxPackage -Name $identity.Name)
     if ($registrations.Count -ne 1) { throw 'Expected one installed Production package.' }
     $installed = $registrations[0]
     if ($installed.IsDevelopmentMode -or $installed.Publisher -ne $identity.Publisher -or
-        (Get-FileHash -LiteralPath (Join-Path $installed.InstallLocation 'Notepads.exe')).Hash -ne $exeHash) {
+        (Get-FileHash -LiteralPath ('FileSystem::' + (Join-Path $installed.InstallLocation 'Notepads.exe'))).Hash -ne $exeHash) {
         throw 'The installed executable is not the original packaged Production executable.'
     }
     $report.Package = $installed.PackageFullName
     $report.ExecutableSha256 = $exeHash
     $localState = Join-Path $env:LOCALAPPDATA "Packages/$($installed.PackageFamilyName)/LocalState"
-    $null = New-Item -ItemType Directory -Path $localState -Force
-    Add-Type -Path (Join-Path $PSScriptRoot 'PackagedAppDriver.cs')
-    Add-Type -Path (Join-Path $PSScriptRoot 'IsolatedTestProcess.cs')
+    $null = New-Item -ItemType Directory -Path ('FileSystem::' + $localState) -Force
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'PackagedAppDriver.cs'))
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'IsolatedTestProcess.cs'))
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $appId = $installed.PackageFamilyName + '!' + $manifest.Package.Applications.Application.Id
     $driver = [PackagedAppDriver]::new($appId, $installed.PackageFullName)
@@ -145,8 +147,9 @@ try {
     $report.Status = 'PASS'
 }
 catch {
+    $primaryFailure = $_
     $report.Status = 'FAIL'
-    $report.Error = $_.ToString() + "`n" + $_.ScriptStackTrace
+    $report.Error = $primaryFailure.ToString() + "`n" + $primaryFailure.ScriptStackTrace
     try {
         Add-Type -AssemblyName System.Windows.Forms, System.Drawing
         $bounds = [Windows.Forms.SystemInformation]::VirtualScreen
@@ -160,12 +163,11 @@ catch {
         finally { $bitmap.Dispose() }
     }
     catch { Write-Warning "Screenshot unavailable: $_" }
-    throw
 }
 finally {
     if ($driver) {
         try { $driver.Terminate() } catch { $report.CleanupErrors.Add("Terminate: $_") }
-        $driver.Dispose()
+        try { $driver.Dispose() } catch { $report.CleanupErrors.Add("Dispose: $_") }
     }
     if ($registeredByTest) {
         try {
@@ -182,9 +184,25 @@ finally {
             catch { $report.CleanupErrors.Add("Certificate: $_") }
         }
     }
-    if ($report.CleanupErrors.Count) { $report.Status = 'FAIL' }
-    $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $root 'results.json')
-    Stop-Transcript | Out-Null
+    if ($primaryFailure -or $report.CleanupErrors.Count) { $report.Status = 'FAIL' }
+    try {
+        $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'results.json'))
+    }
+    catch {
+        $report.Status = 'FAIL'
+        $report.CleanupErrors.Add("Results: $_")
+    }
+    try { Stop-Transcript | Out-Null }
+    catch {
+        $report.Status = 'FAIL'
+        $report.CleanupErrors.Add("Transcript: $_")
+    }
     Write-Host "Packaged application report: $root"
-    if ($report.CleanupErrors.Count) { throw ($report.CleanupErrors -join "`n") }
 }
+if ($primaryFailure) {
+    foreach ($cleanupError in $report.CleanupErrors) {
+        Write-Warning "Additional packaged-app cleanup failure: $cleanupError"
+    }
+    throw $primaryFailure
+}
+if ($report.CleanupErrors.Count) { throw ($report.CleanupErrors -join "`n") }

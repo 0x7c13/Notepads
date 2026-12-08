@@ -16,6 +16,29 @@
     <Content Include="$(NotepadsMarkdownRoot)LICENSE" Link="ThirdPartyNotices\Notepads.Markdown\LICENSE" ExcludeFromResourceIndex="true" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(NotepadsMarkdownRoot)third-party-notices\**\*" Link="ThirdPartyNotices\Notepads.Markdown\%(RecursiveDir)%(Filename)%(Extension)" ExcludeFromResourceIndex="true" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <!-- The SDK removes this host's DebugSymbolsProjectOutputGroup during NativeAOT
+       packaging. Register the separately linked native PDB after each recipe's
+       managed-PDB filter, in the actual symbol task inputs rather than Content. -->
+  <Target Name="CollectNotepadsMarkdownPackageSymbols" AfterTargets="_CalculateInputsForGenerateAppxPackageRecipe"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(BuildAppxSideloadPackageForUap)' == 'true' and '$(AppxSymbolPackageEnabled)' != 'false'">
+    <Error Condition="!Exists('$(NotepadsMarkdownNativeDir)Notepads.Markdown.pdb')"
+           Text="The matching Notepads.Markdown native PDB must build before symbol packaging." />
+    <ItemGroup>
+      <PDBPayload Include="$(NotepadsMarkdownNativeDir)Notepads.Markdown.pdb" Exclude="@(PDBPayload)">
+        <TargetPath>Notepads.Markdown.pdb</TargetPath>
+      </PDBPayload>
+    </ItemGroup>
+  </Target>
+  <Target Name="CollectNotepadsMarkdownUploadSymbols" AfterTargets="_CalculateInputsForGenerateAppxUploadPackageRecipe"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(BuildAppxUploadPackageForUap)' == 'true' and '$(AppxSymbolPackageEnabled)' == 'true'">
+    <Error Condition="!Exists('$(NotepadsMarkdownNativeDir)Notepads.Markdown.pdb')"
+           Text="The matching Notepads.Markdown native PDB must build before symbol packaging." />
+    <ItemGroup>
+      <PDBUploadPayload Include="$(NotepadsMarkdownNativeDir)Notepads.Markdown.pdb" Exclude="@(PDBUploadPayload)">
+        <TargetPath>Notepads.Markdown.pdb</TargetPath>
+      </PDBUploadPayload>
+    </ItemGroup>
+  </Target>
   <!-- Native assets do not exist during evaluation on a clean build. Enumerate
        templates after project references and before the host's resource/copy items. -->
   <Target Name="CollectNotepadsMarkdownResources" AfterTargets="ResolveProjectReferences" BeforeTargets="AssignTargetPaths;PrepareResources;GetCopyToOutputDirectoryItems;_GetPackageFiles;ComputeFilesToPublish" Condition="'$(DesignTimeBuild)' != 'true'">

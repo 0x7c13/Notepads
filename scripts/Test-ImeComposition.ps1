@@ -3,6 +3,7 @@
 #  See LICENSE.txt in the project root for license information.
 # ---------------------------------------------------------------------------------------------
 
+#requires -Version 7.4
 # Requires installed Microsoft Pinyin + English input profiles and an idle desktop.
 # Default: physical IME regression and comparison with the system RichEdit control.
 param(
@@ -21,8 +22,8 @@ $repo = Split-Path $PSScriptRoot -Parent
 if (!$SourceLayout) { $null = Assert-TestBuildIdentity App Release $Platform }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type -Path (Join-Path $repo 'scripts/PackagedAppDriver.cs')
-Add-Type -Path (Join-Path $repo 'scripts/OwnedWindowActivation.cs')
+Add-Type -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/PackagedAppDriver.cs'))
+Add-Type -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/OwnedWindowActivation.cs'))
 Add-Type @'
 using System;
 using System.Text;
@@ -240,6 +241,8 @@ function TestWorkspace {
         }
     }
 }
+$primaryFailure = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 try {
     $session=Start-EditorTestSession -Platform $Platform -SourceLayout $SourceLayout
     Write-Host "Evidence: $($session.Root)"
@@ -276,7 +279,7 @@ try {
         CheckJournal "$ending-completed"
         if($Regression) {
             Check ($completed.undoDepth -eq '0') "$ending retires composition undo scope"
-            if($ending -eq 'Space') { Check ($finalText -match '[\u4e00-\u9fff]') 'Space committed actual Chinese candidates' }
+            if($ending -eq 'Space') { Check ($finalText -match '[\u4e00-\u9fff]{2,}') 'Space committed a multi-character Chinese candidate without a post-edit conversion failure' }
             if($ending -eq 'Escape') { Check ($finalText -ceq '') 'Escape cancels preedit' }
             if($ending -in @('Shift','Enter')) { Check ($finalText -ceq 'ceshiwenzi') "$ending preserves explicitly committed Latin text" }
             if($ending -eq 'Language') {
@@ -438,16 +441,32 @@ try {
     }
     }
     $completedAll = $true
-    if($Regression) { Write-Host "PASS: $checks IME assertions through physical Microsoft Pinyin input." }
 }
-catch { Write-Host $_.ToString(); throw }
+catch { $primaryFailure = $_; Write-Host $primaryFailure.ToString() }
 finally {
     if($session) {
+        if ($null -eq $cleanupErrors) { $cleanupErrors = [Collections.Generic.List[string]]::new() }
         try {
-            @{ mode=if($ObserveOnly){'observed'}else{'regression'}; workspace=[bool]$Workspace; checks=$checks; completed=$completedAll } | ConvertTo-Json | Set-Content (Join-Path $session.Root 'ime-result.json')
-            $observations | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $session.Root 'ime-probe.json')
-            Get-FileHash (Join-Path $session.Layout 'WinUIEditor.dll') | ConvertTo-Json | Set-Content (Join-Path $session.Root 'ime-native-hash.json')
+            @{ mode=if($ObserveOnly){'observed'}else{'regression'}; workspace=[bool]$Workspace; checks=$checks; completed=$completedAll } | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'ime-result.json'))
         }
-        finally { Stop-EditorTestSession $session }
+        catch { $cleanupErrors.Add("IME result write: $_") }
+        try {
+            $observations | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'ime-probe.json'))
+        }
+        catch { $cleanupErrors.Add("IME probe write: $_") }
+        try {
+            Get-FileHash -LiteralPath ('FileSystem::' + (Join-Path $session.Layout 'WinUIEditor.dll')) | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'ime-native-hash.json'))
+        }
+        catch { $cleanupErrors.Add("IME native hash write: $_") }
+        try { Stop-EditorTestSession $session }
+        catch { $cleanupErrors.Add("IME host cleanup: $_") }
     }
 }
+if ($primaryFailure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional IME cleanup failure: $cleanupError"
+    }
+    throw $primaryFailure
+}
+if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
+if($Regression) { Write-Host "PASS: $checks IME assertions through physical Microsoft Pinyin input." }

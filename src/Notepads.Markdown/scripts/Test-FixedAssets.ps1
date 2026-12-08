@@ -18,10 +18,131 @@ param(
     [ValidateRange(0, 2147483647)][int] $ExpectedSupplementalNoticeCount = 41
 )
 $ErrorActionPreference = 'Stop'
+# A PS7 parent can pass incompatible module paths to this PS5 child.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    Import-Module ('FileSystem::' + ((Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -replace '([`*?\[\]])', '`$1')) -Force
+}
 Set-StrictMode -Version Latest
-if (!$ModuleRoot) { $ModuleRoot = Split-Path -Parent $PSScriptRoot }
-$ModuleRoot = [IO.Path]::GetFullPath($ModuleRoot)
-if (!$ConsumerTargetsPath) { $ConsumerTargetsPath = Join-Path $ModuleRoot 'build/Notepads.Markdown.Consumer.targets' }
+function Resolve-FixedAssetFileSystemPath([string] $Path) {
+    $failure = 'Fixed asset validation requires a filesystem path in the ordinary DOS/UNC namespace.'
+    # Normalize only ordinary DOS/UNC spellings. Other Win32 namespaces have
+    # different semantics and cannot participate in lexical containment checks.
+    $normalizeNamespace = {
+        param([string] $Value)
+        if ([string]::IsNullOrWhiteSpace($Value)) { throw $failure }
+        # Extended namespace components are literal. Do not turn an invalid
+        # spelling into a different ordinary path while removing the prefix.
+        $extended = $Value.StartsWith('\\?\', [StringComparison]::Ordinal)
+        if ($extended -and ($Value.Contains('/') -or $Value.Substring(4).Contains('\\'))) { throw $failure }
+        $value = $Value.Replace('/', '\')
+        if ($value.StartsWith('\\\', [StringComparison]::Ordinal) -or
+            $value.StartsWith('\\.\', [StringComparison]::Ordinal)) { throw $failure }
+        if ($value.StartsWith('\\', [StringComparison]::Ordinal) -and
+            $value -notmatch '^\\\\[^\\]+\\[^\\]+(?:\\|$)') { throw $failure }
+        if ($value.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+            if (!$extended) { throw $failure }
+            $native = $value.Substring(4)
+            if ($native -cmatch '^[A-Za-z]:\\') { $value = $native }
+            elseif ($native.StartsWith('UNC\', [StringComparison]::OrdinalIgnoreCase) -and
+                $native.Substring(4) -match '^[^\\]+\\[^\\]+(?:\\|$)') {
+                $value = '\\' + $native.Substring(4)
+            }
+            else { throw $failure }
+            # Removing an extended prefix must not silently change a component
+            # whose spelling has special meaning in the ordinary Win32 namespace.
+            foreach ($component in $value.Split([char[]]'\')) {
+                if ($component -in @('.', '..') -or $component.EndsWith(' ', [StringComparison]::Ordinal) -or
+                    $component.EndsWith('.', [StringComparison]::Ordinal)) { throw $failure }
+            }
+        }
+        # An extended UNC authority must not become a second device namespace
+        # that a later normalization pass could peel into a different path.
+        if ($value.StartsWith('\\?\', [StringComparison]::Ordinal) -or
+            $value.StartsWith('\\.\', [StringComparison]::Ordinal)) { throw $failure }
+        # These documented DOS device names remain reserved with extensions.
+        # UNC server/share names are not filesystem components and are skipped.
+        $components = $value.Split([char[]]'\')
+        $firstComponent = if ($value.StartsWith('\\', [StringComparison]::Ordinal)) { 4 } else { 0 }
+        for ($index = $firstComponent; $index -lt $components.Length; $index++) {
+            if ($components[$index] -match '^(?:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\.|$)') { throw $failure }
+        }
+        return $value
+    }
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw $failure }
+    # Strip the filesystem qualifier before namespace validation, then restore
+    # it for PowerShell's provider resolution (also when currently in Registry).
+    $qualified = $false
+    foreach ($prefix in @('FileSystem::', 'Microsoft.PowerShell.Core\FileSystem::')) {
+        if ($Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $Path = $Path.Substring($prefix.Length)
+            $qualified = $true
+            break
+        }
+    }
+    # A raw extended DOS spelling is native too. Preserve that qualification
+    # before prefix removal, so it cannot be reinterpreted through a PSDrive.
+    $forceFileSystem = $qualified -or $Path.Replace('/', '\').StartsWith('\\', [StringComparison]::Ordinal)
+    $Path = & $normalizeNamespace $Path
+    # Provider-direct namespace locations can be damaged by PowerShell before
+    # its returned path reaches us. Resolve ordinary relative input against the
+    # canonical native base first. Keep Home expansion and mounted PSDrives on
+    # the provider API path so their existing semantics are preserved.
+    $current = $ExecutionContext.SessionState.Path.CurrentLocation
+    $homeRelative = $Path -eq '~' -or $Path.StartsWith('~\', [StringComparison]::Ordinal)
+    $relative = !$Path.StartsWith('\\', [StringComparison]::Ordinal) -and
+        $Path -notmatch '^[^\\:]+:' -and !$Path.Contains('::') -and !$homeRelative
+    $directFileSystem = $current.Provider.Name -eq 'FileSystem' -and $null -eq $current.Drive
+    if ($relative -and ($qualified -or $directFileSystem)) {
+        $basePath = if ($qualified) { $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath } else { $current.ProviderPath }
+        $basePath = & $normalizeNamespace $basePath
+        if ($Path.StartsWith('\', [StringComparison]::Ordinal)) {
+            $basePath = [IO.Path]::GetPathRoot($basePath)
+            $resolved = [IO.Path]::Combine($basePath, $Path.TrimStart('\'))
+        }
+        else { $resolved = [IO.Path]::Combine($basePath, $Path) }
+    }
+    else {
+        if ($forceFileSystem) { $Path = 'FileSystem::' + $Path }
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+            $Path, [ref]$provider, [ref]$drive)
+        if ($null -eq $provider -or $provider.Name -ne 'FileSystem') { throw $failure }
+        $resolved = & $normalizeNamespace $resolved
+        # Resolve a still-present named/relative drive exactly once, without
+        # reinterpreting an already resolved physical DOS path as a PSDrive.
+        if ($resolved -match '^[^\\:]+:' -and $resolved -cnotmatch '^[A-Za-z]:\\') {
+            $driveProvider = $null
+            $driveInfo = $null
+            $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+                $resolved, [ref]$driveProvider, [ref]$driveInfo)
+            if ($null -eq $driveProvider -or $driveProvider.Name -ne 'FileSystem' -or $null -eq $driveInfo) { throw $failure }
+            $resolved = & $normalizeNamespace $resolved
+            if ($resolved -cnotmatch '^[A-Za-z]:\\' -and !$resolved.StartsWith('\\', [StringComparison]::Ordinal)) { throw $failure }
+        }
+    }
+    $root = [IO.Path]::GetPathRoot($resolved)
+    if (!$root) {
+        $basePath = & $normalizeNamespace $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $resolved = [IO.Path]::Combine($basePath, $resolved)
+    }
+    elseif ($root.Length -eq 1) {
+        $basePath = & $normalizeNamespace $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $baseRoot = [IO.Path]::GetPathRoot($basePath)
+        $resolved = [IO.Path]::Combine($baseRoot, $resolved.TrimStart('\', '/'))
+    }
+    $fullPath = [IO.Path]::GetFullPath((& $normalizeNamespace $resolved))
+    # GetFullPath can itself turn DOS aliases into a device namespace. Nothing
+    # may rewrite the spelling after this final namespace validation.
+    return & $normalizeNamespace $fullPath
+}
+if (!$ModuleRoot) { $ModuleRoot = 'FileSystem::' + [IO.Path]::Combine($PSScriptRoot, '..') }
+$ModuleRoot = Resolve-FixedAssetFileSystemPath $ModuleRoot
+if (!$ConsumerTargetsPath) { $ConsumerTargetsPath = 'FileSystem::' + [IO.Path]::Combine($ModuleRoot, 'build/Notepads.Markdown.Consumer.targets') }
+$ConsumerTargetsPath = Resolve-FixedAssetFileSystemPath $ConsumerTargetsPath
+if ($DeploymentRoot) { $DeploymentRoot = Resolve-FixedAssetFileSystemPath $DeploymentRoot }
+Push-Location -LiteralPath ('FileSystem::' + $PSScriptRoot)
+try {
 if ($DeploymentRoot -and $Check -notin @('All', 'Licenses')) { throw '-DeploymentRoot requires the Licenses or All check.' }
 
 # Primary membership is SHA-256 over ordinal-sorted UTF-8 rows, each followed by LF:
@@ -41,9 +162,9 @@ function Get-FixedAssetPath([string] $Root, [string] $Relative) {
 
 function Assert-FixedAsset([string] $Path, [long] $Bytes, [string] $Sha256) {
     if ($Bytes -lt 0 -or $Sha256 -cnotmatch '^[0-9A-Fa-f]{64}$') { throw "Invalid fixed asset identity: $Path" }
-    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Fixed asset is missing: $Path" }
-    if ((Get-Item -LiteralPath $Path).Length -ne $Bytes -or
-        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Sha256) {
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $Path) -PathType Leaf)) { throw "Fixed asset is missing: $Path" }
+    if ((Get-Item -LiteralPath ('FileSystem::' + $Path) -Force).Length -ne $Bytes -or
+        (Get-FileHash -LiteralPath ('FileSystem::' + $Path) -Algorithm SHA256).Hash -ine $Sha256) {
         throw "Fixed asset bytes changed: $Path"
     }
 }
@@ -233,8 +354,8 @@ function Test-NoticeDeployment($Expected) {
     }
     $noticeRoot = Join-Path $ModuleRoot 'third-party-notices/NativeSvg'
     $actual = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($directory in @(Get-ChildItem -LiteralPath $noticeRoot -Directory -Force)) {
-        foreach ($file in @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse -Force)) {
+    foreach ($directory in @(Get-ChildItem -LiteralPath ('FileSystem::' + $noticeRoot) -Directory -Force)) {
+        foreach ($file in @(Get-ChildItem -LiteralPath ('FileSystem::' + $directory.FullName) -File -Recurse -Force)) {
             $relative = 'third-party-notices/NativeSvg/' + $file.FullName.Substring($noticeRoot.Length + 1).Replace('\', '/')
             if (!$actual.Add($relative) -or !$Expected.ContainsKey($relative)) { throw "NativeSvg notice directory contains an unlisted body: $relative" }
         }
@@ -246,8 +367,8 @@ function Test-NoticeDeployment($Expected) {
             Assert-FixedAsset (Get-FixedAssetPath $DeploymentRoot $destination) $record.Bytes $record.Sha256
         }
         $deployedRoot = Get-FixedAssetPath $DeploymentRoot 'ThirdPartyNotices/Notepads.Markdown/NativeSvg'
-        foreach ($directory in @(Get-ChildItem -LiteralPath $deployedRoot -Directory -Force)) {
-            foreach ($file in @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse -Force)) {
+        foreach ($directory in @(Get-ChildItem -LiteralPath ('FileSystem::' + $deployedRoot) -Directory -Force)) {
+            foreach ($file in @(Get-ChildItem -LiteralPath ('FileSystem::' + $directory.FullName) -File -Recurse -Force)) {
                 $relative = 'third-party-notices/NativeSvg/' + $file.FullName.Substring($deployedRoot.Length + 1).Replace('\', '/')
                 if (!$Expected.ContainsKey($relative)) { throw "Deployed NativeSvg notice directory contains an unlisted body: $relative" }
             }
@@ -256,11 +377,11 @@ function Test-NoticeDeployment($Expected) {
 }
 
 function Test-ForkLedger {
-    $ledger = Get-Content -LiteralPath (Join-Path $ModuleRoot 'vendor/forks.json') -Raw | ConvertFrom-Json
+    $ledger = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $ModuleRoot 'vendor/forks.json')) -Raw | ConvertFrom-Json
     if ($ledger.schema -cne 'notepads.markdown.forks.v1' -or !$ledger.forks) {
         throw 'Invalid Markdown fork ledger.'
     }
-    $documentation = Get-Content -LiteralPath (Join-Path $ModuleRoot 'FORKS.md') -Raw
+    $documentation = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $ModuleRoot 'FORKS.md')) -Raw
     $counts = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     foreach ($match in [regex]::Matches($documentation,
         '(?m)^### (?<fork>[^\r\n]+)\r?\n(?:(?!^### )[\s\S])*?^Relative to the exact release: (?<counts>\d+ modified files, \d+ added files, \d+ omitted files)\.')) {
@@ -273,7 +394,7 @@ function Test-ForkLedger {
         $name = "$($fork.name) $($fork.version)"
         $root = Get-FixedAssetPath $ModuleRoot $fork.path
         if (!$fork.path.StartsWith('vendor/', [StringComparison]::Ordinal) -or !$roots.Add($root) -or
-            !(Test-Path -LiteralPath $root -PathType Container) -or $fork.upstream.archive_sha256 -notmatch '^[0-9a-f]{64}$') {
+            !(Test-Path -LiteralPath ('FileSystem::' + $root) -PathType Container) -or $fork.upstream.archive_sha256 -notmatch '^[0-9a-f]{64}$') {
             throw "Invalid fork identity: $name"
         }
 
@@ -291,13 +412,13 @@ function Test-ForkLedger {
                     throw "Invalid upstream fork hash: $path"
                 }
                 if ($kind -eq 'omitted') {
-                    if (Test-Path -LiteralPath $path) { throw "Omitted fork path is present: $path" }
+                    if (Test-Path -LiteralPath ('FileSystem::' + $path)) { throw "Omitted fork path is present: $path" }
                 }
                 elseif ($kind -eq 'added') {
                     Assert-FixedAsset $path $entry.bytes $entry.sha256
                 }
-                elseif (!(Test-Path -LiteralPath $path -PathType Leaf) -or
-                    (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $entry.local_sha256) {
+                elseif (!(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf) -or
+                    (Get-FileHash -LiteralPath ('FileSystem::' + $path) -Algorithm SHA256).Hash -ine $entry.local_sha256) {
                     throw "Fork file is missing or its bytes differ from the ledger: $path"
                 }
             }
@@ -312,7 +433,7 @@ function Test-DeployedNotice([string] $Relative, [long] $Bytes, [string] $Sha256
     $destination = 'ThirdPartyNotices/Notepads.Markdown/' + $Relative.Substring('third-party-notices/'.Length)
     $path = Get-FixedAssetPath $DeploymentRoot $destination
     # MSIX part names escape '+' in SemVer paths. Loose test layouts retain '+'.
-    if ($destination.Contains('+') -and !(Test-Path -LiteralPath $path -PathType Leaf)) {
+    if ($destination.Contains('+') -and !(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf)) {
         $path = Get-FixedAssetPath $DeploymentRoot ($destination.Replace('+', '%2B'))
     }
     Assert-FixedAsset $path $Bytes $Sha256
@@ -322,14 +443,14 @@ function Test-CodeSyntaxAssets {
     $syntax = 'crates/markdown-core/assets/code-syntaxes'
     $notices = 'third-party-notices/MarkdownCore/code-syntaxes'
     $manifest = Get-FixedAssetPath $ModuleRoot "$notices/syntax-assets.json"
-    $records = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    $records = Get-Content -LiteralPath ('FileSystem::' + $manifest) -Raw | ConvertFrom-Json
     $records = @($records)
     $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     [void]$expected.Add('vendor/syntect/assets/default_newlines.packdump')
-    foreach ($file in Get-ChildItem -LiteralPath (Get-FixedAssetPath $ModuleRoot $syntax) -File) {
+    foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + (Get-FixedAssetPath $ModuleRoot $syntax)) -File -Force) {
         [void]$expected.Add("$syntax/$($file.Name)")
     }
-    foreach ($file in Get-ChildItem -LiteralPath (Get-FixedAssetPath $ModuleRoot $notices) -Filter '*-LICENSE.txt' -File) {
+    foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + (Get-FixedAssetPath $ModuleRoot $notices)) -Filter '*-LICENSE.txt' -File -Force) {
         [void]$expected.Add("$notices/$($file.Name)")
     }
     if ($records.Count -ne 11 -or $expected.Count -ne 11 -or
@@ -357,8 +478,8 @@ function Test-EmojiNotices {
         if (!$expected.Remove($name)) { throw "Unexpected emoji notice inventory member: $name" }
         $relative = "$directory/$name"
         $path = Get-FixedAssetPath $ModuleRoot $relative
-        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Fixed asset is missing: $path" }
-        $bytes = (Get-Item -LiteralPath $path).Length
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf)) { throw "Fixed asset is missing: $path" }
+        $bytes = (Get-Item -LiteralPath ('FileSystem::' + $path) -Force).Length
         Assert-FixedAsset $path $bytes $row.Groups[2].Value
         Test-DeployedNotice $relative $bytes $row.Groups[2].Value
     }
@@ -368,7 +489,7 @@ function Test-EmojiNotices {
 function Test-TomlNotices {
     $directory = 'third-party-notices/MarkdownCore/front-matter-toml'
     $manifest = Get-FixedAssetPath $ModuleRoot "$directory/dependency-notices.json"
-    $inventory = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    $inventory = Get-Content -LiteralPath ('FileSystem::' + $manifest) -Raw | ConvertFrom-Json
     $lock = [IO.File]::ReadAllText((Join-Path $ModuleRoot 'Cargo.lock'))
     $packages = [Collections.Generic.HashSet[string]]::new([string[]]@(
         'serde_spanned', 'toml', 'toml_datetime', 'toml_parser', 'winnow'), [StringComparer]::Ordinal)
@@ -412,3 +533,4 @@ if ($Check -in @('All', 'Licenses')) {
     Test-TomlNotices
 }
 Write-Output "PASS: Markdown fixed assets ($sources source inputs; $notices distinct NativeSvg notices; check=$Check)."
+} finally { Pop-Location }

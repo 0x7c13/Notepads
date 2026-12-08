@@ -12,8 +12,8 @@ $ErrorActionPreference = 'Stop'
 if (!$SourceLayout) { $null = Assert-TestBuildIdentity App Release $Platform }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type -Path (Join-Path $PSScriptRoot 'PackagedAppDriver.cs')
-Add-Type -Path (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs')
+Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'PackagedAppDriver.cs'))
+Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs'))
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -68,6 +68,7 @@ function Expect([string]$expected) {
     $pattern = [Windows.Automation.TextPattern]$element.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
     Check ($pattern.DocumentRange.GetText(-1) -ceq $expected) 'Independent UIA text agrees with native input.'
 }
+$primaryFailure = $null
 try {
     $session = Start-EditorTestSession -Platform $Platform -SourceLayout $SourceLayout
     Write-Host "Evidence: $($session.Root)"
@@ -96,21 +97,38 @@ try {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do { $state = State; if ([int]$state.tabCount -eq 3) { break }; Start-Sleep -Milliseconds 50 } while ($watch.Elapsed.TotalSeconds -lt 5)
     Check ([int]$state.tabCount -eq 3) 'Ctrl+Shift+F12 opens the diagnostic log through the actual workspace handler.'
-    Write-Host "PASS: $checks international keyboard checks."
 }
+catch { $primaryFailure = $_ }
 finally {
     if ($session) {
+        $cleanupErrors = [Collections.Generic.List[object]]::new()
         try {
             $result = Invoke-EditorTestCommand $session 'keyboard-layout-restore'
             $restored = $result.keyboardLayoutRestored -eq 'True'
             if (!$restored) { throw 'Input layout restoration was not acknowledged.' }
         }
-        finally {
-            try {
-                @{ checks=$checks; restored=$restored; observations=$observations } | ConvertTo-Json -Depth 6 |
-                    Set-Content -LiteralPath (Join-Path $session.Root 'international-keyboard.json')
+        catch { $cleanupErrors.Add($_) }
+        try {
+            @{ checks=$checks; restored=$restored; observations=$observations } | ConvertTo-Json -Depth 6 |
+                Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'international-keyboard.json'))
+        }
+        catch { $cleanupErrors.Add($_) }
+        try { Stop-EditorTestSession $session }
+        catch { $cleanupErrors.Add($_) }
+        if ($cleanupErrors.Count) {
+            if ($primaryFailure) {
+                foreach ($cleanupError in $cleanupErrors) {
+                    Write-Warning "Additional international keyboard cleanup failure: $cleanupError"
+                }
             }
-            finally { Stop-EditorTestSession $session }
+            elseif ($cleanupErrors.Count -eq 1) {
+                throw $cleanupErrors[0]
+            }
+            else {
+                throw (($cleanupErrors | ForEach-Object { $_.ToString() }) -join "`n")
+            }
         }
     }
 }
+if ($primaryFailure) { throw $primaryFailure }
+Write-Host "PASS: $checks international keyboard checks."

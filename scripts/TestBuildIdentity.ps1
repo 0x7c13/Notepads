@@ -4,6 +4,7 @@
 # ---------------------------------------------------------------------------------------------
 
 # Build identity uses content, not mtimes: -NoBuild must never run a stale binary.
+. (Join-Path $PSScriptRoot 'DevBuildTools.ps1')
 
 function Get-TestSourceFiles {
     param([string] $Profile)
@@ -47,20 +48,25 @@ function Get-TestSourceFiles {
         '_buildUwp', '_buildWinUI3', 'Generated Files', 'AppPackages', 'BundleArtifacts')
     $projectInputs = if ($Profile -in @('Headless', 'App', 'Lifecycle')) { @('tests/IntegrationTests/IntegrationTests.csproj', 'tests/IntegrationTests/Directory.Build.props') } else { @() }
     if ($Profile -eq 'Unit') {
-        $projectInputs += 'tests/Shared/TestProcessLifetime.cs'
+        $projectInputs += @('tests/Shared/TestProcessLifetime.cs',
+            'src/Notepads.App/Composition/PendingWindowMove.cs',
+            'src/Notepads.App/Presentation/Controls/Dialog/DialogQueue.cs',
+            'src/Notepads.App/Infrastructure/Diagnostics/ErrorEventName.cs',
+            'src/Notepads.App/Infrastructure/Settings/SessionSnapshotSettingStore.cs',
+            'src/Notepads.App/Infrastructure/Settings/SearchTemplateValidator.cs')
     }
     if ($Profile -in @('App', 'Lifecycle', 'Product')) { $projectInputs += 'scripts/NativeAot.targets' }
     if ($Profile -in @('App', 'Lifecycle')) { $projectInputs += 'tests/IntegrationTests/Package.appxmanifest' }
-    foreach ($relative in (@('Directory.Packages.props', 'global.json', '.editorconfig', 'scripts/TestBuildIdentity.ps1') + $projectInputs)) {
+    foreach ($relative in (@('Directory.Packages.props', 'global.json', '.editorconfig', 'scripts/TestBuildIdentity.ps1', 'scripts/DevBuildTools.ps1') + $projectInputs)) {
         $path = Join-Path $repo $relative
-        if (Test-Path -LiteralPath $path -PathType Leaf) { $null = $files.Add([IO.Path]::GetFullPath($path)) }
+        if (Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf) { $null = $files.Add([IO.Path]::GetFullPath($path)) }
     }
     $pending = [Collections.Generic.Stack[string]]::new()
     foreach ($relative in $roots) { $pending.Push((Join-Path $repo $relative)) }
     while ($pending.Count) {
         $directory = $pending.Pop()
-        if (!(Test-Path -LiteralPath $directory -PathType Container)) { throw "Missing source directory: $directory" }
-        foreach ($entry in Get-ChildItem -LiteralPath $directory -Force) {
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $directory) -PathType Container)) { throw "Missing source directory: $directory" }
+        foreach ($entry in Get-ChildItem -LiteralPath ('FileSystem::' + $directory) -Force) {
             # Cargo src/bin directories contain checked-in binary entry points.
             # Keep them while still omitting generated bin outputs elsewhere.
             $sourceBin = $entry.PSIsContainer -and $entry.Name -eq 'bin' -and
@@ -80,7 +86,7 @@ function Get-TestSourceHashes {
     $repo = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     $hashes = [ordered]@{}
     foreach ($path in Get-TestSourceFiles $Profile) {
-        $hashes[$path.Substring($repo.Length).Replace('\', '/')] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $hashes[$path.Substring($repo.Length).Replace('\', '/')] = (Get-FileHash -LiteralPath ('FileSystem::' + $path) -Algorithm SHA256).Hash
     }
     return $hashes
 }
@@ -134,13 +140,13 @@ function Get-TestArtifactFiles {
     }
     if ($Profile -eq 'Product') {
         $assembly = Join-Path $root 'Notepads.dll'
-        if (!(Test-Path -LiteralPath $assembly)) { throw "Missing compiled product assembly: $assembly" }
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $assembly))) { throw "Missing compiled product assembly: $assembly" }
         return @($assembly)
     }
     if ($Profile -in @('App', 'Lifecycle')) {
         $recipePath = Join-Path $root 'IntegrationTests.build.appxrecipe'
-        if (!(Test-Path -LiteralPath $recipePath)) { throw "Missing app recipe: $recipePath" }
-        [xml] $recipe = Get-Content -LiteralPath $recipePath
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $recipePath))) { throw "Missing app recipe: $recipePath" }
+        [xml] $recipe = Get-Content -LiteralPath ('FileSystem::' + $recipePath)
         $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $null = $paths.Add($recipePath)
         $payload = [Collections.Generic.List[object]]::new()
@@ -148,7 +154,7 @@ function Get-TestArtifactFiles {
             foreach ($file in $group.ChildNodes) {
                 if (!$file.PackagePath -or !$file.Include) { continue }
                 $path = [IO.Path]::GetFullPath([Uri]::UnescapeDataString($file.Include))
-                if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing packaged artifact: $path" }
+                if (!(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf)) { throw "Missing packaged artifact: $path" }
                 $null = $paths.Add($path)
                 $payload.Add([pscustomobject]@{ PackagePath = ([string]$file.PackagePath).Replace('\', '/'); FullPath = $path })
             }
@@ -157,8 +163,8 @@ function Get-TestArtifactFiles {
         if ($paths.Count -lt 2) { throw 'The app recipe has no package payload.' }
         return @($paths | Sort-Object)
     }
-    if (!(Test-Path -LiteralPath $root -PathType Container)) { throw "Missing built output: $root" }
-    $files = @(Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object FullName | Sort-Object)
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $root) -PathType Container)) { throw "Missing built output: $root" }
+    $files = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $root) -File -Recurse | ForEach-Object FullName | Sort-Object)
     if (!$files.Count) { throw "Empty built output: $root" }
     return $files
 }
@@ -177,28 +183,32 @@ function Write-TestBuildIdentity {
     }
     $artifacts = [ordered]@{}
     foreach ($file in Get-TestArtifactFiles $Profile $Configuration $Platform) {
-        $artifacts[[IO.Path]::GetFullPath($file)] = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+        $artifacts[[IO.Path]::GetFullPath($file)] = (Get-FileHash -LiteralPath ('FileSystem::' + $file) -Algorithm SHA256).Hash
     }
     $runtime = if ($Profile -in @('App', 'Lifecycle', 'Product', 'DragPeer')) { 'win-' + $Platform.ToLowerInvariant() } else { 'portable-or-x64-helper' }
+    $repo = Split-Path $PSScriptRoot -Parent
+    $sdk = Get-DevDotnetSdkVersion $repo
     $document = [ordered]@{
         Schema = 2; Profile = $Profile; Configuration = $Configuration; Platform = $Platform; Runtime = $runtime
-        Sdk = (& dotnet --version); CreatedUtc = [DateTime]::UtcNow.ToString('O'); Sources = $sources; Artifacts = $artifacts
+        Sdk = $sdk; CreatedUtc = [DateTime]::UtcNow.ToString('O'); Sources = $sources; Artifacts = $artifacts
     }
     $path = Get-TestIdentityPath $Profile $Configuration $Platform
-    New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
+    New-Item -ItemType Directory -Path ('FileSystem::' + (Split-Path $path)) -Force | Out-Null
     $temporary = $path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
-    $document | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temporary -Encoding utf8
-    Move-Item -LiteralPath $temporary -Destination $path -Force
+    $document | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + $temporary) -Encoding utf8
+    Move-Item -LiteralPath ('FileSystem::' + $temporary) -Destination ('FileSystem::' + $path) -Force
     return $path
 }
 
 function Assert-TestBuildIdentity {
     param([string] $Profile, [string] $Configuration, [string] $Platform)
     $path = Get-TestIdentityPath $Profile $Configuration $Platform
-    if (!(Test-Path -LiteralPath $path)) { throw "No verified build identity exists. Run scripts/Test.ps1 without -NoBuild first: $path" }
-    $identity = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $path))) { throw "No verified build identity exists. Run scripts/Test.ps1 without -NoBuild first: $path" }
+    $identity = Get-Content -LiteralPath ('FileSystem::' + $path) -Raw | ConvertFrom-Json
+    $repo = Split-Path $PSScriptRoot -Parent
+    $sdk = Get-DevDotnetSdkVersion $repo
     if ($identity.Schema -ne 2 -or $identity.Profile -ne $Profile -or $identity.Configuration -ne $Configuration -or $identity.Platform -ne $Platform -or
-        $identity.Sdk -ne (& dotnet --version)) { throw 'Build profile, configuration, platform or SDK does not match the reusable output.' }
+        $identity.Sdk -ne $sdk) { throw 'Build profile, configuration, platform or SDK does not match the reusable output.' }
     $sources = Get-TestSourceHashes $Profile
     $saved = @($identity.Sources.PSObject.Properties)
     if ($saved.Count -ne $sources.Count) { throw 'The source file set changed since the build; rebuild before testing.' }
@@ -210,8 +220,8 @@ function Assert-TestBuildIdentity {
     if ($files.Count -ne $artifacts.Count) { throw 'The built artifact set changed; rebuild before testing.' }
     $current = [Collections.Generic.HashSet[string]]::new([string[]]$files, [StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $artifacts) {
-        if (!$current.Contains($entry.Name) -or !(Test-Path -LiteralPath $entry.Name -PathType Leaf) -or
-            (Get-FileHash -LiteralPath $entry.Name -Algorithm SHA256).Hash -cne $entry.Value) { throw "Built artifact changed: $($entry.Name)" }
+        if (!$current.Contains($entry.Name) -or !(Test-Path -LiteralPath ('FileSystem::' + $entry.Name) -PathType Leaf) -or
+            (Get-FileHash -LiteralPath ('FileSystem::' + $entry.Name) -Algorithm SHA256).Hash -cne $entry.Value) { throw "Built artifact changed: $($entry.Name)" }
     }
     return $path
 }

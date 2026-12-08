@@ -17,15 +17,15 @@ if (!$SourceLayout) { $null = Assert-TestBuildIdentity App Release $Platform }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
-if (!('PackagedAppDriver' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'PackagedAppDriver.cs') }
-if (!('OwnedWindowActivation' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs') }
+if (!('PackagedAppDriver' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'PackagedAppDriver.cs')) }
+if (!('OwnedWindowActivation' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'OwnedWindowActivation.cs')) }
 if (!('EditorAutomationInput' -as [type])) {
     $drawingReferences = @([System.Drawing.Bitmap].Assembly.Location, [System.Drawing.Point].Assembly.Location)
     # .NET 10 split the implementation into these assemblies; older PowerShell
     # runtimes do not reference them and need no additional assembly names.
     $drawingReferences += @([System.Drawing.Bitmap].Assembly.GetReferencedAssemblies() |
         Where-Object Name -Like 'System.Private.Windows.*' | ForEach-Object { [Reflection.Assembly]::Load($_).Location })
-    Add-Type -Path (Join-Path $PSScriptRoot 'EditorAutomationInput.cs') -ReferencedAssemblies $drawingReferences
+    Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'EditorAutomationInput.cs')) -ReferencedAssemblies $drawingReferences
 }
 if (!('EditorNavigationEventObserver' -as [type])) {
     $observerReferences = @([Windows.Automation.AutomationElement].Assembly.Location, [Windows.Automation.AutomationEvent].Assembly.Location)
@@ -252,7 +252,7 @@ function Wait-EditorState([scriptblock] $Condition, [string] $Label) {
         Start-Sleep -Milliseconds 25
     } while ([DateTime]::UtcNow -lt $deadline)
     $evidence = Join-Path $session.Root ("state-failure-" + [Guid]::NewGuid().ToString('N') + '.json')
-    $observed | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $evidence -Encoding UTF8
+    $observed | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath ('FileSystem::' + $evidence) -Encoding UTF8
     throw "$Label`: caret=$($observed.caret), anchor=$($observed.anchor), firstVisible=$($observed.firstVisible), rtl=$($observed.rtl), xOffset=$($observed.xOffset). State: $evidence"
 }
 
@@ -353,6 +353,7 @@ function Assert-RightClickCaret($Glyph, [bool] $RightEdge, [int] $Position, [str
     $hitX = if ($RightEdge) { $expectedX - 2 } else { $expectedX + 2 }
     [EditorAutomationInput]::RightClick([uint32] $session.ProcessId,
         [int] [Math]::Round($hitX), [int] [Math]::Round($Glyph.Top + $Glyph.Height / 2))
+    $rightClickFailed = $false
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(5)
         do {
@@ -367,10 +368,17 @@ function Assert-RightClickCaret($Glyph, [bool] $RightEdge, [int] $Position, [str
             Start-Sleep -Milliseconds 25
         } while ([DateTime]::UtcNow -lt $deadline)
         @{ state = $state; rectangles = $rectangles; expectedX = $expectedX; expectedY = $Glyph.Top } |
-            ConvertTo-Json -Depth 5 | Set-Content (Join-Path $session.Root 'right-click-affinity-failure.json')
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'right-click-affinity-failure.json'))
         throw "$Label`: right-click did not reach byte $Position at the requested visual edge."
     }
-    finally { Close-EditorContextMenu }
+    catch { $rightClickFailed = $true; throw }
+    finally {
+        try { Close-EditorContextMenu }
+        catch {
+            if (!$rightClickFailed) { throw }
+            Write-Warning "Could not dismiss editor context menu after failure: $_"
+        }
+    }
 }
 
 function Assert-EditorKeyboardTarget([switch] $AllowMenuFocus, $Target = $element) {
@@ -453,13 +461,16 @@ function Read-GutterInk([string] $Name, $State, [bool] $Rtl, [int] $Row) {
 
 $session = $null
 $events = $null
+$summary = $null
+$primaryFailure = $null
+$cleanupErrors = [Collections.Generic.List[string]]::new()
 try {
     $session = Start-EditorTestSession -Platform $Platform -SourceLayout $SourceLayout
     Write-Output "Evidence: $($session.Root)"
     @('NotepadsIntegrationTests.exe', 'WinUIEditor.dll') | ForEach-Object {
-        Get-FileHash -LiteralPath (Join-Path $session.Layout $_) -Algorithm SHA256
+        Get-FileHash -LiteralPath ('FileSystem::' + (Join-Path $session.Layout $_)) -Algorithm SHA256
     } | Select-Object Path, Hash | ConvertTo-Json |
-        Set-Content -LiteralPath (Join-Path $session.Root 'automation-binary-hashes.json') -Encoding UTF8
+        Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'automation-binary-hashes.json')) -Encoding UTF8
     $condition = [Windows.Automation.AndCondition]::new(
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int] $session.ProcessId),
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, 'InteractiveEditor'))
@@ -477,7 +488,7 @@ try {
     $activation = [OwnedWindowActivation]::Acquire([uint32]$session.ProcessId,
         [PackagedAppDriver]::Window([uint32]$session.ProcessId))
     @{ method = $activation; processId = $session.ProcessId } | ConvertTo-Json |
-        Set-Content -LiteralPath (Join-Path $session.Root 'initial-foreground.json') -Encoding UTF8
+        Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'initial-foreground.json')) -Encoding UTF8
     Focus-Editor
     $pattern = [Windows.Automation.TextPattern] $element.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
     $events = [EditorNavigationEventObserver]::new([int] $session.ProcessId, 'InteractiveEditor')
@@ -1364,6 +1375,7 @@ try {
             foreach ($side in @(2, -2)) {
                 [EditorAutomationInput]::RightClick([uint32] $session.ProcessId,
                     [int] [Math]::Round($box.Left + $side), [int] [Math]::Round($box.Top + $box.Height / 2))
+                $menuFailed = $false
                 try {
                     $null = Wait-EditorState { param($state) $state.nativeFocus -eq 'False' } 'The real context menu has taken keyboard focus'
                     $after = @($pattern.GetSelection())
@@ -1373,7 +1385,14 @@ try {
                         Assert-Equal $after[$i].CompareEndpoints($startEndpoint, $before[$i], $startEndpoint) 0 'Right-click preserves the logical caret position'
                     }
                 }
-                finally { Close-EditorContextMenu }
+                catch { $menuFailed = $true; throw }
+                finally {
+                    try { Close-EditorContextMenu }
+                    catch {
+                        if (!$menuFailed) { throw }
+                        Write-Warning "Could not dismiss editor context menu after failure: $_"
+                    }
+                }
                 Assert-EditorForeground
                 $element.SetFocus()
                 Assert-EditorForeground
@@ -1392,10 +1411,18 @@ try {
             $hitX = [double] $end.pointX + $(if ($rtl) { -60 } else { 60 })
             [EditorAutomationInput]::RightClick([uint32] $session.ProcessId,
                 [int] [Math]::Round($hitX), [int] [Math]::Round([double] $end.pointY + [int] $state.lineHeight / 2))
+            $menuFailed = $false
             try {
                 $null = Wait-EditorState { param($observed) $observed.caret -eq $state.length -and $observed.anchor -eq $observed.caret } 'Right-click clamps to the logical line end'
             }
-            finally { Close-EditorContextMenu }
+            catch { $menuFailed = $true; throw }
+            finally {
+                try { Close-EditorContextMenu }
+                catch {
+                    if (!$menuFailed) { throw }
+                    Write-Warning "Could not dismiss editor context menu after failure: $_"
+                }
+            }
             # Restore keyboard focus without a click that could reset the
             # very caret/virtual-space state this regression is observing.
             Assert-EditorForeground
@@ -1419,6 +1446,7 @@ try {
         $null = Invoke-EditorTestCommand $session 'raster|False|Caret'
         $point = Invoke-EditorTestCommand $session 'geometry|0'
         Send-EditorKey 0x2d
+        $overstrikeFailed = $false
         try {
             $state = Wait-EditorState { param($state) $state.overtype -eq 'True' } 'Physical Insert enables overstrike'
             Assert-Equal $state.nativeFocus 'True' 'The native caret owns keyboard focus'
@@ -1429,7 +1457,14 @@ try {
             Assert-True ($caretInk.Left -gt $bounds.Width / 2 -and $caretInk.Left + $caretInk.Width -le $insertionX + 1) 'The entire caret bar lies inward from the RTL insertion edge'
             Assert-Equal $pattern.DocumentRange.GetText(-1) '' 'Changing caret mode leaves the document empty'
         }
-        finally { Send-EditorKey 0x2d }
+        catch { $overstrikeFailed = $true; throw }
+        finally {
+            try { Send-EditorKey 0x2d }
+            catch {
+                if (!$overstrikeFailed) { throw }
+                Write-Warning "Could not restore overstrike mode after failure: $_"
+            }
+        }
     }
 
     Test-Case 'Actual rectangular carets follow the internal visual corner on two long mixed rows' {
@@ -1798,8 +1833,8 @@ try {
             }
         }
         Assert-True $contrastingInk 'Selected Latin ink changes from black to white before testing drawing-effect cleanup'
-        $samples | ConvertTo-Json | Set-Content (Join-Path $session.Root 'bidi-selection-samples.json')
-        Invoke-EditorTestCommand $session 'geometry|1' | ConvertTo-Json | Set-Content (Join-Path $session.Root 'bidi-selection-native-geometry.json')
+        $samples | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'bidi-selection-samples.json'))
+        Invoke-EditorTestCommand $session 'geometry|1' | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'bidi-selection-native-geometry.json'))
         for ($index = 0; $index -lt 2; $index++) {
             $point = $samples[$index]
             Assert-True ($plain.PixelRgb($point.X, $point.Y) -ne $selected.PixelRgb($point.X, $point.Y)) "Selected island $index changes background at $($point.X),$($point.Y) (before=$($plain.PixelRgb($point.X, $point.Y)), after=$($selected.PixelRgb($point.X, $point.Y)))"
@@ -1929,6 +1964,7 @@ try {
     }
 
     Test-Case 'Selected lines context menu restores focus for physical Ctrl+Z' {
+        $toolsFailed = $false
         try {
             $null = Invoke-EditorTestCommand $session 'editor-tools-start'
             $query = Find-ToolsControl 'EditorToolsQuery'
@@ -1967,13 +2003,21 @@ try {
                 Wait-ToolsText $original "Native Alt+Backspace undoes $($command.Id)"
             }
         }
-        finally { $null = Invoke-EditorTestCommand $session 'editor-tools-stop' }
+        catch { $toolsFailed = $true; throw }
+        finally {
+            try { $null = Invoke-EditorTestCommand $session 'editor-tools-stop' }
+            catch {
+                if (!$toolsFailed) { throw }
+                Write-Warning "Could not stop editor tools fixture after failure: $_"
+            }
+        }
     }
 
     Test-Case 'Find All resizing, runtime height and physical Escape' {
         function Send-ToolsKey($Target, [int] $Key, [bool] $Control = $false, [bool] $Alt = $false) {
             Send-EditorKey -Key $Key -Control $Control -Alt $Alt -Target $Target
         }
+        $toolsFailed = $false
         try {
             $initial = Invoke-EditorTestCommand $session 'editor-tools-start'
             $resizedHeight = $null
@@ -2118,24 +2162,48 @@ try {
             Send-ToolsKey $query 0x1b
             $null = Wait-ToolsState { param($state) $state.toolsResultsVisible -eq 'False' } 'Escape dismisses the long-query result pane'
         }
-        finally { $null = Invoke-EditorTestCommand $session 'editor-tools-stop' }
+        catch { $toolsFailed = $true; throw }
+        finally {
+            try { $null = Invoke-EditorTestCommand $session 'editor-tools-stop' }
+            catch {
+                if (!$toolsFailed) { throw }
+                Write-Warning "Could not stop editor tools fixture after failure: $_"
+            }
+        }
     }
 
     if ($script:report.Count -eq 0) { throw "No automation case matched '$($Case -join ', ')'." }
     $summary = "PASS: external UIA, physical RTL input and raster checks, $($script:report.Count) cases, $script:checks assertions"
-    $script:report.Add($summary)
-    Write-Output $summary
 }
 catch {
-    $script:report.Add('FAIL: ' + $_.ToString())
-    throw
+    $primaryFailure = $_
+    $script:report.Add('FAIL: ' + $primaryFailure.ToString())
 }
 finally {
-    try { if ($events) { $events.Dispose() } }
-    finally {
-        if ($session) {
-            try { $script:report | Set-Content -LiteralPath (Join-Path $session.Root 'automation-results.txt') -Encoding UTF8 }
-            finally { Stop-EditorTestSession $session }
+    if ($events) {
+        try { $events.Dispose() }
+        catch { $cleanupErrors.Add("UIA event observer cleanup: $_") }
+    }
+    if ($session) {
+        try { Stop-EditorTestSession $session }
+        catch { $cleanupErrors.Add("Host cleanup: $_") }
+        if (!$primaryFailure -and $cleanupErrors.Count -eq 0 -and $summary) {
+            $script:report.Add($summary)
         }
+        elseif ($cleanupErrors.Count) {
+            foreach ($cleanupError in $cleanupErrors) {
+                $script:report.Add('CLEANUP FAIL: ' + $cleanupError)
+            }
+        }
+        try { $script:report | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'automation-results.txt')) -Encoding UTF8 }
+        catch { $cleanupErrors.Add("Results file: $_") }
     }
 }
+if ($primaryFailure) {
+    foreach ($cleanupError in $cleanupErrors) {
+        Write-Warning "Additional editor automation cleanup failure: $cleanupError"
+    }
+    throw $primaryFailure
+}
+if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
+Write-Output $summary

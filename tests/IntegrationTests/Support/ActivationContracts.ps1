@@ -8,9 +8,10 @@
 param([Parameter(Mandatory)] [string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
 . (Join-Path $repo 'scripts/IsolatedTestPackage.ps1')
-$EvidenceRoot = [IO.Path]::GetFullPath($EvidenceRoot)
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $checks = [Collections.Generic.List[string]]::new()
 
 if (!('ActivationLifetimeBroker' -as [type])) {
@@ -68,7 +69,7 @@ function Expect-Rejection([string] $Name, [string] $Message, [scriptblock] $Acti
 
 function New-Fixture([string] $Name) {
     $root = Join-Path $EvidenceRoot $Name
-    foreach ($directory in @('layout', 'data', 'prior')) { $null = New-Item -ItemType Directory -Path (Join-Path $root $directory) }
+    foreach ($directory in @('layout', 'data', 'prior')) { $null = New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $root $directory)) }
     $script:events = [Collections.Generic.List[string]]::new()
     $script:retained = [Collections.Generic.List[object]]::new()
     $script:completeOnRetention = $false
@@ -122,7 +123,7 @@ function Begin-Activation($Session) {
     Start-IsolatedTestActivation $Session '--declined' -ReceiptPattern 'lifecycle-*-declined-*.json' -Prelaunch
 }
 function Assert-Restored($Session) {
-    if ($Session.PendingActivation -or $Session.Processes.Count -or (Test-Path -LiteralPath (Join-Path $Session.Layout 'PendingTestActivation.txt')) -or
+    if ($Session.PendingActivation -or $Session.Processes.Count -or (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $Session.Layout 'PendingTestActivation.txt'))) -or
         $registration -ne $prior -or $hostCleanups -ne 1 -or $removals -ne 1 -or $restores -ne 1 -or
         !$Session.Completed -or !$Session.Mutex.Released -or !$Session.Mutex.Disposed -or @($retained | Where-Object { !$_.Disposed }).Count) {
         throw 'Settled activation did not release exact process handles and restore the prior registration.'
@@ -133,7 +134,7 @@ function Assert-Restored($Session) {
 $session = New-Fixture 'queue-failure'
 [ActivationLifetimeBroker]::RejectQueue = $true
 Expect-Rejection 'Synchronous queue failure releases the fence' '*Fixture queue failure*' { Begin-Activation $session }
-if ($session.PendingActivation -or (Test-Path -LiteralPath (Join-Path $session.Layout 'PendingTestActivation.txt'))) { throw 'Failed queue retained ownership.' }
+if ($session.PendingActivation -or (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $session.Layout 'PendingTestActivation.txt')))) { throw 'Failed queue retained ownership.' }
 
 foreach ($prelaunch in @($false, $true)) {
     foreach ($asynchronous in @($false, $true)) {
@@ -157,8 +158,8 @@ foreach ($prelaunch in @($false, $true)) {
 $session = New-Fixture 'protocol-activation'
 $activation = Start-IsolatedTestActivation $session -ReceiptPattern 'lifecycle-*-declined-*.json' -Protocol
 if ([ActivationLifetimeBroker]::LastProtocol -cne 'notepads://newinstance' -or
-    (Get-Content -LiteralPath (Join-Path $session.Layout 'ProtocolTestRun.txt') -Raw) -cne $session.RunId -or
-    !(Test-Path -LiteralPath $activation.Marker)) { throw 'Protocol activation lost its exact operation, explicit root or broker fence.' }
+    (Get-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Layout 'ProtocolTestRun.txt')) -Raw) -cne $session.RunId -or
+    !(Test-Path -LiteralPath ('FileSystem::' + $activation.Marker))) { throw 'Protocol activation lost its exact operation, explicit root or broker fence.' }
 Publish-Receipt $session
 [ActivationLifetimeBroker]::Pending.SetResult(42u)
 $null = Wait-IsolatedTestActivation $session
@@ -170,7 +171,7 @@ $session = New-Fixture 'protocol-prelaunch'
 Expect-Rejection 'Protocol activation refuses prelaunch before creating a fence' '*cannot be prelaunch*' {
     Start-IsolatedTestActivation $session -Protocol -Prelaunch
 }
-if ($session.PendingActivation -or (Test-Path -LiteralPath (Join-Path $session.Layout 'PendingTestActivation.txt'))) {
+if ($session.PendingActivation -or (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $session.Layout 'PendingTestActivation.txt')))) {
     throw 'An invalid protocol/prelaunch combination created pending work.'
 }
 
@@ -178,11 +179,11 @@ $session = New-Fixture 'unfinished'
 $activation = Begin-Activation $session
 Expect-Rejection 'Timeout retains the outstanding call' '*did not finish its broker/receipt handshake*' { Wait-IsolatedTestActivation $session }
 if ($session.PendingActivation -ne $activation -or $activation.Task.IsCompleted -or $session.Processes.Count -or
-    !(Test-Path -LiteralPath $activation.Marker)) { throw 'Timeout lost the pending call or persistent registration fence.' }
+    !(Test-Path -LiteralPath ('FileSystem::' + $activation.Marker))) { throw 'Timeout lost the pending call or persistent registration fence.' }
 Expect-Rejection 'Overlapping asynchronous activation is refused' '*unfinished activation*' { Begin-Activation $session }
 Expect-Rejection 'Ordinary launch cannot pass an unfinished activation' '*unfinished activation*' { Start-IsolatedTestProcess $session '--open' }
 Expect-Rejection 'Unfinished cleanup retains registration and blocks later runs' '*unfinished activation remains*' { Complete-IsolatedTestPackage $session }
-if ($hostCleanups -or $removals -or $restores -or $registration -ne $session.Package -or !(Test-Path -LiteralPath $activation.Marker)) {
+if ($hostCleanups -or $removals -or $restores -or $registration -ne $session.Package -or !(Test-Path -LiteralPath ('FileSystem::' + $activation.Marker))) {
     throw 'Unfinished activation allowed cleanup or package replacement.'
 }
 # Exercise actual next-run admission against the fenced fixture registration.
@@ -328,5 +329,5 @@ Assert-Restored $session
     Assert-Restored $session
 }
 
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json')
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json'))
 Write-Output "PASS: asynchronous activation lifetime contracts ($($checks.Count) checks)."

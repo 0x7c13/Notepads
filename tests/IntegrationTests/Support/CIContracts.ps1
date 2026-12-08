@@ -8,13 +8,15 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
 $ciFixtureRoot = [IO.Path]::GetFullPath($EvidenceRoot)
-$null = New-Item -ItemType Directory -Path $ciFixtureRoot -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $ciFixtureRoot) -Force
 $launcher = Join-Path $ciFixtureRoot 'Test-CIUI.ps1'
-Copy-Item -LiteralPath (Join-Path $repo 'scripts/Test-CIUI.ps1') -Destination $launcher
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/Test-CIUI.ps1')) -Destination ('FileSystem::' + $launcher)
 @'
 param([string] $Suite, [switch] $List, [string[]] $Group, [string] $Configuration, [string] $Platform)
-$case = Get-Content (Join-Path $PSScriptRoot 'case.json') -Raw | ConvertFrom-Json
+$case = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'case.json')) -Raw | ConvertFrom-Json
 if ($List) {
     if ($Suite -ne 'Integration' -or $Configuration -ne 'Release') { throw 'Discovery must resolve default groups as Release.' }
     if ($case.Mode -eq 'list-failure') { throw 'fixture discovery failure' }
@@ -36,24 +38,24 @@ if ($List) {
 }
 if ($Suite -ne 'Integration' -or $Configuration -ne $case.Configuration -or $Platform -ne 'x64' -or
     ($Group -join ',') -ne $case.Groups) { throw 'Incorrect hosted UI group selection.' }
-Set-Content -LiteralPath (Join-Path $PSScriptRoot 'invoked.txt') -Value ($Group -join ',')
+Set-Content -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'invoked.txt')) -Value ($Group -join ',')
 if ($case.Mode -eq 'test-failure') { throw 'fixture UI test failure' }
-'@ | Set-Content -LiteralPath (Join-Path $ciFixtureRoot 'Test.ps1')
+'@ | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $ciFixtureRoot 'Test.ps1'))
 $checks = [Collections.Generic.List[string]]::new()
 # Execute the composite action's actual PowerShell step against private SDK
 # policies. Bootstrap must install the declared version, not resolve latestPatch
 # through aka.ms; build-time SDK roll-forward remains untouched.
-$sdkAction = Get-Content -LiteralPath (Join-Path $repo '.github/actions/setup-dotnet/action.yml') -Raw
+$sdkAction = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $repo '.github/actions/setup-dotnet/action.yml')) -Raw
 $sdkStep = [regex]::Match($sdkAction, '(?m)^      run: \|\r?\n(?<body>(?:        [^\r\n]*\r?\n)+)')
 if (!$sdkStep.Success -or $sdkAction -match '(?m)^\s+global-json-file:' -or
     $sdkAction -notmatch 'dotnet-version: \$\{\{ steps\.sdk\.outputs\.version \}\}') {
     throw 'CI bootstrap must pass the explicit SDK version to setup-dotnet.'
 }
 $sdkCommand = [scriptblock]::Create(($sdkStep.Groups['body'].Value -replace '(?m)^        ', ''))
-$sdkRoot = Join-Path $ciFixtureRoot 'sdk'
-$null = New-Item -ItemType Directory -Path $sdkRoot -Force
+$sdkRoot = Join-Path $ciFixtureRoot 'sdk-[literal]'
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $sdkRoot) -Force
 $priorOutput = $env:GITHUB_OUTPUT
-Push-Location -LiteralPath $sdkRoot
+Push-Location -LiteralPath ('FileSystem::' + $sdkRoot)
 try {
     $env:GITHUB_OUTPUT = Join-Path $sdkRoot 'output.txt'
     foreach ($version in @('10.0.404', '10.0.405', '11.0.100', '10.0.4xx', '10.0.404-preview.1', '')) {
@@ -61,7 +63,7 @@ try {
         @{ sdk = @{ version = $version; rollForward = 'latestPatch'; allowPrerelease = $false } } |
             ConvertTo-Json | Set-Content -LiteralPath 'global.json'
         $before = (Get-FileHash -LiteralPath 'global.json').Hash
-        Set-Content -LiteralPath $env:GITHUB_OUTPUT -Value '' -NoNewline
+        Set-Content -LiteralPath ('FileSystem::' + $env:GITHUB_OUTPUT) -Value '' -NoNewline
         $failure = $null
         try { & $sdkCommand } catch { $failure = $_ }
         $output = [IO.File]::ReadAllText($env:GITHUB_OUTPUT).Trim()
@@ -74,6 +76,71 @@ try {
     }
 }
 finally { Pop-Location; $env:GITHUB_OUTPUT = $priorOutput }
+# Run the actual composite action body in both supported Windows engines.
+# Its GITHUB_OUTPUT value is native, including under a caller's shadow PSDrive.
+$sdkOutputProbeSource = @'
+param([Parameter(Mandatory)][string] $Root, [switch] $ExpectFailure)
+$ErrorActionPreference = 'Stop'
+Import-Module ('FileSystem::' + ((Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -replace '([`*?\[\]])', '`$1')) -Force
+$step = [scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__SDK_STEP_BASE64__')))
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$seed = 'prior=' + [char]0x4FDD + [char]0x7559 + [char]0x503C + [Environment]::NewLine
+$seedBytes = $utf8.GetBytes($seed)
+$records = [Collections.Generic.List[object]]::new()
+& {
+$oldOutput = $env:GITHUB_OUTPUT
+$oldLocation = Get-Location
+try {
+    foreach ($shadowed in @($false, $true)) {
+        $base = [IO.Path]::Combine($Root, ('sdk-output[literal]-' + $shadowed))
+        [void][IO.Directory]::CreateDirectory($base)
+        $policy = [IO.Path]::Combine($base, 'global.json')
+        [IO.File]::WriteAllText($policy, '{"sdk":{"version":"10.0.404"}}')
+        $target = [IO.Path]::Combine($base, 'output.txt')
+        [IO.File]::WriteAllBytes($target, $seedBytes)
+        $shadowRoot = [IO.Path]::Combine($base, 'shadow')
+        [void][IO.Directory]::CreateDirectory($shadowRoot)
+        $created = $false
+        try {
+            if ($shadowed) { New-PSDrive -Name C -PSProvider FileSystem -Root $shadowRoot -Scope Local | Out-Null; $created = $true }
+            Set-Location -LiteralPath ('FileSystem::' + $base)
+            $env:GITHUB_OUTPUT = $target
+            $stepError = $null
+            try { & $step } catch { $stepError = $_.Exception.Message }
+            $bytes = [IO.File]::ReadAllBytes($target)
+            $decoded = $utf8.GetString($bytes)
+            if ($ExpectFailure) {
+                if (!$stepError -or [Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($seedBytes)) { throw 'The original wildcard writer did not fail without changing the existing native output.' }
+            }
+            elseif ($stepError -or $decoded -cne ($seed + 'version=10.0.404' + [Environment]::NewLine)) { throw "SDK output lost UTF8 append semantics or selected another native file: $stepError" }
+            [IO.File]::WriteAllText($policy, '{"sdk":{"version":"10.0.4xx"}}')
+            $invalidError = $null
+            try { & $step } catch { $invalidError = $_.Exception.Message }
+            if (!$invalidError -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) -cne [Convert]::ToBase64String($bytes)) { throw 'Rejected SDK policy changed an existing output.' }
+            if ([IO.Directory]::GetFileSystemEntries($shadowRoot).Length) { throw 'SDK output was published below the shadow drive.' }
+            $records.Add([pscustomobject]@{ Shadowed=$shadowed; ExistingKeyPreserved=$true; StrictUTF8=$true; InvalidPolicyUnchanged=$true; ExactNativeTarget=$target; ExpectedOriginalFailure=[bool]$ExpectFailure; Error=$stepError })
+        }
+        finally { if ($created) { Remove-PSDrive -Name C -Scope Local -Force } }
+    }
+}
+finally { $env:GITHUB_OUTPUT = $oldOutput; Set-Location -LiteralPath $oldLocation.Path }
+}
+[pscustomobject]@{ Engine=$PSVersionTable.PSVersion.ToString(); Result='PASS'; Records=$records } | ConvertTo-Json -Depth 8
+'@
+$sdkOutputProbe = Join-Path $ciFixtureRoot 'sdk-output-native-probe.ps1'
+$sdkBodyBytes = [Text.Encoding]::UTF8.GetBytes(($sdkStep.Groups['body'].Value -replace '(?m)^        ', ''))
+[IO.File]::WriteAllText($sdkOutputProbe, $sdkOutputProbeSource.Replace('__SDK_STEP_BASE64__', [Convert]::ToBase64String($sdkBodyBytes)), [Text.UTF8Encoding]::new($true))
+foreach ($engine in @((Join-Path $PSHOME 'pwsh.exe'), (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'))) {
+    $result = & $engine -NoProfile -ExecutionPolicy Bypass -File $sdkOutputProbe -Root $ciFixtureRoot
+    if ($LASTEXITCODE -ne 0) { throw 'Actual SDK output body probe failed.' }
+    $observed = ($result -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($observed.Result -cne 'PASS' -or $observed.Records.Count -ne 2) { throw 'Incomplete SDK native-output evidence.' }
+    foreach ($record in $observed.Records) {
+        $checks.Add('Actual SDK body preserves native UTF8 append/keys and rejects policy without output changes: ' + $observed.Engine + '/Shadow=' + $record.Shadowed)
+    }
+    [IO.File]::WriteAllText((Join-Path $ciFixtureRoot ('sdk-output-native-' + $observed.Engine + '.json')), ($result -join [Environment]::NewLine))
+}
+
 & {
     $rustRoot = Join-Path $ciFixtureRoot 'rust-policy'
     [IO.Directory]::CreateDirectory($rustRoot) | Out-Null
@@ -110,11 +177,11 @@ profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 "@)
-        $policyHash = (Get-FileHash -LiteralPath $policyPath).Hash
+        $policyHash = (Get-FileHash -LiteralPath ('FileSystem::' + $policyPath)).Hash
         foreach ($rustMode in @('complete', 'missing-compiler', 'missing-target', 'missing-component')) {
             $rustCalls.Clear()
             $failure = $null
-            try { & $initializeRust -ModuleRoot $rustRoot | Out-Null } catch { $failure = $_ }
+            try { & $initializeRust -ModuleRoot ('FileSystem::' + $rustRoot) | Out-Null } catch { $failure = $_ }
             if (($rustMode -eq 'complete') -eq [bool]$failure -or
                 @($rustCalls | Where-Object { $_ -like 'toolchain install*' }).Count) {
                 throw "Rust read-only verification failed its fixture: $fixtureChannel/$rustMode/$failure"
@@ -123,15 +190,15 @@ targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows
         }
         $rustMode = 'complete'
         $rustCalls.Clear()
-        & $initializeRust -ModuleRoot $rustRoot -InstallMissing | Out-Null
+        & $initializeRust -ModuleRoot ('FileSystem::' + $rustRoot) -InstallMissing | Out-Null
         $expectedInstall = "toolchain install $fixtureChannel --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc"
-        if ($rustCalls[0] -cne $expectedInstall -or (Get-FileHash -LiteralPath $policyPath).Hash -cne $policyHash) {
+        if ($rustCalls[0] -cne $expectedInstall -or (Get-FileHash -LiteralPath ('FileSystem::' + $policyPath)).Hash -cne $policyHash) {
             throw 'Rust provisioning changed or duplicated the checked-in toolchain policy.'
         }
         $checks.Add('Explicit provisioning follows the exact fixture Rust policy: ' + $fixtureChannel)
     }
 }
-$ciWorkflow = Get-Content -LiteralPath (Join-Path $repo '.github/workflows/ci.yml') -Raw
+$ciWorkflow = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $repo '.github/workflows/ci.yml')) -Raw
 foreach ($job in @('native', 'package', 'ui')) {
     $jobBody = [regex]::Match($ciWorkflow, '(?ms)^  ' + $job + ':\r?\n(?<body>.*?)(?=^  [a-zA-Z0-9_-]+:|\z)').Groups['body'].Value
     if ($jobBody -notmatch 'run: ./scripts/Initialize-RustToolchain.ps1 -InstallMissing' -or
@@ -179,17 +246,17 @@ try {
                 @('UIAutomation', 'DragDrop', 'TabDragging', 'AppLifecycle', 'WindowMoveBroker',
                     'MarkdownCoreInterop', 'MarkdownCoreImages', 'Editor', 'FutureFeature') -join ','
             } else { 'NativeFaults' }
-            $case | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ciFixtureRoot 'case.json')
+            $case | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $ciFixtureRoot 'case.json'))
             $marker = Join-Path $ciFixtureRoot 'invoked.txt'
-            if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker }
+            if (Test-Path -LiteralPath ('FileSystem::' + $marker)) { Remove-Item -Force -LiteralPath ('FileSystem::' + $marker) }
             $failure = $null
             try { & $launcher -Lane $lane } catch { $failure = $_ }
             if (($case.Error -and (!$failure -or $failure.ToString() -notlike $case.Error)) -or (!$case.Error -and $failure) -or
-                (Test-Path -LiteralPath $marker) -ne $case.Invoked) { throw "Incorrect CI selector outcome for $lane/$($case.Mode): $failure" }
+                (Test-Path -LiteralPath ('FileSystem::' + $marker)) -ne $case.Invoked) { throw "Incorrect CI selector outcome for $lane/$($case.Mode): $failure" }
             $checks.Add("$lane/$($case.Mode)")
         }
     }
 }
 finally { $env:RUNNER_ENVIRONMENT = $priorEnvironment }
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ciFixtureRoot 'checks.json')
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $ciFixtureRoot 'checks.json'))
 Write-Output "PASS: hosted UI selector contracts ($($checks.Count) checks)."

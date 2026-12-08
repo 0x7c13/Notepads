@@ -15,12 +15,54 @@ param(
 $ErrorActionPreference = 'Stop'
 $moduleRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'RustToolchain.ps1')
-$rustPolicy = Read-MarkdownRustPolicy $moduleRoot
+$previousTarget = $env:CARGO_TARGET_DIR
+if ($TargetDirectory) {
+    $TargetDirectory = Resolve-OrdinaryFileSystemPath $TargetDirectory 'TargetDirectory requires a filesystem path.'
+}
+elseif ($previousTarget) {
+    $targetFailure = 'CARGO_TARGET_DIR requires a native filesystem path.'
+    if ([string]::IsNullOrWhiteSpace($previousTarget)) { throw $targetFailure }
+    # Cargo's inherited environment uses native process-relative path semantics.
+    # Admit raw absolute, UNC, and extended spellings before ordinary normalization;
+    # anchor only native process-relative, root-relative, and drive-relative inputs.
+    $nativeTarget = $previousTarget
+    $isAbsoluteDos = $nativeTarget -cmatch '^[A-Za-z]:[\\/]'
+    $isUncOrDevice = $nativeTarget -match '^[\\/]{2}'
+    $isDriveRelative = !$isAbsoluteDos -and ($nativeTarget -cmatch '^[A-Za-z]:')
+    $isRootRelative = !$isUncOrDevice -and ($nativeTarget -match '^[\\/]')
+    $isProviderOrNamed = !$isAbsoluteDos -and !$isUncOrDevice -and !$isDriveRelative -and
+        ($nativeTarget.Contains('::') -or $nativeTarget -match '^[^\\/:]+:')
+    if ($isProviderOrNamed -or $nativeTarget -match '^\s+[\\/]{2}') {
+        throw $targetFailure
+    }
+    if (!$isAbsoluteDos -and !$isUncOrDevice) {
+        $candidateTarget = if ($isDriveRelative -or $isRootRelative) {
+            $nativeTarget
+        }
+        else {
+            [IO.Path]::Combine([Environment]::CurrentDirectory, $nativeTarget)
+        }
+        try { $nativeTarget = [IO.Path]::GetFullPath($candidateTarget) }
+        catch { throw $targetFailure }
+    }
+    $TargetDirectory = Resolve-OrdinaryFileSystemPath ('FileSystem::' + $nativeTarget) $targetFailure
+}
+if (!$TargetDirectory)
+{
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try
+    {
+        $fingerprint = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($moduleRoot)))).Replace('-', '').Substring(0, 16)
+    }
+    finally { $sha.Dispose() }
+    $TargetDirectory = Join-Path $env:USERPROFILE ".notepads-build/MarkdownTests/$fingerprint"
+}
+
+$rustPolicy = Read-MarkdownRustPolicy ('FileSystem::' + $moduleRoot)
 $channel = $rustPolicy.Channel
 $cargoPath = Find-MarkdownCargo
-$previousTarget = $env:CARGO_TARGET_DIR
 $previousToolchain = $env:RUSTUP_TOOLCHAIN
-Push-Location $moduleRoot
+Push-Location -LiteralPath ('FileSystem::' + $moduleRoot)
 try
 {
     # Keep compiler selection consistent with the verified checked-in policy.
@@ -29,18 +71,7 @@ try
     {
         & (Join-Path $PSScriptRoot 'Test-FixedAssets.ps1') -Check All
     }
-    if (!$TargetDirectory) { $TargetDirectory = $previousTarget }
-    if (!$TargetDirectory)
-    {
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try
-        {
-            $fingerprint = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($moduleRoot)))).Replace('-', '').Substring(0, 16)
-        }
-        finally { $sha.Dispose() }
-        $TargetDirectory = Join-Path $env:USERPROFILE ".notepads-build/MarkdownTests/$fingerprint"
-    }
-    $env:CARGO_TARGET_DIR = [IO.Path]::GetFullPath($TargetDirectory)
+    $env:CARGO_TARGET_DIR = $TargetDirectory
     $common = @('test', '--locked', '--release', '--target', $Target)
     switch ($Layer)
     {

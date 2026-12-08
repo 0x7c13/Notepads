@@ -14,9 +14,12 @@ runs:
       id: sdk
       shell: pwsh
       run: |
-        [string] $version = (Get-Content -LiteralPath global.json -Raw | ConvertFrom-Json).sdk.version
+        $location = $ExecutionContext.SessionState.Path.CurrentLocation
+        if ($location.Provider.Name -ne 'FileSystem') { throw 'SDK bootstrap requires a filesystem working directory.' }
+        $policyPath = [IO.Path]::Combine($location.ProviderPath, 'global.json')
+        [string] $version = (Get-Content -LiteralPath ('FileSystem::' + $policyPath) -Raw | ConvertFrom-Json).sdk.version
         if ($version -notmatch '\A10\.0\.\d+\z') { throw 'global.json must specify a stable .NET 10 SDK version (10.0.x).' }
-        "version=$version" >> $env:GITHUB_OUTPUT
+        "version=$version" | Out-File -LiteralPath ('FileSystem::' + $env:GITHUB_OUTPUT) -Encoding utf8 -Append
     # Passing global-json-file to setup-dotnet translates latestPatch into a
     # remote channel lookup, even if a compatible SDK is already installed.
     # Install the declared baseline; global.json still selects newer installed

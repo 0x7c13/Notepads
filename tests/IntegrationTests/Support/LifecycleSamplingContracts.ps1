@@ -8,7 +8,9 @@
 param([Parameter(Mandatory)] [string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $checks = [Collections.Generic.List[string]]::new()
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'scripts/Test-AppLifecycle.ps1'), [ref]$null, [ref]$null)
 $definition = $ast.Find({ param($node)
@@ -78,5 +80,5 @@ $probe.Values = @(90)
 Expect-Rejection 'A continuously busy machine reaches the admission deadline' '*CPU did not settle*'
 if ($probe.Queries -ne 121 -or $probe.Sleeps -ne 121 -or $probe.Disposals -ne 1) { throw 'CPU admission ignored its deadline or leaked its query.' }
 
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json')
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json'))
 Write-Output "PASS: lifecycle CPU sampling contracts ($($checks.Count) checks)."

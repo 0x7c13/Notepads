@@ -6,11 +6,17 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
 $fixture = Join-Path ([IO.Path]::GetFullPath($EvidenceRoot)) 'fixture'
 $scripts = Join-Path $fixture 'scripts'
-$null = New-Item -ItemType Directory -Path $scripts -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $scripts) -Force
 $runner = Join-Path $scripts 'Test.ps1'
-Copy-Item -LiteralPath (Join-Path $repo 'scripts/Test.ps1') -Destination $runner
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/Test.ps1')) -Destination ('FileSystem::' + $runner)
+# Copy the real runner's module-local path dependency into the same fixture tree.
+$fixturePathHelper = Join-Path $fixture 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1'
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($fixturePathHelper))
+[IO.File]::Copy((Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1'), $fixturePathHelper)
 [IO.File]::WriteAllText((Join-Path $scripts 'TestBuildIdentity.ps1'), @'
 function Assert-TestBuildIdentity {
     param($Profile, $Configuration, $Platform)
@@ -36,7 +42,7 @@ foreach ($group in $restricted) {
     Expect-PlatformResult $group.Group x86 "*Platform x86 is not supported* $($group.Group).*"
 }
 Expect-PlatformResult PackagedApp x86 '*Platform x86 is not supported*PackagedApp*'
-if (Test-Path -LiteralPath (Join-Path $fixture 'artifacts')) {
+if (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $fixture 'artifacts'))) {
     throw 'An unsupported platform created artifacts or entered the build/test pipeline.'
 }
 foreach ($platform in @('x86', 'x64', 'ARM64')) {
@@ -61,5 +67,5 @@ foreach ($platform in @('x86', 'x64', 'ARM64')) {
     if ((& $markdownBinding -Platform $platform) -cne $platform) { throw "The Markdown driver rejected $platform." }
     $checks.Add('Physical Markdown parameter binding: ' + $platform)
 }
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json') -Encoding utf8
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json')) -Encoding utf8
 Write-Output "PASS platform preflight contracts: $($checks.Count) checks; no builds, package registration or UI."

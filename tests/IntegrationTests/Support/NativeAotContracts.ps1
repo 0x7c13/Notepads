@@ -7,8 +7,9 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
-$EvidenceRoot = [IO.Path]::GetFullPath($EvidenceRoot)
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $checks = [Collections.Generic.List[string]]::new()
 function Check([bool] $Condition, [string] $Name) {
     if (!$Condition) { throw $Name }
@@ -52,7 +53,7 @@ Check (![string]::IsNullOrEmpty($expected)) 'Fresh evaluation selects an SDK com
 # Reproduce the old package's SingleEntry.targets behavior without requiring an
 # old SDK/package download. The current SDK supplies all real restore versions.
 $staleDirectory = Join-Path $EvidenceRoot 'stale/0.0.1/build'
-$null = New-Item -ItemType Directory -Path $staleDirectory -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $staleDirectory) -Force
 $staleTargets = Join-Path $staleDirectory 'Microsoft.DotNet.ILCompiler.SingleEntry.targets'
 [IO.File]::WriteAllText($staleTargets, @'
 <Project>
@@ -63,7 +64,7 @@ $staleTargets = Join-Path $staleDirectory 'Microsoft.DotNet.ILCompiler.SingleEnt
   </ItemGroup>
 </Project>
 '@)
-$null = New-Item -ItemType Directory -Path (Join-Path $EvidenceRoot 'obj') -Force
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $EvidenceRoot 'obj')) -Force
 $staleProps = '<Project><PropertyGroup><ILCompilerTargetsPath>' +
     [Security.SecurityElement]::Escape($staleTargets) + '</ILCompilerTargetsPath></PropertyGroup></Project>'
 [IO.File]::WriteAllText((Join-Path $EvidenceRoot 'obj/Probe.csproj.nuget.g.props'), $staleProps)
@@ -85,11 +86,11 @@ Check (@($disabled.Items.PackageReference | Where-Object Identity -EQ 'Microsoft
 # One normal /restore invocation must both repair generated imports and evaluate
 # again. No manual cache deletion, version pin or second restore is allowed.
 $null = Invoke-Probe 'automatic-repair' @('/restore', '/t:PrepareForBuild', '/v:minimal')
-$assets = Get-Content (Join-Path $EvidenceRoot 'obj/project.assets.json') -Raw | ConvertFrom-Json
+$assets = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'obj/project.assets.json')) -Raw | ConvertFrom-Json
 Check ($null -ne $assets.libraries.PSObject.Properties["Microsoft.DotNet.ILCompiler/$expected"]) 'Restore downloads the SDK-selected compiler'
 $repaired = Invoke-Probe 'repaired' $query | ConvertFrom-Json
 $importedVersion = Split-Path (Split-Path (Split-Path $repaired.Properties.ILCompilerTargetsPath -Parent) -Parent) -Leaf
 Check ($importedVersion -eq $expected) 'Next evaluation imports the matching compiler targets'
 $null = Invoke-Probe 'repaired-build' @('/t:PrepareForBuild', '/v:minimal')
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json') -Encoding utf8
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json')) -Encoding utf8
 Write-Output "PASS: NativeAOT contracts ($($checks.Count) checks); evidence: $EvidenceRoot"

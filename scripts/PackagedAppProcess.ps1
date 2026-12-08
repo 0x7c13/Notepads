@@ -17,6 +17,8 @@ function Stop-PackagedAppProcesses {
             TerminationRequested = $false; ExitCode = $null
             ExitCodeHex = $null; Status = 'FAIL'; Error = $null
         }
+        $primaryFailure = $null
+        $evidenceError = $null
         try {
             $record.TerminationRequested = !$process.HasExited
             # IsolatedTestProcess.Kill uses TerminateProcess(handle, -1). Check
@@ -34,9 +36,18 @@ function Stop-PackagedAppProcesses {
             $null = $Completed.Add($process)
             $record.Status = 'PASS'
         }
-        catch { $record.Error = $_.ToString(); throw }
-        finally {
-            $record | ConvertTo-Json -Compress | Add-Content -LiteralPath $EvidencePath
+        catch {
+            $primaryFailure = $_
+            $record.Error = $primaryFailure.ToString()
         }
+        finally {
+            try { $record | ConvertTo-Json -Compress | Add-Content -LiteralPath ('FileSystem::' + $EvidencePath) }
+            catch { $evidenceError = $_ }
+        }
+        if ($primaryFailure) {
+            if ($evidenceError) { Write-Warning "Could not append packaged process exit evidence: $evidenceError" }
+            throw $primaryFailure
+        }
+        if ($evidenceError) { throw $evidenceError }
     }
 }

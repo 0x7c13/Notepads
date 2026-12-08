@@ -6,7 +6,9 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $source = [IO.File]::ReadAllText((Join-Path $repo 'scripts/EditorDragInput.cs'))
 $name = 'DragInputFixture' + [Guid]::NewGuid().ToString('N')
 $source = $source.Replace('class EditorDragInput', "class $name").Replace('public EditorDragInput(', "public $name(")
@@ -27,7 +29,7 @@ public static ushort RejectKey;
 '@)
 $sourcePath = Join-Path $EvidenceRoot 'DragInputFixture.cs'
 [IO.File]::WriteAllText($sourcePath, $source)
-$fixture = @(Add-Type -Path $sourcePath -PassThru | Where-Object Name -eq $name)[0]
+$fixture = @(Add-Type -LiteralPath ('FileSystem::' + $sourcePath) -PassThru | Where-Object Name -eq $name)[0]
 $fields = @{ escapeDown = 27; altDown = 18; shiftDown = 16; controlDown = 17 }
 $cases = @(
     @{ Keys = @(); Expected = @() },
@@ -63,5 +65,5 @@ foreach ($case in $cases) {
         throw 'Retry must release only the keys still owned by the driver.'
     }
 }
-$cases | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'verified-cases.json')
+$cases | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'verified-cases.json'))
 Write-Output "PASS: drag input cleanup contracts ($($cases.Count) cases; inert OS input)."

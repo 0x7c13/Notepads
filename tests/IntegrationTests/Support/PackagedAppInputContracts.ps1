@@ -6,7 +6,9 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $source = [IO.File]::ReadAllText((Join-Path $repo 'scripts/PackagedAppDriver.cs'))
 $name = 'PackagedInputFixture' + [Guid]::NewGuid().ToString('N')
 $source = $source.Replace('class PackagedAppDriver', "class $name").Replace('public PackagedAppDriver(', "public $name(")
@@ -31,7 +33,7 @@ if ($start -lt 0 -or $end -le $start) { throw 'The fixture must isolate foregrou
 $source = $source.Remove($start, $end - $start).Insert($start, "private static void RequireFocus(uint pid) { }`n`n    ")
 $sourcePath = Join-Path $EvidenceRoot 'InputFixture.cs'
 [IO.File]::WriteAllText($sourcePath, $source)
-$fixture = @(Add-Type -Path $sourcePath -PassThru | Where-Object Name -eq $name)[0]
+$fixture = @(Add-Type -LiteralPath ('FileSystem::' + $sourcePath) -PassThru | Where-Object Name -eq $name)[0]
 
 $cases = @(
     @{ Control = $false; Accepted = 0; Releases = @() },
@@ -63,5 +65,5 @@ foreach ($case in $cases) {
         throw "Incorrect releases: Control=$($case.Control), accepted=$($case.Accepted), failRelease=$($case.RejectFirstRelease)."
     }
 }
-$cases | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'verified-cases.json')
+$cases | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'verified-cases.json'))
 Write-Output "PASS: packaged input cleanup contracts ($($cases.Count) cases; inert OS input)."

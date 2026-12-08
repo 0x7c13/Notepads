@@ -3,19 +3,21 @@
 #  See LICENSE.txt in the project root for license information.
 # ---------------------------------------------------------------------------------------------
 
+#requires -Version 7.4
+. (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
 # One registration/desktop owner shared by ordinary, UIA and drag integration runs.
-if (!('IsolatedTestProcess' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'IsolatedTestProcess.cs') }
+if (!('IsolatedTestProcess' -as [type])) { Add-Type -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'IsolatedTestProcess.cs')) }
 # ACTIVATEOPTIONS::AO_PRELAUNCH from ShObjIdl_core.h. Ordinary activation is zero.
 $script:IsolatedPrelaunchActivationOption = [uint32] 0x02000000
 
 function Assert-IsolatedTestPreservation {
     param([hashtable] $Session)
     foreach ($path in $Session.PriorDirectories) {
-        if (!(Test-Path -LiteralPath $path -PathType Container)) { throw "Pre-existing test directory disappeared: $path" }
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Container)) { throw "Pre-existing test directory disappeared: $path" }
     }
     foreach ($path in $Session.Before.Keys) {
-        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $Session.Before[$path]) {
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf) -or
+            (Get-FileHash -LiteralPath ('FileSystem::' + $path) -Algorithm SHA256).Hash -ne $Session.Before[$path]) {
             throw "Pre-existing test data changed: $path"
         }
     }
@@ -29,7 +31,7 @@ function Assert-IsolatedTestRunOwnership {
         [IO.Path]::GetFullPath($registered.InstallLocation) -ne $Session.Layout) {
         throw 'The isolated test registration changed. No further process may be launched.'
     }
-    if ((Get-Content -LiteralPath (Join-Path $Session.RunRoot 'runner-sentinel.txt') -Raw) -ne $Session.RunId) {
+    if ((Get-Content -LiteralPath ('FileSystem::' + (Join-Path $Session.RunRoot 'runner-sentinel.txt')) -Raw) -ne $Session.RunId) {
         throw 'The owned test sentinel changed.'
     }
 }
@@ -91,11 +93,11 @@ function Start-IsolatedTestActivation {
     if ($Protocol -and $Prelaunch) { throw 'Protocol activation cannot be prelaunch.' }
     Assert-IsolatedTestRunOwnership $Session
     $marker = Join-Path $Session.Layout 'PendingTestActivation.txt'
-    if ($Session.PendingActivation -or (Test-Path -LiteralPath $marker)) {
+    if ($Session.PendingActivation -or (Test-Path -LiteralPath ('FileSystem::' + $marker))) {
         throw 'An unfinished activation still owns the isolated registration.'
     }
-    $activation = @{ Task = $null; Identity = $null; Receipt = $null; Marker = $marker; ReceiptPattern = $ReceiptPattern
-        PriorReceipts = @(Get-ChildItem -LiteralPath $Session.RunRoot -Filter $ReceiptPattern | ForEach-Object FullName) }
+    $activation = @{ Task = $null; QueueFailed = $false; Identity = $null; BrokerIdentity = $null; Receipt = $null; Marker = $marker; ReceiptPattern = $ReceiptPattern
+        PriorReceipts = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $Session.RunRoot) -Filter $ReceiptPattern | ForEach-Object FullName) }
     # Persist the fence before queuing work. If the broker never returns, a later
     # runner must not replace the registration underneath that outstanding call.
     [IO.File]::WriteAllText($marker, $Session.RunId)
@@ -112,9 +114,19 @@ function Start-IsolatedTestActivation {
         }
     }
     catch {
-        [IO.File]::Delete($marker)
-        $Session.PendingActivation = $null
-        throw
+        $failure = $_
+        # Both LaunchAsync and LaunchProtocolAsync run COM activation strictly
+        # inside Task.Run; failing before Task assignment proves no broker call
+        # was queued. Retain the fence if marker removal itself fails.
+        if (!$activation.Task) {
+            $activation.QueueFailed = $true
+            try {
+                [IO.File]::Delete($marker)
+                $Session.PendingActivation = $null
+            }
+            catch { Write-Warning "Could not remove pending activation marker after launch failure: $_" }
+        }
+        throw $failure
     }
     return $activation
 }
@@ -122,22 +134,45 @@ function Start-IsolatedTestActivation {
 function Complete-IsolatedTestActivation {
     param([hashtable] $Session)
     $activation = $Session.PendingActivation
-    if (!$activation -or !$activation.Task.IsCompleted) { return }
+    if (!$activation) { return }
+    if ($activation.QueueFailed -and (!$activation.Task -or ($activation.Indirect -and !$activation.Task.IsCompleted))) {
+        [IO.File]::Delete($activation.Marker)
+        $Session.PendingActivation = $null
+        return
+    }
+    if (!$activation.Task -or !$activation.Task.IsCompleted) { return }
+    $failed = $false
     try {
         $id = $activation.Task.GetAwaiter().GetResult()
-        if (!$activation.Identity) { $activation.Identity = Register-IsolatedTestProcess $Session $id }
+        if (!$activation.Identity) {
+            if ($activation.IdentityRegistrationError) { throw $activation.IdentityRegistrationError }
+            try { $activation.Identity = Register-IsolatedTestProcess $Session $id }
+            catch { $activation.IdentityRegistrationError = $_; throw }
+        }
         if ($id -ne $activation.Identity.Id) {
             # Retain both identities for guarded cleanup before rejecting a
             # broker result that disagrees with the callback receipt.
-            $null = Register-IsolatedTestProcess $Session $id
+            if (!$activation.BrokerIdentity) {
+                if ($activation.BrokerRegistrationError) { throw $activation.BrokerRegistrationError }
+                try { $activation.BrokerIdentity = Register-IsolatedTestProcess $Session $id }
+                catch { $activation.BrokerRegistrationError = $_; throw }
+            }
             throw 'The activation result and callback process differ.'
         }
     }
+    catch { $failed = $true; throw }
     finally {
         # A settled call cannot launch later. Retain its result even if receipt
-        # parsing/validation failed, then release the registration fence.
-        [IO.File]::Delete($activation.Marker)
-        $Session.PendingActivation = $null
+        # parsing/validation failed, then release the registration fence only
+        # after physical marker removal succeeds.
+        try {
+            [IO.File]::Delete($activation.Marker)
+            $Session.PendingActivation = $null
+        }
+        catch {
+            if (!$failed) { throw }
+            Write-Warning "Could not remove pending activation marker: $_"
+        }
     }
 }
 
@@ -146,16 +181,25 @@ function Wait-IsolatedTestActivation {
     $activation = $Session.PendingActivation
     if (!$activation) { throw 'There is no pending isolated activation.' }
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $waitFailed = $false
     try {
+        if ($activation.Indirect) {
+            if ($activation.QueueFailed) { throw 'The pending indirect activation failed before queuing a broker command.' }
+            throw 'The pending indirect activation cannot be awaited by the direct activation waiter.'
+        }
+        if (!$activation.Task) {
+            if ($activation.QueueFailed) { throw 'The pending isolated activation failed before queuing a launch task.' }
+            throw 'The pending isolated activation has no launch task; its registration remains fenced.'
+        }
         do {
             # The activation callback can hold the broker until its exact process
             # is retained. Cleanup must continue this handshake after a timeout.
             if (!$activation.Receipt) {
-                $receipts = @(Get-ChildItem -LiteralPath $Session.RunRoot -Filter $activation.ReceiptPattern |
+                $receipts = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $Session.RunRoot) -Filter $activation.ReceiptPattern |
                     Where-Object FullName -NotIn $activation.PriorReceipts)
                 if ($receipts.Count -gt 1) { throw 'More than one process acknowledged the same isolated activation.' }
                 if ($receipts.Count) {
-                    $receipt = Get-Content -LiteralPath $receipts[0].FullName -Raw | ConvertFrom-Json
+                    $receipt = Get-Content -LiteralPath ('FileSystem::' + $receipts[0].FullName) -Raw | ConvertFrom-Json
                     if (!$activation.Identity) {
                         $activation.Identity = Register-IsolatedTestProcess $Session $receipt.ProcessId -ExpectedStartTicks $receipt.StartTicks
                     }
@@ -175,8 +219,13 @@ function Wait-IsolatedTestActivation {
             Start-Sleep -Milliseconds 25
         } while ($true)
     }
+    catch { $waitFailed = $true; throw }
     finally {
-        Complete-IsolatedTestActivation $Session
+        try { Complete-IsolatedTestActivation $Session }
+        catch {
+            if (!$waitFailed) { throw }
+            Write-Warning "Could not complete isolated activation after failure: $_"
+        }
     }
 }
 
@@ -226,7 +275,7 @@ function Invoke-IsolatedTestPhase {
     $Session.Phase++
     $resultPath = Join-Path $Session.RunRoot 'results.txt'
     $reportPath = Join-Path $Session.RunRoot 'report.json'
-    foreach ($path in @($resultPath, $reportPath)) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
+    foreach ($path in @($resultPath, $reportPath)) { if (Test-Path -LiteralPath ('FileSystem::' + $path)) { Remove-Item -Force -LiteralPath ('FileSystem::' + $path) } }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $identity = $null
     $documentAliases = [Collections.Generic.List[string]]::new()
@@ -236,17 +285,21 @@ function Invoke-IsolatedTestPhase {
     $grantHost = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $grantScript = Join-Path $PSScriptRoot 'IsolatedDocumentGrants.ps1'
     $phaseFailed = $false
-    $evidenceFailed = $false
+    $primaryFailure = $null
+    $phaseResult = $null
+    $phaseSummary = $null
+    $evidenceFailures = [Collections.Generic.List[string]]::new()
+    $cleanupFailures = [Collections.Generic.List[string]]::new()
     try {
         if ($Argument -eq '--documents') {
             # Keep ordinary user ACLs. Only these named files get a WinRT grant.
             $newRoot = Join-Path ([IO.Path]::GetTempPath()) ('NotepadsBrokered-' + [Guid]::NewGuid().ToString('N'))
-            $brokerRoot = (New-Item -ItemType Directory -Path $newRoot -ErrorAction Stop).FullName
-            $real = (New-Item -ItemType Directory -Path (Join-Path $brokerRoot 'real') -ErrorAction Stop).FullName
+            $brokerRoot = (New-Item -ItemType Directory -Path ('FileSystem::' + $newRoot) -ErrorAction Stop).FullName
+            $real = (New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $brokerRoot 'real')) -ErrorAction Stop).FullName
             foreach ($name in @('canonical.txt', 'Case-Entry.txt', 'leaf-source.txt', 'ungranted.txt', 'real\junction.txt', 'real\ungranted.txt')) {
                 [IO.File]::WriteAllText((Join-Path $brokerRoot $name), 'brokered original')
             }
-            $null = New-Item -ItemType Junction -Path (Join-Path $brokerRoot 'alias') -Target $real -ErrorAction Stop
+            $null = New-Item -ItemType Junction -Path ('FileSystem::' + (Join-Path $brokerRoot 'alias')) -Target $real -ErrorAction Stop
             try {
                 $null = [IO.File]::CreateSymbolicLink((Join-Path $brokerRoot 'leaf-link.txt'), (Join-Path $brokerRoot 'leaf-source.txt'))
             }
@@ -257,18 +310,18 @@ function Invoke-IsolatedTestPhase {
             }
             & $grantHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $grantScript -FixtureRoot $brokerRoot -Protocol $protocol
             if ($LASTEXITCODE -ne 0) { throw 'The desktop host could not publish the isolated document grants.' }
-            $folder = New-Item -ItemType Directory -Path (Join-Path $Session.RunRoot 'document-targets') -Force
-            $other = New-Item -ItemType Directory -Path (Join-Path $Session.RunRoot 'document-other-targets') -Force
+            $folder = New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $Session.RunRoot 'document-targets')) -Force
+            $other = New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $Session.RunRoot 'document-other-targets')) -Force
             $linkTargets = [ordered]@{ 'document-alias' = $folder; 'document-retarget' = $folder; 'document-standby' = $other }
             foreach ($entry in $linkTargets.GetEnumerator()) {
-                $alias = New-Item -ItemType Junction -Path (Join-Path $Session.RunRoot $entry.Key) -Target $entry.Value.FullName -ErrorAction Stop
+                $alias = New-Item -ItemType Junction -Path ('FileSystem::' + (Join-Path $Session.RunRoot $entry.Key)) -Target $entry.Value.FullName -ErrorAction Stop
                 $documentAliases.Add($alias.FullName)
             }
             # The retarget test can exit with the original junction parked between two moves.
             $documentAliases.Add((Join-Path $Session.RunRoot 'document-parked'))
             $parentCaseRoot = Join-Path $Session.RunRoot 'document-parent-case'
-            $parentCaseOther = New-Item -ItemType Directory -Path (Join-Path $parentCaseRoot 'PARENT') -Force
-            $parentCaseRedirect = New-Item -ItemType Junction -Path (Join-Path $parentCaseRoot 'redirect') -Target $parentCaseOther.FullName -ErrorAction Stop
+            $parentCaseOther = New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $parentCaseRoot 'PARENT')) -Force
+            $parentCaseRedirect = New-Item -ItemType Junction -Path ('FileSystem::' + (Join-Path $parentCaseRoot 'redirect')) -Target $parentCaseOther.FullName -ErrorAction Stop
             $documentAliases.Add($parentCaseRedirect.FullName)
             $documentAliases.Add((Join-Path $Session.RunRoot 'document-parent-case-setup\redirect'))
             # A dangling UNC target exercises local link protection without any SMB permissions.
@@ -293,12 +346,12 @@ function Invoke-IsolatedTestPhase {
             }
         }
         $identity = Start-IsolatedTestProcess $Session $Argument
-        while (!(Test-Path -LiteralPath $resultPath)) {
+        while (!(Test-Path -LiteralPath ('FileSystem::' + $resultPath))) {
             if (!(Get-IsolatedTestProcess $identity)) {
                 # Atomic publication can complete after the first file check
                 # but before process exit is observed. Validate the published
                 # result, report and retained exit code through the normal path.
-                if (Test-Path -LiteralPath $resultPath) { break }
+                if (Test-Path -LiteralPath ('FileSystem::' + $resultPath)) { break }
                 throw "Test exited without a result: $Argument; $($Session.RunRoot)"
             }
             if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw "Test phase timed out: $Argument; $($Session.RunRoot)" }
@@ -314,9 +367,9 @@ function Invoke-IsolatedTestPhase {
         }
         Assert-IsolatedTestExit $identity
         Close-IsolatedTestProcess $Session $identity
-        $result = Get-Content -LiteralPath $resultPath -Raw
-        if (!(Test-Path -LiteralPath $reportPath)) { throw "Test phase omitted its structured completion report: $Argument" }
-        $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+        $result = Get-Content -LiteralPath ('FileSystem::' + $resultPath) -Raw
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $reportPath))) { throw "Test phase omitted its structured completion report: $Argument" }
+        $report = Get-Content -LiteralPath ('FileSystem::' + $reportPath) -Raw | ConvertFrom-Json
         if ($report.Status -ne 'PASS' -or $report.Phase -ne $Argument -or $result -match 'FAIL:' -or $result -notmatch '(?m)^PASS(?::| )') {
             throw "Isolated phase failed: $Argument`n$result"
         }
@@ -324,43 +377,49 @@ function Invoke-IsolatedTestPhase {
         # Rehashing a large retained test history for every phase adds seconds per
         # process without strengthening the final preservation contract.
         Assert-IsolatedTestRunOwnership $Session
-        Write-Output $result
-        Write-Output ("PASS phase {0}: {1:N0} ms" -f $Argument, $watch.Elapsed.TotalMilliseconds)
+        $phaseResult = $result
+        $phaseSummary = ("PASS phase {0}: {1:N0} ms" -f $Argument, $watch.Elapsed.TotalMilliseconds)
     }
-    catch { $phaseFailed = $true; throw }
+    catch {
+        $phaseFailed = $true
+        $primaryFailure = $_
+    }
     finally {
         try {
             # A timed-out document test may still have a no-delete handle on a
             # fixture link at its active or parked name. Release it before cleanup.
             if ($phaseFailed -and $documentAliases.Count -and $identity -and $identity.Process) {
                 try { Stop-IsolatedTestProcess $Session $identity -CleanupAfterFailure -RecordExitCode }
-                catch { Write-Warning "Could not stop the failed document test: $_" }
+                catch { $cleanupFailures.Add("Could not stop the failed document test: $_") }
             }
             # Preserve this phase before cleanup starts another process and replaces
             # the shared protocol files, including PASS followed by a native crash.
             foreach ($name in @('results.txt', 'report.json', 'progress.txt')) {
-                $source = Join-Path $Session.RunRoot $name
-                if (Test-Path -LiteralPath $source) {
-                    Copy-Item -LiteralPath $source -Destination (Join-Path $Session.Root "phase-$($Session.Phase)-$name")
+                try {
+                    $source = Join-Path $Session.RunRoot $name
+                    if (Test-Path -LiteralPath ('FileSystem::' + $source)) {
+                        Copy-Item -LiteralPath ('FileSystem::' + $source) -Destination ('FileSystem::' + (Join-Path $Session.Root "phase-$($Session.Phase)-$name"))
+                    }
+                }
+                catch { $evidenceFailures.Add("Preserving $name failed: $_") }
+            }
+            try {
+                $workspaceLog = Join-Path $Session.RunRoot 'workspace.log'
+                if ($phaseFailed -and (Test-Path -LiteralPath ('FileSystem::' + $workspaceLog) -PathType Leaf)) {
+                    Copy-Item -LiteralPath ('FileSystem::' + $workspaceLog) -Destination ('FileSystem::' + (Join-Path $Session.Root "phase-$($Session.Phase)-workspace-log.txt"))
                 }
             }
-            $workspaceLog = Join-Path $Session.RunRoot 'workspace.log'
-            if ($phaseFailed -and (Test-Path -LiteralPath $workspaceLog -PathType Leaf)) {
-                Copy-Item -LiteralPath $workspaceLog -Destination (Join-Path $Session.Root "phase-$($Session.Phase)-workspace-log.txt")
+            catch { $evidenceFailures.Add("Preserving workspace.log failed: $_") }
+            try {
+                if ($identity -and $identity.Process -and $identity.Process.HasExited) { $identity.ExitCode = $identity.Process.get_ExitCode() }
+                if ($identity -and $identity.ContainsKey('ExitCode')) {
+                    @{ ProcessId = $identity.Id; ExitCode = $identity.ExitCode } |
+                        ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $Session.Root "phase-$($Session.Phase)-process.json")) -Encoding utf8
+                }
             }
-            if ($identity -and $identity.Process -and $identity.Process.HasExited) { $identity.ExitCode = $identity.Process.get_ExitCode() }
-            if ($identity -and $identity.ContainsKey('ExitCode')) {
-                @{ ProcessId = $identity.Id; ExitCode = $identity.ExitCode } |
-                    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Session.Root "phase-$($Session.Phase)-process.json") -Encoding utf8
-            }
-        }
-        catch {
-            $evidenceFailed = $true
-            if (!$phaseFailed) { throw }
-            Write-Warning "Could not preserve all evidence for the failed test phase: $_"
+            catch { $evidenceFailures.Add("Preserving process exit metadata failed: $_") }
         }
         finally {
-            $cleanupFailures = [Collections.Generic.List[string]]::new()
             if ($brokerRoot) {
                 Invoke-IsolatedTestCleanup $cleanupFailures 'Revoke document grants' {
                     & $grantHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $grantScript -FixtureRoot $brokerRoot -Protocol $protocol -Release
@@ -423,25 +482,37 @@ function Invoke-IsolatedTestPhase {
                     catch [IO.DirectoryNotFoundException] { }
                 }
             }
-            if ($cleanupFailures.Count) {
-                $message = "Could not clean up all document test fixtures:`n" + ($cleanupFailures -join "`n")
-                if (!$phaseFailed -and !$evidenceFailed) { throw $message }
-                Write-Warning $message
-            }
         }
     }
+    if ($primaryFailure) {
+        foreach ($evidenceFailure in $evidenceFailures) {
+            Write-Warning "Could not preserve all evidence for the failed test phase: $evidenceFailure"
+        }
+        foreach ($cleanupFailure in $cleanupFailures) {
+            Write-Warning "Could not clean up all document test fixtures: $cleanupFailure"
+        }
+        throw $primaryFailure
+    }
+    if ($evidenceFailures.Count -or $cleanupFailures.Count) {
+        $allFailures = [Collections.Generic.List[string]]::new()
+        foreach ($evidenceFailure in $evidenceFailures) { $allFailures.Add("Could not preserve all evidence for the test phase: $evidenceFailure") }
+        foreach ($cleanupFailure in $cleanupFailures) { $allFailures.Add("Could not clean up all document test fixtures: $cleanupFailure") }
+        throw ($allFailures -join "`n")
+    }
+    Write-Output $phaseResult
+    Write-Output $phaseSummary
 }
 
 function Wait-LeaseMarker([hashtable] $Session, [string] $State, [string] $Name, [DateTime] $Deadline) {
     $marker = Join-Path $State $Name
-    while (!(Test-Path -LiteralPath $marker)) {
+    while (!(Test-Path -LiteralPath ('FileSystem::' + $marker))) {
         $failure = Join-Path $State 'result.txt'
-        if ($Name -cne 'result.txt' -and (Test-Path -LiteralPath $failure)) { throw (Get-Content -LiteralPath $failure -Raw) }
+        if ($Name -cne 'result.txt' -and (Test-Path -LiteralPath ('FileSystem::' + $failure))) { throw (Get-Content -LiteralPath ('FileSystem::' + $failure) -Raw) }
         foreach ($identity in $Session.Processes) {
             if (!(Get-IsolatedTestProcess $identity)) {
                 # Only the final result may accompany process exit. Readiness
                 # markers still require the participant to remain alive.
-                if ($Name -ceq 'result.txt' -and (Test-Path -LiteralPath $marker)) { return }
+                if ($Name -ceq 'result.txt' -and (Test-Path -LiteralPath ('FileSystem::' + $marker))) { return }
                 throw "Lease process $($identity.Id) exited before $Name."
             }
         }
@@ -454,21 +525,23 @@ function Invoke-LeaseProbe([hashtable] $Session, [int] $TimeoutSeconds = 60) {
     $scope = [Guid]::NewGuid().ToString('N')
     $state = Join-Path $Session.RunRoot "LeaseTests\$scope"
     $junction = $null
-    $probeFailed = $false
+    $primaryFailure = $null
+    $leaseResult = $null
+    $cleanupErrors = [Collections.Generic.List[string]]::new()
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     try {
         $holder = Start-IsolatedTestProcess $Session "--lease-holder=$scope" -ExpectedTermination
         Wait-LeaseMarker $Session $state 'holder-ready' $deadline
-        if ([uint](Get-Content -LiteralPath (Join-Path $state 'holder-ready') -Raw) -ne $holder.Id) {
+        if ([uint](Get-Content -LiteralPath ('FileSystem::' + (Join-Path $state 'holder-ready')) -Raw) -ne $holder.Id) {
             throw 'The lease marker does not belong to the exact activated holder.'
         }
         $aliasPath = Join-Path $state 'alias'
-        $junction = New-Item -ItemType Junction -Path $aliasPath -Target (Join-Path $state 'documents') -ErrorAction Stop
+        $junction = New-Item -ItemType Junction -Path ('FileSystem::' + $aliasPath) -Target (Join-Path $state 'documents') -ErrorAction Stop
         $probe = Start-IsolatedTestProcess $Session "--lease-probe=$scope"
         if ($probe.Id -eq $holder.Id) { throw 'Lease activation did not create two separate processes.' }
         @($holder, $probe) | ForEach-Object {
             @{ Id = $_.Id; Path = $_.Path; StartTicks = $_.StartTicks; Verified = $_.Verified; ExpectedTermination = $_.ExpectedTermination }
-        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Session.Root 'lease-processes.json') -Encoding utf8
+        } | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $Session.Root 'lease-processes.json')) -Encoding utf8
         Wait-LeaseMarker $Session $state 'terminate-holder' $deadline
         Stop-IsolatedTestProcess $Session $holder
         Wait-LeaseMarker $Session $state 'result.txt' $deadline
@@ -476,28 +549,101 @@ function Invoke-LeaseProbe([hashtable] $Session, [int] $TimeoutSeconds = 60) {
         if ($process -and !$process.WaitForExit(10000)) { throw 'The successful lease probe did not exit cleanly.' }
         Assert-IsolatedTestExit $probe
         Close-IsolatedTestProcess $Session $probe
-        $result = Get-Content -LiteralPath (Join-Path $state 'result.txt') -Raw
-        Copy-Item -LiteralPath (Join-Path $state 'result.txt') -Destination (Join-Path $Session.Root 'lease-results.txt')
-        Write-Output $result
+        $result = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $state 'result.txt')) -Raw
+        Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $state 'result.txt')) -Destination ('FileSystem::' + (Join-Path $Session.Root 'lease-results.txt'))
         if (!$result.StartsWith('PASS:', [StringComparison]::Ordinal) -or $result.Contains('FAIL:')) { throw 'Packaged multi-process lease test failed.' }
         Assert-IsolatedTestRunOwnership $Session
+        $leaseResult = $result
     }
-    catch { $probeFailed = $true; throw }
+    catch { $primaryFailure = $_ }
     finally {
-        $cleanupError = $null
         if ($junction) {
             try { [IO.Directory]::Delete($junction.FullName) }
-            catch { $cleanupError = $_ }
+            catch { $cleanupErrors.Add("Could not remove the test junction: $_") }
         }
-        if (Test-Path -LiteralPath $state) {
-            $evidence = Join-Path $Session.Root 'lease-protocol'
-            New-Item -ItemType Directory -Path $evidence -Force | Out-Null
-            Get-ChildItem -LiteralPath $state -File | Copy-Item -Destination $evidence
+        if (Test-Path -LiteralPath ('FileSystem::' + $state)) {
+            try {
+                $evidence = Join-Path $Session.Root 'lease-protocol'
+                New-Item -ItemType Directory -Path ('FileSystem::' + $evidence) -Force | Out-Null
+                Get-ChildItem -Force -LiteralPath ('FileSystem::' + $state) -File | Copy-Item -Destination ('FileSystem::' + $evidence)
+            }
+            catch { $cleanupErrors.Add("Could not preserve lease protocol evidence: $_") }
         }
-        if ($cleanupError) {
-            if (!$probeFailed) { throw $cleanupError }
-            Write-Warning "Could not remove the test junction: $cleanupError"
-        }
+    }
+    if ($primaryFailure) {
+        foreach ($cleanupError in $cleanupErrors) { Write-Warning $cleanupError }
+        throw $primaryFailure
+    }
+    if ($cleanupErrors.Count) { throw ($cleanupErrors -join "`n") }
+    Write-Output $leaseResult
+}
+
+function Assert-IsolatedTestManifest {
+    param([xml] $Manifest, [string] $Platform, [ValidateSet('App', 'Lifecycle')] [string] $IntegrationHost)
+    $foundation = 'http://schemas.microsoft.com/appx/manifest/foundation/windows10'
+    $uap = 'http://schemas.microsoft.com/appx/manifest/uap/windows10'
+    $app = @($Manifest.Package.Applications.Application)
+    $identity = $Manifest.Package.Identity
+    $failure = 'Only the integration test identity, executable, entry point and exact private activation contracts may be registered.'
+    if ($Manifest.DocumentElement.NamespaceURI -cne $foundation -or $identity.NamespaceURI -cne $foundation -or
+        $identity.Name -cne 'Notepads.Editor.Tests' -or $identity.ProcessorArchitecture -ine $Platform -or
+        $identity.Publisher -cne 'CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804' -or
+        $app.Count -ne 1 -or $app[0].NamespaceURI -cne $foundation -or $app[0].Id -cne 'App' -or
+        $app[0].Executable -cne 'NotepadsIntegrationTests.exe' -or $app[0].EntryPoint -cne 'Notepads.App') { throw $failure }
+
+    # Only these exact private contracts are permitted. Public associations,
+    # extra entry points/attributes and duplicate contracts remain rejected.
+    $container = @($app[0].SelectNodes("*[local-name()='Extensions']"))
+    if ($container.Count -ne 1 -or $container[0].NamespaceURI -cne $foundation -or
+        $container[0].Attributes.Count -ne 0) { throw $failure }
+    $extensions = @($container[0].ChildNodes)
+    if ($extensions.Count -ne 1 -and !($IntegrationHost -ceq 'Lifecycle' -and $extensions.Count -eq 2)) { throw $failure }
+    $protocol = $extensions[0]
+    if ($protocol.LocalName -cne 'Extension' -or $protocol.NamespaceURI -cne $uap -or
+        $protocol.Attributes.Count -ne 1 -or $protocol.GetAttribute('Category') -cne 'windows.protocol' -or
+        $protocol.ChildNodes.Count -ne 1) { throw $failure }
+    $protocolName = $protocol.ChildNodes[0]
+    if ($protocolName.LocalName -cne 'Protocol' -or $protocolName.NamespaceURI -cne $uap -or
+        $protocolName.Attributes.Count -ne 1 -or $protocolName.GetAttribute('Name') -cne 'notepads-integration-tests' -or
+        $protocolName.ChildNodes.Count -ne 0) { throw $failure }
+    if ($extensions.Count -eq 1) { return }
+
+    $file = $extensions[1]
+    if ($file.LocalName -cne 'Extension' -or $file.NamespaceURI -cne $uap -or
+        $file.Attributes.Count -ne 1 -or $file.GetAttribute('Category') -cne 'windows.fileTypeAssociation' -or
+        $file.ChildNodes.Count -ne 1) { throw $failure }
+    $association = $file.ChildNodes[0]
+    if ($association.LocalName -cne 'FileTypeAssociation' -or $association.NamespaceURI -cne $uap -or
+        $association.Attributes.Count -ne 1 -or $association.GetAttribute('Name') -cne 'notepads-integration-fixture' -or
+        $association.ChildNodes.Count -ne 1) { throw $failure }
+    $types = $association.ChildNodes[0]
+    if ($types.LocalName -cne 'SupportedFileTypes' -or $types.NamespaceURI -cne $uap -or
+        $types.Attributes.Count -ne 0 -or $types.ChildNodes.Count -ne 1) { throw $failure }
+    $type = $types.ChildNodes[0]
+    if ($type.LocalName -cne 'FileType' -or $type.NamespaceURI -cne $uap -or $type.Attributes.Count -ne 0 -or
+        $type.ChildNodes.Count -ne 1 -or $type.ChildNodes[0].NodeType -ne [Xml.XmlNodeType]::Text -or
+        $type.InnerText -cne '.npdtest') { throw $failure }
+}
+
+function Initialize-IsolatedTestManifest {
+    param([xml] $Manifest, [string] $Platform, [ValidateSet('App', 'Lifecycle')] [string] $IntegrationHost)
+    Assert-IsolatedTestManifest $Manifest $Platform $IntegrationHost
+    if ($IntegrationHost -ceq 'Lifecycle' -and $Manifest.Package.Applications.Application.Extensions.ChildNodes.Count -eq 1) {
+        # Augment the owned copy only, after validating its original contracts.
+        # SourceLayout round trips may already contain this exact private pair.
+        $uap = 'http://schemas.microsoft.com/appx/manifest/uap/windows10'
+        $extension = $Manifest.CreateElement('uap', 'Extension', $uap)
+        $extension.SetAttribute('Category', 'windows.fileTypeAssociation')
+        $association = $Manifest.CreateElement('uap', 'FileTypeAssociation', $uap)
+        $association.SetAttribute('Name', 'notepads-integration-fixture')
+        $types = $Manifest.CreateElement('uap', 'SupportedFileTypes', $uap)
+        $type = $Manifest.CreateElement('uap', 'FileType', $uap)
+        $type.InnerText = '.npdtest'
+        $null = $types.AppendChild($type)
+        $null = $association.AppendChild($types)
+        $null = $extension.AppendChild($association)
+        $null = $Manifest.Package.Applications.Application.Extensions.AppendChild($extension)
+        Assert-IsolatedTestManifest $Manifest $Platform $IntegrationHost
     }
 }
 
@@ -508,6 +654,15 @@ function Start-IsolatedTestPackage {
         [ValidateSet('App', 'Lifecycle')] [string] $IntegrationHost = 'App',
         [string] $SourceLayout = '', [string] $ExpectedRegistration = ''
     )
+    # Resolve user path syntax before any registration or output mutation.
+    if ($SourceLayout) {
+        $SourceLayout = Resolve-FileSystemDirectoryPath $SourceLayout 'SourceLayout requires a filesystem directory.'
+    }
+    if ($ExpectedRegistration) {
+        $ExpectedRegistration = Resolve-FileSystemLeafPath $ExpectedRegistration 'ExpectedRegistration requires a filesystem file.'
+    }
+    # Session paths remain native for .NET and activation. Filesystem cmdlets
+    # are physically qualified; Appx receives qualified literal paths.
     $repo = Split-Path $PSScriptRoot -Parent
     $runId = [Guid]::NewGuid().ToString('N')
     $root = [IO.Path]::GetFullPath((Join-Path $repo "artifacts\isolated-uwp\$runId"))
@@ -533,75 +688,62 @@ function Start-IsolatedTestPackage {
         }
         $prior = Get-AppxPackage -Name Notepads.Editor.Tests
         $session.Prior = $prior
-        if ($prior -and (Test-Path -LiteralPath (Join-Path $prior.InstallLocation 'PendingTestActivation.txt'))) {
+        if ($prior -and (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $prior.InstallLocation 'PendingTestActivation.txt')))) {
             throw "An unfinished activation owns the existing test registration: $($prior.InstallLocation). Nothing was replaced."
         }
         if ($prior -and (!$prior.IsDevelopmentMode -or $prior.PackageFamilyName -ne $family -or
-            !(Test-Path -LiteralPath (Join-Path $prior.InstallLocation 'AppxManifest.xml')))) {
+            !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $prior.InstallLocation 'AppxManifest.xml'))))) {
             throw 'The existing test package is not a restorable loose registration.'
         }
         if ($ExpectedRegistration) {
-            $expected = Get-Content -LiteralPath $ExpectedRegistration -Raw | ConvertFrom-Json
+            $expected = Get-Content -LiteralPath ('FileSystem::' + $ExpectedRegistration) -Raw | ConvertFrom-Json
             if (!$prior -or $prior.PackageFullName -ne $expected.PackageFullName -or $prior.InstallLocation -ne $expected.InstallLocation) {
                 throw 'The exact expected test registration is not present. Nothing was changed.'
             }
         }
-        New-Item -ItemType Directory -Path $layout -Force | Out-Null
+        New-Item -ItemType Directory -Path ('FileSystem::' + $layout) -Force | Out-Null
         $localState = Join-Path $env:LOCALAPPDATA "Packages\$family\LocalState"
         # Data can survive Remove-AppxPackage -PreserveApplicationData even when
         # Get-AppxPackage returns nothing. Snapshot it in either state.
-        if (Test-Path -LiteralPath $localState) {
-            $session.PriorDirectories = @($localState) + @(Get-ChildItem -LiteralPath $localState -Directory -Recurse -Force | ForEach-Object FullName)
-            foreach ($file in Get-ChildItem -LiteralPath $localState -File -Recurse -Force) {
-                $session.Before[$file.FullName] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        if (Test-Path -LiteralPath ('FileSystem::' + $localState)) {
+            $session.PriorDirectories = @($localState) + @(Get-ChildItem -LiteralPath ('FileSystem::' + $localState) -Directory -Recurse -Force | ForEach-Object FullName)
+            foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + $localState) -File -Recurse -Force) {
+                $session.Before[$file.FullName] = (Get-FileHash -LiteralPath ('FileSystem::' + $file.FullName) -Algorithm SHA256).Hash
             }
         }
-        $session.Before | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'prior-data-hashes.json') -Encoding utf8
+        $session.Before | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'prior-data-hashes.json')) -Encoding utf8
         if ($prior) {
             $prior | Select-Object Name, PackageFullName, PackageFamilyName, InstallLocation, Architecture, IsDevelopmentMode |
-                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'prior-registration.json') -Encoding utf8
+                ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'prior-registration.json')) -Encoding utf8
         }
         if ($SourceLayout) {
-            Get-ChildItem -LiteralPath ([IO.Path]::GetFullPath($SourceLayout)) | Copy-Item -Destination $layout -Recurse
+            Get-ChildItem -LiteralPath ('FileSystem::' + $SourceLayout) -Force | Copy-Item -Destination ('FileSystem::' + $layout) -Recurse -Force
         }
         else {
             $runtime = 'win-' + $Platform.ToLowerInvariant()
             $recipePath = Join-Path $repo "tests\IntegrationTests\bin\$IntegrationHost\$Platform\$Configuration\net10.0-windows10.0.26100.0\$runtime\IntegrationTests.build.appxrecipe"
-            if (!(Test-Path -LiteralPath $recipePath)) { throw "Build the $IntegrationHost integration profile first: $recipePath" }
-            [xml] $recipe = Get-Content -LiteralPath $recipePath
+            if (!(Test-Path -LiteralPath ('FileSystem::' + $recipePath))) { throw "Build the $IntegrationHost integration profile first: $recipePath" }
+            [xml] $recipe = Get-Content -LiteralPath ('FileSystem::' + $recipePath)
             foreach ($group in $recipe.Project.ItemGroup) {
                 foreach ($file in $group.ChildNodes) {
                     if (!$file.PackagePath -or !$file.Include) { continue }
                     $target = [IO.Path]::GetFullPath((Join-Path $layout $file.PackagePath))
                     if (!$target.StartsWith($layout + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Recipe entry escapes the owned layout.' }
-                    New-Item -ItemType Directory -Path (Split-Path $target) -Force | Out-Null
-                    Copy-Item -LiteralPath ([Uri]::UnescapeDataString($file.Include)) -Destination $target
+                    New-Item -ItemType Directory -Path ('FileSystem::' + (Split-Path $target)) -Force | Out-Null
+                    Copy-Item -LiteralPath ('FileSystem::' + ([Uri]::UnescapeDataString($file.Include))) -Destination ('FileSystem::' + $target)
                 }
             }
         }
         $manifestPath = Join-Path $layout 'AppxManifest.xml'
         $marker = Join-Path $layout 'TestIsolation.txt'
-        if (!(Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -First 1) -ne 'Notepads.TestStorage/1') {
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $marker)) -or (Get-Content -LiteralPath ('FileSystem::' + $marker) -First 1) -ne 'Notepads.TestStorage/1') {
             throw 'The package lacks the isolated-storage contract.'
         }
-        [xml] $manifest = Get-Content -LiteralPath $manifestPath
-        $app = @($manifest.Package.Applications.Application)
-        # A private protocol contract permits explicit AUMID activation without
-        # registering a Production scheme or changing any user's associations.
-        $extensions = @($app[0].Extensions.ChildNodes)
-        $privateProtocol = $extensions.Count -eq 1 -and $extensions[0].LocalName -eq 'Extension' -and
-            $extensions[0].Attributes.Count -eq 1 -and $extensions[0].Category -eq 'windows.protocol' -and
-            $extensions[0].ChildNodes.Count -eq 1 -and $extensions[0].Protocol.Attributes.Count -eq 1 -and
-            $extensions[0].Protocol.Name -ceq 'notepads-integration-tests' -and $extensions[0].Protocol.ChildNodes.Count -eq 0
-        if ($manifest.Package.Identity.Name -ne 'Notepads.Editor.Tests' -or
-            $manifest.Package.Identity.ProcessorArchitecture -ine $Platform -or
-            $manifest.Package.Identity.Publisher -ne 'CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804' -or
-            $app.Count -ne 1 -or !$privateProtocol -or $app[0].Id -ne 'App' -or
-            $app[0].Executable -ne 'NotepadsIntegrationTests.exe' -or $app[0].EntryPoint -ne 'Notepads.App') {
-            throw 'Only the integration test identity, executable, entry point and exact private protocol contract may be registered.'
-        }
+        [xml] $manifest = Get-Content -LiteralPath ('FileSystem::' + $manifestPath)
+        Initialize-IsolatedTestManifest $manifest $Platform $IntegrationHost
+        if ($IntegrationHost -ceq 'Lifecycle') { $manifest.Save($manifestPath) }
         $session.Executable = Join-Path $layout 'NotepadsIntegrationTests.exe'
-        if (!(Test-Path -LiteralPath $session.Executable -PathType Leaf)) { throw 'The isolated executable is missing.' }
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $session.Executable) -PathType Leaf)) { throw 'The isolated executable is missing.' }
         if (!('PreservingUwpTestLauncher' -as [type])) {
             Add-Type @'
 using System;
@@ -657,14 +799,14 @@ public static class PreservingUwpTestLauncher {
             Remove-AppxPackage -Package $prior.PackageFullName -PreserveApplicationData
             $session.UnregisteredPrior = $true
         }
-        Add-AppxPackage -Register $manifestPath
+        Add-AppxPackage -Register (ConvertTo-FileSystemAppxPath $manifestPath)
         $session.Package = Get-AppxPackage -Name Notepads.Editor.Tests
         if (!$session.Package -or [IO.Path]::GetFullPath($session.Package.InstallLocation) -ne $layout -or $session.Package.PackageFamilyName -ne $family) {
             throw 'Registration does not match the owned layout and expected package family.'
         }
         $session.RegisteredOwned = $true
         $session.RunRoot = [IO.Path]::GetFullPath((Join-Path $localState "WorkspaceTests\$runId"))
-        New-Item -ItemType Directory -Path $session.RunRoot -Force | Out-Null
+        New-Item -ItemType Directory -Path ('FileSystem::' + $session.RunRoot) -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $session.RunRoot 'runner-sentinel.txt'), $runId)
         Assert-IsolatedTestRunOwnership $session
         return $session
@@ -672,7 +814,7 @@ public static class PreservingUwpTestLauncher {
     catch {
         $failure = $_
         try { Complete-IsolatedTestPackage $session -SkipHostCleanup }
-        catch { throw "Startup failed: $failure`nPreservation cleanup also failed: $_" }
+        catch { Write-Warning "Additional isolated package startup cleanup failure: $_" }
         throw $failure
     }
 }
@@ -683,8 +825,19 @@ function Complete-IsolatedTestPackage {
     $errors = [Collections.Generic.List[string]]::new()
     try {
         if ($Session.PendingActivation) {
-            try { $null = Wait-IsolatedTestActivation $Session }
-            catch { $errors.Add($_.ToString()) }
+            if ($Session.PendingActivation.QueueFailed -and (!$Session.PendingActivation.Task -or ($Session.PendingActivation.Indirect -and !$Session.PendingActivation.Task.IsCompleted))) {
+                try { Complete-IsolatedTestActivation $Session }
+                catch { $errors.Add($_.ToString()) }
+            }
+            elseif ($Session.PendingActivation.Indirect) {
+                # Its in-package broker/receipt handshake belongs to the lifecycle
+                # runner. The direct activation waiter cannot complete its TCS.
+                $errors.Add('The indirect move activation remains unresolved; its isolated registration stays fenced.')
+            }
+            else {
+                try { $null = Wait-IsolatedTestActivation $Session }
+                catch { $errors.Add($_.ToString()) }
+            }
         }
         foreach ($identity in $Session.Processes.ToArray()) {
             try {
@@ -701,9 +854,9 @@ function Complete-IsolatedTestPackage {
                 Invoke-IsolatedTestPhase $Session '--test-cleanup' -TimeoutSeconds 60
                 $beforePath = Join-Path $Session.RunRoot 'grants-before.json'
                 $afterPath = Join-Path $Session.RunRoot 'grants-after.json'
-                if (!(Test-Path -LiteralPath $beforePath) -or !(Test-Path -LiteralPath $afterPath)) { throw 'Missing file-grant preservation reports.' }
-                $beforeMap = Get-Content -LiteralPath $beforePath -Raw | ConvertFrom-Json
-                $afterMap = Get-Content -LiteralPath $afterPath -Raw | ConvertFrom-Json
+                if (!(Test-Path -LiteralPath ('FileSystem::' + $beforePath)) -or !(Test-Path -LiteralPath ('FileSystem::' + $afterPath))) { throw 'Missing file-grant preservation reports.' }
+                $beforeMap = Get-Content -LiteralPath ('FileSystem::' + $beforePath) -Raw | ConvertFrom-Json
+                $afterMap = Get-Content -LiteralPath ('FileSystem::' + $afterPath) -Raw | ConvertFrom-Json
                 $beforeEntries = @($beforeMap.PSObject.Properties | Sort-Object Name | ForEach-Object { @($_.Name, $_.Value) | ConvertTo-Json -Compress })
                 $afterEntries = @($afterMap.PSObject.Properties | Sort-Object Name | ForEach-Object { @($_.Name, $_.Value) | ConvertTo-Json -Compress })
                 if (($beforeEntries -join "`n") -cne ($afterEntries -join "`n")) { throw 'Pre-existing file-grant token/metadata map was not restored.' }
@@ -726,7 +879,7 @@ function Complete-IsolatedTestPackage {
                 elseif ($Session.RegisteredOwned -and $current) { throw 'An unexpected registration appeared; it was left untouched.' }
                 if ($Session.UnregisteredPrior) {
                     if (Get-AppxPackage -Name Notepads.Editor.Tests) { throw 'Cannot restore the prior registration over an unexpected package.' }
-                    Add-AppxPackage -Register (Join-Path $Session.Prior.InstallLocation 'AppxManifest.xml')
+                    Add-AppxPackage -Register (ConvertTo-FileSystemAppxPath ([IO.Path]::Combine($Session.Prior.InstallLocation, 'AppxManifest.xml')))
                     $restored = Get-AppxPackage -Name Notepads.Editor.Tests
                     if (!$restored -or $restored.PackageFullName -ne $Session.Prior.PackageFullName -or
                         $restored.InstallLocation -ne $Session.Prior.InstallLocation -or $restored.Architecture -ne $Session.Prior.Architecture) {
@@ -737,26 +890,40 @@ function Complete-IsolatedTestPackage {
                     throw 'The original absence of a test registration was not restored.'
                 }
                 Assert-IsolatedTestPreservation $Session
-                if ($Session.RunRoot -and (Get-Content -LiteralPath (Join-Path $Session.RunRoot 'runner-sentinel.txt') -Raw) -ne $Session.RunId) {
+                if ($Session.RunRoot -and (Get-Content -LiteralPath ('FileSystem::' + (Join-Path $Session.RunRoot 'runner-sentinel.txt')) -Raw) -ne $Session.RunId) {
                     throw 'The owned sentinel did not survive registration restoration.'
                 }
             }
             catch { $errors.Add($_.ToString()) }
         }
         else { $errors.Add('An unverified process remains. Registration was left untouched rather than terminating an unowned process.') }
-        if (Test-Path -LiteralPath $Session.Root) {
-            @{ Run = $Session.RunId; Data = $Session.RunRoot; PriorFileCount = $Session.Before.Count;
-               GrantCheck = 'token-and-metadata-only'; Status = $(if ($errors.Count) { 'failed' } else { 'passed' }); Errors = @($errors) } |
-                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Session.Root 'preservation.json') -Encoding utf8
+        if (Test-Path -LiteralPath ('FileSystem::' + $Session.Root)) {
+            try {
+                @{ Run = $Session.RunId; Data = $Session.RunRoot; PriorFileCount = $Session.Before.Count;
+                   GrantCheck = 'token-and-metadata-only'; Status = $(if ($errors.Count) { 'failed' } else { 'passed' }); Errors = @($errors) } |
+                    ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $Session.Root 'preservation.json')) -Encoding utf8
+            }
+            catch { $errors.Add("Writing preservation.json failed: $_") }
         }
     }
     finally {
         $Session.Completed = $true
         foreach ($identity in $Session.Processes) {
-            if ($identity.Process) { $identity.Process.Dispose(); $identity.Process = $null }
+            if ($identity.Process) {
+                try { $identity.Process.Dispose() }
+                catch { $errors.Add("Disposing retained process handle failed: $_") }
+                $identity.Process = $null
+            }
         }
-        if ($Session.MutexHeld) { $Session.Mutex.ReleaseMutex(); $Session.MutexHeld = $false }
-        $Session.Mutex.Dispose()
+        if ($Session.MutexHeld) {
+            try { $Session.Mutex.ReleaseMutex() }
+            catch { $errors.Add("Releasing isolated test mutex failed: $_") }
+            $Session.MutexHeld = $false
+        }
+        if ($Session.Mutex) {
+            try { $Session.Mutex.Dispose() }
+            catch { $errors.Add("Disposing isolated test mutex failed: $_") }
+        }
     }
     Write-Output "Isolated evidence: $($Session.Root); data: $($Session.RunRoot)"
     if ($errors.Count) { throw ($errors -join "`n") }

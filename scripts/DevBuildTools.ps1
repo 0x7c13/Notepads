@@ -4,6 +4,132 @@
 # ---------------------------------------------------------------------------------------------
 
 # Shared by Run-Dev.ps1 and its inert boundary tests. Windows PowerShell 5.1 compatible.
+# PS7 parents can pass their module search paths to a Windows PowerShell child.
+# Resolve verification commands from this engine before reading untrusted bundles.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    Import-Module ('FileSystem::' + ((Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -replace '([`*?\[\]])', '`$1')) -Force
+    Import-Module ('FileSystem::' + ((Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1') -replace '([`*?\[\]])', '`$1')) -Force
+}
+
+function Resolve-DevFileSystemPath([string] $Path) {
+    $failure = 'This operation requires a filesystem path in the ordinary DOS/UNC namespace.'
+    # Normalize only ordinary DOS/UNC spellings. Other Win32 namespaces have
+    # different semantics and cannot participate in lexical containment checks.
+    $normalizeNamespace = {
+        param([string] $Value)
+        if ([string]::IsNullOrWhiteSpace($Value)) { throw $failure }
+        # Extended namespace components are literal. Do not turn an invalid
+        # spelling into a different ordinary path while removing the prefix.
+        $extended = $Value.StartsWith('\\?\', [StringComparison]::Ordinal)
+        if ($extended -and ($Value.Contains('/') -or $Value.Substring(4).Contains('\\'))) { throw $failure }
+        $value = $Value.Replace('/', '\')
+        if ($value.StartsWith('\\\', [StringComparison]::Ordinal) -or
+            $value.StartsWith('\\.\', [StringComparison]::Ordinal)) { throw $failure }
+        if ($value.StartsWith('\\', [StringComparison]::Ordinal) -and
+            $value -notmatch '^\\\\[^\\]+\\[^\\]+(?:\\|$)') { throw $failure }
+        if ($value.StartsWith('\\?\', [StringComparison]::Ordinal)) {
+            if (!$extended) { throw $failure }
+            $native = $value.Substring(4)
+            if ($native -cmatch '^[A-Za-z]:\\') { $value = $native }
+            elseif ($native.StartsWith('UNC\', [StringComparison]::OrdinalIgnoreCase) -and
+                $native.Substring(4) -match '^[^\\]+\\[^\\]+(?:\\|$)') {
+                $value = '\\' + $native.Substring(4)
+            }
+            else { throw $failure }
+            # Removing an extended prefix must not silently change a component
+            # whose spelling has special meaning in the ordinary Win32 namespace.
+            foreach ($component in $value.Split([char[]]'\')) {
+                if ($component -in @('.', '..') -or $component.EndsWith(' ', [StringComparison]::Ordinal) -or
+                    $component.EndsWith('.', [StringComparison]::Ordinal)) { throw $failure }
+            }
+        }
+        # An extended UNC authority must not become a second device namespace
+        # that a later normalization pass could peel into a different path.
+        if ($value.StartsWith('\\?\', [StringComparison]::Ordinal) -or
+            $value.StartsWith('\\.\', [StringComparison]::Ordinal)) { throw $failure }
+        # These documented DOS device names remain reserved with extensions.
+        # UNC server/share names are not filesystem components and are skipped.
+        $components = $value.Split([char[]]'\')
+        $firstComponent = if ($value.StartsWith('\\', [StringComparison]::Ordinal)) { 4 } else { 0 }
+        for ($index = $firstComponent; $index -lt $components.Length; $index++) {
+            if ($components[$index] -match '^(?:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])(?:\.|$)') { throw $failure }
+        }
+        return $value
+    }
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw $failure }
+    # Strip the filesystem qualifier before namespace validation, then restore
+    # it for PowerShell's provider resolution (also when currently in Registry).
+    $qualified = $false
+    foreach ($prefix in @('FileSystem::', 'Microsoft.PowerShell.Core\FileSystem::')) {
+        if ($Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $Path = $Path.Substring($prefix.Length)
+            $qualified = $true
+            break
+        }
+    }
+    # A raw extended DOS spelling is native too. Preserve that qualification
+    # before prefix removal, so it cannot be reinterpreted through a PSDrive.
+    $forceFileSystem = $qualified -or $Path.Replace('/', '\').StartsWith('\\', [StringComparison]::Ordinal)
+    $Path = & $normalizeNamespace $Path
+    # Provider-direct namespace locations can be damaged by PowerShell before
+    # its returned path reaches us. Resolve ordinary relative input against the
+    # canonical native base first. Keep Home expansion and mounted PSDrives on
+    # the provider API path so their existing semantics are preserved.
+    $current = $ExecutionContext.SessionState.Path.CurrentLocation
+    $homeRelative = $Path -eq '~' -or $Path.StartsWith('~\', [StringComparison]::Ordinal)
+    $relative = !$Path.StartsWith('\\', [StringComparison]::Ordinal) -and
+        $Path -notmatch '^[^\\:]+:' -and !$Path.Contains('::') -and !$homeRelative
+    $directFileSystem = $current.Provider.Name -eq 'FileSystem' -and $null -eq $current.Drive
+    if ($relative -and ($qualified -or $directFileSystem)) {
+        $basePath = if ($qualified) { $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath } else { $current.ProviderPath }
+        $basePath = & $normalizeNamespace $basePath
+        if ($Path.StartsWith('\', [StringComparison]::Ordinal)) {
+            $basePath = [IO.Path]::GetPathRoot($basePath)
+            $resolved = [IO.Path]::Combine($basePath, $Path.TrimStart('\'))
+        }
+        else { $resolved = [IO.Path]::Combine($basePath, $Path) }
+    }
+    else {
+        if ($forceFileSystem) { $Path = 'FileSystem::' + $Path }
+        $provider = $null
+        $drive = $null
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+            $Path, [ref]$provider, [ref]$drive)
+        if ($null -eq $provider -or $provider.Name -ne 'FileSystem') { throw $failure }
+        $resolved = & $normalizeNamespace $resolved
+        # Resolve a still-present named/relative drive exactly once, without
+        # reinterpreting an already resolved physical DOS path as a PSDrive.
+        if ($resolved -match '^[^\\:]+:' -and $resolved -cnotmatch '^[A-Za-z]:\\') {
+            $driveProvider = $null
+            $driveInfo = $null
+            $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+                $resolved, [ref]$driveProvider, [ref]$driveInfo)
+            if ($null -eq $driveProvider -or $driveProvider.Name -ne 'FileSystem' -or $null -eq $driveInfo) { throw $failure }
+            $resolved = & $normalizeNamespace $resolved
+            if ($resolved -cnotmatch '^[A-Za-z]:\\' -and !$resolved.StartsWith('\\', [StringComparison]::Ordinal)) { throw $failure }
+        }
+    }
+    $root = [IO.Path]::GetPathRoot($resolved)
+    if (!$root) {
+        $basePath = & $normalizeNamespace $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $resolved = [IO.Path]::Combine($basePath, $resolved)
+    }
+    elseif ($root.Length -eq 1) {
+        $basePath = & $normalizeNamespace $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $baseRoot = [IO.Path]::GetPathRoot($basePath)
+        $resolved = [IO.Path]::Combine($baseRoot, $resolved.TrimStart('\', '/'))
+    }
+    $fullPath = [IO.Path]::GetFullPath((& $normalizeNamespace $resolved))
+    # GetFullPath can itself turn DOS aliases into a device namespace. Nothing
+    # may rewrite the spelling after this final namespace validation.
+    return & $normalizeNamespace $fullPath
+}
+
+# Appx resolves wildcards and PSDrives even for native input. Qualify the
+# filesystem provider and escape wildcard syntax without changing native identity.
+function ConvertTo-DevAppxPath([string] $NativePath) {
+    return 'FileSystem::' + ($NativePath -replace '([`*?\[\]])', '`$1')
+}
 
 function Get-DevHostPlatform {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
@@ -14,19 +140,84 @@ function Get-DevHostPlatform {
     }
 }
 
+function Resolve-DevCppCompilerHost([string] $VCToolArchitecture) {
+    # Compiler selection belongs to the evaluated project, not to the OS or
+    # MSBuild executable's architecture. Never fill a gap with another host.
+    switch -CaseSensitive ($VCToolArchitecture) {
+        'NativeARM64' { return 'arm64' }
+        'Native64Bit' { return 'x64' }
+        'Native32Bit' { return 'x86' }
+        default { throw "The selected MSBuild compiler host is missing or unsupported: '$VCToolArchitecture'." }
+    }
+}
+
 function ConvertTo-DevProcessArgument([string] $Value) {
     # Start-Process joins its argument array; quote for Windows argv, including
     # backslashes immediately before a quote or the closing quote.
     return '"' + ([regex]::Replace($Value, '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Invoke-DevElevatedProcess([string] $Executable, [string[]] $Arguments) {
+function Invoke-DevNativeCapture([string] $Executable, [string[]] $Arguments, [string] $WorkingDirectory) {
+    # Discovery parses stdout only. PowerShell 5.1 turns redirected native stderr
+    # into terminating errors under Stop; merging it also corrupts JSON/version output.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Executable
+    $start.Arguments = ($Arguments | ForEach-Object { ConvertTo-DevProcessArgument $_ }) -join ' '
+    $start.WorkingDirectory = if ($WorkingDirectory) { [IO.Path]::GetFullPath($WorkingDirectory) } else { $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath }
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    try {
+        if (!$process.Start()) { throw "Cannot start native discovery: $Executable" }
+        # Drain both pipes concurrently before waiting, including when either
+        # stream exceeds the OS pipe buffer. No shell preference or exit state changes.
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        return [pscustomobject]@{ ExitCode = $process.ExitCode
+            Stdout = $stdout.GetAwaiter().GetResult(); Stderr = $stderr.GetAwaiter().GetResult() }
+    } finally { $process.Dispose() }
+}
+
+function Get-DevDotnetSdkVersion([string] $Repo, [string] $Executable = 'dotnet.exe') {
+    $result = Invoke-DevNativeCapture $Executable @('--version') $Repo
+    $version = $result.Stdout.Trim()
+    if ($result.ExitCode -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+        throw "Cannot determine the repository .NET SDK version ($($result.ExitCode)): $($result.Stdout) $($result.Stderr)"
+    }
+    return $version
+}
+
+function Invoke-DevElevatedProcess([string] $Executable, [string[]] $Arguments,
+    [switch] $AllowRebootRequired, [string] $RestartScript = 'Run-Dev.ps1') {
     $commandLine = ($Arguments | ForEach-Object { ConvertTo-DevProcessArgument $_ }) -join ' '
     $process = Start-Process -FilePath $Executable -ArgumentList $commandLine -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     try {
-        if ($process.ExitCode -in @(1641, 3010)) { throw 'Setup requires a Windows restart. Restart, then run Run-Dev.ps1 again.' }
-        if ($process.ExitCode -ne 0) { throw "Setup failed with exit code $($process.ExitCode)." }
+        $exitCode = $process.ExitCode
+        if ($exitCode -eq 1641 -or ($exitCode -eq 3010 -and !$AllowRebootRequired)) {
+            throw "Setup requires a Windows restart. Restart, then run $RestartScript again."
+        }
+        if ($exitCode -ne 0 -and !($exitCode -eq 3010 -and $AllowRebootRequired)) { throw "Setup failed with exit code $exitCode." }
+        # Preflight may prove installed tools usable despite 3010. Ordinary
+        # Run-Dev callers retain strict restart handling and no pipeline output.
+        if ($AllowRebootRequired) { return $exitCode }
     } finally { $process.Dispose() }
+}
+
+function New-DevHttpClient {
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [Net.Http.HttpClientHandler]::new()
+    try {
+        $handler.AllowAutoRedirect = $false
+        return [Net.Http.HttpClient]::new($handler, $true)
+    }
+    catch {
+        $handler.Dispose()
+        throw
+    }
 }
 
 function Save-DevDownload([string] $Uri, [string] $Path) {
@@ -34,11 +225,103 @@ function Save-DevDownload([string] $Uri, [string] $Path) {
     if (![uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$address) -or $address.Scheme -ne 'https') {
         throw 'Tool downloads require an absolute HTTPS address.'
     }
-    $null = New-Item -ItemType Directory -Path (Split-Path $Path -Parent) -Force
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw 'This operation requires a filesystem path in the ordinary DOS/UNC namespace.'
+    }
+    $qualifiedPath = if ($Path -match '^(?:[^\\/:]+[\\/])?[^\\/:]+::') {
+        $Path
+    }
+    else {
+        'FileSystem::' + $Path
+    }
+    $nativePath = Resolve-DevFileSystemPath $qualifiedPath
     Write-Host "Downloading $Uri"
-    # Windows PowerShell's per-chunk progress rendering substantially slows SDK ZIP downloads.
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Path
+    # Stream directly to a literal native file rather than Invoke-WebRequest -OutFile,
+    # whose Windows PowerShell 5.1 path qualification expands wildcards ([ / ]).
+    Add-Type -AssemblyName System.Net.Http
+    $client = New-DevHttpClient
+    $response = $null
+    $sourceStream = $null
+    $fileStream = $null
+    $tempPath = $null
+    try {
+        $maxRedirects = 50
+        $redirects = 0
+        $currentUri = $address
+        while ($true) {
+            $response = $client.GetAsync($currentUri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            $statusCode = if ($null -ne $response.PSObject.Properties['StatusCode'] -and $null -ne $response.StatusCode) { [int]$response.StatusCode } else { 0 }
+            $location = if ($null -ne $response.PSObject.Properties['Headers'] -and $null -ne $response.Headers) { $response.Headers.Location } else { $null }
+            if ($statusCode -in @(300, 301, 302, 303, 307, 308) -and $null -ne $location) {
+                $baseUri = if ($null -ne $response.PSObject.Properties['RequestMessage'] -and $null -ne $response.RequestMessage -and $null -ne $response.RequestMessage.RequestUri) {
+                    $response.RequestMessage.RequestUri
+                }
+                else {
+                    $currentUri
+                }
+                if ($baseUri.Scheme -ine 'https') {
+                    throw 'Tool downloads require an absolute HTTPS address.'
+                }
+                $nextUri = $null
+                if (![uri]::TryCreate($baseUri, $location, [ref]$nextUri) -or !$nextUri.IsAbsoluteUri -or
+                    $nextUri.Scheme -ine 'https' -or [string]::IsNullOrWhiteSpace($nextUri.Host)) {
+                    throw 'Tool downloads require an absolute HTTPS address.'
+                }
+                if ($redirects -ge $maxRedirects) {
+                    throw [Net.Http.HttpRequestException]::new("Too many automatic redirections were attempted ($maxRedirects).")
+                }
+                $previousResponse = $response
+                $response = $null
+                $previousRequest = $null
+                try { $previousRequest = $previousResponse.RequestMessage } catch {}
+                try { $previousResponse.Dispose() } catch {}
+                if ($null -ne $previousRequest) { try { $previousRequest.Dispose() } catch {} }
+                $currentUri = $nextUri
+                $redirects++
+                continue
+            }
+            break
+        }
+        $null = $response.EnsureSuccessStatusCode()
+        if ($null -ne $response.RequestMessage -and $null -ne $response.RequestMessage.RequestUri -and
+            $response.RequestMessage.RequestUri.Scheme -ine 'https') {
+            throw 'Tool downloads require an absolute HTTPS address.'
+        }
+        $sourceStream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $parent = [IO.Path]::GetDirectoryName($nativePath)
+        if ($parent) { [void][IO.Directory]::CreateDirectory($parent) }
+        $candidateTempPath = $nativePath + '.' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp'
+        $fileStream = [IO.File]::Open($candidateTempPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $tempPath = $candidateTempPath
+        $sourceStream.CopyTo($fileStream, 81920)
+        $fileStream.Flush()
+        $fileStream.Dispose()
+        $fileStream = $null
+        if ([IO.File]::Exists($nativePath)) {
+            [IO.File]::Replace($tempPath, $nativePath, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($tempPath, $nativePath)
+        }
+        $tempPath = $null
+    }
+    finally {
+        if ($null -ne $fileStream) { try { $fileStream.Dispose() } catch {} }
+        if ($null -ne $sourceStream) { try { $sourceStream.Dispose() } catch {} }
+        if ($null -ne $response) {
+            $finalRequest = $null
+            try { $finalRequest = $response.RequestMessage } catch {}
+            try { $response.Dispose() } catch {}
+            if ($null -ne $finalRequest) { try { $finalRequest.Dispose() } catch {} }
+        }
+        if ($null -ne $client) { try { $client.Dispose() } catch {} }
+        if ($tempPath) {
+            try {
+                if ([IO.File]::Exists($tempPath)) { [IO.File]::Delete($tempPath) }
+            }
+            catch {}
+        }
+    }
 }
 
 function Expand-DevArchive([string] $Archive, [string] $Destination) {
@@ -92,31 +375,29 @@ function Find-DevDotnet([string] $Repo, [string] $ToolsRoot) {
     $hostPlatform = Get-DevHostPlatform
     $command = Get-Command dotnet.exe -ErrorAction SilentlyContinue
     $candidates = @()
-    if (Test-Path -LiteralPath $ToolsRoot) {
-        $candidates += @(Get-ChildItem -LiteralPath $ToolsRoot -Directory -Filter 'dotnet-*' |
+    if (Test-Path -LiteralPath ('FileSystem::' + $ToolsRoot)) {
+        $candidates += @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $ToolsRoot) -Directory -Filter 'dotnet-*' |
             ForEach-Object { Join-Path $_.FullName 'dotnet.exe' })
     }
     if ($command) { $candidates += $command.Source }
     $candidates += Join-Path $env:ProgramFiles 'dotnet/dotnet.exe'
     foreach ($candidate in $candidates | Select-Object -Unique) {
-        if (!(Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-        Push-Location -LiteralPath $Repo
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $candidate) -PathType Leaf)) { continue }
         try {
             # MSBuild and the AOT compiler must use the native host SDK, even when
             # an emulated dotnet.exe happens to be first on PATH.
             if ((Get-DevBinaryPlatform $candidate) -ne $hostPlatform) { continue }
-            $version = & $candidate --version 2>&1
-            if ($LASTEXITCODE -eq 0 -and ($version -join '').Trim() -match '^\d+\.\d+\.\d+$') {
-                return [pscustomobject]@{ Path = $candidate; Version = ($version -join '').Trim() }
+            $version = Get-DevDotnetSdkVersion $Repo $candidate
+            if ($version -match '^\d+\.\d+\.\d+$') {
+                return [pscustomobject]@{ Path = $candidate; Version = $version }
             }
         } catch { Write-Verbose "SDK at $candidate is not usable: $_" }
-        finally { Pop-Location }
     }
     return $null
 }
 
 function Install-DevDotnet([string] $Repo, [string] $ToolsRoot, [string] $Platform) {
-    $required = (Get-Content -LiteralPath (Join-Path $Repo 'global.json') -Raw | ConvertFrom-Json).sdk
+    $required = (Get-Content -LiteralPath ('FileSystem::' + (Join-Path $Repo 'global.json')) -Raw | ConvertFrom-Json).sdk
     if ($required.rollForward -ne 'latestPatch' -or $required.allowPrerelease) {
         throw 'The automatic SDK installer expects the repository stable/latestPatch global.json policy.'
     }
@@ -125,15 +406,22 @@ function Install-DevDotnet([string] $Repo, [string] $ToolsRoot, [string] $Platfo
     $download = Get-DevSdkDownload $metadata $version $Platform
     $archive = Join-Path $ToolsRoot "dotnet-$($download.Version)-$Platform.zip"
     Save-DevDownload $download.Url $archive
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ine $download.Hash) { throw '.NET SDK SHA-512 verification failed.' }
+    if ((Get-FileHash -LiteralPath ('FileSystem::' + $archive) -Algorithm SHA512).Hash -ine $download.Hash) { throw '.NET SDK SHA-512 verification failed.' }
     $destination = Join-Path $ToolsRoot ("dotnet-$($download.Version)-$Platform-" + [Guid]::NewGuid().ToString('N'))
     Expand-DevArchive $archive $destination
     return Find-DevDotnet $Repo $ToolsRoot
 }
 
+function Get-DevUwpCppComponentGroup([string] $ProductId) {
+    if ($ProductId -eq 'Microsoft.VisualStudio.Product.BuildTools') {
+        return 'Microsoft.VisualStudio.ComponentGroup.UWP.VC.BuildTools'
+    }
+    return 'Microsoft.VisualStudio.ComponentGroup.UWP.VC'
+}
+
 function Get-DevBuildComponents([string] $Platform) {
     @('Microsoft.VisualStudio.Workload.UniversalBuildTools',
-        'Microsoft.VisualStudio.ComponentGroup.UWP.VC.BuildTools',
+        (Get-DevUwpCppComponentGroup 'Microsoft.VisualStudio.Product.BuildTools'),
         'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
         'Microsoft.VisualStudio.Component.Windows11SDK.26100')
     if ($Platform -eq 'ARM64') {
@@ -144,11 +432,13 @@ function Get-DevBuildComponents([string] $Platform) {
 
 function Get-DevVSInstances {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-    if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) { return @() }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $vswhere) -PathType Leaf)) { return @() }
     # Include existing instances so installation can add components in place.
-    $json = & $vswhere -all -products '*' -version '[18.0,19.0)' -format json
-    if ($LASTEXITCODE -ne 0) { throw 'Visual Studio Installer discovery failed.' }
-    return @($json -join "`n" | ConvertFrom-Json)
+    $result = Invoke-DevNativeCapture $vswhere @('-all', '-products', '*', '-version', '[18.0,19.0)', '-format', 'json')
+    if ($result.ExitCode -ne 0) { throw "Visual Studio Installer discovery failed: $($result.Stderr)" }
+    # Assign before enumeration: PS5.1 emits a JSON array as one pipeline item.
+    $instances = $result.Stdout | ConvertFrom-Json
+    return @($instances)
 }
 
 function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatform) {
@@ -157,12 +447,14 @@ function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatf
         $root = $instance.installationPath
         $hostFolder = if ($HostPlatform -eq 'ARM64') { 'arm64/' } else { '' }
         $msbuild = Join-Path $root "MSBuild/Current/Bin/${hostFolder}MSBuild.exe"
-        if (!(Test-Path -LiteralPath $msbuild -PathType Leaf)) { continue }
+        if (!(Test-Path -LiteralPath ('FileSystem::' + $msbuild) -PathType Leaf)) { continue }
         $nativePlatform = if ($Platform -eq 'x86') { 'Win32' } else { $Platform }
         try {
-            $output = & $msbuild (Join-Path $Repo 'src/Notepads.Editor/WinUIEditor/Notepads.Editor.vcxproj') /nologo /v:q /p:Configuration=Release "/p:Platform=$nativePlatform" /getProperty:MSBuildVersion,PlatformToolset,VCToolsInstallDir,VCTargetsPath,WindowsSdkDir,WindowsTargetPlatformVersion 2>&1
-            if ($LASTEXITCODE -ne 0) { throw ($output -join "`n") }
-            $properties = ($output -join "`n" | ConvertFrom-Json).Properties
+            $result = Invoke-DevNativeCapture $msbuild @((Join-Path $Repo 'src/Notepads.Editor/WinUIEditor/Notepads.Editor.vcxproj'),
+                '/nologo', '/v:q', '/p:Configuration=Release', "/p:Platform=$nativePlatform",
+                '/getProperty:MSBuildVersion,PlatformToolset,VCToolsInstallDir,VCTargetsPath,WindowsSdkDir,WindowsTargetPlatformVersion,VCToolArchitecture') $Repo
+            if ($result.ExitCode -ne 0) { throw "MSBuild discovery failed ($($result.ExitCode)): $($result.Stdout) $($result.Stderr)" }
+            $properties = ($result.Stdout | ConvertFrom-Json).Properties
             # SDK 10.0.404's minimumMSBuildVersion is 18.0.0.
             if ([version]$properties.MSBuildVersion -lt [version]'18.0.0') {
                 throw '.NET SDK 10.0.404 requires MSBuild 18.0 or later. Update Visual Studio / Build Tools 2026.'
@@ -174,7 +466,7 @@ function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatf
                 }
             }
             if ($properties.PlatformToolset -ne 'v145') { throw 'The v145 toolset is required.' }
-            $compilerHost = $HostPlatform.ToLowerInvariant()
+            $compilerHost = Resolve-DevCppCompilerHost $properties.VCToolArchitecture
             $target = $Platform.ToLowerInvariant()
             $sdk = $properties.WindowsTargetPlatformVersion
             $required = @(
@@ -184,7 +476,7 @@ function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatf
                 (Join-Path $properties.VCToolsInstallDir "lib/$target/uwp/vccorlib.lib"),
                 (Join-Path $properties.WindowsSdkDir "Include/$sdk/um/Windows.h"),
                 (Join-Path $properties.WindowsSdkDir "Lib/$sdk/um/$target/kernel32.lib"))
-            foreach ($file in $required) { if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" } }
+            foreach ($file in $required) { if (!(Test-Path -LiteralPath ('FileSystem::' + $file) -PathType Leaf)) { throw "Missing $file" } }
             return [pscustomobject]@{ Path = $msbuild; Installation = $root; Version = $instance.installationVersion }
         } catch { Write-Host "Incomplete build tools at ${root}: $_" }
     }
@@ -194,7 +486,14 @@ function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatf
 function Install-DevBuildTools([string] $ToolsRoot, [string] $Platform) {
     $bootstrapper = Join-Path $ToolsRoot 'vs_BuildTools.exe'
     Save-DevDownload 'https://aka.ms/vs/18/stable/vs_BuildTools.exe' $bootstrapper
-    $signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+    # Security performs another provider lookup after resolving LiteralPath.
+    # Canonicalize ordinary aliases before using an extended physical spelling,
+    # so both lookups verify the same file that native execution will open.
+    $bootstrapper = Resolve-DevFileSystemPath ('FileSystem::' + $bootstrapper)
+    $signaturePath = if ($bootstrapper.StartsWith('\\', [StringComparison]::Ordinal)) {
+        '\\?\UNC\' + $bootstrapper.Substring(2)
+    } else { '\\?\' + $bootstrapper }
+    $signature = Get-AuthenticodeSignature -LiteralPath ('FileSystem::' + $signaturePath)
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)O=Microsoft Corporation(,|$)') {
         throw 'Build Tools bootstrapper does not have a valid Microsoft signature.'
     }
@@ -237,7 +536,7 @@ function Invoke-DevNativeLogged([string] $Executable, [string[]] $Arguments, [st
     $previousExitCode = Get-Variable LASTEXITCODE -Scope Global -ValueOnly -ErrorAction Ignore
     try {
         $global:LASTEXITCODE = $null
-        & $Executable @Arguments 2>&1 | Out-File -LiteralPath $Log -ErrorAction Stop
+        & $Executable @Arguments 2>&1 | Out-File -LiteralPath ('FileSystem::' + $Log) -ErrorAction Stop
         if ($null -eq $global:LASTEXITCODE) { throw "No native exit code from $Executable. See $Log" }
         return $global:LASTEXITCODE
     }
@@ -247,7 +546,7 @@ function Invoke-DevNativeLogged([string] $Executable, [string[]] $Arguments, [st
 function Build-DevDocumentAssetBroker([string] $MSBuild, [string] $Repo, [string] $Platform, [string] $Output) {
     $nativePlatform = if ($Platform -eq 'x86') { 'Win32' } else { $Platform }
     $directory = [IO.Path]::GetFullPath($Output).TrimEnd('\') + '\'
-    $null = New-Item -ItemType Directory -Path $directory -Force
+    $null = New-Item -ItemType Directory -Path ('FileSystem::' + $directory) -Force
     $log = Join-Path $directory 'desktop-bridge.log'
     $project = Join-Path $Repo 'src/Notepads.DocumentAssets/Notepads.DocumentAssets.vcxproj'
     # A forward slash preserves the directory suffix through PS5's native quoting.
@@ -256,7 +555,7 @@ function Build-DevDocumentAssetBroker([string] $MSBuild, [string] $Repo, [string
         '/p:Configuration=Release', "/p:Platform=$nativePlatform", "/p:OutDir=$outputArgument") $log
     if ($code -ne 0) { throw "Desktop bridge build failed ($code). See $log" }
     $exe = Join-Path $directory 'Notepads.DocumentAssets.exe'
-    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Desktop bridge executable is missing: $exe" }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $exe) -PathType Leaf)) { throw "Desktop bridge executable is missing: $exe" }
     return $exe
 }
 
@@ -291,9 +590,9 @@ function Assert-DevNativeImage([IO.Stream] $Stream, [string] $Name, [string] $Ar
 
 function Add-DevDocumentAssetBroker([string] $Layout, [string] $Executable) {
     $name = 'Notepads.DocumentAssets.exe'
-    if (!(Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "Desktop bridge executable is missing: $Executable" }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $Executable) -PathType Leaf)) { throw "Desktop bridge executable is missing: $Executable" }
     $manifestPath = Join-Path $Layout 'AppxManifest.xml'
-    [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw
+    [xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + $manifestPath) -Raw
     $package = $manifest.DocumentElement
     Assert-DevNativeImage ([IO.File]::OpenRead($Executable)) $name $package.Identity.ProcessorArchitecture
     $application = $package.Applications.Application
@@ -317,7 +616,7 @@ function Add-DevDocumentAssetBroker([string] $Layout, [string] $Executable) {
         $package.SetAttribute('xmlns:desktop', $desktop)
         $package.SetAttribute('IgnorableNamespaces', ($package.GetAttribute('IgnorableNamespaces') + ' desktop').Trim())
     }
-    Copy-Item -LiteralPath $Executable -Destination (Join-Path $Layout $name)
+    Copy-Item -LiteralPath ('FileSystem::' + $Executable) -Destination ('FileSystem::' + (Join-Path $Layout $name))
     $manifest.Save($manifestPath)
 }
 
@@ -346,7 +645,7 @@ try {
 }
 
 function Find-DevFrameworkPackage($Dependency, [string] $PackageRoot, [string] $Platform) {
-    foreach ($file in Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Filter '*.appx') {
+    foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + $PackageRoot) -Recurse -File -Force -Filter '*.appx') {
         $identity = (Read-DevPackageManifest $file.FullName).Package.Identity
         if ($identity.Name -eq $Dependency.Name -and $identity.Publisher -eq $Dependency.Publisher -and
             $identity.ProcessorArchitecture -in @($Platform, 'neutral') -and
@@ -358,9 +657,9 @@ function Find-DevFrameworkPackage($Dependency, [string] $PackageRoot, [string] $
 function Register-DevLayout([string] $Layout, [string] $PackageRoot, [string] $Platform,
     [ValidateSet('Notepads-Dev', '19282JackieLiu.Notepads-Beta')][string] $Name = 'Notepads-Dev') {
     $manifestPath = Join-Path $Layout 'AppxManifest.xml'
-    [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw
+    [xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + $manifestPath) -Raw
     Assert-DevManifest $manifest $Platform $Name
-    if (!(Test-Path -LiteralPath (Join-Path $Layout 'Notepads.exe') -PathType Leaf)) { throw 'The development layout is missing Notepads.exe.' }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $Layout 'Notepads.exe')) -PathType Leaf)) { throw 'The development layout is missing Notepads.exe.' }
     $dependencyPaths = @()
     foreach ($dependency in $manifest.Package.Dependencies.PackageDependency) {
         $installed = @(Get-AppxPackage -Name $dependency.Name | Where-Object {
@@ -381,10 +680,10 @@ function Register-DevLayout([string] $Layout, [string] $PackageRoot, [string] $P
         $siblings = @($dependencyPaths | Where-Object {
             $_ -ne $path -and (Read-DevPackageManifest $_).Package.Identity.Name -in $required
         })
-        if ($siblings.Count) { Add-AppxPackage -Path $path -DependencyPath $siblings }
-        else { Add-AppxPackage -Path $path }
+        if ($siblings.Count) { Add-AppxPackage -Path (ConvertTo-DevAppxPath $path) -DependencyPath @($siblings | ForEach-Object { ConvertTo-DevAppxPath $_ }) }
+        else { Add-AppxPackage -Path (ConvertTo-DevAppxPath $path) }
     }
-    Add-AppxPackage -Register $manifestPath
+    Add-AppxPackage -Register (ConvertTo-DevAppxPath $manifestPath)
     $registered = Get-AppxPackage -Name $Name | Where-Object {
         $_.Publisher -eq $manifest.Package.Identity.Publisher -and $_.Architecture -ieq $Platform -and
         [IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -ieq [IO.Path]::GetFullPath($Layout).TrimEnd('\')

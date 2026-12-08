@@ -8,9 +8,11 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
 . (Join-Path $repo 'scripts/PackagedAppProcess.ps1')
-Add-Type -Path (Join-Path $repo 'scripts/IsolatedTestProcess.cs')
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+Add-Type -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/IsolatedTestProcess.cs'))
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $checks = [Collections.Generic.List[string]]::new()
 
 function Verify-Exit([string] $Name, $Process, [string] $ExpectedError, [bool] $Requested, [bool] $Closed = $false) {
@@ -23,7 +25,7 @@ function Verify-Exit([string] $Name, $Process, [string] $ExpectedError, [bool] $
     catch { $failure = $_ }
     if (($ExpectedError -and (!$failure -or $failure.ToString() -notlike $ExpectedError)) -or
         (!$ExpectedError -and $failure)) { throw "Incorrect exit outcome for ${Name}: $failure" }
-    $records = @(Get-Content -LiteralPath $path | ConvertFrom-Json)
+    $records = @(Get-Content -LiteralPath ('FileSystem::' + $path) | ConvertFrom-Json)
     $status = if ($ExpectedError) { 'FAIL' } else { 'PASS' }
     if ($records.Count -ne 1 -or $records[0].Status -ne $status -or
         $records[0].TerminationRequested -ne $Requested -or $records[0].CloseRequested -ne $Closed -or
@@ -35,7 +37,7 @@ function Verify-Exit([string] $Name, $Process, [string] $ExpectedError, [bool] $
     if (!$ExpectedError) {
         # Later closes still enumerate retained handles from earlier launches.
         Stop-PackagedAppProcesses @($Process) $completed $path 'repeated close'
-        if (@(Get-Content -LiteralPath $path).Count -ne 1) { throw 'An already validated exit was processed twice.' }
+        if (@(Get-Content -LiteralPath ('FileSystem::' + $path)).Count -ne 1) { throw 'An already validated exit was processed twice.' }
     }
     $checks.Add($Name)
 }
@@ -89,5 +91,5 @@ foreach ($case in @(
     Verify-Exit $case.Name $fixture $case.Error $true
 }
 
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json')
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json'))
 Write-Output "PASS: packaged process exit contracts ($($checks.Count) checks)."

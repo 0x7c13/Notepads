@@ -6,7 +6,9 @@
 param([Parameter(Mandatory)][string] $EvidenceRoot)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-$null = New-Item -ItemType Directory -Path $EvidenceRoot -Force
+. (Join-Path $repo 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
+$EvidenceRoot = Resolve-OrdinaryFileSystemPath $EvidenceRoot
+$null = New-Item -ItemType Directory -Path ('FileSystem::' + $EvidenceRoot) -Force
 $tokens = $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $repo 'scripts/Test-InternationalKeyboard.ps1'), [ref]$tokens, [ref]$parseErrors)
@@ -52,5 +54,5 @@ foreach ($failure in @('', 'restore', 'receipt', 'stop')) {
         $checks.Add(@{ Failure = $failure; Events = @($script:events); Error = $errorText })
     } $failure
 }
-$checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'verified-cases.json')
+$checks | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'verified-cases.json'))
 Write-Output "PASS: international keyboard cleanup contracts ($($checks.Count) cases; inert OS input)."

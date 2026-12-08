@@ -3,6 +3,7 @@
 #  See LICENSE.txt in the project root for license information.
 # ---------------------------------------------------------------------------------------------
 
+#requires -Version 7.4
 param(
     [ValidateSet('Unit', 'Integration', 'All')] [string] $Suite = 'Unit',
     [string[]] $Group = @(),
@@ -17,6 +18,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TestBuildIdentity.ps1')
+. (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
 $repo = Split-Path $PSScriptRoot -Parent
 $integration = Join-Path $repo 'tests/IntegrationTests/IntegrationTests.csproj'
 $groups = [ordered]@{
@@ -141,15 +143,23 @@ if ($Suite -ne 'Unit') {
     }
 }
 if (('Package' -in $selected -or 'PackagedApp' -in $selected) -and !$PackagePath) { throw '-Group Package/PackagedApp requires -PackagePath pointing to the actual packaged product.' }
+if ($PackagePath) {
+    if ($Suite -eq 'Unit' -or ('Package' -notin $selected -and 'PackagedApp' -notin $selected)) {
+        throw '-PackagePath requires -Suite Integration/All and -Group Package/PackagedApp.'
+    }
+    if ('PackagedApp' -in $selected -and $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'Packaged app tests require a disposable GitHub-hosted runner.'
+    }
+    $PackagePath = Resolve-FileSystemLeafPath $PackagePath 'PackagePath requires a filesystem package file.'
+}
 if ($LongLineInputPath) {
     if ($Suite -eq 'Unit' -or 'LongLinePerformance' -notin $selected) {
         throw '-LongLineInputPath requires -Suite Integration/All and -Group LongLinePerformance.'
     }
-    if (!(Test-Path -LiteralPath $LongLineInputPath -PathType Leaf)) { throw "Long-line input file is missing: $LongLineInputPath" }
-    $LongLineInputPath = (Resolve-Path -LiteralPath $LongLineInputPath).Path
+    $LongLineInputPath = Resolve-FileSystemLeafPath $LongLineInputPath ("Long-line input file is missing: $LongLineInputPath")
 }
 $reportRoot = Join-Path $repo ('artifacts/test-runs/' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $reportRoot -Force | Out-Null
+New-Item -ItemType Directory -Path ('FileSystem::' + $reportRoot) -Force | Out-Null
 $reports = [Collections.Generic.List[object]]::new()
 $built = @{}
 
@@ -159,7 +169,7 @@ function Get-TestMSBuild {
     if (!$installation) { throw 'Visual Studio 2026 18.0 or later with UWP/native build tools is required by .NET SDK 10.0.404.' }
     $hostDirectory = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64') { 'arm64/' } else { '' }
     $build = Join-Path $installation "MSBuild/Current/Bin/${hostDirectory}MSBuild.exe"
-    if (!(Test-Path -LiteralPath $build)) { throw "MSBuild is missing: $build" }
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $build))) { throw "MSBuild is missing: $build" }
     return $build
 }
 
@@ -174,13 +184,13 @@ function Ensure-TestBuild([string] $Profile, [string] $BuildConfiguration = $Con
         Write-Host "BUILD $Profile ($BuildConfiguration, $buildPlatform)"
         Write-Host "  Log: $log"
         if ($Profile -eq 'Unit') {
-            & dotnet build (Join-Path $repo 'tests/UnitTests/UnitTests.csproj') -c $BuildConfiguration --nologo *> $log
+            & dotnet build (Join-Path $repo 'tests/UnitTests/UnitTests.csproj') -c $BuildConfiguration --nologo *>&1 | Out-File -LiteralPath ('FileSystem::' + $log)
         }
         elseif ($Profile -eq 'Headless') {
-            & dotnet build $integration -c $BuildConfiguration /p:IntegrationHost=Headless --nologo *> $log
+            & dotnet build $integration -c $BuildConfiguration /p:IntegrationHost=Headless --nologo *>&1 | Out-File -LiteralPath ('FileSystem::' + $log)
         }
         elseif ($Profile -eq 'DragPeer') {
-            & dotnet build (Join-Path $repo 'tests/IntegrationTests/Support/DragDrop.Peer/DragDrop.Peer.csproj') -c $BuildConfiguration -r ('win-' + $Platform.ToLowerInvariant()) --nologo *> $log
+            & dotnet build (Join-Path $repo 'tests/IntegrationTests/Support/DragDrop.Peer/DragDrop.Peer.csproj') -c $BuildConfiguration -r ('win-' + $Platform.ToLowerInvariant()) --nologo *>&1 | Out-File -LiteralPath ('FileSystem::' + $log)
         }
         else {
             $msbuild = Get-TestMSBuild
@@ -196,7 +206,7 @@ function Ensure-TestBuild([string] $Profile, [string] $BuildConfiguration = $Con
             $priorPath = $env:PATH
             try {
                 $env:PATH = (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer') + ';' + $priorPath
-                & $msbuild $project @buildArguments *> $log
+                & $msbuild $project @buildArguments *>&1 | Out-File -LiteralPath ('FileSystem::' + $log)
             }
             finally { $env:PATH = $priorPath }
         }
@@ -210,19 +220,39 @@ function Invoke-ReportedTest([string] $Name, [scriptblock] $Action) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $entry = [ordered]@{ Name = $Name; Status = 'RUNNING'; DurationMilliseconds = 0; Error = $null }
     $reports.Add($entry)
+    $primaryFailure = $null
+    $reportError = $null
     try {
         Write-Host "RUN $Name"
         & $Action
         $entry.Status = 'PASS'
     }
-    catch { $entry.Status = 'FAIL'; $entry.Error = $_.ToString(); throw }
+    catch {
+        $primaryFailure = $_
+        $entry.Status = 'FAIL'
+        $entry.Error = $primaryFailure.ToString()
+    }
     finally {
         $entry.DurationMilliseconds = $watch.ElapsedMilliseconds
-        $reports | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $reportRoot 'results.json') -Encoding utf8
+        try { $reports | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $reportRoot 'results.json')) -Encoding utf8 }
+        catch {
+            $reportError = $_
+            if (!$primaryFailure) {
+                $entry.Status = 'FAIL'
+                $entry.Error = $reportError.ToString()
+            }
+        }
         Write-Output "$($entry.Status) $Name ($($entry.DurationMilliseconds) ms)"
     }
+    if ($primaryFailure) {
+        if ($reportError) { Write-Warning "Could not write test results.json for ${Name}: $reportError" }
+        throw $primaryFailure
+    }
+    if ($reportError) { throw $reportError }
 }
 
+$primaryFailure = $null
+$reportError = $null
 try {
     if ($Suite -ne 'Integration') {
         Invoke-ReportedTest 'Unit' {
@@ -233,7 +263,7 @@ try {
             $arguments += @('--', 'RunConfiguration.TreatNoTestsAsError=true')
             & dotnet @arguments
             if ($LASTEXITCODE -ne 0) { throw "Unit tests failed or selected no cases ($LASTEXITCODE)." }
-            [xml] $trx = Get-Content -LiteralPath (Join-Path $reportRoot 'unit.trx')
+            [xml] $trx = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $reportRoot 'unit.trx'))
             if ([int]$trx.TestRun.ResultSummary.Counters.executed -lt 1) { throw 'The unit selection executed no cases.' }
         }
     }
@@ -257,7 +287,7 @@ try {
                     $appConfiguration = if ($spec.Configuration) { $spec.Configuration } else { $Configuration }
                     Ensure-TestBuild App $appConfiguration
                     $parameters = @{ Platform = $Platform; Configuration = $appConfiguration; TimeoutSeconds = $TimeoutSeconds }
-                    if ($name -eq 'LongLinePerformance' -and $LongLineInputPath) { $parameters.LongLineInputPath = $LongLineInputPath }
+                    if ($name -eq 'LongLinePerformance' -and $LongLineInputPath) { $parameters.LongLineInputPath = 'FileSystem::' + $LongLineInputPath }
                     if ($spec.Lease) { $parameters.LeaseProbe = $true } else { $parameters.TestArguments = @($spec.Arguments) }
                     & (Join-Path $PSScriptRoot 'Test-IsolatedUwp.ps1') @parameters
                 }
@@ -275,20 +305,20 @@ try {
                     if ($LASTEXITCODE -ne 0) { throw "Native x64 helper failed: $name" }
                 }
                 elseif ($name -eq 'Runner') {
-                    & (Join-Path $repo 'tests/IntegrationTests/Support/RunnerContracts.ps1') -EvidenceRoot (Join-Path $reportRoot 'runner')
+                    & (Join-Path $repo 'tests/IntegrationTests/Support/RunnerContracts.ps1') -EvidenceRoot ('FileSystem::' + (Join-Path $reportRoot 'runner'))
                 }
                 elseif ($name -eq 'Headers') {
                     & (Join-Path $PSScriptRoot 'Test-Headers.ps1')
-                    & (Join-Path $repo 'tests/IntegrationTests/Support/HeaderContracts.ps1') -EvidenceRoot (Join-Path $reportRoot 'headers')
+                    & (Join-Path $repo 'tests/IntegrationTests/Support/HeaderContracts.ps1') -EvidenceRoot ('FileSystem::' + (Join-Path $reportRoot 'headers'))
                 }
                 elseif ($name -eq 'Localization') {
                     & (Join-Path $PSScriptRoot 'Test-Localization.ps1')
-                    & (Join-Path $repo 'tests/IntegrationTests/Support/LocalizationContracts.ps1') -EvidenceRoot (Join-Path $reportRoot 'localization')
+                    & (Join-Path $repo 'tests/IntegrationTests/Support/LocalizationContracts.ps1') -EvidenceRoot ('FileSystem::' + (Join-Path $reportRoot 'localization'))
                 }
-                elseif ($name -eq 'Package') { & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path $PackagePath }
+                elseif ($name -eq 'Package') { & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path ('FileSystem::' + $PackagePath) }
                 elseif ($name -eq 'PackagedApp') {
                     if ($Platform -ne 'x64') { throw 'PackagedApp currently validates x64 on a hosted desktop.' }
-                    & (Join-Path $PSScriptRoot 'Test-PackagedApp.ps1') -PackagePath $PackagePath
+                    & (Join-Path $PSScriptRoot 'Test-PackagedApp.ps1') -PackagePath ('FileSystem::' + $PackagePath)
                 }
                 elseif ($spec.Profile -eq 'Desktop') {
                     if ($Configuration -ne 'Release') { throw 'Desktop probes require the Release AOT app.' }
@@ -310,6 +340,7 @@ try {
         }
     }
 }
+catch { $primaryFailure = $_ }
 finally {
     if ($Suite -ne 'Unit') {
         foreach ($name in $selected) {
@@ -317,7 +348,13 @@ finally {
                 $reports.Add([ordered]@{ Name = $name; Status = 'NOT_RUN'; DurationMilliseconds = 0; Error = 'Earlier selected group failed.' })
             }
         }
-        $reports | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $reportRoot 'results.json') -Encoding utf8
+        try { $reports | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $reportRoot 'results.json')) -Encoding utf8 }
+        catch { $reportError = $_ }
     }
     Write-Output "Test report: $reportRoot"
 }
+if ($primaryFailure) {
+    if ($reportError) { Write-Warning "Could not write final test results.json: $reportError" }
+    throw $primaryFailure
+}
+if ($reportError) { throw $reportError }

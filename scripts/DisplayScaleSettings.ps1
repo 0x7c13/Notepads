@@ -78,6 +78,7 @@ function Set-DisplayScalePercent($Settings, [int] $Percent) {
     $combo = Get-DisplayScaleCombo $Settings
     $expand = [Windows.Automation.ExpandCollapsePattern] $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
     $expand.Expand()
+    $selectFailed = $false
     try {
         $items = $combo.FindAll([Windows.Automation.TreeScope]::Descendants,
             [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::ListItem))
@@ -85,7 +86,14 @@ function Set-DisplayScalePercent($Settings, [int] $Percent) {
         if ($matches.Count -ne 1) { throw "The display does not offer exactly one $Percent% scale option." }
         ([Windows.Automation.SelectionItemPattern] $matches[0].GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)).Select()
     }
-    finally { $expand.Collapse() }
+    catch { $selectFailed = $true; throw }
+    finally {
+        try { $expand.Collapse() }
+        catch {
+            if (!$selectFailed) { throw }
+            Write-Warning "Could not collapse display scale combo after failure: $_"
+        }
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     do {
         if ((Get-DisplayScalePercent $Settings) -eq $Percent) { return }

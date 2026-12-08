@@ -8,9 +8,12 @@
 param([string] $EvidenceRoot = '', [string] $ValidatorPath, [string] $ModuleAttributesPath)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
-if (!$ValidatorPath) { $ValidatorPath = Join-Path $repo 'src/Notepads.Markdown/scripts/Test-FixedAssets.ps1' }
-if (!$EvidenceRoot) { $EvidenceRoot = Join-Path $repo ('artifacts/markdown-asset-contracts/' + [Guid]::NewGuid().ToString('N')) }
-$EvidenceRoot = [IO.Path]::GetFullPath($EvidenceRoot)
+. (Join-Path $repo 'scripts/DevBuildTools.ps1')
+if (!$ValidatorPath) { $ValidatorPath = 'FileSystem::' + (Join-Path $repo 'src/Notepads.Markdown/scripts/Test-FixedAssets.ps1') }
+$ValidatorPath = Resolve-DevFileSystemPath $ValidatorPath
+if ($ModuleAttributesPath) { $ModuleAttributesPath = Resolve-DevFileSystemPath $ModuleAttributesPath }
+if (!$EvidenceRoot) { $EvidenceRoot = 'FileSystem::' + (Join-Path $repo ('artifacts/markdown-asset-contracts/' + [Guid]::NewGuid().ToString('N'))) }
+$EvidenceRoot = Resolve-DevFileSystemPath $EvidenceRoot
 $module = Join-Path ([IO.Path]::GetFullPath($EvidenceRoot)) 'module'
 $checks = [Collections.Generic.List[string]]::new()
 foreach ($relative in @('build', 'third-party-notices/NativeSvg/fixture-1.0.0',
@@ -32,9 +35,10 @@ function Expect-AssetRejection([string] $Name, [string] $Message, [scriptblock] 
     }
     $checks.Add($Name)
 }
-function Invoke-AssetValidation([string] $Check = 'All', [string] $Layout = '') {
+function Invoke-AssetValidation([string] $Check = 'All', [string] $Layout = '', [string] $Root = $module) {
+    if (!$PSBoundParameters.ContainsKey('Root')) { $Root = 'FileSystem::' + $Root }
     # Fixed fixture identities, independent of each mutation below; canonical member rows are documented in the validator.
-    & $ValidatorPath -ModuleRoot $module -Check $Check -DeploymentRoot $Layout -ExpectedRequiredCount 1 -ExpectedWorkloadCount 1 `
+    & $ValidatorPath -ModuleRoot $Root -Check $Check -DeploymentRoot $Layout -ExpectedRequiredCount 1 -ExpectedWorkloadCount 1 `
         -ExpectedPrimaryNoticeCount 2 -ExpectedPrimaryMembershipSha256 '27AF12405AB983523341069B17D22E947839D1AE2BDA603CD70955FB0862D7E0' `
         -ExpectedSupplementalPackageCount 1 -ExpectedSupplementalNoticeCount 1
 }
@@ -44,8 +48,8 @@ $workload = Join-Path $module 'tests/fixtures/m1/inputs/workload.bin'
 Write-Fixture $required "abc`n"
 Write-Fixture $workload "workload`n"
 $indexPath = Join-Path $module 'crates/markdown-core/tests/source-baseline-index.tsv'
-$index = "required`trequired`tinputs/required.bin`t4`t$((Get-FileHash -LiteralPath $required -Algorithm SHA256).Hash)`ttrue`n" +
-    "workload`tworkload`tinputs/workload.bin`t9`t$((Get-FileHash -LiteralPath $workload -Algorithm SHA256).Hash)`ttrue`n"
+$index = "required`trequired`tinputs/required.bin`t4`t$((Get-FileHash -LiteralPath ('FileSystem::' + $required) -Algorithm SHA256).Hash)`ttrue`n" +
+    "workload`tworkload`tinputs/workload.bin`t9`t$((Get-FileHash -LiteralPath ('FileSystem::' + $workload) -Algorithm SHA256).Hash)`ttrue`n"
 Write-Fixture $indexPath $index
 $records = @()
 foreach ($name in @('LICENSE', 'COPYRIGHT')) {
@@ -53,7 +57,7 @@ foreach ($name in @('LICENSE', 'COPYRIGHT')) {
     $path = Join-Path $module $relative
     Write-Fixture $path "fixed $name fixture`n"
     $records += [ordered]@{ path = $relative; upstream_path = "vendor/svg-bounded/dependencies/fixture-1.0.0/$name";
-        bytes = (Get-Item -LiteralPath $path).Length; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+        bytes = (Get-Item -LiteralPath ('FileSystem::' + $path)).Length; sha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $path) -Algorithm SHA256).Hash }
 }
 $inventoryPath = Join-Path $module 'third-party-notices/NativeSvg/dependency-notices.json'
 $inventory = @{ packages = @(@{ name = 'fixture'; version = '1.0.0'; notices = @($records) }) }
@@ -73,7 +77,7 @@ $supplementInventoryPath = Join-Path $module 'third-party-notices/NativeSvg/supp
 $supplementInventory = @{ format_version = 1; packages = @(@{ name = 'supplement'; version = '1.0.0';
     source = 'registry+https://github.com/rust-lang/crates.io-index'; registry_archive_sha256 = $registryChecksum;
     notices = @(@{ path = 'third-party-notices/NativeSvg/supplement-1.0.0/LICENSE';
-    bytes = $supplementBytes.Length; sha256 = (Get-FileHash -LiteralPath $supplementNotice -Algorithm SHA256).Hash }) }) }
+    bytes = $supplementBytes.Length; sha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $supplementNotice) -Algorithm SHA256).Hash }) }) }
 Write-JsonFixture $supplementInventoryPath $supplementInventory
 $liveModule = Join-Path $repo 'src/Notepads.Markdown'
 $noteFolders = @('MarkdownCore/code-syntaxes', 'MarkdownCore/front-matter-toml', 'EmojiShortcodes', 'Unicode17Grapheme')
@@ -81,9 +85,9 @@ foreach ($relative in @('crates/markdown-core/assets/code-syntaxes',
     'vendor/syntect/assets/default_newlines.packdump') + @($noteFolders | ForEach-Object { "third-party-notices/$_" })) {
     $destination = Join-Path $module $relative
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
-    Copy-Item -LiteralPath (Join-Path $liveModule $relative) -Destination $destination -Recurse
+    Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $liveModule $relative)) -Destination ('FileSystem::' + $destination) -Recurse
 }
-$tomlInventory = Get-Content -LiteralPath (Join-Path $module 'third-party-notices/MarkdownCore/front-matter-toml/dependency-notices.json') -Raw | ConvertFrom-Json
+$tomlInventory = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $module 'third-party-notices/MarkdownCore/front-matter-toml/dependency-notices.json')) -Raw | ConvertFrom-Json
 $tomlLock = foreach ($package in $tomlInventory.packages) {
     "[[package]]`nname = `"$($package.name)`"`nversion = `"$($package.version)`"`nsource = `"registry+https://github.com/rust-lang/crates.io-index`"`nchecksum = `"$($package.registry_archive_sha256)`"`n"
 }
@@ -103,26 +107,138 @@ $lock += $tomlLock
 Write-Fixture $lockPath $lock
 Invoke-AssetValidation | Out-Null
 $checks.Add('Fixed sources, copied original LICENSE/COPYRIGHT bodies and one notice glob are accepted')
+$hiddenSyntaxRecords = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $module 'third-party-notices/MarkdownCore/code-syntaxes/syntax-assets.json')) -Raw | ConvertFrom-Json
+$hiddenSyntaxRecord = @($hiddenSyntaxRecords | Where-Object { $_.path -like 'crates/markdown-core/assets/code-syntaxes/*' } | Select-Object -First 1)[0]
+$hiddenTargets = @($required, (Join-Path $module $hiddenSyntaxRecord.path), (Join-Path $module 'third-party-notices/NativeSvg/fixture-1.0.0/LICENSE'))
+$hiddenAttributes = @($hiddenTargets | ForEach-Object { [IO.File]::GetAttributes($_) })
+try {
+    for ($i = 0; $i -lt $hiddenTargets.Count; $i++) {
+        [IO.File]::SetAttributes($hiddenTargets[$i], $hiddenAttributes[$i] -bor [IO.FileAttributes]::Hidden)
+    }
+    Invoke-AssetValidation | Out-Null
+    $checks.Add('Windows-Hidden fixed source, grammar and original notice retain exact membership/bytes/hash validation')
+}
+finally {
+    for ($i = 0; $i -lt $hiddenTargets.Count; $i++) { [IO.File]::SetAttributes($hiddenTargets[$i], $hiddenAttributes[$i]) }
+}
+Push-Location -LiteralPath ('FileSystem::' + $EvidenceRoot)
+try {
+    Invoke-AssetValidation -Root 'module' | Out-Null
+    $checks.Add('Relative ModuleRoot follows PowerShell filesystem location')
+    Invoke-AssetValidation -Root 'FileSystem::module' | Out-Null
+    $checks.Add('Provider-qualified relative ModuleRoot follows PowerShell filesystem location')
+}
+finally { Pop-Location }
+Push-Location 'HKLM:\SOFTWARE'
+try {
+    $assetProvider = (Get-Location).Path
+    Invoke-AssetValidation | Out-Null
+    if ((Get-Location).Path -cne $assetProvider) { throw 'Validator did not restore caller provider.' }
+    $checks.Add('Absolute fixed-asset validation from Registry restores caller provider')
+    Invoke-AssetValidation -Root ('FileSystem::\\?\' + $module) | Out-Null
+    $checks.Add('Provider-qualified extended fixed-asset roots validate the same source and inventory from Registry')
+    foreach ($badRoot in @('FileSystem::', ('\\.\' + $module), '\\?\C:')) {
+        Expect-AssetRejection ("Ambiguous fixed-asset root is rejected: " + $badRoot) '*requires a filesystem path*' {
+            Invoke-AssetValidation -Root $badRoot
+        }
+    }
+    Expect-AssetRejection 'Registry module root is rejected' '*requires a filesystem path*' {
+        Invoke-AssetValidation -Root 'HKLM:\SOFTWARE'
+    }
+}
+finally { Pop-Location }
+
+Push-Location -LiteralPath ('FileSystem::\\?\' + (Join-Path $module 'build'))
+try {
+    Invoke-AssetValidation -Root '..' | Out-Null
+    $checks.Add('Actual fixed assets resolve ordinary parent-relative root from an extended direct cwd')
+    Invoke-AssetValidation -Root 'FileSystem::..' | Out-Null
+    $checks.Add('Actual fixed assets canonicalize an extended cwd before qualified parent traversal')
+    Push-Location -LiteralPath 'HKLM:\SOFTWARE'
+    try {
+        Invoke-AssetValidation -Root 'FileSystem::..' | Out-Null
+        $checks.Add('Actual fixed assets retain canonical last-filesystem cwd after switching to Registry')
+    }
+    finally { Pop-Location }
+}
+finally { Pop-Location }
+Push-Location -LiteralPath ('FileSystem::\\.\' + (Join-Path $module 'build'))
+try {
+    Expect-AssetRejection 'Device direct cwd cannot become an ordinary relative fixed-asset root' '*requires a filesystem path*' {
+        Invoke-AssetValidation -Root '..'
+    }
+    Invoke-AssetValidation -Root ('FileSystem::' + $module) | Out-Null
+    $checks.Add('Explicit native fixed-asset root remains independent of a device namespace cwd')
+}
+finally { Pop-Location }
+foreach ($bad in @(('\\?\' + $module + '/build'), ('\\?\' + $module + '\\build'))) {
+    Expect-AssetRejection 'Literal extended namespace fixed-asset roots are rejected before reading assets' '*requires a filesystem path*' {
+        Invoke-AssetValidation -Root $bad
+    }
+}
+
+$assetShadow = Join-Path $EvidenceRoot 'consumer-shadow'
+[void][IO.Directory]::CreateDirectory($assetShadow)
+& {
+    $oldLocation = Get-Location
+    $created = $false
+    try {
+        Set-Location -LiteralPath ('FileSystem::' + $EvidenceRoot)
+        New-PSDrive -Name C -PSProvider FileSystem -Root $assetShadow -Scope Local | Out-Null
+        $created = $true
+        Invoke-AssetValidation -Root ('FileSystem::' + $module) | Out-Null
+        $checks.Add('Actual fixed-asset source/notice/fork/hash consumers retain exact physical files under a local shadowed native drive')
+        $defaultScripts = [IO.Path]::Combine($module, 'scripts')
+        [void][IO.Directory]::CreateDirectory($defaultScripts)
+        $defaultValidator = [IO.Path]::Combine($defaultScripts, 'Test-FixedAssets.ps1')
+        [IO.File]::Copy($ValidatorPath, $defaultValidator)
+        & $defaultValidator -Check All -ExpectedRequiredCount 1 -ExpectedWorkloadCount 1 `
+            -ExpectedPrimaryNoticeCount 2 -ExpectedPrimaryMembershipSha256 '27AF12405AB983523341069B17D22E947839D1AE2BDA603CD70955FB0862D7E0' `
+            -ExpectedSupplementalPackageCount 1 -ExpectedSupplementalNoticeCount 1 | Out-Null
+        $checks.Add('Actual validator script-root ModuleRoot and derived ConsumerTargets defaults retain the physical module under a shadowed native drive')
+    }
+    finally {
+        if ($created) { Remove-PSDrive -Name C -Scope Local -Force }
+        Set-Location -LiteralPath $oldLocation.Path
+    }
+}
 
 $fixtureScripts = Join-Path $module 'scripts'
 [IO.Directory]::CreateDirectory($fixtureScripts) | Out-Null
 $fixtureValidator = Join-Path $fixtureScripts 'Test-FixedAssets.ps1'
-Copy-Item -LiteralPath $ValidatorPath -Destination $fixtureValidator
+Copy-Item -LiteralPath ('FileSystem::' + $ValidatorPath) -Destination ('FileSystem::' + $fixtureValidator)
 $engines = [Collections.Generic.List[string]]::new()
 $engineName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
 $engines.Add((Join-Path $PSHOME $engineName))
 if ($PSVersionTable.PSEdition -eq 'Core' -and $env:SystemRoot) {
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    if (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf) { $engines.Add($windowsPowerShell) }
+    if (Test-Path -LiteralPath ('FileSystem::' + $windowsPowerShell) -PathType Leaf) { $engines.Add($windowsPowerShell) }
 }
 foreach ($engine in $engines) {
     $childLog = Join-Path $EvidenceRoot ('cli-default-root-' + [IO.Path]::GetFileNameWithoutExtension($engine) + '.log')
     # Exercise -File parameter binding with the actual validator under module/scripts.
     # Deliberately pass only fixture identities: ModuleRoot and ConsumerTargetsPath must default correctly.
-    & $engine -NoProfile -ExecutionPolicy Bypass -File $fixtureValidator -ExpectedRequiredCount 1 -ExpectedWorkloadCount 1 `
-        -ExpectedPrimaryNoticeCount 2 -ExpectedPrimaryMembershipSha256 '27AF12405AB983523341069B17D22E947839D1AE2BDA603CD70955FB0862D7E0' `
-        -ExpectedSupplementalPackageCount 1 -ExpectedSupplementalNoticeCount 1 *> $childLog
-    if ($LASTEXITCODE -ne 0 -or @([IO.File]::ReadAllLines($childLog)) -cnotcontains
+    $previousModulePath = $env:PSModulePath
+    try {
+        if ([IO.Path]::GetFileNameWithoutExtension($engine) -eq 'powershell') {
+            $modernModules = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'Modules' } else {
+                $modern = Get-Command pwsh.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+                $modernHome = & $modern.Source -NoProfile -Command '[Console]::WriteLine($PSHOME)'
+                if ($LASTEXITCODE) { throw 'Cannot inspect the current PS7 module fixture.' }
+                Join-Path ([string]$modernHome).Trim() 'Modules'
+            }
+            $env:PSModulePath = $modernModules + ';' + $previousModulePath
+        }
+        # ProcessStartInfo preserves the deliberately contaminated environment;
+        # PS7's native-command launcher can otherwise sanitize a powershell child.
+        $child = Invoke-DevNativeCapture $engine @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fixtureValidator,
+            '-ExpectedRequiredCount', '1', '-ExpectedWorkloadCount', '1', '-ExpectedPrimaryNoticeCount', '2',
+            '-ExpectedPrimaryMembershipSha256', '27AF12405AB983523341069B17D22E947839D1AE2BDA603CD70955FB0862D7E0',
+            '-ExpectedSupplementalPackageCount', '1', '-ExpectedSupplementalNoticeCount', '1') $module
+        [IO.File]::WriteAllText($childLog, $child.Stdout + $child.Stderr)
+        $validatorExit = $child.ExitCode
+    } finally { $env:PSModulePath = $previousModulePath }
+    if ($validatorExit -ne 0 -or @([IO.File]::ReadAllLines($childLog)) -cnotcontains
         'PASS: Markdown fixed assets (2 source inputs; 3 distinct NativeSvg notices; check=All).') {
         throw "Validator -File default-root contract failed in $engine; child output: $childLog"
     }
@@ -145,9 +261,17 @@ $syntaxManifest = Join-Path $module 'third-party-notices/MarkdownCore/code-synta
 $syntaxJson = [IO.File]::ReadAllText($syntaxManifest)
 Write-Fixture $syntaxManifest '[]'
 Expect-AssetRejection 'Empty code syntax inventory' '*code syntax inventory must cover exactly*' { Invoke-AssetValidation Sources }
-$syntaxRecords = @($syntaxJson | ConvertFrom-Json)
+$parsedSyntax = $syntaxJson | ConvertFrom-Json
+$syntaxRecords = @($parsedSyntax)
+if ($syntaxRecords.Count -ne 11 -or $syntaxRecords[0].GetType().IsArray -or
+    $syntaxRecords[0].path -eq $syntaxRecords[-1].path) { throw 'The duplicate syntax fixture must start from eleven distinct records.' }
 $syntaxRecords[-1] = $syntaxRecords[0]
 Write-JsonFixture $syntaxManifest $syntaxRecords
+$duplicateJson = [IO.File]::ReadAllText($syntaxManifest)
+$duplicateRecords = $duplicateJson | ConvertFrom-Json
+if (!$duplicateJson.TrimStart().StartsWith('[') -or @($duplicateRecords).Count -ne 11) {
+    throw 'The duplicate syntax fixture must remain a JSON array with its original cardinality.'
+}
 Expect-AssetRejection 'Duplicate code syntax inventory entry' '*code syntax inventory must cover exactly*' { Invoke-AssetValidation Licenses }
 Write-Fixture $syntaxManifest $syntaxJson
 
@@ -158,7 +282,7 @@ $mutated[0] = [byte][char]'X'
 [IO.File]::WriteAllBytes($notice, $mutated)
 Expect-AssetRejection 'Same-length copied original notice replacement' '*Fixed asset bytes changed:*' { Invoke-AssetValidation Licenses }
 $changed = $inventory | ConvertTo-Json -Depth 8 | ConvertFrom-Json
-$changed.packages[0].notices[1].sha256 = (Get-FileHash -LiteralPath $notice -Algorithm SHA256).Hash
+$changed.packages[0].notices[1].sha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $notice) -Algorithm SHA256).Hash
 Write-JsonFixture $inventoryPath $changed
 Expect-AssetRejection 'Coordinated same-length body and inventory hash replacement' '*primary notice member identities changed*' { Invoke-AssetValidation Licenses }
 [IO.File]::WriteAllBytes($notice, $noticeBytes)
@@ -242,7 +366,7 @@ $changed.packages = @()
 Write-JsonFixture $supplementInventoryPath $changed
 Expect-AssetRejection 'Removed supplemental package membership' '*Supplemental SVG notice package membership changed*' { Invoke-AssetValidation Licenses }
 $supplementCopyright = Join-Path $supplementDirectory 'COPYRIGHT'
-Copy-Item -LiteralPath $supplementNotice -Destination $supplementCopyright
+Copy-Item -LiteralPath ('FileSystem::' + $supplementNotice) -Destination ('FileSystem::' + $supplementCopyright)
 $changed = $supplementInventory | ConvertTo-Json -Depth 8 | ConvertFrom-Json
 $extraRecord = $changed.packages[0].notices[0] | ConvertTo-Json | ConvertFrom-Json
 $extraRecord.path = 'third-party-notices/NativeSvg/supplement-1.0.0/COPYRIGHT'
@@ -280,37 +404,37 @@ Write-Fixture $lockPath $lock
 $layout = Join-Path $EvidenceRoot 'layout'
 $noticeDirectory = Join-Path $layout 'ThirdPartyNotices/Notepads.Markdown/NativeSvg/fixture-1.0.0'
 [IO.Directory]::CreateDirectory($noticeDirectory) | Out-Null
-foreach ($name in @('LICENSE', 'COPYRIGHT')) { Copy-Item -LiteralPath (Join-Path $module "third-party-notices/NativeSvg/fixture-1.0.0/$name") -Destination $noticeDirectory }
+foreach ($name in @('LICENSE', 'COPYRIGHT')) { Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $module "third-party-notices/NativeSvg/fixture-1.0.0/$name")) -Destination ('FileSystem::' + $noticeDirectory) }
 $supplementDeployed = Join-Path $layout 'ThirdPartyNotices/Notepads.Markdown/NativeSvg/supplement-1.0.0/LICENSE'
 [IO.Directory]::CreateDirectory((Split-Path $supplementDeployed -Parent)) | Out-Null
-Copy-Item -LiteralPath $supplementNotice -Destination $supplementDeployed
+Copy-Item -LiteralPath ('FileSystem::' + $supplementNotice) -Destination ('FileSystem::' + $supplementDeployed)
 foreach ($folder in $noteFolders) {
     $destination = Join-Path $layout "ThirdPartyNotices/Notepads.Markdown/$folder"
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
-    Copy-Item -LiteralPath (Join-Path $module "third-party-notices/$folder") -Destination $destination -Recurse
+    Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $module "third-party-notices/$folder")) -Destination ('FileSystem::' + $destination) -Recurse
 }
-Invoke-AssetValidation Licenses $layout | Out-Null
+Invoke-AssetValidation Licenses ('FileSystem::' + $layout) | Out-Null
 $checks.Add('Every actual deployed notice body matches the fixed inventory')
 $emojiDeployed = Join-Path $layout 'ThirdPartyNotices/Notepads.Markdown/EmojiShortcodes/LICENSE-UNICODE'
 [IO.File]::Move($emojiDeployed, $emojiDeployed + '.missing')
-Expect-AssetRejection 'Missing deployed emoji notice' '*Fixed asset is missing:*' { Invoke-AssetValidation Licenses $layout }
+Expect-AssetRejection 'Missing deployed emoji notice' '*Fixed asset is missing:*' { Invoke-AssetValidation Licenses ('FileSystem::' + $layout) }
 [IO.File]::Move($emojiDeployed + '.missing', $emojiDeployed)
 $graphemeDeployed = Join-Path $layout 'ThirdPartyNotices/Notepads.Markdown/Unicode17Grapheme/Unicode-license.txt'
 [IO.File]::Move($graphemeDeployed, $graphemeDeployed + '.missing')
-Expect-AssetRejection 'Missing deployed Unicode grapheme notice' '*Fixed asset is missing:*' { Invoke-AssetValidation Licenses $layout }
+Expect-AssetRejection 'Missing deployed Unicode grapheme notice' '*Fixed asset is missing:*' { Invoke-AssetValidation Licenses ('FileSystem::' + $layout) }
 [IO.File]::Move($graphemeDeployed + '.missing', $graphemeDeployed)
 $deployed = Join-Path $noticeDirectory 'COPYRIGHT'
 [IO.File]::WriteAllBytes($deployed, $mutated)
-Expect-AssetRejection 'Same-length deployed notice replacement' '*Fixed asset bytes changed:*' { Invoke-AssetValidation Licenses $layout }
+Expect-AssetRejection 'Same-length deployed notice replacement' '*Fixed asset bytes changed:*' { Invoke-AssetValidation Licenses ('FileSystem::' + $layout) }
 [IO.File]::WriteAllBytes($deployed, $noticeBytes)
 [IO.File]::Move($deployed, $deployed + '.missing')
-Expect-AssetRejection 'Missing deployed COPYRIGHT body' '*Fixed asset is missing:*' { Invoke-AssetValidation Licenses $layout }
+Expect-AssetRejection 'Missing deployed COPYRIGHT body' '*Fixed asset is missing:*' { Invoke-AssetValidation Licenses ('FileSystem::' + $layout) }
 [IO.File]::Move($deployed + '.missing', $deployed)
 $extraDeployed = Join-Path $noticeDirectory 'EXTRA'
 Write-Fixture $extraDeployed 'unexpected deployed body'
-Expect-AssetRejection 'Extra deployed package body' '*Deployed NativeSvg notice directory contains an unlisted body:*' { Invoke-AssetValidation Licenses $layout }
+Expect-AssetRejection 'Extra deployed package body' '*Deployed NativeSvg notice directory contains an unlisted body:*' { Invoke-AssetValidation Licenses ('FileSystem::' + $layout) }
 [IO.File]::Delete($extraDeployed)
-Invoke-AssetValidation All $layout | Out-Null
+Invoke-AssetValidation All ('FileSystem::' + $layout) | Out-Null
 $checks.Add('Restored source, inventory, consumer and layout fixtures are accepted')
 
 foreach ($nullNotices in @($true, $false)) {
@@ -345,11 +469,11 @@ if ($LASTEXITCODE) { throw 'Private fixture git add failed.' }
 & git -C $gitRoot -c core.autocrlf=true checkout-index --all --force ('--prefix=' + $checkout.Replace('\', '/') + '/')
 if ($LASTEXITCODE) { throw 'Private fixture git checkout failed.' }
 foreach ($relative in @($sourcePath, $licensePath, $grammarPath)) {
-    if ((Get-FileHash -LiteralPath (Join-Path $gitRoot $relative) -Algorithm SHA256).Hash -cne
-        (Get-FileHash -LiteralPath (Join-Path $checkout $relative) -Algorithm SHA256).Hash) {
+    if ((Get-FileHash -LiteralPath ('FileSystem::' + (Join-Path $gitRoot $relative)) -Algorithm SHA256).Hash -cne
+        (Get-FileHash -LiteralPath ('FileSystem::' + (Join-Path $checkout $relative)) -Algorithm SHA256).Hash) {
         throw "Fixed asset checkout changed with core.autocrlf=true: $relative"
     }
 }
 $checks.Add('Actual core.autocrlf=true Git checkout preserves frozen input and copied notice bytes')
-$checks | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EvidenceRoot 'checks.json') -Encoding utf8
+$checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json')) -Encoding utf8
 Write-Output "PASS: Markdown asset contracts ($($checks.Count) checks); private evidence: $EvidenceRoot"

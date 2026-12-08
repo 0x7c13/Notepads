@@ -30,16 +30,16 @@ $previousEnvironment = @{}
 foreach ($name in @('PATH', 'DOTNET_ROOT', 'DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR', 'MSBuildSDKsPath')) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
-Push-Location -LiteralPath $repo
+Push-Location -LiteralPath ('FileSystem::' + $repo)
 try {
     if (!$CheckOnly) {
-        $null = New-Item -ItemType Directory -Path $tools -Force
+        $null = New-Item -ItemType Directory -Path ('FileSystem::' + $tools) -Force
         try { $lock = [IO.File]::Open((Join-Path $tools 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
         catch { throw 'Another Run-Dev invocation owns this checkout. Wait for it to finish.' }
     }
     # Avoid an inherited Developer Shell pin overriding global.json, including
     # during discovery. All process environment changes are restored in finally.
-    [Environment]::SetEnvironmentVariable('MSBuildSDKsPath', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('MSBuildSDKsPath', [NullString]::Value, 'Process')
     $dotnet = Find-DevDotnet $repo $tools
     if (!$dotnet -and !$CheckOnly -and !$NoInstall) { $dotnet = Install-DevDotnet $repo $tools $hostPlatform }
     $build = Find-DevMSBuild $repo $Platform $hostPlatform
@@ -47,7 +47,7 @@ try {
         Install-DevBuildTools $tools $Platform
         $build = Find-DevMSBuild $repo $Platform $hostPlatform
     }
-    $requiredSdk = (Get-Content -LiteralPath (Join-Path $repo 'global.json') -Raw | ConvertFrom-Json).sdk.version
+    $requiredSdk = (Get-Content -LiteralPath ('FileSystem::' + (Join-Path $repo 'global.json')) -Raw | ConvertFrom-Json).sdk.version
     if (!$dotnet) { Write-Host "Missing .NET SDK compatible with global.json ($requiredSdk)." }
     else { Write-Host ".NET SDK $($dotnet.Version): $($dotnet.Path)" }
     if (!$build) { Write-Host 'Missing Build Tools 2026 18.0+ with v145, UWP .NET/C++, and Windows SDK 10.0.26100 (.NET SDK 10.0.404 requires MSBuild 18.0+).' }
@@ -64,7 +64,7 @@ try {
     $env:DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR = $dotnetRoot
     $run = Join-Path $repo ('artifacts/dev/' + [Guid]::NewGuid().ToString('N'))
     $packages = Join-Path $run 'packages'
-    $null = New-Item -ItemType Directory -Path $packages -Force
+    $null = New-Item -ItemType Directory -Path ('FileSystem::' + $packages) -Force
     $common = @('/nologo', '/v:minimal', "/p:Configuration=$Configuration", "/p:Platform=$Platform",
         "/p:SolutionDir=$([IO.Path]::GetFullPath((Join-Path $repo 'src')).TrimEnd('\'))/")
     if ($Configuration -eq 'Debug') { $common += '/p:PublishAot=false' }
@@ -80,7 +80,7 @@ try {
           "/p:AppxPackageDir=$packages/")
     $code = Invoke-DevNativeLogged $build.Path $buildArguments (Join-Path $run 'build.log')
     if ($code -ne 0) { throw "Build failed ($code). See $run/build.log" }
-    $app = @(Get-ChildItem -LiteralPath $packages -Recurse -File | Where-Object { $_.Extension -in @('.msix', '.appx') } |
+    $app = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $packages) -Recurse -File | Where-Object { $_.Extension -in @('.msix', '.appx') } |
         Where-Object { (Read-DevPackageManifest $_.FullName).Package.Identity.Name -eq $packageName })
     if ($app.Count -ne 1) { throw "Expected one fresh $packageName package; found $($app.Count). See $packages" }
     Assert-DevManifest (Read-DevPackageManifest $app[0].FullName) $Platform $packageName
@@ -100,7 +100,11 @@ try {
     if ($PassThru) { $result }
 }
 finally {
-    foreach ($name in $previousEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process') }
+    foreach ($name in $previousEnvironment.Keys) {
+        $restoreValue = $previousEnvironment[$name]
+        if ($null -eq $restoreValue) { $restoreValue = [NullString]::Value }
+        [Environment]::SetEnvironmentVariable($name, $restoreValue, 'Process')
+    }
     if ($lock) { $lock.Dispose() }
     Pop-Location
 }
