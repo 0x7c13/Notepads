@@ -263,14 +263,27 @@ internal static partial class MarkdownFeatureTests
                 core.FontSize == fontSize && extension.ActualTheme == actualTheme && extension.SourceSession.AcceptedRevision == revision,
                 "Changing only source FontFamily preserves body font, size, theme and source revision.");
             editor.ShowHideContentPreview();
+            await extension.SuspensionCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            Check(editor.TestHasMarkdownReopenEntry && !editor.TestMarkdownPanelOpen &&
+                !extension.IsExtensionEnabled && !extension.TestIsActive && !extension.SourceSession.IsCurrent &&
+                preview.IsCachedPresentationSuspended && preview.HasCachedDocument &&
+                preview.GetSourceState().HasSource,
+                "Explicit close suspends the ready preview into the reopen cache before terminal disposal.");
+            editor.TestSetMarkdownPreviewOpen(false);
             await extension.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            Check(!editor.TestHasMarkdownReopenEntry && !editor.TestMarkdownPanelOpen &&
+                !preview.HasCachedDocument && !preview.GetSourceState().HasSource,
+                "Terminal close evicts and disposes the suspended preview and discards its retained native source.");
             var retiredTheme = preview.ThemeGeneration;
             core.FontFamily = new FontFamily("Consolas");
-            Check(preview.ThemeGeneration == retiredTheme,
+            Check(preview.ThemeGeneration == retiredTheme &&
+                !preview.HasCachedDocument && !preview.GetSourceState().HasSource,
                 "A disposed preview does not receive later source font changes.");
             editor.ShowHideContentPreview();
             var reopened = await CurrentAsync(editor);
-            Check(Math.Abs(TextMetrics(reopened.PreviewView, code).Width - beforeCode.Width) <= 0.1,
+            Check(!ReferenceEquals(reopened, extension) && !ReferenceEquals(reopened.PreviewView, preview) &&
+                !ReferenceEquals(reopened.SourceSession, extension.SourceSession) &&
+                Math.Abs(TextMetrics(reopened.PreviewView, code).Width - beforeCode.Width) <= 0.1,
                 "A fresh active preview reads the latest source FontFamily after inactive changes.");
             log.AppendLine($"PASS: Markdown.CodeFontFamily — FontFamily alone updates native theme/layout and actual code width {beforeCode.Width}->{afterCode.Width}; body metrics and source revision stay fixed; dispose/reopen follows latest font.");
         }

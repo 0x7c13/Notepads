@@ -46,6 +46,7 @@ internal static class TestLauncher
     internal static bool Result { get; set; } = true;
     internal static Exception Failure { get; set; }
     public static Task<bool> LaunchUriAsync(Uri uri) => LaunchUriAsync(uri, null);
+    internal static Func<Uri, LauncherOptions, Task<bool>> UriLaunch { get; set; }
     internal static Func<Uri, LauncherOptions, ValueSet, Task<bool>> DataLaunch { get; set; }
     public static Task<bool> LaunchUriAsync(Uri uri, LauncherOptions options, ValueSet data)
     {
@@ -56,7 +57,7 @@ internal static class TestLauncher
     public static Task<bool> LaunchUriAsync(Uri uri, LauncherOptions options)
     {
         Requests.Add(new Request(uri, options, null));
-        return Complete();
+        return UriLaunch?.Invoke(uri, options) ?? Complete();
     }
     public static Task<bool> LaunchFolderPathAsync(string path)
     {
@@ -65,7 +66,7 @@ internal static class TestLauncher
     }
     public static Task<bool> LaunchFolderAsync(StorageFolder folder) => LaunchFolderPathAsync(folder.Path);
     private static Task<bool> Complete() => Failure == null ? Task.FromResult(Result) : Task.FromException<bool>(Failure);
-    internal static void Reset() { Requests.Clear(); Result = true; Failure = null; DataLaunch = null; }
+    internal static void Reset() { Requests.Clear(); Result = true; Failure = null; UriLaunch = null; DataLaunch = null; }
 }
 
 internal sealed class TestPrintManager

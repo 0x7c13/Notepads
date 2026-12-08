@@ -151,6 +151,7 @@ public sealed partial class MarkdownExtensionView
 
     private void QueueDocumentTarget(FragmentRequest target)
     {
+        ClearLinkStatus();
         ++_linkRequest;
         _pendingFragment = target;
         ApplyPendingFragment();
@@ -241,8 +242,16 @@ public sealed partial class MarkdownExtensionView
         PreviewLoading.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private string _statusKey;
+
+    private void ClearLinkStatus()
+    {
+        if (_statusKey == "MarkdownPreview_LinkFailed") ShowStatus(null);
+    }
+
     private void ShowStatus(string key)
     {
+        _statusKey = key;
         PreviewStatus.Text = key == null ? string.Empty : _resources.GetString(key);
         PreviewStatus.Visibility = key == null ? Visibility.Collapsed : Visibility.Visible;
     }

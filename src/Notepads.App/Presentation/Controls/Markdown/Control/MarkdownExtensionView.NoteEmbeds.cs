@@ -32,8 +32,10 @@ public sealed partial class MarkdownExtensionView
     private bool _noteRefillScheduled;
     private ulong _noteCacheClock;
 
+    private readonly record struct NoteSourceRevision(Guid Document, ulong Revision);
+
     private sealed class MountedNote(MarkdownView owner, MountedNote parent, Guid document, ulong revision,
-        ulong textGeneration, MarkdownNoteEmbedSlot slot)
+        ulong textGeneration, MarkdownExtensions extensions, MarkdownNoteEmbedSlot slot)
     {
         public MarkdownView Owner { get; } = owner;
         public MountedNote Parent { get; } = parent;
@@ -42,6 +44,9 @@ public sealed partial class MarkdownExtensionView
         public Guid Document { get; } = document;
         public ulong Revision { get; set; } = revision;
         public ulong TextGeneration { get; set; } = textGeneration;
+        // Parsing belongs to the accepted root configuration. A completed
+        // external note can be reused only while that configuration agrees.
+        public MarkdownExtensions Extensions { get; } = extensions;
         public MarkdownNoteEmbedSlot Slot { get; set; } = slot;
         public ulong? DraftRevision { get; set; }
         public bool Retired { get; set; }
@@ -50,6 +55,14 @@ public sealed partial class MarkdownExtensionView
         public Task Work { get; set; } = Task.CompletedTask;
         public Task DraftWork { get; set; } = Task.CompletedTask;
         public MarkdownView Child { get; set; }
+        // Accepted continuity permits adoption and another edit while a prior
+        // receipt is pending. Descendant admission belongs to the exact source
+        // revision whose latest owned receipt was accepted as Ready/Published.
+        public ulong SourceUpdate { get; set; }
+        public NoteSourceRevision? AcceptedSource { get; set; }
+        public NoteSourceRevision? ReadySource { get; set; }
+        public bool SourceAccepted => AcceptedSource.HasValue;
+        public bool SourceReady => SourceAccepted && ReadySource == AcceptedSource;
         public MarkdownImageProvider Images { get; set; }
         public NoteOrigin Origin { get; set; }
         public (MarkdownLinkRequestedEventArgs Args, ulong Request)? PendingLink { get; set; }
@@ -82,6 +95,12 @@ public sealed partial class MarkdownExtensionView
 
     private void RefreshNoteEmbeds(MarkdownView owner, NoteOrigin origin, MountedNote parent)
     {
+        // Native viewport publication can precede the awaited Ready/Published
+        // receipt. Every recursive entry requires its parent's source authority.
+        if (!IsReadyNoteBranch(parent)) return;
+        var defer = false;
+        BeforeNoteEmbedsRefresh(ref defer);
+        if (defer) return;
         if (parent?.Depth >= MaximumNoteDepth || !IsNoteBranchVisible(parent)) return;
         var notes = parent?.Children ?? _notes;
         var identity = owner.GetSelection();
@@ -89,6 +108,7 @@ public sealed partial class MarkdownExtensionView
         var slots = owner.GetVisibleNoteEmbeds();
         bool CurrentBinding(MountedNote note) => note.Document == identity.DocumentId &&
             note.Revision == identity.Revision && note.TextGeneration == identity.TextGeneration &&
+            note.Extensions == _session.AcceptedExtensions &&
             (note.DraftRevision == null || note.DraftRevision == _session.AcceptedRevision);
         var previous = notes.Values.ToArray();
         // Remove obsolete keys before adopting the placements from the new
@@ -106,7 +126,7 @@ public sealed partial class MarkdownExtensionView
                 retiring.Add(note);
             else if (slots.Any(slot => slot.ObjectId == note.Slot.ObjectId))
                 note.OffscreenSince = null;
-            else if (note.Child is { IsLoaded: true } && note.Work.IsCompletedSuccessfully)
+            else if (note.SourceAccepted && note.Child is { IsLoaded: true } && note.Work.IsCompletedSuccessfully)
             {
                 if (!note.OffscreenSince.HasValue)
                 {
@@ -119,7 +139,7 @@ public sealed partial class MarkdownExtensionView
         }
         foreach (var note in retiring) UntrackNoteEmbed(note);
         foreach (var note in retiring) RetireNoteEmbed(note);
-        if (!_active || _disposed || !_session.IsCurrent || (parent != null && !IsCurrentNote(parent))) return;
+        if (!_active || _disposed || !_session.IsCurrent || !IsReadyNoteBranch(parent)) return;
         var current = owner.GetSelection();
         if (!current.IsAvailable || current.DocumentId != identity.DocumentId || current.Revision != identity.Revision ||
             current.TextGeneration != identity.TextGeneration) return;
@@ -127,7 +147,8 @@ public sealed partial class MarkdownExtensionView
         {
             if (!notes.TryGetValue(slot.ObjectId, out var note))
             {
-                note = new MountedNote(owner, parent, identity.DocumentId, identity.Revision, identity.TextGeneration, slot);
+                note = new MountedNote(owner, parent, identity.DocumentId, identity.Revision, identity.TextGeneration,
+                    _session.AcceptedExtensions, slot);
                 notes.Add(slot.ObjectId, note);
             }
             note.OffscreenSince = null;
@@ -137,7 +158,7 @@ public sealed partial class MarkdownExtensionView
             // Eviction detaches XAML children, which can reenter refresh and
             // admit this same slot before the outer call resumes.
             if (!MakeRoomForNote(note.DeferredSourceBytes, needsAdmission: true) ||
-                !IsNoteBranchVisible(note) || !IsCurrentNote(note) || note.Attempted || note.Admitted)
+                !IsNoteBranchVisible(note) || !IsReadyNoteBranch(parent) || !IsCurrentNote(note) || note.Attempted || note.Admitted)
                 continue;
             note.DeferredSourceBytes = 0;
             note.Attempted = note.Admitted = true;
@@ -149,13 +170,13 @@ public sealed partial class MarkdownExtensionView
         // Retry the mounted branch when that ancestor has a usable frame,
         // even if its capped height did not change the root layout.
         foreach (var note in notes.Values.ToArray())
-            if (note.Child != null && IsCurrentNote(note)) RefreshNoteEmbeds(note.Child, note.Origin, note);
+            if (note.SourceReady && note.Child != null && IsCurrentNote(note)) RefreshNoteEmbeds(note.Child, note.Origin, note);
     }
 
     private void TryAdoptNoteEmbed(MountedNote note, MarkdownSelection identity,
         IEnumerable<MarkdownNoteEmbedSlot> slots, Dictionary<uint, MountedNote> notes)
     {
-        if (note.Retired || !note.Work.IsCompletedSuccessfully ||
+        if (note.Retired || note.Extensions != _session.AcceptedExtensions || !note.SourceAccepted || !note.Work.IsCompletedSuccessfully ||
             (note.DraftRevision is ulong draft && draft != _session.AcceptedRevision) ||
             note.Child is not { IsLoaded: true } child || note.Document != identity.DocumentId) return;
         foreach (var slot in slots)
@@ -175,7 +196,7 @@ public sealed partial class MarkdownExtensionView
     {
         foreach (var note in notes.Values.ToArray())
         {
-            if (note.Child == null || !note.Work.IsCompletedSuccessfully)
+            if (!note.SourceAccepted || note.Child == null || !note.Work.IsCompletedSuccessfully)
                 RetireNoteEmbed(note);
             else
                 RetireSupersededNoteLoads(note.Children);
@@ -188,7 +209,7 @@ public sealed partial class MarkdownExtensionView
         {
             if (!_active || _disposed || _session.AcceptedRevision != edit.Revision) return;
             if (note.DraftRevision == null || note.Retired) continue;
-            if (!IsNoteBranchVisible(note) || note.DraftRevision != edit.BaseRevision || !note.Work.IsCompletedSuccessfully ||
+            if (!note.SourceAccepted || !IsNoteBranchVisible(note) || note.DraftRevision != edit.BaseRevision || !note.Work.IsCompletedSuccessfully ||
                 note.Child is not { IsLoaded: true } child ||
                 edit.Length - note.SourceBytes > MaximumRetainedNoteBytes - _retainedNoteBytes)
             {
@@ -206,6 +227,10 @@ public sealed partial class MarkdownExtensionView
         TaskCompletionSource<bool> complete)
     {
         var cancellation = note.Lifetime.Token;
+        // Revoke descendant authority before the native factory can publish a
+        // viewport callback. The token also owns failures before acceptance.
+        var sourceUpdate = ++note.SourceUpdate;
+        note.ReadySource = null;
         var accepted = false;
         var observed = false;
         var ready = false;
@@ -213,25 +238,30 @@ public sealed partial class MarkdownExtensionView
         try
         {
             var prior = child.GetSourceState();
-            if (prior.StateKnown && prior.HasSource && !prior.NeedsResync)
+            if (prior.StateKnown && prior.HasSource && !prior.NeedsResync &&
+                note.AcceptedSource == new NoteSourceRevision(prior.DocumentId, prior.Revision))
             {
                 var revision = checked(prior.Revision + 1);
                 operation = child.ApplyEditsAsync(prior.DocumentId, prior.Revision, revision, [edit.Edit], edit.Bytes)
                     .AsCompletionTask(cancellation);
+                ObserveDraftNoteSubmission(child, edit.Revision, ref operation);
                 var source = child.GetSourceState();
                 var growth = edit.Length - note.SourceBytes;
-                if (!note.Retired && source.StateKnown && source.HasSource && !source.NeedsResync &&
+                if (OwnsNoteSourceUpdate(note, child, sourceUpdate) && source.StateKnown && source.HasSource && !source.NeedsResync &&
                     source.DocumentId == prior.DocumentId && source.Revision == revision &&
                     growth <= MaximumRetainedNoteBytes - _retainedNoteBytes)
                 {
                     _retainedNoteBytes += growth;
                     note.SourceBytes = edit.Length;
                     note.DraftRevision = edit.Revision;
+                    note.AcceptedSource = new(source.DocumentId, source.Revision);
                     accepted = true;
                 }
                 observed = true;
                 var result = await operation;
-                ready = accepted && result.Status == DocumentUpdateStatus.Ready && result.Published;
+                ready = accepted && note.DraftRevision == edit.Revision &&
+                    AcceptNoteSourceReceipt(note, child, sourceUpdate, result);
+                if (ready) RefreshNoteEmbeds();
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -248,19 +278,43 @@ public sealed partial class MarkdownExtensionView
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
                     catch (Exception error) { LoggingService.LogException(error); }
                 }
-                var ownsRevision = note.DraftRevision == (accepted ? edit.Revision : edit.BaseRevision);
-                if (!ready && !note.Retired && ownsRevision)
-                    RetireNoteEmbed(note);
+                if (!ready && OwnsNoteSourceUpdate(note, child, sourceUpdate)) RetireNoteEmbed(note);
             }
             catch (Exception error) { LoggingService.LogException(error); }
             finally { complete.TrySetResult(true); }
         }
     }
 
+    partial void ObserveDraftNoteSubmission(MarkdownView child, ulong revision, ref Task<DocumentUpdateResult> operation);
+
+    private static bool OwnsNoteSourceUpdate(MountedNote note, MarkdownView child, ulong update) =>
+        !note.Retired && ReferenceEquals(note.Child, child) && note.SourceUpdate == update;
+
+    private static bool AcceptNoteSourceReceipt(MountedNote note, MarkdownView child, ulong update, DocumentUpdateResult result)
+    {
+        if (!OwnsNoteSourceUpdate(note, child, update) || result.Status != DocumentUpdateStatus.Ready || !result.Published)
+            return false;
+        var source = child.GetSourceState();
+        var receipt = new NoteSourceRevision(result.DocumentId, result.Revision);
+        if (!source.StateKnown || !source.HasSource || source.NeedsResync ||
+            receipt != new NoteSourceRevision(source.DocumentId, source.Revision) || note.AcceptedSource != receipt)
+            return false;
+        note.ReadySource = receipt;
+        return true;
+    }
+
+    private bool IsReadyNoteBranch(MountedNote note)
+    {
+        for (var ancestor = note; ancestor != null; ancestor = ancestor.Parent)
+            if (!ancestor.SourceReady) return false;
+        return note == null || IsCurrentNote(note);
+    }
+
     private bool IsCurrentNote(MountedNote note)
     {
         var siblings = note.Parent?.Children ?? _notes;
         if (!_active || _disposed || !_session.IsCurrent || note.Retired || note.Lifetime.IsCancellationRequested ||
+            note.Extensions != _session.AcceptedExtensions ||
             (note.DraftRevision is ulong draftRevision && draftRevision != _session.AcceptedRevision) ||
             !siblings.TryGetValue(note.Slot.ObjectId, out var retained) || !ReferenceEquals(retained, note) ||
             (note.Parent != null && !IsCurrentNote(note.Parent)))
@@ -272,7 +326,7 @@ public sealed partial class MarkdownExtensionView
 
     private bool CanContinueNoteLoad(MountedNote note)
     {
-        if (IsCurrentNote(note)) return true;
+        if (IsReadyNoteBranch(note.Parent) && IsCurrentNote(note)) return true;
         note.Attempted = false;
         return false;
     }
@@ -280,6 +334,8 @@ public sealed partial class MarkdownExtensionView
     private async Task LoadNoteEmbedAsync(MountedNote note, NoteOrigin origin)
     {
         var cancellation = note.Lifetime.Token;
+        MarkdownView mountedChild = null;
+        ulong sourceUpdate = 0;
         try
         {
             var target = note.Slot.Target;
@@ -332,7 +388,7 @@ public sealed partial class MarkdownExtensionView
                 note.Attempted = false;
                 return;
             }
-            note.Child = child;
+            note.Child = mountedChild = child;
             note.Origin = targetOrigin;
             note.Heading = heading;
             _noteHosts.Add(child, note);
@@ -345,13 +401,18 @@ public sealed partial class MarkdownExtensionView
             child.VerticalScrollChanged += NoteEmbedScrollChanged;
             child.VerticalScrollStarting += NoteEmbedScrollStarting;
             child.Unloaded += NoteEmbedUnloaded;
-            var result = await child.SetDocumentWithExtensionsAsync(Guid.NewGuid(), 1, source,
-                _session.AcceptedExtensions).AsCompletionTask(cancellation);
-            if (!IsCurrentNote(note)) return;
-            if (result.Status == DocumentUpdateStatus.Ready)
+            sourceUpdate = ++note.SourceUpdate;
+            Task<DocumentUpdateResult> submission = null;
+            BeforeNoteDocumentSubmission(child, ref submission);
+            var operation = submission ?? child.SetDocumentWithExtensionsAsync(Guid.NewGuid(), 1, source,
+                note.Extensions).AsCompletionTask(cancellation);
+            var result = await operation;
+            if (!OwnsNoteSourceUpdate(note, child, sourceUpdate)) return;
+            var acceptedSource = child.GetSourceState();
+            if (acceptedSource.StateKnown && acceptedSource.HasSource && !acceptedSource.NeedsResync)
+                note.AcceptedSource = new(acceptedSource.DocumentId, acceptedSource.Revision);
+            if (AcceptNoteSourceReceipt(note, child, sourceUpdate, result) && IsCurrentNote(note))
                 RefreshNoteEmbeds(child, targetOrigin, note);
-            else
-                DetachNoteEmbed(note);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception error) when (note.Child == null && error is
@@ -359,14 +420,27 @@ public sealed partial class MarkdownExtensionView
              ArgumentException or NotSupportedException or PathTooLongException)) { }
         catch (Exception error)
         {
-            if (IsCurrentNote(note)) DetachNoteEmbed(note);
+            if (mountedChild != null && OwnsNoteSourceUpdate(note, mountedChild, sourceUpdate))
+                note.ReadySource = null;
             LoggingService.LogException(error);
         }
         finally
         {
-            if (note.Child == null) ReleaseNoteAdmission(note);
+            // Failed admissions must detach even while their parent frame is
+            // stale. A completed task must never make a blank child adoptable.
+            try
+            {
+                if (!note.SourceReady && OwnsNoteSourceUpdate(note, mountedChild, sourceUpdate)) DetachNoteEmbed(note);
+            }
+            catch (Exception error) { LoggingService.LogException(error); }
+            finally
+            {
+                if (note.Child == null) ReleaseNoteAdmission(note);
+            }
         }
     }
+
+    partial void BeforeNoteDocumentSubmission(MarkdownView child, ref Task<DocumentUpdateResult> submission);
 
     private bool IsNoteCycle(MountedNote note, NoteOrigin origin, NoteOrigin file, string heading)
     {
@@ -427,14 +501,55 @@ public sealed partial class MarkdownExtensionView
         _retainedNoteBytes -= note.SourceBytes;
         note.SourceBytes = 0;
         --_noteAdmissions;
-        if (!_active || _disposed || _noteRefillScheduled) return;
-        _noteRefillScheduled = true;
-        _ = Dispatcher.RunAsync(CoreDispatcherPriority.Low, () =>
-        {
-            _noteRefillScheduled = false;
-            RefreshNoteEmbeds();
-        });
+        QueueNoteRefill();
     }
+
+    private void QueueNoteRefill()
+    {
+        if (!_active || _disposed || _view.Visibility != Visibility.Visible || _noteRefillScheduled) return;
+        _noteRefillScheduled = true;
+        OnNoteRefillQueued();
+        _ = RefillNoteEmbedsAsync();
+    }
+
+    private async Task RefillNoteEmbedsAsync()
+    {
+        var ran = false;
+        try
+        {
+            await DispatchNoteCleanupAsync(() =>
+            {
+                ran = true;
+                // A synchronous descendant retirement can refund a slot after
+                // an earlier visible root was denied. Let that refund enqueue
+                // the next pass, whose flag this operation must not clear.
+                _noteRefillScheduled = false;
+                OnNoteRefillRefresh(true);
+                try { RefreshNoteEmbeds(); }
+                finally { OnNoteRefillRefresh(false); }
+            });
+        }
+        finally { if (!ran) _noteRefillScheduled = false; }
+    }
+
+    private async Task DispatchNoteCleanupAsync(Action callback)
+    {
+        try
+        {
+            BeforeNoteCleanupDispatch();
+            await Dispatcher.TryRunAsync(CoreDispatcherPriority.Low, () =>
+            {
+                try { callback(); }
+                catch (Exception error) { LoggingService.LogException(error); }
+            });
+        }
+        catch (Exception error) { LoggingService.LogException(error); }
+    }
+
+    partial void BeforeNoteCleanupDispatch();
+    partial void BeforeNoteEmbedsRefresh(ref bool defer);
+    partial void OnNoteRefillQueued();
+    partial void OnNoteRefillRefresh(bool entering);
 
     private void RetireNoteEmbeds()
     {
@@ -453,39 +568,45 @@ public sealed partial class MarkdownExtensionView
         if (note.Retired) return;
         note.Retired = true;
         UntrackNoteEmbed(note);
-        note.Lifetime.Cancel();
+        try { note.Lifetime.Cancel(); }
+        catch (Exception error) { LoggingService.LogException(error); }
         try { DetachNoteEmbed(note); }
+        catch (Exception error) { LoggingService.LogException(error); }
         finally { _retirement = Task.WhenAll(_retirement, RetireNoteLoadAsync(note)); }
     }
 
     private async Task RetireNoteLoadAsync(MountedNote note)
     {
         try { await Task.WhenAll(note.Work, note.DraftWork); }
+        catch (Exception error) { LoggingService.LogException(error); }
         finally
         {
-            ReleaseNoteAdmission(note);
-            note.Lifetime.Dispose();
+            try { ReleaseNoteAdmission(note); }
+            catch (Exception error) { LoggingService.LogException(error); }
+            finally { note.Lifetime.Dispose(); }
         }
     }
 
     private void DetachNoteEmbed(MountedNote note)
     {
+        ++note.SourceUpdate;
+        note.AcceptedSource = note.ReadySource = null;
         foreach (var nested in note.Children.Values.ToArray()) RetireNoteEmbed(nested);
         if (note.Child is not MarkdownView child) return;
         _noteHosts.Remove(child);
         note.Child = null;
         note.PendingLink = null;
         note.LinkRequest = null;
-        child.LinkRequested -= NoteEmbedLinkRequested;
-        child.CodeCopied -= PreviewCodeCopied;
-        child.ViewportChanged -= NoteEmbedViewportChanged;
-        child.VerticalScrollChanged -= NoteEmbedScrollChanged;
-        child.VerticalScrollStarting -= NoteEmbedScrollStarting;
-        child.Unloaded -= NoteEmbedUnloaded;
         try
         {
-            child.Cancel();
-            child.SetImageProvider(null, 2);
+            child.LinkRequested -= NoteEmbedLinkRequested;
+            child.CodeCopied -= PreviewCodeCopied;
+            child.ViewportChanged -= NoteEmbedViewportChanged;
+            child.VerticalScrollChanged -= NoteEmbedScrollChanged;
+            child.VerticalScrollStarting -= NoteEmbedScrollStarting;
+            child.Unloaded -= NoteEmbedUnloaded;
+            try { child.Cancel(); }
+            finally { child.SetImageProvider(null, 2); }
         }
         finally
         {
@@ -495,8 +616,8 @@ public sealed partial class MarkdownExtensionView
                 if (note.Images is MarkdownImageProvider images)
                 {
                     note.Images = null;
-                    images.Dispose();
-                    _retirement = Task.WhenAll(_retirement, images.Completion);
+                    try { images.Dispose(); }
+                    finally { _retirement = Task.WhenAll(_retirement, images.Completion); }
                 }
             }
         }
@@ -538,7 +659,9 @@ public sealed partial class MarkdownExtensionView
     private async void NoteEmbedLinkRequested(MarkdownView sender, MarkdownLinkRequestedEventArgs args)
     {
         if (!_noteHosts.TryGetValue(sender, out var note) || !IsCurrentVisibleNote(note) || !IsCurrentChildLink(sender, args)) return;
+        ClearLinkStatus();
         var request = BeginNoteLinkRequest(note);
+        bool IsCurrent() => IsCurrentNoteLink(note, request) && IsCurrentChildLink(sender, args);
         try
         {
             if (args.LocalHeadingNode != 0 || args.LocalPreviewPosition.HasValue || args.Destination.StartsWith('#'))
@@ -550,13 +673,13 @@ public sealed partial class MarkdownExtensionView
             {
                 note.PendingLink = null;
                 await OpenPreviewDestinationAsync(args.Destination, args.IsWikiLink, note.Origin.DocumentPath,
-                    () => IsCurrentNoteLink(note, request) && IsCurrentChildLink(sender, args));
+                    IsCurrent);
             }
         }
         catch (Exception error)
         {
             LoggingService.LogException(error);
-            if (IsCurrentNoteLink(note, request)) ShowStatus("MarkdownPreview_LinkFailed");
+            if (IsCurrent()) ShowStatus("MarkdownPreview_LinkFailed");
         }
     }
 
@@ -569,7 +692,7 @@ public sealed partial class MarkdownExtensionView
 
     private void NoteEmbedViewportChanged(MarkdownView sender, MarkdownViewportAnchor anchor)
     {
-        if (anchor.IsAvailable && _noteHosts.TryGetValue(sender, out var note) && IsCurrentNote(note))
+        if (anchor.IsAvailable && _noteHosts.TryGetValue(sender, out var note) && IsReadyNoteBranch(note))
         {
             ApplyNoteLink(note);
             RefreshNoteEmbeds(sender, note.Origin, note);
@@ -584,7 +707,7 @@ public sealed partial class MarkdownExtensionView
     private void NoteEmbedUnloaded(object sender, RoutedEventArgs args)
     {
         if (sender is not MarkdownView child) return;
-        _ = Dispatcher.RunAsync(CoreDispatcherPriority.Low, () =>
+        _ = DispatchNoteCleanupAsync(() =>
         {
             if (child.Parent == null && _noteHosts.TryGetValue(child, out var note))
                 RetireNoteEmbed(note);

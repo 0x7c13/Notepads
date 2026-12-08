@@ -38,6 +38,44 @@ internal static partial class MarkdownFeatureTests
         await ExplicitReopenAsync(log);
         await LifecycleAsync(log);
         await ClosingActiveCacheEntryAsync(log);
+        await CachedStaleUnloadedAsync(log);
+        await NoteExtensionPreferencesAsync(log);
+        await FailedNoteAdmissionsAsync(log);
+        await NativeTerminalNoteAdmissionsAsync(log);
+        await SynchronousNoteRefundRefillAsync(log);
+    }
+
+    private static async Task CachedStaleUnloadedAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var first = await OpenAsync(host, "stale-unloaded.md", Encoding.UTF8.GetBytes("# First\r\rOriginal body."));
+        var firstTab = host.Core.GetSelectedTab();
+        first.ShowHideContentPreview();
+        var extension = await CurrentAsync(first);
+        var second = await OpenAsync(host, "stale-unloaded-other.md", Encoding.UTF8.GetBytes("# Other"));
+        var secondTab = host.Core.GetSelectedTab();
+        second.ShowHideContentPreview();
+        await CurrentAsync(second);
+        host.Core.SwitchTo(firstTab);
+        await CurrentAsync(first);
+        extension.TestDeliverStaleUnloaded();
+        host.Core.SwitchTo(secondTab);
+        await extension.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+        Check(extension.IsLoaded && extension.PreviewView.IsLoaded && !extension.TestIsActive &&
+            extension.PreviewView.Visibility == Visibility.Collapsed,
+            "A stale unload is reconciled while the same cached owner remains loaded and hidden.");
+        host.Core.SwitchTo(firstTab);
+        Check(ReferenceEquals(await CurrentAsync(first), extension) && extension.TestIsActive,
+            "Showing the loaded cache entry revives the source owner without another Loaded event.");
+        var revision = extension.SourceSession.AcceptedRevision;
+        var native = first.TestNativeCore.TestFeatureNative;
+        native.SetSel(native.Length, native.Length);
+        first.TypeText(" Updated after cached return.");
+        await CurrentAsync(first);
+        Check(extension.SourceSession.AcceptedRevision > revision &&
+            extension.PreviewView.DisplayedText.Contains("Updated after cached return.", StringComparison.Ordinal),
+            "The revived cached source accepts and renders a subsequent real edit.");
+        log.AppendLine("PASS: Markdown.CachedStaleUnload — stale unload, cached hide, low-priority reconciliation and show preserve live source updates.");
     }
 
     private static async Task ExplicitReopenAsync(StringBuilder log)
@@ -290,6 +328,101 @@ internal static partial class MarkdownFeatureTests
             secondVersion == (secondSession.AcceptedRevision, secondSession.FullSubmissions,
                 secondSession.DeltaSubmissions, secondSession.CopiedBytes),
             "Showing a pressure-retired preview validates and resumes its unchanged source without a full submission.");
+
+        secondExtension.FollowSource = true;
+        var sourceViewport = (WinUIEditor.EditorBaseControl)((Grid)second.TestNativeCore.Content).Children[0];
+        Check(secondPreview.Focus(FocusState.Programmatic), "The follow-enabled preview receives actual automation focus before reading scroll.");
+        var previewPeer = FrameworkElementAutomationPeer.FromElement(secondPreview) ??
+            FrameworkElementAutomationPeer.CreatePeerForElement(secondPreview);
+        var previewScrollProvider = (IScrollProvider)previewPeer.GetPattern(PatternInterface.Scroll);
+        // Root TrySetVerticalScrollProgress can also be a source-follow output,
+        // so it deliberately does not claim input. Real automation scroll does.
+        previewScrollProvider.SetScrollPercent(-1, 60);
+        await UntilAsync(() => Math.Abs(secondPreview.VerticalScrollProgress - .6) < .005 &&
+            !secondExtension.TestSourceFindBusy && !sourceViewport.IsViewportRestorePending &&
+            !sourceViewport.IsScrollAnimating && sourceViewport.VerticalScrollProgress > .1 &&
+            secondPreview.GetViewportAnchor().IsAvailable,
+            "The actual preview scroll and both follow panes settle before capturing the cached reading position.");
+        var followedAnchor = secondPreview.GetViewportAnchor();
+        var liveScroll = Descendants(secondPreview).OfType<ScrollViewer>().Single(element => element.Name == "PreviewScrollViewer");
+        var followedOffset = liveScroll.VerticalOffset;
+        void TracePressure(string stage)
+        {
+            var anchor = secondPreview.GetViewportAnchor();
+            log.AppendLine($"OBS: Markdown.CachedPressure/{stage}; y={liveScroll.VerticalOffset:R}; expectedY={followedOffset:R}; " +
+                $"progress={secondPreview.VerticalScrollProgress:R}; source={sourceViewport.VerticalScrollProgress:R}; " +
+                $"sourceRow={second.TestNativeCore.TestFeatureNative.FirstVisibleLine}; " +
+                $"pending={sourceViewport.IsViewportRestorePending}/{sourceViewport.IsScrollAnimating}/{secondExtension.TestSourceFindBusy}; " +
+                $"preserving={secondExtension.TestPreservingPreviewViewport}; active={secondExtension.TestIsActive}; " +
+                $"session={secondSession.Status}/{secondSession.IsCurrent}; suspended={secondPreview.IsCachedPresentationSuspended}; " +
+                $"anchor={anchor.IsAvailable}/{anchor.PreviewUtf16Offset}:{anchor.OffsetWithinLine:R}/layout{anchor.LayoutGeneration}; " +
+                $"expectedAnchor={followedAnchor.PreviewUtf16Offset}:{followedAnchor.OffsetWithinLine:R}.");
+        }
+        TracePressure("before-hide");
+        host.Core.SwitchTo(firstTab);
+        await CurrentAsync(first);
+        TracePressure("hidden");
+        secondPreview.SuspendCachedDocument();
+        // Source and preview retain independent tab positions. Change the
+        // hidden source only after native suspension makes pending preview
+        // mapping unavailable; cached resume must not replace the reading
+        // position with that different source position on the same revision.
+        second.TestNativeCore.TestFeatureNative.FirstVisibleLine = 0;
+        Check(secondPreview.IsCachedPresentationSuspended && second.TestNativeCore.TestFeatureNative.FirstVisibleLine == 0,
+            "A suspended preview keeps its model while the hidden source has an independently restored top viewport.");
+        TracePressure("suspended-source-at-top");
+        MarkdownViewportAnchor pressureFirstFrame = null;
+        void CapturePressureFrame(MarkdownView sender, MarkdownViewportAnchor anchor)
+        {
+            if (anchor.IsAvailable) pressureFirstFrame ??= anchor;
+        }
+        secondPreview.ViewportChanged += CapturePressureFrame;
+        try
+        {
+            host.Core.SwitchTo(secondTab);
+            await CurrentAsync(second);
+            liveScroll = Descendants(secondPreview).OfType<ScrollViewer>().Single(element => element.Name == "PreviewScrollViewer");
+            TracePressure("current");
+            // CurrentAsync certifies a current frame, rather than completion of
+            // every later rendering/follow callback. Check the settled result too.
+            await Task.Delay(650);
+            await UntilAsync(() => !secondExtension.TestSourceFindBusy && !sourceViewport.IsViewportRestorePending &&
+                !sourceViewport.IsScrollAnimating, "Cached pressure return settles its later follow and source restoration callbacks.");
+            TracePressure("settled");
+            var settled = secondPreview.GetViewportAnchor();
+            log.AppendLine($"OBS: Markdown.CachedPressure/first-frame; anchor={pressureFirstFrame?.PreviewUtf16Offset}:" +
+                $"{pressureFirstFrame?.OffsetWithinLine:R}; layout={pressureFirstFrame?.LayoutGeneration}.");
+            Check(pressureFirstFrame != null && pressureFirstFrame.PreviewUtf16Offset == followedAnchor.PreviewUtf16Offset &&
+                Math.Abs(pressureFirstFrame.OffsetWithinLine - followedAnchor.OffsetWithinLine) < 1,
+                "The first pressure-restored frame preserves the actual reading anchor with Follow enabled and a different source viewport.");
+            Check(secondExtension.FollowSource && settled.IsAvailable &&
+                settled.PreviewUtf16Offset == followedAnchor.PreviewUtf16Offset &&
+                Math.Abs(settled.OffsetWithinLine - followedAnchor.OffsetWithinLine) < 1 &&
+                Math.Abs(liveScroll.VerticalOffset - followedOffset) < 1,
+                "The settled pressure-restored preview preserves its reading position after later follow callbacks.");
+        }
+        finally { secondPreview.ViewportChanged -= CapturePressureFrame; }
+
+        host.Core.SwitchTo(firstTab);
+        await CurrentAsync(first);
+        secondPreview.SuspendCachedDocument();
+        var reenteredHide = false;
+        void HideDuringStop(object sender, EventArgs args)
+        {
+            if (secondSession.Status != MarkdownSessionStatus.Disabled || reenteredHide) return;
+            reenteredHide = true;
+            secondExtension.SetCachedPresentationVisible(false);
+        }
+        secondSession.Changed += HideDuringStop;
+        try { host.Core.SwitchTo(secondTab); }
+        finally { secondSession.Changed -= HideDuringStop; }
+        Check(reenteredHide && !secondExtension.TestIsActive && !secondSession.IsCurrent &&
+            secondPreview.Visibility == Visibility.Collapsed,
+            "A reentrant cached hide during source stop leaves both host and session inactive.");
+        secondExtension.SetCachedPresentationVisible(true);
+        await CurrentAsync(second);
+        Check(secondExtension.TestIsActive && secondSession.IsCurrent,
+            "A later visible request revives both sides of the stopped cached lifetime.");
 
         foreach (var name in new[] { "third.md", "fourth.md" })
         {

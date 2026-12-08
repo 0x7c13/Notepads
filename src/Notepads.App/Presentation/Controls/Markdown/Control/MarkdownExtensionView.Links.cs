@@ -22,6 +22,7 @@ public sealed partial class MarkdownExtensionView
     {
         if (_disposed || !_active || !_session.IsCurrent || args.DocumentId != _session.DocumentId ||
             args.Revision != _session.AcceptedRevision || args.TextGeneration != _view.GetSelection().TextGeneration) return;
+        ClearLinkStatus();
         var heading = args.LocalHeadingNode;
         if (heading != 0)
         {
@@ -35,6 +36,8 @@ public sealed partial class MarkdownExtensionView
         }
         var request = ++_linkRequest;
         _pendingFragment = null;
+        bool IsCurrent() => !_disposed && _active && request == _linkRequest && _session.IsCurrent &&
+            args.Revision == _session.AcceptedRevision;
         try
         {
             var destination = args.Destination;
@@ -48,13 +51,12 @@ public sealed partial class MarkdownExtensionView
                 return;
             }
             await OpenPreviewDestinationAsync(destination, args.IsWikiLink, _owner.EditingFile?.Path,
-                () => !_disposed && _active && request == _linkRequest && _session.IsCurrent &&
-                    args.Revision == _session.AcceptedRevision);
+                IsCurrent);
         }
         catch (Exception error)
         {
             LoggingService.LogException(error);
-            if (!_disposed && request == _linkRequest) ShowStatus("MarkdownPreview_LinkFailed");
+            if (IsCurrent()) ShowStatus("MarkdownPreview_LinkFailed");
         }
     }
 

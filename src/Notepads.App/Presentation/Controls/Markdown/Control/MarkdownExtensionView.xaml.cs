@@ -43,7 +43,8 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
     private bool _followSource = true;
     private Task _retirement = Task.CompletedTask;
     private Task _disposalCompletion = Task.CompletedTask;
-    private bool _enabled, _active, _disposed, _suspendedForExplicitReopen;
+    private bool _enabled, _active, _suspendedForExplicitReopen;
+    private volatile bool _disposed;
     private ulong _providerGeneration;
     private ulong _linkRequest;
     private FragmentRequest? _pendingFragment;
@@ -59,6 +60,8 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
     {
         // Incomplete/failed source admissions take the ordinary terminal close.
         // No hidden worker or provider stays live just to populate this cache.
+        if (_disposed || !_enabled || !_active) return false;
+        ApplyFrontMatterStyle();
         if (_disposed || !_enabled || !_active || _session?.Status != MarkdownSessionStatus.Ready ||
             !_session.IsCurrent) return false;
         _suspendedForExplicitReopen = true;
@@ -122,6 +125,7 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         if (_disposed) return;
         if (!visible)
         {
+            _view.Visibility = Visibility.Collapsed;
             StopViewportRestoreDeadline();
             CancelPendingFragment();
             RetireNoteEmbeds();
@@ -129,8 +133,16 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         // Mark host retention explicitly without detaching the native view.
         // Only real image pressure may suspend its retained presentation.
         _view.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        if (visible) UpdateViewportRestoreDeadline();
-        if (visible) _session?.Wake();
+        // A delayed Unloaded can suspend an owner that stays attached in the
+        // cache. Showing it again must revive its source lifetime explicitly.
+        if (visible && !_disposed && _enabled && !_active && IsLoaded && _view.Visibility == Visibility.Visible)
+        {
+            UpdateActive();
+            return;
+        }
+        if (visible && !_disposed && !_view.IsCachedPresentationSuspended) ApplyFrontMatterStyle();
+        if (visible && !_disposed && _view.Visibility == Visibility.Visible) UpdateViewportRestoreDeadline();
+        if (visible && !_disposed && _view.Visibility == Visibility.Visible) _session?.Wake();
         if (!visible || _disposed || !_enabled || !_active || _session == null ||
             _view.Visibility != Visibility.Visible) return;
         if (!_view.IsCachedPresentationSuspended)
@@ -138,12 +150,9 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
             RefreshNoteEmbeds();
             return;
         }
-        var session = _session;
-        session.Stop(preserveDocument: true);
+        StopActive(preserveDocument: true);
         // Visibility and Changed callbacks can reenter terminal close.
-        if (_disposed || !_enabled || !_active || !ReferenceEquals(_session, session) ||
-            _view.Visibility != Visibility.Visible) return;
-        session.Start();
+        if (!_disposed && _enabled && IsLoaded && _view.Visibility == Visibility.Visible) UpdateActive();
     }
 
     public MarkdownExtensionView()
@@ -197,22 +206,26 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
 
     private void ApplyFrontMatterStyle() => _session?.SetFrontMatterStyle(ApplicationPreferences.MarkdownFrontMatterView);
 
-    private async void FrontMatterStyleChanged(object sender, EventArgs args)
+    private async void FrontMatterStyleChanged(object sender, EventArgs args) =>
+        await DispatchFrontMatterStyleAsync();
+
+    private Task DispatchFrontMatterStyleAsync()
     {
-        if (_disposed) return;
-        if (Dispatcher.HasThreadAccess)
-        {
-            ApplyFrontMatterStyle();
-            return;
-        }
         try
         {
-            await Dispatcher.CallOnUIThreadAsync(() =>
+            if (_disposed) return Task.CompletedTask;
+            if (Dispatcher.HasThreadAccess)
             {
-                if (!_disposed) ApplyFrontMatterStyle();
-            });
+                ApplyFrontMatterStyle();
+                return Task.CompletedTask;
+            }
         }
-        catch (Exception error) { LoggingService.LogException(error); }
+        catch (Exception error)
+        {
+            LoggingService.LogException(error);
+            return Task.CompletedTask;
+        }
+        return this.UpdatePresentationAsync(() => !_disposed, ApplyFrontMatterStyle);
     }
 
     private void ViewLoaded(object sender, RoutedEventArgs args) => UpdateActive();
@@ -226,7 +239,7 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         // preview that has already reattached and become visible.
         _ = Dispatcher.TryRunAsync(CoreDispatcherPriority.Low, () =>
         {
-            if (!_disposed && _view.IsLoaded && _view.Visibility == Visibility.Visible)
+            if (!_disposed && IsLoaded && _view.IsLoaded && _view.Visibility == Visibility.Visible)
                 UpdateActive();
         });
     }
@@ -245,6 +258,7 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         _active = true;
         try
         {
+            ApplyFrontMatterStyle();
             ReplaceImages();
             ApplyPreviewTheme();
             _session.Start();
@@ -261,7 +275,7 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
 
     private void StopActive(bool preserveDocument = false)
     {
-        if (_active || !preserveDocument) _pendingFragment = null;
+        if (_active || !preserveDocument) CancelPendingFragment();
         if (!_active)
         {
             if (!preserveDocument)

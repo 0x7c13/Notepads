@@ -44,12 +44,8 @@ public sealed partial class MarkdownExtensionView
     }
     private async void HighContrastChanged(AccessibilitySettings sender, object args) => await DispatchThemeAsync();
     private async void AccentChanged(object sender, Color args) => await DispatchThemeAsync();
-    private async Task DispatchThemeAsync()
-    {
-        if (_disposed) return;
-        try { await Dispatcher.CallOnUIThreadAsync(() => { if (_active && !_disposed) ApplyPreviewTheme(); }); }
-        catch (Exception error) { LoggingService.LogException(error); }
-    }
+    private Task DispatchThemeAsync() =>
+        this.UpdatePresentationAsync(() => !_disposed, () => { if (_active) ApplyPreviewTheme(); });
 
     private void ApplyPreviewTheme()
     {

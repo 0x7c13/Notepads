@@ -151,17 +151,40 @@ internal static partial class MarkdownFeatureTests
             await CheckYamlModeAsync(first, source, MarkdownFrontMatterStyle.Hide);
             Check(session.FullSubmissions > cachedFull && session.AcceptedExtensions == session.Extensions,
                 "Reattaching a changed-mode cache submits complete source instead of resuming an old mode.");
+            var retiredExtension = extension;
+            var retiredSession = session;
             first.ShowHideContentPreview();
-            await extension.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(20));
-            var retiredFull = session.FullSubmissions;
+            await retiredExtension.SuspensionCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            Check(first.TestHasMarkdownReopenEntry && !first.TestMarkdownPanelOpen &&
+                !retiredExtension.IsExtensionEnabled && !retiredExtension.TestIsActive && !retiredSession.IsCurrent &&
+                retiredExtension.PreviewView.IsCachedPresentationSuspended &&
+                retiredExtension.PreviewView.HasCachedDocument &&
+                retiredExtension.PreviewView.GetSourceState().HasSource &&
+                retiredSession.Extensions == MarkdownSourceSession.ExtensionsFor(MarkdownFrontMatterStyle.Hide),
+                "Explicit close suspends the ready Hide preview into the reopen cache before terminal disposal.");
+            first.TestSetMarkdownPreviewOpen(false);
+            await retiredExtension.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            var retiredFull = retiredSession.FullSubmissions;
+            Check(!first.TestHasMarkdownReopenEntry && !first.TestMarkdownPanelOpen &&
+                !retiredExtension.PreviewView.HasCachedDocument &&
+                !retiredExtension.PreviewView.GetSourceState().HasSource &&
+                retiredSession.Extensions == MarkdownSourceSession.ExtensionsFor(MarkdownFrontMatterStyle.Hide),
+                "Terminal close evicts and disposes the suspended YAML preview and discards its retained native source.");
             ApplicationPreferences.MarkdownFrontMatterView = MarkdownFrontMatterStyle.Table;
-            Check(session.FullSubmissions == retiredFull && !session.IsCurrent,
-                "A disposed preview stays retired after the global preference changes.");
+            Check(retiredSession.FullSubmissions == retiredFull && !retiredSession.IsCurrent &&
+                retiredSession.Extensions == MarkdownSourceSession.ExtensionsFor(MarkdownFrontMatterStyle.Hide) &&
+                !retiredExtension.PreviewView.HasCachedDocument &&
+                !retiredExtension.PreviewView.GetSourceState().HasSource,
+                "A disposed preview stays retired with unchanged Hide extensions after the global preference changes.");
             first.ShowHideContentPreview();
             extension = await CurrentAsync(first);
             session = extension.SourceSession;
             extension.FollowSource = false;
-            Check(!ReferenceEquals(extension.SourceSession, secondExtension.SourceSession), "Each preview retains its own source identity.");
+            Check(!ReferenceEquals(extension, retiredExtension) &&
+                !ReferenceEquals(extension.PreviewView, retiredExtension.PreviewView) &&
+                !ReferenceEquals(extension.SourceSession, retiredSession) &&
+                !ReferenceEquals(extension.SourceSession, secondExtension.SourceSession),
+                "Reopening after terminal disposal creates a fresh preview with its own source identity.");
             await CheckYamlModeAsync(first, source, MarkdownFrontMatterStyle.Table);
 
             // The mode/composition cases above retain the original math input.

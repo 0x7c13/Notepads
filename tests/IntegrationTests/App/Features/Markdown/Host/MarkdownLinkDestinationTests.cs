@@ -7,7 +7,10 @@ using System;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using CommunityToolkit.WinUI;
+using Notepads.Markdown;
 using Notepads.Presentation.Controls.Markdown;
+using Windows.ApplicationModel.Resources;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation.Peers;
 using Windows.UI.Xaml.Automation.Provider;
@@ -69,7 +72,7 @@ internal static partial class MarkdownFeatureTests
 
         await using var host = await FeatureTestHost.CreateAsync();
         var source = await OpenAsync(host, "invalid-link.md", Encoding.UTF8.GetBytes(
-            "[Root relative](/README.md) [Drive relative](C:note.md) [Unknown scheme](custom:foo)"));
+            "[Root relative](/README.md) [Drive relative](C:note.md) [Unknown scheme](custom:foo) [Valid](#target)\n\n# Target\n"));
         source.ShowHideContentPreview();
         var extension = await CurrentAsync(source);
         var preview = extension.PreviewView;
@@ -95,6 +98,180 @@ internal static partial class MarkdownFeatureTests
             Check(ReferenceEquals(host.Core.GetSelectedReadyEditor(), source) && host.Core.GetTabCount() == tabCount &&
                 TestLauncher.Requests.Count == 0, "Invalid destinations leave the workspace and external launcher untouched.");
         }
-        log.AppendLine("PASS: Markdown.LinkDestinations — rejects process-relative paths, device paths and unsupported schemes; preserves file, external and wiki semantics; invalid UI Automation links fail cleanly.");
+        var valid = peer.GetChildren().Single(child => child.GetName() == "Valid")
+            .GetPattern(PatternInterface.Invoke) as IInvokeProvider;
+        Check(valid != null && status.Visibility == Visibility.Visible, "The final failed link leaves a visible status.");
+        valid.Invoke();
+        await UntilAsync(() => status.Visibility == Visibility.Collapsed && string.IsNullOrEmpty(status.Text),
+            "A valid local navigation clears only the previous link failure.");
+        await CrossDocumentLinkStatusAsync(host);
+        await StaleLinkFailureStatusAsync(host);
+        await RetiredCachedLinkFailureStatusAsync(host);
+        await StaleNoteLinkFailureStatusAsync(host);
+        log.AppendLine("PASS: Markdown.LinkDestinations — invalid destinations fail cleanly; local/cross-document links clear stale errors; older launch failures preserve newer preview status.");
+    }
+
+    private static Task InvokeStatusLinkAsync(MarkdownExtensionView extension, string label) =>
+        InvokeStatusLinkAsync(extension.PreviewView, label);
+
+    private static async Task InvokeStatusLinkAsync(MarkdownView preview, string label)
+    {
+        var peer = FrameworkElementAutomationPeer.FromElement(preview) ?? FrameworkElementAutomationPeer.CreatePeerForElement(preview);
+        IInvokeProvider action = null;
+        await UntilAsync(() =>
+        {
+            action = peer.GetChildren()?.SingleOrDefault(child => child.GetName() == label)
+                ?.GetPattern(PatternInterface.Invoke) as IInvokeProvider;
+            return action != null;
+        }, "The current preview exposes the status-regression link: " + label);
+        action.Invoke();
+    }
+
+    private static async Task CrossDocumentLinkStatusAsync(FeatureTestHost host)
+    {
+        var target = await OpenAsync(host, "link-status-target.md", Encoding.UTF8.GetBytes(
+            "[Broken](custom:invalid)\n\n# Section\n\nTarget body\n"));
+        target.ShowHideContentPreview();
+        var targetPreview = await CurrentAsync(target);
+        var targetStatus = (TextBlock)targetPreview.FindName("PreviewStatus");
+        await InvokeStatusLinkAsync(targetPreview, "Broken");
+        await UntilAsync(() => targetStatus.Visibility == Visibility.Visible,
+            "The destination tab retains a real link-failure status before navigation away.");
+        var source = await OpenAsync(host, "link-status-source.md", Encoding.UTF8.GetBytes(
+            "[Target section](link-status-target.md#section)\n"));
+        source.ShowHideContentPreview();
+        var sourcePreview = await CurrentAsync(source);
+        Check(targetStatus.Visibility == Visibility.Visible,
+            "The retained destination preview still has its old link failure while hidden.");
+        await InvokeStatusLinkAsync(sourcePreview, "Target section");
+        await UntilAsync(() => ReferenceEquals(host.Core.GetSelectedReadyEditor(), target),
+            "A cross-document link selects the existing destination tab.");
+        await CurrentAsync(target);
+        await UntilAsync(() => targetStatus.Visibility == Visibility.Collapsed && string.IsNullOrEmpty(targetStatus.Text),
+            "A successful cross-document fragment clears the destination preview's old link failure.");
+    }
+
+    private static async Task StaleLinkFailureStatusAsync(FeatureTestHost host)
+    {
+        var editor = await OpenAsync(host, "link-status-stale.md", Encoding.UTF8.GetBytes(
+            "[Delayed](https://example.test/delayed)\n"));
+        editor.ShowHideContentPreview();
+        var extension = await CurrentAsync(editor);
+        var status = (TextBlock)extension.FindName("PreviewStatus");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestLauncher.UriLaunch = (_, _) => { entered.TrySetResult(); return release.Task; };
+        try
+        {
+            await InvokeStatusLinkAsync(extension, "Delayed");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            // UIA/programmatic edits do not produce a source PointerPressed or
+            // KeyDown that would otherwise retire the older link request.
+            editor.TestNativeCore.SetText(new string('x', checked((int)MarkdownSourceSession.MaximumSourceBytes + 1)));
+            await UntilAsync(() => extension.SourceSession.Status == MarkdownSessionStatus.TooLarge,
+                "A newer source revision reaches the real preview size-limit state.");
+            var expected = ResourceLoader.GetForCurrentView().GetString("MarkdownPreview_TooLarge");
+            Check(status.Text == expected && status.Visibility == Visibility.Visible,
+                "The current preview displays its size-limit explanation.");
+            release.TrySetException(new InvalidOperationException("The older launch failed after the source changed."));
+            await extension.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+            Check(status.Text == expected && status.Visibility == Visibility.Visible,
+                "An older asynchronous link failure cannot overwrite the newer preview failure state.");
+        }
+        finally
+        {
+            TestLauncher.UriLaunch = null;
+            release.TrySetResult(false);
+            editor.TestNativeCore.SetText("# Recovered\r\rsmall source");
+            await CurrentAsync(editor);
+        }
+    }
+
+    private static async Task RetiredCachedLinkFailureStatusAsync(FeatureTestHost host)
+    {
+        var editor = await OpenAsync(host, "link-status-reopen.md", Encoding.UTF8.GetBytes(
+            "[Delayed cached](https://example.test/cached-delayed)\n"));
+        editor.ShowHideContentPreview();
+        var extension = await CurrentAsync(editor);
+        var status = (TextBlock)extension.FindName("PreviewStatus");
+        foreach (var throws in new[] { false, true })
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            TestLauncher.UriLaunch = (_, _) => { entered.TrySetResult(); return release.Task; };
+            try
+            {
+                var revision = extension.SourceSession.AcceptedRevision;
+                await InvokeStatusLinkAsync(extension, "Delayed cached");
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                editor.ShowHideContentPreview();
+                Check(!editor.TestMarkdownPanelOpen && editor.TestHasMarkdownReopenEntry,
+                    "Explicit preview close retains the same cached document while its launch is pending.");
+                editor.ShowHideContentPreview();
+                Check(ReferenceEquals(await CurrentAsync(editor), extension) &&
+                    extension.SourceSession.AcceptedRevision == revision,
+                    "Explicit reopen reuses the same extension and accepted source revision.");
+                if (throws) release.TrySetException(new InvalidOperationException("The launch belongs to the closed preview."));
+                else release.TrySetResult(false);
+                await extension.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+                Check(status.Visibility == Visibility.Collapsed && string.IsNullOrEmpty(status.Text),
+                    "A failed or faulted launch from before explicit close cannot publish into the reopened preview.");
+            }
+            finally
+            {
+                TestLauncher.UriLaunch = null;
+                release.TrySetResult(false);
+            }
+        }
+    }
+
+    private static async Task StaleNoteLinkFailureStatusAsync(FeatureTestHost host)
+    {
+        var editor = await OpenAsync(host, "link-status-note.md", Encoding.UTF8.GetBytes(
+            "# Start\r\r![[#Excerpt]]\r\r## Excerpt\r\r[Delayed note](https://example.test/note-delayed)\r\r## After\r\rOutside before."));
+        editor.ShowHideContentPreview();
+        var extension = await CurrentAsync(editor);
+        extension.FollowSource = false;
+        var status = (TextBlock)extension.FindName("PreviewStatus");
+        var overlay = (Canvas)extension.PreviewView.FindDescendant("ViewportOverlay");
+        MarkdownView child = null;
+        await UntilAsync(() =>
+        {
+            child = overlay.Children.OfType<MarkdownView>().SingleOrDefault();
+            return child != null && extension.TestRootNoteLoadsCompleted &&
+                HasReadingIdentity(child, child.DisplayedDocumentId, child.DisplayedRevision);
+        }, "The same-document excerpt has a current mounted child before link invocation.");
+        var childDocument = child.DisplayedDocumentId;
+        var childRevision = child.DisplayedRevision;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestLauncher.UriLaunch = (_, _) => { entered.TrySetResult(); return release.Task; };
+        try
+        {
+            await InvokeStatusLinkAsync(child, "Delayed note");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(extension.TestHasCurrentNoteLinkRequest(child), "The child owns the in-flight link request.");
+            // A target edit does not send a source key, pointer or navigation intent
+            // that could independently retire the link and hide a missing frame guard.
+            var text = editor.GetText();
+            var start = Encoding.UTF8.GetByteCount(text.AsSpan(0, text.IndexOf("before", StringComparison.Ordinal)));
+            var native = editor.TestNativeCore.TestFeatureNative;
+            native.SetTargetRange(start, start + 6);
+            native.ReplaceTarget(6, "after!");
+            await CurrentAsync(editor);
+            await UntilAsync(() => overlay.Children.Contains(child) && child.DisplayedDocumentId == childDocument &&
+                child.DisplayedRevision > childRevision && HasReadingIdentity(child, childDocument, child.DisplayedRevision) &&
+                extension.TestHasCurrentNoteLinkRequest(child),
+                "The same mounted note and request survive adoption while the child's reading revision advances.");
+            release.TrySetException(new InvalidOperationException("The older child revision's launch failed."));
+            await extension.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+            Check(status.Visibility == Visibility.Collapsed && string.IsNullOrEmpty(status.Text),
+                "An exception from an obsolete child frame cannot publish a current link-failure status.");
+        }
+        finally
+        {
+            TestLauncher.UriLaunch = null;
+            release.TrySetResult(false);
+        }
     }
 }
