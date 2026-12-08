@@ -31,7 +31,7 @@ So here comes the “Notepads” 🎉 (s stands for Sets).
 * Fluent design with a built-in tab system.
 * Blazingly fast and lightweight.
 * Launch from the command line or PowerShell by typing: `notepads` or `notepads %FilePath%`.
-* Multi-line handwriting support.
+* Native Scintilla editing with Unicode and bidirectional text support.
 * Built-in Markdown live preview.
 * Built-in diff viewer (preview your changes).
 * Session snapshot and multi-instances.
@@ -47,7 +47,7 @@ So here comes the “Notepads” 🎉 (s stands for Sets).
 * Ctrl+(Shift)+Tab to switch between tabs.
 * Ctrl+Num(1-9) to quickly switch to specified tab.
 * Ctrl+"+"/"-" for zooming. Ctrl+"0" to reset zooming to default.
-* Ctrl+L/R changed text flow direction in V1. V2 keeps these commands disabled until native RTL paragraph layout is ready; mixed Arabic/Hebrew rendering remains enabled.
+* Ctrl+L / Ctrl+R to choose left-to-right / right-to-left reading order for the document.
 * Alt+P to toggle preview split view for Markdown file.
 * Alt+D to toggle side-by-side diff viewer.
 
@@ -88,14 +88,19 @@ winget install "Notepads App"
 
 ## Disclaimer and Privacy statement:
 
-To be 100% transparent:
+V2 uses the Microsoft Store Services SDK for best-effort diagnostic events.
+The app sends fixed usage-event names and error identifiers containing only the
+exception type and HRESULT. It does not add exception messages, stack traces,
+document contents, filenames or paths to these custom events. The telemetry API
+does not accept property dictionaries or additional custom fields. Local diagnostic
+logs are separate and can contain detailed exceptions.
 
-* Notepads does not and will never collect user information in terms of user privacy.
-* I will not track your IP.
-* I will not record your typings or read any of your files created in Notepads including file name and file path.
-* No typings or files will be sent to me or third parties.
-
-I am using analytics service "AppCenter" to collect basic usage data plus some minimum telemetry to help me debug runtime errors. Here is the thread I made clear on this topic: https://github.com/0x7c13/Notepads/issues/334
+Markdown previews and rendered Markdown printing can request remote images from
+URLs in a document. The image hosts receive those requests and can see your IP
+address. See the [Privacy Policy](PRIVACY.md) for the distinction between these
+requests and telemetry.
+Earlier versions used App Center; [#334](https://github.com/0x7c13/Notepads/issues/334)
+is a historical discussion.
 
 Feel free to review the source code or build your own version of Notepads since it is 100% open sourced.
 
@@ -113,13 +118,16 @@ TL;DR: You might notice that I work for Microsoft but Notepads is my personal pr
    * [![ko-fi](https://www.ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/D1D6Y3C6)
 
 ## Dependencies and References:
-* [Windows Community Toolkit](https://github.com/windows-toolkit/WindowsCommunityToolkit)
-* [XAML Controls Gallery](https://github.com/microsoft/Xaml-Controls-Gallery)
-* [Windows UI Library](https://github.com/Microsoft/microsoft-ui-xaml)
-* [ColorCode Universal](https://github.com/WilliamABradley/ColorCode-Universal)
-* [UTF Unknown](https://github.com/CharsetDetector/UTF-unknown)
-* [DiffPlex](https://github.com/mmanela/diffplex)
-* [Win2D](https://github.com/microsoft/Win2D)
+
+V2 builds its editor and Markdown components from this checkout. The editor
+contains the maintained WinUIEdit, Scintilla and Lexilla sources; the Markdown
+module contains its native parser and renderer. Retained managed dependencies
+include WinUI 2, Windows Community Toolkit, UTF.Unknown, Win2D, WebView2 and
+Microsoft Store Engagement. WebView2 is a WinUI dependency; the native editor
+and Markdown preview do not create a browser.
+
+See the [dependency inventory](DEPENDENCIES.md) for package versions, operating-system
+components, build tools and retained-source details.
 
 ## Special Thanks:
 

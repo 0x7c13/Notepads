@@ -4,7 +4,6 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
 using Windows.ApplicationModel;
@@ -48,11 +47,7 @@ public static class NotepadsProtocolService
         catch (Exception ex)
         {
             LoggingService.LogError($"[{nameof(NotepadsProtocolService)}] Failed to parse protocol: {uri}, exception: {ex}");
-            AnalyticsService.TrackEvent("NotepadsProtocolService_FailedToParseProtocol", new Dictionary<string, string>()
-            {
-                { "Protocol", uri.ToString() },
-                { "Exception", ex.ToString() }
-            });
+            AnalyticsService.TrackEvent("NotepadsProtocolService_FailedToParseProtocol");
         }
 
         return NotepadsOperationProtocol.Unrecognized;
@@ -80,11 +75,7 @@ public static class NotepadsProtocolService
         catch (Exception ex)
         {
             LoggingService.LogError($"[{nameof(NotepadsProtocolService)}] Failed to execute protocol: {operation}, Exception: {ex}");
-            AnalyticsService.TrackEvent("NotepadsProtocolService_FailedToExecuteProtocol", new Dictionary<string, string>()
-            {
-                { "Protocol", operation.ToString() },
-                { "Exception", ex.Message }
-            });
+            AnalyticsService.TrackEvent("NotepadsProtocolService_FailedToExecuteProtocol");
             return false;
         }
     }

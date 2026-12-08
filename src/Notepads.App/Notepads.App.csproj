@@ -104,6 +104,8 @@
     <Content Include="..\Notepads.Editor\lexilla\License.txt">
       <Link>ThirdPartyNotices\Lexilla.txt</Link>
     </Content>
+    <Content Include="ThirdPartyNotices\App\**\*" ExcludeFromResourceIndex="true"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <Import Project="..\Notepads.Markdown\build\Notepads.Markdown.Consumer.targets" />
   <Import Project="Package.targets" />

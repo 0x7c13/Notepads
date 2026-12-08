@@ -33,7 +33,7 @@ namespace Notepads.Infrastructure.Diagnostics
     public static class AnalyticsService
     {
         internal static event Action<string> EventRecorded;
-        public static void TrackEvent(string eventName, IDictionary<string, string> properties = null) => EventRecorded?.Invoke(eventName);
-        public static void TrackError(Exception exception, IDictionary<string, string> properties = null) { }
+        public static void TrackEvent(string eventName) => EventRecorded?.Invoke(eventName);
+        public static void TrackError(Exception exception) { }
     }
 }

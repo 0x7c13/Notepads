@@ -125,7 +125,7 @@ public sealed partial class App : Application
         };
 
         LoggingService.LogInfo($"[{nameof(App)}] Launch settings: \n{string.Join("\n", appLaunchSettings.Select(x => x.Key + "=" + x.Value).ToArray())}.");
-        AnalyticsService.TrackEvent("AppLaunch_Settings", appLaunchSettings);
+        AnalyticsService.TrackEvent("AppLaunch_Settings");
 
         var appLaunchEditorSettings = new Dictionary<string, string>()
         {
@@ -143,7 +143,7 @@ public sealed partial class App : Application
         };
 
         LoggingService.LogInfo($"[{nameof(App)}] Editor settings: \n{string.Join("\n", appLaunchEditorSettings.Select(x => x.Key + "=" + x.Value).ToArray())}.");
-        AnalyticsService.TrackEvent("AppLaunch_Editor_Settings", appLaunchEditorSettings);
+        AnalyticsService.TrackEvent("AppLaunch_Editor_Settings");
 
         try
         {
@@ -152,13 +152,8 @@ public sealed partial class App : Application
         }
         catch (Exception ex)
         {
-            var diagnosticInfo = new Dictionary<string, string>()
-            {
-                { "Message", ex?.Message },
-                { "Exception", ex?.ToString() },
-            };
-            AnalyticsService.TrackEvent("AppFailedToActivate", diagnosticInfo);
-            AnalyticsService.TrackError(ex, diagnosticInfo);
+            AnalyticsService.TrackEvent("AppFailedToActivate");
+            AnalyticsService.TrackError(ex);
             throw;
         }
 
@@ -217,11 +212,7 @@ public sealed partial class App : Application
     {
         var exception = new Exception($"[{nameof(App)}] Failed to load Page: {e.SourcePageType.FullName} Exception: {e.Exception.Message}");
         LoggingService.LogException(exception);
-        AnalyticsService.TrackEvent("FailedToLoadPage", new Dictionary<string, string>()
-        {
-            { "Page", e.SourcePageType.FullName },
-            { "Exception", e.Exception.Message }
-        });
+        AnalyticsService.TrackEvent("FailedToLoadPage");
         throw exception;
     }
 
@@ -271,19 +262,8 @@ public sealed partial class App : Application
     {
         LoggingService.LogError($"[{nameof(App)}] OnUnhandledException: {e.Exception}");
 
-        var diagnosticInfo = new Dictionary<string, string>()
-        {
-            { "Message", e.Message },
-            { "Exception", e.Exception?.ToString() },
-            { "Culture", CultureInfo.CurrentCulture.EnglishName },
-            { "AvailableMemory", GC.GetGCMemoryInfo().TotalAvailableMemoryBytes.ToString(CultureInfo.InvariantCulture) },
-            { "OSArchitecture", RuntimeInformation.OSArchitecture.ToString() },
-            { "OSVersion", Environment.OSVersion.Version.ToString() },
-            { "IsShadowWindow", (!_bootstrap.IsPrimaryInstance).ToString() }
-        };
-
-        AnalyticsService.TrackEvent("OnUnhandledException", diagnosticInfo);
-        AnalyticsService.TrackError(e.Exception, diagnosticInfo);
+        AnalyticsService.TrackEvent("OnUnhandledException");
+        AnalyticsService.TrackError(e.Exception);
 
         // suppress and handle it manually.
         e.Handled = true;
@@ -295,16 +275,8 @@ public sealed partial class App : Application
     {
         LoggingService.LogError($"[{nameof(App)}] OnUnobservedException: {e.Exception}");
 
-        var diagnosticInfo = new Dictionary<string, string>()
-        {
-            { "Message", e.Exception?.Message },
-            { "Exception", e.Exception?.ToString() },
-            { "InnerException", e.Exception?.InnerException?.ToString() },
-            { "InnerExceptionMessage", e.Exception?.InnerException?.Message }
-        };
-
-        AnalyticsService.TrackEvent("OnUnobservedException", diagnosticInfo);
-        AnalyticsService.TrackError(e.Exception, diagnosticInfo);
+        AnalyticsService.TrackEvent("OnUnobservedException");
+        AnalyticsService.TrackError(e.Exception);
 
         // suppress and handle it manually.
         e.SetObserved();

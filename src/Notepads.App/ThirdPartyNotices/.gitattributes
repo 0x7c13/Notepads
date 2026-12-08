@@ -1,0 +1,2 @@
+# Keep upstream license/notice bytes and their recorded hashes on every checkout.
+App/** -text

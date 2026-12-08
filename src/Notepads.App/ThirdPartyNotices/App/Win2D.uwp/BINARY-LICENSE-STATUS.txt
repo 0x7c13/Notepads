@@ -1,0 +1,21 @@
+Win2D.uwp 1.28.3 -- binary license source still to be verified
+
+Copyright: Microsoft Corporation. All rights reserved.
+Exact package: https://www.nuget.org/packages/Win2D.uwp/1.28.3
+
+The original package nuspec declares requireLicenseAcceptance=true and:
+http://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm
+
+Neither this NuGet archive nor its extracted contents contain an EULA/license
+text. On 2026-12-03 both the HTTP and HTTPS forms of the above Microsoft URL
+redirected to https://learn.microsoft.com/en-us/windows/web/ rather than a
+Win2D license. That unrelated page has not been copied as license text.
+
+The package's original Win2d.githash.txt and nuspec are retained here, and
+Inventory.json records the archive and retained-file hashes. An MIT license
+in microsoft/Win2D's source repository does not establish the terms of these
+NuGet binaries and is not used as a substitute.
+
+Release verification remains: obtain the original applicable Microsoft Win2D
+binary EULA from an authoritative source and retain it alongside these files.
+This status note documents the gap; it is not itself a license or permission.

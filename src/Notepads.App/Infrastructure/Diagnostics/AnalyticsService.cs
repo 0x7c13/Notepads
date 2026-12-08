@@ -4,7 +4,6 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using Microsoft.Services.Store.Engagement;
 
 namespace Notepads.Infrastructure.Diagnostics;
@@ -25,14 +24,11 @@ public static class AnalyticsService
         }
     }
 
-    public static void TrackEvent(string eventName, IDictionary<string, string> properties = null)
+    public static void TrackEvent(string eventName)
     {
         try
         {
-            // TODO: Simplify this to use a single line, reduce complexity of properties by all the callers
-            //string eventMessage = properties != null
-            //    ? $"{eventName} - {Newtonsoft.Json.JsonConvert.SerializeObject(properties)}"
-            //    : eventName;
+            // Only the fixed event name is sent; callers cannot supply property payloads.
             Logger?.Log(eventName);
         }
         catch
@@ -41,11 +37,11 @@ public static class AnalyticsService
         }
     }
 
-    public static void TrackError(Exception exception, IDictionary<string, string> properties = null)
+    public static void TrackError(Exception exception)
     {
         try
         {
-            Logger?.Log($"Error - {exception.Message} - {exception.StackTrace}");
+            Logger?.Log(ErrorEventName.FromException(exception));
         }
         catch
         {
