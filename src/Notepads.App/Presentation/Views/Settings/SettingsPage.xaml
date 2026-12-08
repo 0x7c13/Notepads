@@ -6,7 +6,7 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:settings="using:Notepads.Presentation.Views.Settings"
     mc:Ignorable="d"
-    Background="{ThemeResource SystemControlForegroundTransparentBrush}">
+    Background="{ThemeResource SystemControlTransparentBrush}">
 
     <NavigationView x:Name="SettingsNavigationView"
                     IsPaneOpen="False"

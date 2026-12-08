@@ -28,9 +28,35 @@ public sealed partial class App : Application
 {
     public App()
     {
+        TraceStartup("Managed App constructor entered.");
         WinRtAsyncExtensions.CancellationFailureReporter = static error => LoggingService.LogException(error);
         UnhandledException += (_, args) => WriteResult("FAIL: unhandled " + args.Exception);
-        InitializeComponent();
+        TraceStartup("Before InitializeComponent.");
+        try
+        {
+            InitializeComponent();
+            TraceStartup("After InitializeComponent.");
+        }
+        catch (Exception error)
+        {
+            TraceStartup("InitializeComponent threw: " + error);
+            throw;
+        }
+    }
+
+    // Keep construction-stage evidence separate from the actual phase result.
+    // ApplicationData is the host's existing owned-run storage facade.
+    private static void TraceStartup(string text)
+    {
+        try
+        {
+            File.AppendAllText(Path.Combine(ApplicationData.Current.LocalFolder.Path, "startup-stages.txt"),
+                DateTime.UtcNow.ToString("O") + " " + text + Environment.NewLine);
+        }
+        catch
+        {
+            // Diagnostic storage failure must not replace the original startup outcome.
+        }
     }
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
@@ -52,6 +78,9 @@ public sealed partial class App : Application
             // Even --test-cleanup can finish before ActivateApplication returns.
             // Yield the activation callback until the runner verifies and retains us.
             await TestProcessLifetime.WaitForRetentionAsync(ApplicationData.Current.LocalFolder.Path);
+            TraceStartup("Before InitializeControlResources.");
+            InitializeControlResources();
+            TraceStartup("After InitializeControlResources.");
             await LoggingService.InitializeAsync(new WorkspaceLogSink());
             if (phase == "--test-cleanup")
             {

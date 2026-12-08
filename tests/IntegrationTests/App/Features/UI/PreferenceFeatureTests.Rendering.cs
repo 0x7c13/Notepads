@@ -139,7 +139,7 @@ internal static partial class PreferenceFeatureTests
         var system = new UISettings();
         Check(slider.IsEnabled == (system.AdvancedEffectsEnabled && PowerManager.EnergySaverStatus != EnergySaverStatus.On),
             "Transparency controls respect the Windows effects and energy-saver policy.");
-        Check(slider.Value == ThemeSettingsService.AppBackgroundPanelTintOpacity * 100,
+        Check(slider.Value == Math.Round(ThemeSettingsService.AppBackgroundPanelTintOpacity * 100),
             "Personalization shows the retained transparency value.");
     }
 }

@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Оновлення попереднього перегляду…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Не вдалося відкрити це посилання.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Синхронізація прокручування</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Це кодування не підтримує всі символи. Виберіть UTF-8 або інше кодування Unicode та збережіть файл ще раз.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Закрити</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

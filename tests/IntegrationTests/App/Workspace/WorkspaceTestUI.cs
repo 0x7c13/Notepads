@@ -84,7 +84,8 @@ internal static partial class WorkspaceTestUI
         {
             if (!ReferenceEquals(dialog, ActiveVisibleDialog())) return false;
             button = Descendants(dialog).OfType<Button>().FirstOrDefault(candidate => candidate.Name == buttonName);
-            return button?.IsEnabled == true;
+            return dialog.IsLoaded && button?.IsLoaded == true && button.IsEnabled &&
+                button.ActualWidth > 0 && button.ActualHeight > 0;
         }, "The dialog button was not enabled: " + buttonName);
         var peer = FrameworkElementAutomationPeer.CreatePeerForElement(button) ?? new ButtonAutomationPeer(button);
         Check(peer.GetPattern(PatternInterface.Invoke) is IInvokeProvider, "Dialog button has no invocation provider.");

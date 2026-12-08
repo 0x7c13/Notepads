@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Előnézet frissítése…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Ezt a hivatkozást nem sikerült megnyitni.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Görgetés szinkronizálása</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Ez a kódolás nem tud minden karaktert ábrázolni. Válassza az UTF-8 vagy egy másik Unicode-kódolást, majd mentse újra.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Bezárás</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

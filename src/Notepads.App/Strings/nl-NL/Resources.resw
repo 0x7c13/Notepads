@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Voorvertoning bijwerken…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Deze koppeling kon niet worden geopend.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Scrollen synchroniseren</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Deze codering kan niet alle tekens weergeven. Kies UTF-8 of een andere Unicode-codering en sla opnieuw op.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Sluiten</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

@@ -10,7 +10,7 @@
             <SolidColorBrush x:Key="CustomTextBoxBackground" Color="#B31E1E1E" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="HighContrast">
-            <SolidColorBrush x:Key="CustomTextBoxBackground" Color="Black" />
+            <SolidColorBrush x:Key="CustomTextBoxBackground" Color="{ThemeResource SystemColorWindowColor}" />
         </ResourceDictionary>
     </ResourceDictionary.ThemeDictionaries>
 

@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>მიმდინარეობს გადახედვის განახლება…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>ამ ბმულის გახსნა ვერ მოხერხდა.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>გადახვევის სინქრონიზაცია</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>ამ კოდირებით ყველა სიმბოლოს შენახვა შეუძლებელია. აირჩიეთ UTF-8 ან სხვა Unicode კოდირება და ხელახლა შეინახეთ.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>დახურვა</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

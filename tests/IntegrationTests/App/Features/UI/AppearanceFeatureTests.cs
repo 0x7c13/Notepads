@@ -26,7 +26,7 @@ using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
 namespace NotepadsIntegrationTests;
 
-internal static class AppearanceFeatureTests
+internal static partial class AppearanceFeatureTests
 {
     internal static async Task RunAsync(StringBuilder log)
     {
@@ -36,12 +36,7 @@ internal static class AppearanceFeatureTests
         editor.TypeText("selection Ω😀\rsecond row");
         editor.TestNativeCore.SetTextSelectionPosition(0, 9);
         var native = editor.TestNativeCore.TestFeatureNative;
-        var originalTheme = ThemeSettingsService.ThemeMode;
-        var originalUseWindowsTheme = ThemeSettingsService.UseWindowsTheme;
-        var originalAccent = ThemeSettingsService.AppAccentColor;
-        var originalCustomAccent = ThemeSettingsService.CustomAccentColor;
-        var originalUseWindowsAccent = ThemeSettingsService.UseWindowsAccentColor;
-        var originalTint = ThemeSettingsService.AppBackgroundPanelTintOpacity;
+        using var appearance = PreserveAppearance();
         try
         {
             var settings = await SettingsAsync<PersonalizationSettingsPage>(page, "Personalization");
@@ -78,43 +73,46 @@ internal static class AppearanceFeatureTests
                     var thumb = Descendants(tintSlider).OfType<Control>().Single(control => control.Name ==
                         (orientation == Orientation.Horizontal ? "HorizontalThumb" : "VerticalThumb"));
                     Check(VisualStateManager.GoToState(tintSlider, "PointerOver", false), "Custom slider provides PointerOver state.");
-                    await UntilAsync(() => (thumb.Background as SolidColorBrush)?.Color == Color.FromArgb(255, 156, 75, 230),
-                        "Slider hover uses the specified lighter purple in " + theme + "/" + orientation + ".");
+                    if (!new AccessibilitySettings().HighContrast)
+                        await UntilAsync(() => (thumb.Background as SolidColorBrush)?.Color == Color.FromArgb(255, 156, 75, 230),
+                            "Slider hover uses the specified lighter purple in " + theme + "/" + orientation + ".");
                     Check(VisualStateManager.GoToState(tintSlider, "Normal", false), "Custom slider provides Normal state.");
-                    await UntilAsync(() => (thumb.Background as SolidColorBrush)?.Color == Color.FromArgb(255, 138, 43, 226),
-                        "Pointer exit restores the unmodified custom accent.");
+                    if (!new AccessibilitySettings().HighContrast)
+                        await UntilAsync(() => (thumb.Background as SolidColorBrush)?.Color == Color.FromArgb(255, 138, 43, 226),
+                            "Pointer exit restores the unmodified custom accent.");
                 }
                 tintSlider.Orientation = Orientation.Horizontal;
             }
             var activeThumb = Descendants(tintSlider).OfType<Control>().Single(control => control.Name == "HorizontalThumb");
             VisualStateManager.GoToState(tintSlider, "PointerOver", false);
             picker.Color = Color.FromArgb(255, 20, 100, 160);
-            await UntilAsync(() => (activeThumb.Background as SolidColorBrush)?.Color == Color.FromArgb(255, 55, 123, 174),
-                "Changing accent while hovered updates the existing thumb brush.");
+            if (!new AccessibilitySettings().HighContrast)
+                await UntilAsync(() => (activeThumb.Background as SolidColorBrush)?.Color == Color.FromArgb(255, 55, 123, 174),
+                    "Changing accent while hovered updates the existing thumb brush.");
             VisualStateManager.GoToState(tintSlider, "Pressed", false);
-            await UntilAsync(() => (activeThumb.Background as SolidColorBrush)?.Color != Color.FromArgb(255, 55, 123, 174),
-                "Pressed slider uses its own theme brush.");
+            if (!new AccessibilitySettings().HighContrast)
+                await UntilAsync(() => (activeThumb.Background as SolidColorBrush)?.Color != Color.FromArgb(255, 55, 123, 174),
+                    "Pressed slider uses its own theme brush.");
             var wasEnabled = tintSlider.IsEnabled;
             tintSlider.IsEnabled = false;
             Check(VisualStateManager.GoToState(tintSlider, "Disabled", false), "Custom slider provides Disabled state.");
-            await UntilAsync(() => (activeThumb.Background as SolidColorBrush)?.Color != Color.FromArgb(255, 55, 123, 174),
-                "Disabled slider clears the accent hover brush.");
+            if (!new AccessibilitySettings().HighContrast)
+                await UntilAsync(() => (activeThumb.Background as SolidColorBrush)?.Color != Color.FromArgb(255, 55, 123, 174),
+                    "Disabled slider clears the accent hover brush.");
             tintSlider.IsEnabled = wasEnabled;
             VisualStateManager.GoToState(tintSlider, "Normal", false);
             Check(ThemeSettingsService.CustomAccentColor == Color.FromArgb(255, 20, 100, 160),
                 "Custom color is retained independently from the Windows accent selection.");
-            log.AppendLine("PASS: Appearance.ThemeAndAccent — actual personalization controls update MainPage, native selections and Light/Dark horizontal/vertical slider hover states.");
+            log.AppendLine(new AccessibilitySettings().HighContrast
+                ? "PASS: Appearance.ThemeAndAccent — actual preference/state transitions preserve document text/selection; fixed custom RGB assertions require non-contrast mode. Contrast resource behavior is checked separately."
+                : "PASS: Appearance.ThemeAndAccent — actual personalization controls update MainPage, native selections and Light/Dark horizontal/vertical slider hover states.");
             await AccentColorFeatureTests.RunAsync(host, editor, log);
+            await CheckPresentationLifetimesAsync(host, log);
             CheckContrastPalettes(log);
         }
         finally
         {
-            ThemeSettingsService.CustomAccentColor = originalCustomAccent;
-            ThemeSettingsService.UseWindowsAccentColor = originalUseWindowsAccent;
-            ThemeSettingsService.AppAccentColor = originalAccent;
-            ThemeSettingsService.AppBackgroundPanelTintOpacity = originalTint;
-            ThemeSettingsService.SetTheme(originalTheme);
-            ThemeSettingsService.UseWindowsTheme = originalUseWindowsTheme;
+            appearance.Dispose();
         }
         var textSettings = await SettingsAsync<TextAndEditorSettingsPage>(page, "TextAndEditor");
         foreach (var (name, resourceKey) in new[]

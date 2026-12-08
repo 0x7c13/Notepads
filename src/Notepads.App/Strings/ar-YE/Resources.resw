@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>جارٍ تحديث المعاينة…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>تعذّر فتح هذا الرابط.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>مزامنة التمرير</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>لا يمكن لهذا الترميز تمثيل جميع الأحرف. اختر UTF-8 أو ترميز Unicode آخر، ثم احفظ الملف مرة أخرى.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>إغلاق</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

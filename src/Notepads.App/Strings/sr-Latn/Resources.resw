@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Ažuriranje pregleda…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Nije moguće otvoriti ovu vezu.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Sinhronizuj pomeranje</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Ovo kodiranje ne može da prikaže sve znakove. Izaberite UTF-8 ili drugo Unicode kodiranje i ponovo sačuvajte.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Zatvori</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

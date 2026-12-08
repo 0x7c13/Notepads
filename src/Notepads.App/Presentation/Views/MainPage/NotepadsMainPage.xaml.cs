@@ -48,8 +48,8 @@ public sealed partial class NotepadsMainPage : Page
     private bool _startupStarted;
     private bool _lastTabMovedToAnotherInstance = false;
     private bool _isAppClosing;
-    private bool _viewClosed;
-    private bool _viewEventsBound;
+    private volatile bool _viewClosed;
+    private volatile bool _viewEventsBound;
     private WindowContext _context;
     private SettingsContext _settingsContext;
     private Window _window;

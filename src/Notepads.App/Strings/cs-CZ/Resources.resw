@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Aktualizace náhledu…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Tento odkaz se nepodařilo otevřít.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Synchronizovat posouvání</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Toto kódování nedokáže uložit všechny znaky. Zvolte UTF-8 nebo jiné kódování Unicode a uložte soubor znovu.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Zavřít</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

@@ -4,6 +4,8 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading.Tasks;
+using Notepads.Infrastructure.Diagnostics;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Windows.System.Power;
@@ -22,7 +24,7 @@ public sealed partial class PersonalizationSettingsPage : Page
     private readonly UISettings UISettings = new();
 
     private SettingsContext _context;
-    private bool _eventsBound;
+    private volatile bool _eventsBound;
 
     public PersonalizationSettingsPage()
     {
@@ -38,26 +40,11 @@ public sealed partial class PersonalizationSettingsPage : Page
         }
         _context = context ?? throw new ArgumentNullException(nameof(context));
 
-        if (ThemeSettingsService.UseWindowsTheme)
-        {
-            ThemeModeDefaultButton.IsChecked = true;
-        }
-        else
-        {
-            switch (ThemeSettingsService.ThemeMode)
-            {
-                case ElementTheme.Light:
-                    ThemeModeLightButton.IsChecked = true;
-                    break;
-                case ElementTheme.Dark:
-                    ThemeModeDarkButton.IsChecked = true;
-                    break;
-            }
-        }
+        UpdateThemeSelection();
 
         AccentColorToggle.IsOn = ThemeSettingsService.UseWindowsAccentColor;
         AccentColorPicker.IsEnabled = !ThemeSettingsService.UseWindowsAccentColor;
-        BackgroundTintOpacitySlider.Value = ThemeSettingsService.AppBackgroundPanelTintOpacity * 100;
+        UpdateBackgroundTintValue();
         AccentColorPicker.Color = ThemeSettingsService.AppAccentColor;
 
         UpdateBackgroundTintAvailability();
@@ -72,16 +59,52 @@ public sealed partial class PersonalizationSettingsPage : Page
         Initialize(e.Parameter as SettingsContext ?? throw new ArgumentException("Settings navigation requires a context."));
     }
 
-    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color)
+    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color) => await UpdateAccentAsync();
+
+    private Task UpdateAccentAsync() => this.UpdatePresentationAsync(() => _eventsBound, UpdateAccentPresentation);
+
+    private void UpdateAccentPresentation()
     {
-        await Dispatcher.CallOnUIThreadAsync(() =>
+        var color = ThemeSettingsService.AppAccentColor;
+        BackgroundTintOpacitySlider.Foreground = new SolidColorBrush(ThemeSettingsService.GetEffectiveAccentColor());
+        AccentColorPicker.ColorChanged -= AccentColorPicker_OnColorChanged;
+        AccentColorToggle.Toggled -= WindowsAccentColorToggle_OnToggled;
+        try
         {
-            if (!_eventsBound) return;
-            BackgroundTintOpacitySlider.Foreground = new SolidColorBrush(color);
-            AccentColorPicker.ColorChanged -= AccentColorPicker_OnColorChanged;
+            AccentColorToggle.IsOn = ThemeSettingsService.UseWindowsAccentColor;
+            AccentColorPicker.IsEnabled = !ThemeSettingsService.UseWindowsAccentColor;
             AccentColorPicker.Color = color;
-            AccentColorPicker.ColorChanged += AccentColorPicker_OnColorChanged;
-        });
+        }
+        finally
+        {
+            if (_eventsBound)
+            {
+                AccentColorPicker.ColorChanged += AccentColorPicker_OnColorChanged;
+                AccentColorToggle.Toggled += WindowsAccentColorToggle_OnToggled;
+            }
+        }
+    }
+
+    private void UpdateThemeSelection()
+    {
+        ThemeModeDefaultButton.Checked -= ThemeRadioButton_OnChecked;
+        ThemeModeLightButton.Checked -= ThemeRadioButton_OnChecked;
+        ThemeModeDarkButton.Checked -= ThemeRadioButton_OnChecked;
+        try
+        {
+            ThemeModeDefaultButton.IsChecked = ThemeSettingsService.UseWindowsTheme;
+            ThemeModeLightButton.IsChecked = !ThemeSettingsService.UseWindowsTheme && ThemeSettingsService.ThemeMode == ElementTheme.Light;
+            ThemeModeDarkButton.IsChecked = !ThemeSettingsService.UseWindowsTheme && ThemeSettingsService.ThemeMode == ElementTheme.Dark;
+        }
+        finally
+        {
+            if (_eventsBound)
+            {
+                ThemeModeDefaultButton.Checked += ThemeRadioButton_OnChecked;
+                ThemeModeLightButton.Checked += ThemeRadioButton_OnChecked;
+                ThemeModeDarkButton.Checked += ThemeRadioButton_OnChecked;
+            }
+        }
     }
 
     private void PersonalizationSettings_Loaded(object sender, RoutedEventArgs e)
@@ -98,6 +121,9 @@ public sealed partial class PersonalizationSettingsPage : Page
         ThemeSettingsService.OnAccentColorChanged += ThemeSettingsService_OnAccentColorChanged;
         UISettings.AdvancedEffectsEnabledChanged += UISettings_AdvancedEffectsEnabledChanged;
         PowerManager.EnergySaverStatusChanged += PowerManager_EnergySaverStatusChanged;
+        UpdateThemeSelection();
+        UpdateAccentPresentation();
+        UpdateBackgroundTintValue();
     }
 
     private void PersonalizationSettings_Unloaded(object sender, RoutedEventArgs e)
@@ -121,40 +147,28 @@ public sealed partial class PersonalizationSettingsPage : Page
                                                 PowerManager.EnergySaverStatus != EnergySaverStatus.On;
     }
 
-    private async void PowerManager_EnergySaverStatusChanged(object sender, object e)
-    {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_eventsBound) UpdateBackgroundTintAvailability();
-        });
-    }
+    private async void PowerManager_EnergySaverStatusChanged(object sender, object e) => await UpdateAvailabilityAsync();
 
-    private async void UISettings_AdvancedEffectsEnabledChanged(UISettings sender, object args)
-    {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_eventsBound) UpdateBackgroundTintAvailability();
-        });
-    }
+    private async void UISettings_AdvancedEffectsEnabledChanged(UISettings sender, object args) => await UpdateAvailabilityAsync();
+
+    private Task UpdateAvailabilityAsync() =>
+        this.UpdatePresentationAsync(() => _eventsBound, UpdateBackgroundTintAvailability);
 
     private void ThemeRadioButton_OnChecked(object sender, RoutedEventArgs e)
     {
         if (sender is RadioButton radioButton)
         {
-            switch (radioButton.Tag)
+            try
             {
-                case "Light":
-                    ThemeSettingsService.UseWindowsTheme = false;
-                    ThemeSettingsService.SetTheme(ElementTheme.Light);
-                    break;
-                case "Dark":
-                    ThemeSettingsService.UseWindowsTheme = false;
-                    ThemeSettingsService.SetTheme(ElementTheme.Dark);
-                    break;
-                case "Default":
-                    ThemeSettingsService.UseWindowsTheme = true;
-                    break;
+                switch (radioButton.Tag)
+                {
+                    case "Light": ThemeSettingsService.SetTheme(ElementTheme.Light); break;
+                    case "Dark": ThemeSettingsService.SetTheme(ElementTheme.Dark); break;
+                    case "Default": ThemeSettingsService.UseWindowsTheme = true; break;
+                }
             }
+            catch (Exception error) { LoggingService.LogException(error); }
+            finally { UpdateThemeSelection(); }
         }
     }
 
@@ -162,20 +176,33 @@ public sealed partial class PersonalizationSettingsPage : Page
     {
         if (AccentColorPicker.IsEnabled)
         {
-            ThemeSettingsService.AppAccentColor = args.NewColor;
-            if (!AccentColorToggle.IsOn) ThemeSettingsService.CustomAccentColor = args.NewColor;
+            try { ThemeSettingsService.SetCustomAccentColor(args.NewColor); }
+            catch (Exception error) { LoggingService.LogException(error); }
+            finally { UpdateAccentPresentation(); }
         }
     }
 
     private void BackgroundTintOpacitySlider_OnValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        ThemeSettingsService.AppBackgroundPanelTintOpacity = e.NewValue / 100;
+        try { ThemeSettingsService.AppBackgroundPanelTintOpacity = e.NewValue / 100; }
+        catch (Exception error) { LoggingService.LogException(error); }
+        finally { UpdateBackgroundTintValue(); }
+    }
+
+    private void UpdateBackgroundTintValue()
+    {
+        BackgroundTintOpacitySlider.ValueChanged -= BackgroundTintOpacitySlider_OnValueChanged;
+        try { BackgroundTintOpacitySlider.Value = Math.Round(ThemeSettingsService.AppBackgroundPanelTintOpacity * 100); }
+        finally
+        {
+            if (_eventsBound) BackgroundTintOpacitySlider.ValueChanged += BackgroundTintOpacitySlider_OnValueChanged;
+        }
     }
 
     private void WindowsAccentColorToggle_OnToggled(object sender, RoutedEventArgs e)
     {
-        AccentColorPicker.IsEnabled = !AccentColorToggle.IsOn;
-        ThemeSettingsService.UseWindowsAccentColor = AccentColorToggle.IsOn;
-        AccentColorPicker.Color = AccentColorToggle.IsOn ? ThemeSettingsService.AppAccentColor : ThemeSettingsService.CustomAccentColor;
+        try { ThemeSettingsService.UseWindowsAccentColor = AccentColorToggle.IsOn; }
+        catch (Exception error) { LoggingService.LogException(error); }
+        finally { UpdateAccentPresentation(); }
     }
 }

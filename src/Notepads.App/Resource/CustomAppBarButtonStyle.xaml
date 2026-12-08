@@ -6,7 +6,7 @@
          localization and keyboard accessibility continue to work. -->
     <Style x:Key="CustomAppBarButtonLabelToRightStyle" TargetType="AppBarButton">
         <Setter Property="Background" Value="Transparent"/>
-        <Setter Property="Foreground" Value="{ThemeResource AppBarButtonForeground}"/>
+        <Setter Property="Foreground" Value="{ThemeResource NotepadsAppBarBaseForegroundBrush}"/>
         <Setter Property="CornerRadius" Value="6"/>
         <Setter Property="UseSystemFocusVisuals" Value="True"/>
         <Setter Property="KeyboardAcceleratorPlacementMode" Value="Hidden"/>
@@ -23,16 +23,26 @@
                                 <VisualState x:Name="PointerOver">
                                     <VisualState.Setters>
                                         <Setter Target="Root.Background" Value="{ThemeResource AppBarButtonBackgroundPointerOver}"/>
+                                        <Setter Target="IconPresenter.Foreground" Value="{ThemeResource NotepadsAppBarPointerForegroundBrush}"/>
+                                        <Setter Target="LabelText.Foreground" Value="{ThemeResource NotepadsAppBarPointerForegroundBrush}"/>
+                                        <Setter Target="ShortcutText.Foreground" Value="{ThemeResource NotepadsAppBarPointerForegroundBrush}"/>
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="Pressed">
                                     <VisualState.Setters>
                                         <Setter Target="Root.Background" Value="{ThemeResource AppBarButtonBackgroundPressed}"/>
+                                        <Setter Target="IconPresenter.Foreground" Value="{ThemeResource NotepadsAppBarPointerForegroundBrush}"/>
+                                        <Setter Target="LabelText.Foreground" Value="{ThemeResource NotepadsAppBarPointerForegroundBrush}"/>
+                                        <Setter Target="ShortcutText.Foreground" Value="{ThemeResource NotepadsAppBarPointerForegroundBrush}"/>
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="Disabled">
                                     <VisualState.Setters>
-                                        <Setter Target="Root.Opacity" Value="0.4"/>
+                                        <Setter Target="Root.Opacity" Value="{ThemeResource NotepadsAppBarDisabledOpacity}"/>
+                                        <Setter Target="Root.Background" Value="{ThemeResource AppBarButtonBackgroundDisabled}"/>
+                                        <Setter Target="IconPresenter.Foreground" Value="{ThemeResource NotepadsAppBarDisabledForegroundBrush}"/>
+                                        <Setter Target="LabelText.Foreground" Value="{ThemeResource NotepadsAppBarDisabledForegroundBrush}"/>
+                                        <Setter Target="ShortcutText.Foreground" Value="{ThemeResource NotepadsAppBarDisabledForegroundBrush}"/>
                                     </VisualState.Setters>
                                 </VisualState>
                             </VisualStateGroup>
@@ -43,20 +53,20 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <ContentPresenter Content="{TemplateBinding Icon}"
+                            <ContentPresenter x:Name="IconPresenter" Content="{TemplateBinding Icon}"
                                               VerticalAlignment="Center"
                                               Foreground="{TemplateBinding Foreground}"/>
-                            <TextBlock Grid.Column="1"
+                            <TextBlock x:Name="LabelText" AutomationProperties.AccessibilityView="Raw" Grid.Column="1"
                                        Text="{TemplateBinding Label}"
                                        Foreground="{TemplateBinding Foreground}"
                                        FontSize="12"
                                        TextTrimming="CharacterEllipsis"
                                        VerticalAlignment="Center"
                                        Margin="4,0,6,0"/>
-                            <TextBlock Grid.Column="2"
+                            <TextBlock x:Name="ShortcutText" AutomationProperties.AccessibilityView="Raw" Grid.Column="2"
                                        Text="{TemplateBinding KeyboardAcceleratorTextOverride}"
                                        Foreground="{TemplateBinding Foreground}"
-                                       Opacity="0.6"
+                                       Opacity="{ThemeResource NotepadsAppBarShortcutOpacity}"
                                        FontSize="12"
                                        VerticalAlignment="Center"/>
                         </Grid>

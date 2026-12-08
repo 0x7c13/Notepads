@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>正在更新预览…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>无法打开此链接。</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>同步滚动</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>此编码无法表示所有字符。请选择 UTF-8 或其他 Unicode 编码，然后重新保存。</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>关闭</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

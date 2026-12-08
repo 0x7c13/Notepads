@@ -9,18 +9,63 @@
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
                     <SolidColorBrush x:Key="NotepadsSliderThumbBackgroundPointerOver" Color="{ThemeResource SystemAccentColorLight1}" />
+                    <SolidColorBrush x:Key="NotepadsDescriptionForegroundBrush" Color="{ThemeResource SystemBaseMediumHighColor}" />
+                    <SolidColorBrush x:Key="NotepadsControlAccentBrush" Color="{ThemeResource SystemAccentColor}"/>
+                    <SolidColorBrush x:Key="NotepadsControlAccentDisabledBrush" Color="{ThemeResource SystemAccentColor}"/>
+                    <SolidColorBrush x:Key="NotepadsNavigationSelectionIndicatorBrush" Color="{ThemeResource SystemAccentColor}"/>
+                    <SolidColorBrush x:Key="NotepadsToggleOnKnobBrush" Color="White"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarBaseForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarPointerForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarDisabledForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+                    <x:Double x:Key="NotepadsAppBarDisabledOpacity">0.4</x:Double>
+                    <x:Double x:Key="NotepadsAppBarShortcutOpacity">0.6</x:Double>
+                    <Thickness x:Key="NotepadsCustomSearchUrlBorderThickness">0</Thickness>
+                    <SolidColorBrush x:Key="NotepadsStatusForegroundBrush" Color="{ThemeResource SystemBaseMediumHighColor}"/>
+                    <SolidColorBrush x:Key="NotepadsStatusPointerBackgroundBrush" Color="{ThemeResource SystemRevealListLowColor}"/>
+                    <SolidColorBrush x:Key="NotepadsStatusPointerBorderBrush" Color="Transparent"/>
+                    <Thickness x:Key="NotepadsStatusPointerBorderThickness">0</Thickness>
                     <Color x:Key="NotepadsHyperlinkPointerOverColor">#99FFFFFF</Color>
                     <Color x:Key="NotepadsHyperlinkPressedColor">#66FFFFFF</Color>
                     <Color x:Key="NotepadsDialogBackgroundColor">#101010</Color>
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
                     <SolidColorBrush x:Key="NotepadsSliderThumbBackgroundPointerOver" Color="{ThemeResource SystemAccentColorLight1}" />
+                    <SolidColorBrush x:Key="NotepadsDescriptionForegroundBrush" Color="{ThemeResource SystemBaseMediumHighColor}" />
+                    <SolidColorBrush x:Key="NotepadsControlAccentBrush" Color="{ThemeResource SystemAccentColor}"/>
+                    <SolidColorBrush x:Key="NotepadsControlAccentDisabledBrush" Color="{ThemeResource SystemAccentColor}"/>
+                    <SolidColorBrush x:Key="NotepadsNavigationSelectionIndicatorBrush" Color="{ThemeResource SystemAccentColor}"/>
+                    <SolidColorBrush x:Key="NotepadsToggleOnKnobBrush" Color="White"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarBaseForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarPointerForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarDisabledForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+                    <x:Double x:Key="NotepadsAppBarDisabledOpacity">0.4</x:Double>
+                    <x:Double x:Key="NotepadsAppBarShortcutOpacity">0.6</x:Double>
+                    <Thickness x:Key="NotepadsCustomSearchUrlBorderThickness">0</Thickness>
+                    <SolidColorBrush x:Key="NotepadsStatusForegroundBrush" Color="{ThemeResource SystemBaseMediumHighColor}"/>
+                    <SolidColorBrush x:Key="NotepadsStatusPointerBackgroundBrush" Color="{ThemeResource SystemRevealListLowColor}"/>
+                    <SolidColorBrush x:Key="NotepadsStatusPointerBorderBrush" Color="Transparent"/>
+                    <Thickness x:Key="NotepadsStatusPointerBorderThickness">0</Thickness>
                     <Color x:Key="NotepadsHyperlinkPointerOverColor">#99000000</Color>
                     <Color x:Key="NotepadsHyperlinkPressedColor">#66000000</Color>
                     <Color x:Key="NotepadsDialogBackgroundColor">White</Color>
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
                     <SolidColorBrush x:Key="NotepadsSliderThumbBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="NotepadsDescriptionForegroundBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="NotepadsControlAccentBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <SolidColorBrush x:Key="NotepadsControlAccentDisabledBrush" Color="{ThemeResource SystemColorGrayTextColor}"/>
+                    <SolidColorBrush x:Key="NotepadsNavigationSelectionIndicatorBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="NotepadsToggleOnKnobBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarBaseForegroundBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarPointerForegroundBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="NotepadsAppBarDisabledForegroundBrush" Color="{ThemeResource SystemColorGrayTextColor}"/>
+                    <x:Double x:Key="NotepadsAppBarDisabledOpacity">1</x:Double>
+                    <x:Double x:Key="NotepadsAppBarShortcutOpacity">1</x:Double>
+                    <Thickness x:Key="NotepadsCustomSearchUrlBorderThickness">1</Thickness>
+                    <SolidColorBrush x:Key="NotepadsStatusForegroundBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+                    <SolidColorBrush x:Key="NotepadsStatusPointerBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+                    <SolidColorBrush x:Key="NotepadsStatusPointerBorderBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <Thickness x:Key="NotepadsStatusPointerBorderThickness">1</Thickness>
                     <StaticResource x:Key="NotepadsHyperlinkPointerOverColor" ResourceKey="SystemColorWindowTextColor" />
                     <StaticResource x:Key="NotepadsHyperlinkPressedColor" ResourceKey="SystemColorHighlightColor" />
                     <StaticResource x:Key="NotepadsDialogBackgroundColor" ResourceKey="SystemColorWindowColor" />
@@ -35,11 +80,6 @@
                 <ResourceDictionary Source="Resource/TransparentTextBoxStyle.xaml"></ResourceDictionary>
                 <ResourceDictionary Source="Resource/CustomSplitViewStyle.xaml"></ResourceDictionary>
                 <ResourceDictionary Source="Resource/InAppNotificationNoDismissButton.xaml"></ResourceDictionary>
-                <ResourceDictionary Source="Resource/CustomSliderStyle.xaml"></ResourceDictionary>
-                <ResourceDictionary Source="Resource/CustomRadioButtonStyle.xaml"></ResourceDictionary>
-                <ResourceDictionary Source="Resource/CustomToggleSwitchStyle.xaml"></ResourceDictionary>
-                <ResourceDictionary Source="Resource/CustomNavigationViewItemStyle.xaml"></ResourceDictionary>
-                <ResourceDictionary Source="Resource/CustomAppBarButtonStyle.xaml"></ResourceDictionary>
             </ResourceDictionary.MergedDictionaries>
 
             <!-- Direct entries override WinUI's merged brushes; themed colors preserve high contrast. -->
@@ -52,7 +92,7 @@
             </Style>
 
             <Style x:Key="DescriptionTextBlockStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
-                <Setter Property="Foreground" Value="{ThemeResource SystemBaseMediumHighColor}"/>
+                <Setter Property="Foreground" Value="{ThemeResource NotepadsDescriptionForegroundBrush}"/>
             </Style>
 
         </ResourceDictionary>

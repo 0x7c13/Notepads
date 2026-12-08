@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Đang cập nhật bản xem trước…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Không thể mở liên kết này.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Đồng bộ cuộn</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Bảng mã này không thể biểu diễn tất cả ký tự. Hãy chọn UTF-8 hoặc một bảng mã Unicode khác rồi lưu lại.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Đóng</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

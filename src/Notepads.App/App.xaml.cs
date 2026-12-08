@@ -78,6 +78,7 @@ public sealed partial class App : Application
 
     private async Task ActivateAsync(IActivatedEventArgs e)
     {
+        InitializeControlResources();
         // Prelaunch prepares framework/resources only. Session ownership and all
         // user-visible work belong to the subsequent real activation.
         if (e is LaunchActivatedEventArgs { PrelaunchActivated: true })

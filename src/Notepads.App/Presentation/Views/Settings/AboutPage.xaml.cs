@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading.Tasks;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Windows.ApplicationModel;
@@ -21,7 +22,7 @@ public sealed partial class AboutPage : Page
     public string AppVersion => $"v{GetAppVersion()}";
 
     private SettingsContext _context;
-    private bool _eventsBound;
+    private volatile bool _eventsBound;
 
     public AboutPage()
     {
@@ -38,7 +39,7 @@ public sealed partial class AboutPage : Page
         _context = context ?? throw new ArgumentNullException(nameof(context));
 
         Bindings.Update();
-        SetAppIconBasedOnTheme(ThemeSettingsService.ThemeMode);
+        SetAppIconBasedOnTheme();
 
         Loaded += AboutPage_Loaded;
         Unloaded += AboutPage_Unloaded;
@@ -54,6 +55,7 @@ public sealed partial class AboutPage : Page
     {
         if (_eventsBound) return;
         _eventsBound = true;
+        SetAppIconBasedOnTheme();
         ThemeSettingsService.OnThemeChanged += ThemeSettingsService_OnThemeChanged;
     }
 
@@ -66,14 +68,15 @@ public sealed partial class AboutPage : Page
 
     private async void ThemeSettingsService_OnThemeChanged(object sender, ElementTheme theme)
     {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            SetAppIconBasedOnTheme(theme);
-        });
+        await UpdateThemeAsync();
     }
 
-    private void SetAppIconBasedOnTheme(ElementTheme theme)
+    private Task UpdateThemeAsync() => this.UpdatePresentationAsync(() => _eventsBound,
+        () => SetAppIconBasedOnTheme());
+
+    private void SetAppIconBasedOnTheme()
     {
+        var theme = ThemeSettingsService.GetEffectiveAssetTheme();
         if (theme == ElementTheme.Dark || theme == ElementTheme.Default)
         {
             AppIconImage.Source = new BitmapImage(new Uri("ms-appx:///Assets/appicon_w.png"));

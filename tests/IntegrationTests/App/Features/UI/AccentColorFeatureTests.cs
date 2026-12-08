@@ -12,6 +12,7 @@ using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Theming;
 using Notepads.Presentation.Views.Settings;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Controls.Primitives;
@@ -48,25 +49,33 @@ internal static class AccentColorFeatureTests
                 input.Focus(FocusState.Keyboard);
                 await UntilAsync(() => input.FocusState != FocusState.Unfocused, "The real color channel input receives focus.");
                 var border = Descendants(input).OfType<Border>().Single(control => control.Name == "BorderElement");
-                try
+                if (!new AccessibilitySettings().HighContrast)
                 {
-                    await UntilAsync(() => border.BorderBrush is LinearGradientBrush brush && brush.GradientStops[0].Color == red,
-                        "The color picker's focused underline uses the custom accent in " + theme + ".");
+                    try
+                    {
+                        await UntilAsync(() => border.BorderBrush is LinearGradientBrush brush && brush.GradientStops[0].Color == red,
+                            "The color picker's focused underline uses the custom accent in " + theme + ".");
+                    }
+                    catch
+                    {
+                        log.AppendLine($"Accent input {theme}, focus={input.FocusState}, border={Describe(border.BorderBrush)}, " +
+                            $"application={Describe((Brush)Application.Current.Resources["TextControlBorderBrushFocused"])}, " +
+                            $"owned={Describe((Brush)((ResourceDictionary)host.Page.Resources.ThemeDictionaries[theme == ElementTheme.Light ? "Light" : "Default"])["TextControlBorderBrushFocused"])}");
+                        throw;
+                    }
+                    Check((input.SelectionHighlightColor as SolidColorBrush)?.Color == red,
+                        "Color channel text selection uses the custom accent.");
+                    var focusedBrush = border.BorderBrush;
+                    picker.Color = green;
+                    await UntilAsync(() => ((LinearGradientBrush)focusedBrush).GradientStops[0].Color == green,
+                        "Changing the color updates the already-focused input brush.");
+                    Check(ReferenceEquals(focusedBrush, border.BorderBrush), "The focused input retains its live brush.");
                 }
-                catch
+                else
                 {
-                    log.AppendLine($"Accent input {theme}, focus={input.FocusState}, border={Describe(border.BorderBrush)}, " +
-                        $"application={Describe((Brush)Application.Current.Resources["TextControlBorderBrushFocused"])}, " +
-                        $"owned={Describe((Brush)((ResourceDictionary)host.Page.Resources.ThemeDictionaries[theme == ElementTheme.Light ? "Light" : "Default"])["TextControlBorderBrushFocused"])}");
-                    throw;
+                    picker.Color = green;
+                    Check(border.BorderBrush != null, "The contrast color input retains its system-themed focus brush.");
                 }
-                Check((input.SelectionHighlightColor as SolidColorBrush)?.Color == red,
-                    "Color channel text selection uses the custom accent.");
-                var focusedBrush = border.BorderBrush;
-                picker.Color = green;
-                await UntilAsync(() => ((LinearGradientBrush)focusedBrush).GradientStops[0].Color == green,
-                    "Changing the color updates the already-focused input brush.");
-                Check(ReferenceEquals(focusedBrush, border.BorderBrush), "The focused input retains its live brush.");
 
                 var representation = Descendants(picker).OfType<ComboBox>().Single(control => control.Name == "ColorRepresentationComboBox");
                 await CheckComboAsync(representation, green, red, color => picker.Color = color);
@@ -86,22 +95,37 @@ internal static class AccentColorFeatureTests
                     "The actual search result has a selected container.");
                 var result = (ListViewItem)list.ContainerFromIndex(0);
                 var presenter = Descendants(result).OfType<ListViewItemPresenter>().Single();
-                await UntilAsync(() => (presenter.SelectionIndicatorBrush as SolidColorBrush)?.Color == green,
-                    "Find All's selection marker uses the current accent.");
+                var highContrast = new AccessibilitySettings().HighContrast;
+                if (!highContrast)
+                    await UntilAsync(() => (presenter.SelectionIndicatorBrush as SolidColorBrush)?.Color == green,
+                        "Find All's selection marker uses the current accent.");
+                var selectionColors = new[] { presenter.SelectionIndicatorBrush, presenter.SelectionIndicatorPointerOverBrush,
+                    presenter.SelectionIndicatorPressedBrush }.Select(Describe).ToArray();
                 ThemeSettingsService.AppAccentColor = red;
-                await UntilAsync(() => (presenter.SelectionIndicatorBrush as SolidColorBrush)?.Color == red &&
-                    (presenter.SelectionIndicatorPointerOverBrush as SolidColorBrush)?.Color == red &&
-                    (presenter.SelectionIndicatorPressedBrush as SolidColorBrush)?.Color == red,
-                    "An existing result updates selected, hovered and pressed marker colors.");
+                if (!highContrast)
+                    await UntilAsync(() => (presenter.SelectionIndicatorBrush as SolidColorBrush)?.Color == red &&
+                        (presenter.SelectionIndicatorPointerOverBrush as SolidColorBrush)?.Color == red &&
+                        (presenter.SelectionIndicatorPressedBrush as SolidColorBrush)?.Color == red,
+                        "An existing result updates selected, hovered and pressed marker colors.");
+                else
+                {
+                    await presenter.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+                    Check(new[] { presenter.SelectionIndicatorBrush, presenter.SelectionIndicatorPointerOverBrush,
+                        presenter.SelectionIndicatorPressedBrush }.Select(Describe).SequenceEqual(selectionColors),
+                        "Custom preference changes preserve the existing high-contrast result markers.");
+                }
                 ThemeSettingsService.UseWindowsAccentColor = true;
-                await UntilAsync(() => (presenter.SelectionIndicatorBrush as SolidColorBrush)?.Color == ThemeSettingsService.AppAccentColor,
-                    "Returning to the Windows accent updates the open result pane.");
+                if (!highContrast)
+                    await UntilAsync(() => (presenter.SelectionIndicatorBrush as SolidColorBrush)?.Color == ThemeSettingsService.AppAccentColor,
+                        "Returning to the Windows accent updates the open result pane.");
                 editor.HideFindAndReplaceControl();
                 await UntilAsync(() => !editor.TestFindVisible, "The search panel finishes closing before changing themes.");
             }
             Check(keys.Select(key => ((SolidColorBrush)contrast[key]).Color).SequenceEqual(contrastColors),
                 "Custom accent updates preserve the separate system high-contrast brushes.");
-            log.AppendLine("PASS: Appearance.ControlAccents — Light/Dark color inputs, RGB/HSV and language popups, live result markers and Windows-accent return.");
+            log.AppendLine(new AccessibilitySettings().HighContrast
+                ? "PASS: Appearance.ControlContrast — real color inputs/popups/results remain usable and retain contrast marker resources across custom preference changes; fixed custom RGB assertions require non-contrast mode."
+                : "PASS: Appearance.ControlAccents — Light/Dark color inputs, RGB/HSV and language popups, live result markers and Windows-accent return.");
         }
         finally { editor.HideFindAndReplaceControl(); }
     }
@@ -119,11 +143,20 @@ internal static class AccentColorFeatureTests
                 "The real combo popup realizes its selected item.");
             var selected = (SelectorItem)combo.ContainerFromIndex(combo.SelectedIndex);
             var pill = Descendants(selected).OfType<Shape>().Single(shape => shape.Name == "Pill");
-            await UntilAsync(() => (pill.Fill as SolidColorBrush)?.Color == initial,
-                "The open combo's selection marker uses the current accent.");
+            var highContrast = new AccessibilitySettings().HighContrast;
+            if (!highContrast)
+                await UntilAsync(() => (pill.Fill as SolidColorBrush)?.Color == initial,
+                    "The open combo's selection marker uses the current accent.");
+            var contrastFill = Describe(pill.Fill);
             changeColor(changed);
-            await UntilAsync(() => (pill.Fill as SolidColorBrush)?.Color == changed,
-                "Changing the accent updates an already-open combo popup.");
+            if (!highContrast)
+                await UntilAsync(() => (pill.Fill as SolidColorBrush)?.Color == changed,
+                    "Changing the accent updates an already-open combo popup.");
+            else
+            {
+                await combo.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+                Check(Describe(pill.Fill) == contrastFill, "Changing the custom preference preserves an already-open contrast popup's marker.");
+            }
         }
         catch (Exception error)
         {

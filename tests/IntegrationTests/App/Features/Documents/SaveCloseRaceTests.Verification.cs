@@ -76,7 +76,11 @@ internal static partial class SaveCloseRaceTests
                 "An unexpected provider cancellation must produce a save error.");
             Check(!saving.IsCompleted && ActiveVisibleDialog() is FileSaveErrorDialog,
                 "A provider cancellation with a live application token must not silently drop Save As.");
-            await ChooseDialogAsync(saving, "CloseButton");
+            var dialog = (FileSaveErrorDialog)ActiveVisibleDialog();
+            Check(!string.IsNullOrWhiteSpace(dialog.PrimaryButtonText) &&
+                string.IsNullOrEmpty(dialog.CloseButtonText) && string.IsNullOrEmpty(dialog.SecondaryButtonText),
+                "An unexpected provider failure exposes its single real primary dismiss action, not a hidden template close button.");
+            await ChooseDialogAsync(saving, "PrimaryButton");
             Check(!await saving && editor.IsModified, "Dismissing the error preserves the draft.");
             await BytesAsync(target, Array.Empty<byte>(), "Unexpected cancellation must not write the picked destination");
         }
@@ -85,7 +89,7 @@ internal static partial class SaveCloseRaceTests
             DocumentSaveTarget.TestVersionRead = null;
             if (saving != null)
             {
-                if (!saving.IsCompleted && ActiveVisibleDialog() is FileSaveErrorDialog) await ChooseDialogAsync(saving, "CloseButton");
+                if (!saving.IsCompleted && ActiveVisibleDialog() is FileSaveErrorDialog) await ChooseDialogAsync(saving, "PrimaryButton");
                 await saving;
             }
         }

@@ -3,28 +3,31 @@
 //  See LICENSE.txt in the project root for license information.
 // ---------------------------------------------------------------------------------------------
 
+using System.Threading;
+
 namespace Notepads.Presentation.Workspace;
 
 public class NotificationCenter
 {
-    private static NotificationCenter _instance;
-
     private INotificationDelegate _notificationDelegate;
 
     private NotificationCenter()
     {
     }
 
-    public static NotificationCenter Instance => _instance ?? (_instance = new NotificationCenter());
+    public static NotificationCenter Instance { get; } = new();
 
     public void SetNotificationDelegate(INotificationDelegate notificationDelegate)
     {
-        _notificationDelegate = notificationDelegate;
+        Volatile.Write(ref _notificationDelegate, notificationDelegate);
     }
+
+    public void ClearNotificationDelegate(INotificationDelegate expected) =>
+        Interlocked.CompareExchange(ref _notificationDelegate, null, expected);
 
     public void PostNotification(string notification, int duration)
     {
-        _notificationDelegate?.PostNotification(notification, duration);
+        Volatile.Read(ref _notificationDelegate)?.PostNotification(notification, duration);
     }
 }
 

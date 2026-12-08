@@ -3,6 +3,7 @@
 //  See LICENSE.txt in the project root for license information.
 // ---------------------------------------------------------------------------------------------
 
+using System.Threading.Tasks;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Windows.UI;
@@ -17,31 +18,30 @@ public sealed partial class NotepadsMainPage
     private void InitializeThemeSettings()
     {
         ThemeSettingsService.SetRequestedTheme(RootGrid, Window.Current.Content, ApplicationView.GetForCurrentView().TitleBar, Resources);
+        UpdateSecondaryMenuAccent();
     }
 
-    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color)
+    private void UpdateSecondaryMenuAccent()
     {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_viewEventsBound) ThemeSettingsService.SetRequestedAccentColor(Resources);
-        });
+        if (_context?.IsPrimaryInstance == false)
+            MainMenuButton.Foreground = new SolidColorBrush(ThemeSettingsService.GetEffectiveAccentColor());
     }
 
-    private async void ThemeSettingsService_OnThemeChanged(object sender, ElementTheme theme)
-    {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (!_viewEventsBound) return;
-            ThemeSettingsService.SetRequestedTheme(RootGrid, Window.Current.Content, ApplicationView.GetForCurrentView().TitleBar, Resources);
-        });
-    }
+    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color) => await UpdateAccentPresentationAsync();
 
-    private async void ThemeSettingsService_OnBackgroundChanged(object sender, Brush backgroundBrush)
-    {
-        await Dispatcher.CallOnUIThreadAsync(() =>
+    private Task UpdateAccentPresentationAsync() =>
+        this.UpdatePresentationAsync(() => _viewEventsBound, () =>
         {
-            if (!_viewEventsBound) return;
-            RootGrid.Background = backgroundBrush;
+            ThemeSettingsService.SetRequestedAccentColor(Resources);
+            UpdateSecondaryMenuAccent();
         });
-    }
+
+    private async void ThemeSettingsService_OnThemeChanged(object sender, ElementTheme theme) => await UpdateThemePresentationAsync();
+
+    private async void ThemeSettingsService_OnBackgroundChanged(object sender, Brush backgroundBrush) => await UpdateThemePresentationAsync();
+
+    // Background notifications can wait behind newer theme changes. Resolve the
+    // whole current presentation on its UI thread instead of retaining event args.
+    private Task UpdateThemePresentationAsync() =>
+        this.UpdatePresentationAsync(() => _viewEventsBound, InitializeThemeSettings);
 }

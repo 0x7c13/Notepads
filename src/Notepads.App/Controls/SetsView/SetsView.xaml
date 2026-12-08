@@ -9,6 +9,7 @@
         <ResourceDictionary x:Key="Light">
             <SolidColorBrush x:Key="SetsViewItemDragBackground" Color="#FFF9F9F9" />
             <SolidColorBrush x:Key="SetsViewBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="SetsContentHostBackgroundBrush" Color="#40FFFFFF"/>
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundSelected"
                          Color="#40FFFFFF"/>
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundPointerOver"
@@ -31,6 +32,10 @@
                             ResourceKey="SystemControlDisabledBaseMediumLowBrush" />
             <StaticResource x:Key="SetsViewItemHeaderRevealBorderBrush"
                             ResourceKey="SystemControlBackgroundTransparentRevealBorderBrush" />
+            <SolidColorBrush x:Key="SetsViewCloseForegroundBrush" Color="{ThemeResource SystemBaseMediumHighColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePointerForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePointerBackgroundBrush" Color="Transparent"/>
+            <SolidColorBrush x:Key="SetsViewClosePressedBackgroundBrush" Color="Transparent"/>
             <x:Double x:Key="SetsEdgeShadowOpacity">0.55</x:Double>
             <RevealBackgroundBrush x:Key="SetsViewItemRevealBackgroundBrush"
                                    Color="Gray"
@@ -41,6 +46,7 @@
         <ResourceDictionary x:Key="Dark">
             <SolidColorBrush x:Key="SetsViewItemDragBackground" Color="#FF292929" />
             <SolidColorBrush x:Key="SetsViewBackground" Color="Transparent"/>
+            <SolidColorBrush x:Key="SetsContentHostBackgroundBrush" Color="#40000000"/>
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundSelected"
                          Color="#40000000"/>
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundPointerOver"
@@ -64,6 +70,10 @@
                             ResourceKey="SystemControlDisabledBaseMediumLowBrush" />
             <StaticResource x:Key="SetsViewItemHeaderRevealBorderBrush"
                             ResourceKey="SystemControlBackgroundTransparentRevealBorderBrush" />
+            <SolidColorBrush x:Key="SetsViewCloseForegroundBrush" Color="{ThemeResource SystemBaseMediumHighColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePointerForegroundBrush" Color="{ThemeResource SystemBaseHighColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePointerBackgroundBrush" Color="Transparent"/>
+            <SolidColorBrush x:Key="SetsViewClosePressedBackgroundBrush" Color="Transparent"/>
             <x:Double x:Key="SetsEdgeShadowOpacity">0.7</x:Double>
             <RevealBackgroundBrush x:Key="SetsViewItemRevealBackgroundBrush"
                                    Color="Transparent"
@@ -71,31 +81,30 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="HighContrast">
-            <SolidColorBrush x:Key="SetsViewItemDragBackground" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="SetsViewItemDragBackground" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="SetsViewBackground"
-                             Color="{ThemeResource SystemChromeLowColor}" />
+                             Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="SetsContentHostBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}"/>
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundSelected"
-                             Color="{ThemeResource SystemColorHighlightColor}" />
+                             Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundPointerOver"
-                             Color="{ThemeResource SystemColorHighlightColor}" />
+                             Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="SetsViewItemHeaderBackgroundPressed"
-                             Color="{ThemeResource SystemColorHighlightColor}" />
+                             Color="{ThemeResource SystemColorWindowColor}" />
             <StaticResource x:Key="SetsViewItemHeaderBackground"
                             ResourceKey="SystemControlTransparentBrush" />
-            <StaticResource x:Key="SetsViewSelectionIndicatorForeground"
-                            ResourceKey="SystemControlForegroundAccentBrush" />
-            <StaticResource x:Key="SetsViewItemHeaderForeground"
-                            ResourceKey="SystemControlForegroundBaseMediumBrush" />
-            <StaticResource x:Key="SetsViewItemHeaderForegroundPressed"
-                            ResourceKey="SystemControlForegroundBaseMediumHighBrush" />
-            <StaticResource x:Key="SetsViewItemHeaderForegroundSelected"
-                            ResourceKey="SystemControlForegroundBaseHighBrush" />
-            <StaticResource x:Key="SetsViewItemHeaderForegroundPointerOver"
-                            ResourceKey="SystemControlForegroundBaseMediumHighBrush" />
-            <StaticResource x:Key="SetsViewItemHeaderForegroundDisabled"
-                            ResourceKey="SystemControlDisabledBaseMediumLowBrush" />
+            <SolidColorBrush x:Key="SetsViewSelectionIndicatorForeground" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="SetsViewItemHeaderForeground" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="SetsViewItemHeaderForegroundPressed" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="SetsViewItemHeaderForegroundSelected" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="SetsViewItemHeaderForegroundPointerOver" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="SetsViewItemHeaderForegroundDisabled" Color="{ThemeResource SystemColorGrayTextColor}"/>
             <StaticResource x:Key="SetsViewItemHeaderRevealBorderBrush"
                             ResourceKey="SystemControlBackgroundTransparentRevealBorderBrush" />
+            <SolidColorBrush x:Key="SetsViewCloseForegroundBrush" Color="{ThemeResource SystemColorWindowTextColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePointerForegroundBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePointerBackgroundBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="SetsViewClosePressedBackgroundBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
             <x:Double x:Key="SetsEdgeShadowOpacity">0.0</x:Double>
             <SolidColorBrush x:Key="SetsViewItemRevealBackgroundBrush"
                              Color="Transparent" />
@@ -304,7 +313,7 @@
                   Canvas.ZIndex="100"
                   Grid.Row="2"
                   Grid.ColumnSpan="6"
-                  Background="{ThemeResource SetsViewItemHeaderBackgroundPressed}"
+                  Background="{ThemeResource SetsContentHostBackgroundBrush}"
                   BorderBrush="{TemplateBinding BorderBrush}"
                   BorderThickness="{TemplateBinding BorderThickness}" />
 
@@ -486,7 +495,7 @@
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Background">
                                 <DiscreteObjectKeyFrame KeyTime="0"
-                                                        Value="{ThemeResource SystemControlHighlightTransparentBrush}" />
+                                                        Value="{ThemeResource SystemControlTransparentBrush}" />
                             </ObjectAnimationUsingKeyFrames>
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Visibility">
@@ -524,7 +533,7 @@
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Background">
                                 <DiscreteObjectKeyFrame KeyTime="0"
-                                                        Value="{ThemeResource SystemControlHighlightTransparentBrush}" />
+                                                        Value="{ThemeResource SystemControlTransparentBrush}" />
                             </ObjectAnimationUsingKeyFrames>
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Visibility">
@@ -569,7 +578,7 @@
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Background">
                                 <DiscreteObjectKeyFrame KeyTime="0"
-                                                        Value="{ThemeResource SystemControlHighlightTransparentBrush}" />
+                                                        Value="{ThemeResource SystemControlTransparentBrush}" />
                             </ObjectAnimationUsingKeyFrames>
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Visibility">
@@ -614,7 +623,7 @@
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Background">
                                 <DiscreteObjectKeyFrame KeyTime="0"
-                                                        Value="{ThemeResource SystemControlHighlightTransparentBrush}" />
+                                                        Value="{ThemeResource SystemControlTransparentBrush}" />
                             </ObjectAnimationUsingKeyFrames>
                             <ObjectAnimationUsingKeyFrames Storyboard.TargetName="CloseButtonBorder"
                                                            Storyboard.TargetProperty="Visibility">
@@ -800,7 +809,7 @@
         <Setter Property="CornerRadius" Value="4" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
-        <Setter Property="Foreground" Value="{ThemeResource SystemControlForegroundBaseMediumHighBrush}" />
+        <Setter Property="Foreground" Value="{ThemeResource SetsViewCloseForegroundBrush}" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="Margin" Value="2,0,2,0" />
         <Setter Property="HorizontalAlignment" Value="Center" />
@@ -834,29 +843,30 @@
                                 </VisualState>
                                 <VisualState x:Name="PointerOver">
                                     <Storyboard>
+                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid"
+                                                                       Storyboard.TargetProperty="Background">
+                                            <DiscreteObjectKeyFrame KeyTime="0"
+                                                                    Value="{ThemeResource SetsViewClosePointerBackgroundBrush}" />
+                                        </ObjectAnimationUsingKeyFrames>
                                         <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter"
                                                                        Storyboard.TargetProperty="Foreground">
                                             <DiscreteObjectKeyFrame KeyTime="0"
-                                                                    Value="{ThemeResource ButtonPointerOverForegroundThemeBrush}" />
+                                                                    Value="{ThemeResource SetsViewClosePointerForegroundBrush}" />
                                         </ObjectAnimationUsingKeyFrames>
                                         <PointerUpThemeAnimation Storyboard.TargetName="RootGrid" />
                                     </Storyboard>
                                 </VisualState>
                                 <VisualState x:Name="Pressed">
                                     <Storyboard>
-                                        <!--<ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid"
-                                                   Storyboard.TargetProperty="Background">
-                                            <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource SystemControlBackgroundBaseMediumLowBrush}" />
-                                        </ObjectAnimationUsingKeyFrames>-->
-                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter"
-                                                                       Storyboard.TargetProperty="BorderBrush">
+                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid"
+                                                                       Storyboard.TargetProperty="Background">
                                             <DiscreteObjectKeyFrame KeyTime="0"
-                                                                    Value="{ThemeResource SystemControlHighlightTransparentBrush}" />
+                                                                    Value="{ThemeResource SetsViewClosePressedBackgroundBrush}" />
                                         </ObjectAnimationUsingKeyFrames>
                                         <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter"
                                                                        Storyboard.TargetProperty="Foreground">
                                             <DiscreteObjectKeyFrame KeyTime="0"
-                                                                    Value="{ThemeResource SystemControlHighlightBaseHighBrush}" />
+                                                                    Value="{ThemeResource SetsViewClosePointerForegroundBrush}" />
                                         </ObjectAnimationUsingKeyFrames>
                                         <PointerDownThemeAnimation Storyboard.TargetName="RootGrid" />
                                     </Storyboard>

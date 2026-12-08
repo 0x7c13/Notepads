@@ -4,10 +4,12 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Notepads.Presentation.Controls.TextEditor;
+using Windows.UI.Xaml;
 using Windows.ApplicationModel.Resources;
 using Windows.UI.Xaml.Automation;
 using Windows.UI.Xaml.Automation.Peers;
@@ -120,25 +122,99 @@ internal static class AccessibilityFeatureTests
         log.AppendLine("PASS: accessibility/names and real status-button invocation survive recreation; menus and Go To open, close and restore focus.");
     }
 
-    internal static void CheckFindIcons(Notepads.Presentation.Controls.FindAndReplace.FindAndReplaceControl find)
+    internal static async Task CheckFindIconsAsync(Notepads.Presentation.Controls.FindAndReplace.FindAndReplaceControl find)
     {
         foreach (var name in new[] { "ToggleReplaceModeButton", "OptionButton", "SearchBackwardButton", "SearchForwardButton",
             "DismissButton", "ReplaceButton", "ReplaceAllButton" })
         {
             var button = Named<Button>(find, name);
             Action(button, ToolTipService.GetToolTip(button) as string);
+            await CheckDecorativeButtonTextAsync(button, "Text");
         }
     }
 
     internal static void CheckExitOverlay(Button button) =>
         Action(button, ResourceLoader.GetForCurrentView().GetString("App_ExitCompactOverlayMode_Text"));
 
-    internal static void CheckGoToIcons(Notepads.Presentation.Controls.GoTo.GoToControl goTo)
+    internal static async Task CheckGoToIconsAsync(Notepads.Presentation.Controls.GoTo.GoToControl goTo)
     {
         foreach (var name in new[] { "SearchButton", "DismissButton" })
         {
             var button = Named<Button>(goTo, name);
             Action(button, ToolTipService.GetToolTip(button) as string);
+            await CheckDecorativeButtonTextAsync(button, "Text");
+        }
+    }
+    internal static async Task CheckDecorativeButtonTextAsync(ButtonBase button, params string[] partNames)
+    {
+        // The replace toggle swaps its string for a FontIcon immediately before
+        // this check. Realize that actual content before inspecting its peers.
+        button.ApplyTemplate();
+        button.UpdateLayout();
+        var actionPeer = FrameworkElementAutomationPeer.CreatePeerForElement(button);
+        Check(actionPeer != null && actionPeer.IsControlElement() && !string.IsNullOrWhiteSpace(actionPeer.GetName()) &&
+            actionPeer.GetPattern(PatternInterface.Invoke) is IInvokeProvider,
+            "The composed action retains its named Control-view Invoke peer: " + button.Name);
+        var decorativeNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var partName in partNames)
+        {
+            var part = Descendants(button).OfType<FrameworkElement>().Single(element => element.Name == partName);
+            var content = part is ContentPresenter presenter ? presenter.Content : part is TextBlock textPart ? textPart.Text : null;
+            var context = "button=" + button.Name + "; part=" + partName + "; partType=" + part.GetType().FullName +
+                "; contentType=" + (content?.GetType().FullName ?? "<null>");
+            Check(AutomationProperties.GetAccessibilityView(part) == AccessibilityView.Raw,
+                "Decorative template content opts out of the Control/Content views: " + context);
+            TextBlock[] texts;
+            if (content is IconElement icon)
+            {
+                await UntilAsync(() => part is ContentPresenter currentPresenter && ReferenceEquals(currentPresenter.Content, icon) &&
+                    Descendants(part).Any(element => ReferenceEquals(element, icon)) && icon.IsLoaded &&
+                    icon.ActualWidth > 0 && icon.ActualHeight > 0,
+                    "The actual explicit icon content is attached, loaded and laid out before inspecting its peers: " + context);
+                texts = Descendants(part).OfType<TextBlock>().ToArray();
+                // Built-in icons may have no peer; FontIcon marks its native text
+                // child Raw. A Raw presenter does not hide arbitrary UIElements.
+                foreach (var element in Descendants(icon).OfType<FrameworkElement>().Where(element => element is not TextBlock))
+                {
+                    var peer = FrameworkElementAutomationPeer.CreatePeerForElement(element);
+                    Check(peer == null || !peer.IsControlElement() && !peer.IsContentElement(),
+                        "The actual icon and non-text visuals expose no Control/Content peer: " + context +
+                        "; elementType=" + element.GetType().FullName + "; peer=" + (peer?.GetClassName() ?? "<none>"));
+                    if (peer != null) decorativeNames.Add(peer.GetName());
+                }
+            }
+            else
+            {
+                Check(part is TextBlock || content is string,
+                    "The decorative part is explicit text or a string-content presenter: " + context);
+                texts = part is TextBlock block ? new[] { block } : Descendants(part).OfType<TextBlock>().ToArray();
+                Check(texts.Length != 0,
+                    "The actual text presenter must realize its implicit glyph text before checking peer membership: " + context);
+            }
+            foreach (var text in texts)
+            {
+                var peer = FrameworkElementAutomationPeer.CreatePeerForElement(text);
+                Check(peer != null && AutomationProperties.GetAccessibilityView(text) == AccessibilityView.Raw &&
+                    !peer.IsControlElement() && !peer.IsContentElement(),
+                    "The real explicit/implicit text peer is Raw; this is not an assumption that all children inherit their parent's view: " + context);
+                decorativeNames.Add(peer.GetName());
+            }
+        }
+        // GetChildren is peer navigation, not a prefiltered Control-view query.
+        // Visit raw children too and explicitly test each peer's membership.
+        var seen = new HashSet<AutomationPeer>();
+        var pending = new Stack<AutomationPeer>(actionPeer.GetChildren() ?? Array.Empty<AutomationPeer>());
+        while (pending.Count != 0)
+        {
+            var child = pending.Pop();
+            if (!seen.Add(child)) continue;
+            Check(seen.Count <= 128, "A composed action must expose a bounded acyclic peer subtree: " + button.Name);
+            var name = child.GetName() ?? string.Empty;
+            Check(!child.IsControlElement() || !decorativeNames.Contains(name) && !name.Any(character => character is >= '\uE000' and <= '\uF8FF'),
+                "The Control-view subset cannot contain duplicate decorative label/shortcut or private-use glyph peers: " + button.Name +
+                "; childName=" + name + "; childPeer=" + child.GetClassName());
+            var children = child.GetChildren();
+            if (children != null) foreach (var descendant in children) pending.Push(descendant);
         }
     }
 }

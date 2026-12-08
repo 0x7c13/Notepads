@@ -30,13 +30,13 @@ public partial class InAppNotification
     /// Identifies the <see cref="VerticalOffset"/> dependency property.
     /// </summary>
     public static readonly DependencyProperty VerticalOffsetProperty =
-        DependencyProperty.Register(nameof(VerticalOffset), typeof(double), typeof(InAppNotification), new PropertyMetadata(100));
+        DependencyProperty.Register(nameof(VerticalOffset), typeof(double), typeof(InAppNotification), new PropertyMetadata(100.0));
 
     /// <summary>
     /// Identifies the <see cref="HorizontalOffset"/> dependency property.
     /// </summary>
     public static readonly DependencyProperty HorizontalOffsetProperty =
-        DependencyProperty.Register(nameof(HorizontalOffset), typeof(double), typeof(InAppNotification), new PropertyMetadata(0));
+        DependencyProperty.Register(nameof(HorizontalOffset), typeof(double), typeof(InAppNotification), new PropertyMetadata(0.0));
 
     /// <summary>
     /// Identifies the <see cref="StackMode"/> dependency property.

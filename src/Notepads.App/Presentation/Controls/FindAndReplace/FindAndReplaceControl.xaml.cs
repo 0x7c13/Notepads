@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading.Tasks;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Windows.System;
@@ -38,12 +39,13 @@ public sealed partial class FindAndReplaceControl : UserControl
     private bool _enterPressed = false;
 
     private bool _shouldUpdateSearchString = true;
+    private volatile bool _disposed;
 
     public FindAndReplaceControl()
     {
         InitializeComponent();
 
-        SetSelectionHighlightColor(ThemeSettingsService.AppAccentColor);
+        SetSelectionHighlightColor(ThemeSettingsService.GetEffectiveAccentColor());
         ThemeSettingsService.OnAccentColorChanged += ThemeSettingsService_OnAccentColorChanged;
 
         Loaded += FindAndReplaceControl_Loaded;
@@ -51,6 +53,8 @@ public sealed partial class FindAndReplaceControl : UserControl
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         Loaded -= FindAndReplaceControl_Loaded;
         ThemeSettingsService.OnAccentColorChanged -= ThemeSettingsService_OnAccentColorChanged;
     }
@@ -67,11 +71,11 @@ public sealed partial class FindAndReplaceControl : UserControl
 
     private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color)
     {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            SetSelectionHighlightColor(color);
-        });
+        await UpdateAccentAsync();
     }
+
+    private Task UpdateAccentAsync() => this.UpdatePresentationAsync(() => !_disposed,
+        () => SetSelectionHighlightColor(ThemeSettingsService.GetEffectiveAccentColor()));
 
     public double GetHeight(bool showReplaceBar)
     {

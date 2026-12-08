@@ -3,6 +3,8 @@
 //  See LICENSE.txt in the project root for license information.
 // ---------------------------------------------------------------------------------------------
 
+using System;
+using Notepads.Infrastructure.Diagnostics;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Workspace;
 
@@ -17,14 +19,22 @@ public sealed partial class NotepadsMainPage : INotificationDelegate
 
     public void PostNotification(string message, int duration)
     {
-        if (StatusNotification == null)
+        if (_viewClosed) return;
+        try
         {
-            FindName("StatusNotification");  // Lazy loading
-        }
+            if (!Dispatcher.HasThreadAccess)
+            {
+                _ = this.UpdatePresentationAsync(() => !_viewClosed, () => PostNotification(message, duration));
+                return;
+            }
+            if (StatusNotification == null) FindName("StatusNotification");
+            if (_viewClosed) { StatusNotification?.Retire(); return; }
 
-        var textSize = FontMeasurement.GetTextSize(StatusNotification.FontFamily, StatusNotification.FontSize, message);
-        StatusNotification.Width = textSize.Width + 100; // actual width + padding
-        StatusNotification.Height = textSize.Height + 50; // actual height + padding
-        StatusNotification.Show(message, duration);
+            var textSize = FontMeasurement.GetTextSize(StatusNotification.FontFamily, StatusNotification.FontSize, message);
+            StatusNotification.Width = textSize.Width + 100; // actual width + padding
+            StatusNotification.Height = textSize.Height + 50; // actual height + padding
+            StatusNotification.Show(message, duration);
+        }
+        catch (Exception error) { LoggingService.LogException(error); }
     }
 }

@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>プレビューを更新中…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>このリンクを開けませんでした。</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>スクロールを同期</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>このエンコードではすべての文字を保存できません。UTF-8 または別の Unicode エンコードを選択して、もう一度保存してください。</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>閉じる</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

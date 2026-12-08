@@ -4,7 +4,8 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
+using System.Globalization;
+using System.Threading.Tasks;
 using CommunityToolkit.WinUI;
 using CommunityToolkit.WinUI.Helpers;
 using Notepads.Controls.Helpers;
@@ -12,7 +13,9 @@ using Notepads.Features.Preferences;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Resources;
 using Notepads.Presentation.Controls.Dialog;
+using Notepads.Presentation.Helpers;
 using Windows.UI;
+using Windows.UI.Core;
 using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
@@ -21,7 +24,7 @@ using ThemeListener = Notepads.Controls.Helpers.ThemeListener;
 
 namespace Notepads.Presentation.Theming;
 
-public static class ThemeSettingsService
+public static partial class ThemeSettingsService
 {
     public static event EventHandler<ElementTheme> OnThemeChanged;
     public static event EventHandler<Brush> OnBackgroundChanged;
@@ -33,69 +36,61 @@ public static class ThemeSettingsService
     private static readonly ThemeListener ThemeListener = new();
     private static Brush _currentAppBackgroundBrush;
 
-    private static bool _useWindowsTheme;
+    private static CoreDispatcher _dispatcher;
+    private static volatile bool _useWindowsTheme;
 
     public static bool UseWindowsTheme
     {
         get => _useWindowsTheme;
-        set
-        {
-            if (value != _useWindowsTheme)
-            {
-                _useWindowsTheme = value;
-                if (value)
-                {
-                    var currentWindowsTheme = Application.Current.RequestedTheme.ToElementTheme();
-                    if (ThemeMode != currentWindowsTheme)
-                    {
-                        ThemeMode = currentWindowsTheme;
-                        OnThemeChanged?.Invoke(null, ThemeMode);
-                    }
-                }
-                AppearancePreferences.UseWindowsTheme = _useWindowsTheme;
-            }
-        }
+        set => SetTheme(value ? ElementTheme.Default : ThemeMode);
     }
 
-    private static bool _useWindowsAccentColor;
+    private static volatile bool _useWindowsAccentColor;
 
     public static bool UseWindowsAccentColor
     {
         get => _useWindowsAccentColor;
         set
         {
+            var accent = value ? GetWindowsAccentColor() : _customAccentColor;
+            var manual = value ? _manualAccentColor : _customAccentColor;
+            PersistAccentChoice(value, manual, _customAccentColor);
             _useWindowsAccentColor = value;
-            if (value)
-            {
-                AppAccentColor = UISettings.GetColorValue(UIColorType.Accent);
-            }
-            AppearancePreferences.UseWindowsAccentColor = _useWindowsAccentColor;
+            _manualAccentColor = manual;
+            PublishAccentColor(accent);
         }
     }
 
     private static double _appBackgroundPanelTintOpacity;
+    private const double DefaultBackgroundTintOpacity = 0.75;
+
+    private static double NormalizeTintOpacity(double value) =>
+        double.IsFinite(value) ? Math.Clamp(value, 0, 1) : DefaultBackgroundTintOpacity;
 
     public static double AppBackgroundPanelTintOpacity
     {
         get => _appBackgroundPanelTintOpacity;
         set
         {
-            _appBackgroundPanelTintOpacity = value;
+            var opacity = NormalizeTintOpacity(value);
+            AppearancePreferences.BackgroundTintOpacity = opacity;
+            _appBackgroundPanelTintOpacity = opacity;
             OnBackgroundChanged?.Invoke(null, GetAppBackgroundBrush(ThemeMode));
-            AppearancePreferences.BackgroundTintOpacity = value;
         }
     }
 
     private static Color _appAccentColor;
+    private static Color _manualAccentColor;
 
     public static Color AppAccentColor
     {
         get => _appAccentColor;
         set
         {
-            _appAccentColor = value;
-            OnAccentColorChanged?.Invoke(null, _appAccentColor);
-            AppearancePreferences.AccentColorHex = value.ToHex();
+            PersistAccentChoice(false, value, _customAccentColor);
+            _useWindowsAccentColor = false;
+            _manualAccentColor = value;
+            PublishAccentColor(value);
         }
     }
 
@@ -106,114 +101,135 @@ public static class ThemeSettingsService
         get => _customAccentColor;
         set
         {
+            PersistAccentChoice(_useWindowsAccentColor, _manualAccentColor, value);
             _customAccentColor = value;
-            AppearancePreferences.CustomAccentColorHex = value.ToHex();
         }
     }
 
     public static void Initialize()
     {
+        _dispatcher = Window.Current.Dispatcher;
         InitializeThemeMode();
 
         InitializeAppAccentColor();
 
-        InitializeCustomAccentColor();
-
         InitializeAppBackgroundPanelTintOpacity();
+        // Install app-owned brushes before MainPage/templates capture them.
+        // Framework/system brush instances remain untouched for contrast mode.
+        UpdateSystemAccentColorAndBrushes(AppAccentColor);
+        AccessibilitySettings.HighContrastChanged += AccessibilitySettings_HighContrastChanged;
     }
 
     private static void InitializeAppAccentColor()
     {
-        if (AppearancePreferences.UseWindowsAccentColor is bool useWindowsAccentColor)
-        {
-            _useWindowsAccentColor = useWindowsAccentColor;
-        }
-        else
-        {
-            _useWindowsAccentColor = true;
-        }
-
+        LoadAccentChoice();
         UISettings.ColorValuesChanged += UiSettings_ColorValuesChanged;
-
-        _appAccentColor = UISettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Accent);
-
-        if (!UseWindowsAccentColor)
-        {
-            if (AppearancePreferences.AccentColorHex is string accentColorHexStr)
-            {
-                _appAccentColor = accentColorHexStr.ToColor();
-            }
-        }
     }
 
-    private static void InitializeCustomAccentColor()
+    private static void LoadAccentChoice()
     {
-        if (AppearancePreferences.CustomAccentColorHex is string customAccentColorHexStr)
-        {
-            _customAccentColor = customAccentColorHexStr.ToColor();
-        }
-        else
-        {
-            _customAccentColor = _appAccentColor;
-        }
+        var choice = AppearancePreferences.AccentSelection;
+        var windows = GetWindowsAccentColor();
+        _useWindowsAccentColor = choice.UseWindows;
+        _manualAccentColor = ReadPersistedColor(choice.ManualHex, windows);
+        _appAccentColor = choice.UseWindows ? windows : _manualAccentColor;
+        _customAccentColor = ReadPersistedColor(choice.CustomHex, _appAccentColor);
     }
 
-    private static void UiSettings_ColorValuesChanged(UISettings sender, object args)
+    public static void SetCustomAccentColor(Color color)
     {
-        if (UseWindowsAccentColor)
-        {
-            AppAccentColor = sender.GetColorValue(UIColorType.Accent);
-        }
+        PersistAccentChoice(false, color, color);
+        _useWindowsAccentColor = false;
+        _manualAccentColor = _customAccentColor = color;
+        PublishAccentColor(color);
     }
+
+    private static void PersistAccentChoice(bool windows, Color manual, Color custom) =>
+        AppearancePreferences.AccentSelection = new(windows, manual.ToHex(), custom.ToHex());
+
+    private static void PublishAccentColor(Color color)
+    {
+        _appAccentColor = color;
+        OnAccentColorChanged?.Invoke(null, color);
+    }
+
+    private static Color GetWindowsAccentColor()
+    {
+        var color = UISettings.GetColorValue(UIColorType.Accent);
+        ReadWindowsAccent(ref color);
+        return color;
+    }
+
+    private static ElementTheme GetWindowsTheme()
+    {
+        var theme = ThemeListener.CurrentTheme.ToElementTheme();
+        ReadWindowsTheme(ref theme);
+        return theme;
+    }
+
+    static partial void ReadWindowsAccent(ref Color color);
+    static partial void ReadWindowsTheme(ref ElementTheme theme);
+
+    private static Color ReadPersistedColor(string value, Color fallback)
+    {
+        // ToHex writes #AARRGGBB. Also retain the conventional #RRGGBB form,
+        // while malformed persisted text must not abort application startup.
+        if (value is not { Length: 7 or 9 } || value[0] != '#' ||
+            !uint.TryParse(value.AsSpan(1), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var argb))
+            return fallback;
+        return Color.FromArgb(value.Length == 7 ? (byte)255 : (byte)(argb >> 24),
+            (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
+    }
+
+    private static async void UiSettings_ColorValuesChanged(UISettings sender, object args) => await RefreshWindowsAccentAsync();
+
+    private static Task RefreshWindowsAccentAsync() => _dispatcher.UpdatePresentationAsync(
+        () => true, () =>
+        {
+            // ColorValuesChanged can mean a new HC scheme while HC stays on.
+            // Resolve it on UI even for a manual accent; never persist that event.
+            if (IsHighContrast()) RefreshContrastPresentation();
+            else if (_useWindowsAccentColor) PublishAccentColor(GetWindowsAccentColor());
+        });
 
     private static void InitializeAppBackgroundPanelTintOpacity()
     {
-        if (AppearancePreferences.BackgroundTintOpacity is double tintOpacity)
-        {
-            _appBackgroundPanelTintOpacity = tintOpacity;
-        }
-        else
-        {
-            _appBackgroundPanelTintOpacity = 0.75;
-        }
+        _appBackgroundPanelTintOpacity = NormalizeTintOpacity(
+            AppearancePreferences.BackgroundTintOpacity ?? DefaultBackgroundTintOpacity);
     }
 
     private static void InitializeThemeMode()
     {
-        if (AppearancePreferences.UseWindowsTheme is bool useWindowsTheme)
-        {
-            _useWindowsTheme = useWindowsTheme;
-        }
-        else
-        {
-            _useWindowsTheme = true;
-        }
-
+        LoadThemeChoice();
         ThemeListener.ThemeChanged += ThemeListener_ThemeChanged;
-
-        ThemeMode = Application.Current.RequestedTheme.ToElementTheme();
-
-        if (!UseWindowsTheme)
-        {
-            if (AppearancePreferences.RequestedTheme is ThemeChoice choice)
-                ThemeMode = (ElementTheme)(int)choice;
-        }
     }
 
-    private static void ThemeListener_ThemeChanged(ThemeListener sender)
+    private static void LoadThemeChoice()
     {
-        if (UseWindowsTheme)
-        {
-            SetTheme(sender.CurrentTheme.ToElementTheme());
-        }
+        var choice = AppearancePreferences.ThemeSelection;
+        _useWindowsTheme = choice == ThemeChoice.Default;
+        ThemeMode = _useWindowsTheme ? GetWindowsTheme() : (ElementTheme)(int)choice;
     }
+
+    private static async void ThemeListener_ThemeChanged(ThemeListener sender) => await RefreshWindowsThemeAsync();
+
+    private static Task RefreshWindowsThemeAsync() => _dispatcher.UpdatePresentationAsync(
+        () => _useWindowsTheme, () => PublishTheme(GetWindowsTheme()));
 
     public static void SetTheme(ElementTheme theme)
+    {
+        if (!Enum.IsDefined(theme)) throw new ArgumentOutOfRangeException(nameof(theme));
+        var effective = theme == ElementTheme.Default ? GetWindowsTheme() : theme;
+        AppearancePreferences.ThemeSelection = (ThemeChoice)(int)theme;
+        _useWindowsTheme = theme == ElementTheme.Default;
+        PublishTheme(effective);
+    }
+
+    private static void PublishTheme(ElementTheme theme)
     {
         if (ThemeMode != theme)
         {
             ThemeMode = theme;
-            AppearancePreferences.RequestedTheme = (ThemeChoice)(int)ThemeMode;
             OnThemeChanged?.Invoke(null, theme);
         }
     }
@@ -239,8 +255,9 @@ public static class ThemeSettingsService
         }
 
         // Set ContentDialog background dimming color
-        ((SolidColorBrush)Application.Current.Resources["SystemControlPageBackgroundMediumAltMediumBrush"]).Color =
-            ThemeMode == ElementTheme.Dark ? Color.FromArgb(153, 0, 0, 0) : Color.FromArgb(153, 255, 255, 255);
+        if (!IsHighContrast())
+            SetOwnedSolidBrush("SystemControlPageBackgroundMediumAltMediumBrush",
+                ThemeMode == ElementTheme.Dark ? Color.FromArgb(153, 0, 0, 0) : Color.FromArgb(153, 255, 255, 255));
 
         if (DialogManager.ActiveDialog != null)
         {
@@ -254,7 +271,7 @@ public static class ThemeSettingsService
     public static void SetRequestedAccentColor(ResourceDictionary controlResources = null)
     {
         UpdateSystemAccentColorAndBrushes(AppAccentColor);
-        if (controlResources == null) return;
+        if (controlResources == null || IsHighContrast()) return;
         // View-scoped overrides take precedence over WinUI's merged resources.
         // Retain each brush so open popups and focused controls update in place.
         foreach (var theme in new[] { "Default", "Light" })
@@ -280,6 +297,9 @@ public static class ThemeSettingsService
 
     private static Brush GetAppBackgroundBrush(ElementTheme theme)
     {
+        // The page already supplies its adaptive ApplicationPageBackgroundThemeBrush.
+        // Clearing the custom overlay lets Windows render that contrast background.
+        if (IsHighContrast()) return null;
         var darkModeBaseColor = Color.FromArgb(255, 46, 46, 46);
         var lightModeBaseColor = Color.FromArgb(255, 240, 240, 240);
 
@@ -295,6 +315,7 @@ public static class ThemeSettingsService
             if (_currentAppBackgroundBrush is HostBackdropAcrylicBrush hostBackdropAcrylicBrush)
             {
                 hostBackdropAcrylicBrush.LuminosityColor = baseColor;
+                hostBackdropAcrylicBrush.FallbackColor = baseColor;
                 hostBackdropAcrylicBrush.TintOpacity = (float)AppBackgroundPanelTintOpacity;
                 return _currentAppBackgroundBrush;
             }
@@ -314,19 +335,25 @@ public static class ThemeSettingsService
                 NoiseTextureUri = "/Assets/noise_high.png".ToAppxUri(),
             };
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            AnalyticsService.TrackEvent("FailedToCreateAcrylicBrush", new Dictionary<string, string>
-            {
-                { "Exception", ex.ToString() },
-                { "Message", ex.Message },
-            });
+            AnalyticsService.TrackEvent("FailedToCreateAcrylicBrush");
             return new SolidColorBrush(color);
         }
     }
 
     public static void ApplyThemeForTitleBarButtons(ApplicationViewTitleBar titleBar, ElementTheme theme)
     {
+        if (IsHighContrast())
+        {
+            titleBar.ButtonForegroundColor = titleBar.ButtonBackgroundColor = null;
+            titleBar.ButtonHoverForegroundColor = titleBar.ButtonHoverBackgroundColor = null;
+            titleBar.ButtonPressedForegroundColor = titleBar.ButtonPressedBackgroundColor = null;
+            titleBar.InactiveForegroundColor = titleBar.InactiveBackgroundColor = null;
+            titleBar.ButtonInactiveForegroundColor = titleBar.ButtonInactiveBackgroundColor = null;
+            titleBar.BackgroundColor = null;
+            return;
+        }
         if (theme == ElementTheme.Dark)
         {
             // Set active window colors
@@ -367,6 +394,11 @@ public static class ThemeSettingsService
 
     private static void UpdateSystemAccentColorAndBrushes(Color color)
     {
+        if (IsHighContrast())
+        {
+            RemoveOwnedResourceOverrides();
+            return;
+        }
         // Lighten the current app accent for hover, including when the system accent is unchanged.
         var hoverColor = Color.FromArgb(color.A,
             (byte)Math.Round(color.R + (255 - color.R) * 0.15),
@@ -376,14 +408,13 @@ public static class ThemeSettingsService
         {
             var resources = (ResourceDictionary)Application.Current.Resources.ThemeDictionaries[theme];
             ((SolidColorBrush)resources["NotepadsSliderThumbBackgroundPointerOver"]).Color = hoverColor;
-        }
-
-        if ((Color)Application.Current.Resources["SystemAccentColor"] == color)
-        {
-            return;
+            foreach (var key in new[] { "NotepadsControlAccentBrush", "NotepadsControlAccentDisabledBrush", "NotepadsNavigationSelectionIndicatorBrush" })
+                ((SolidColorBrush)resources[key]).Color = color;
         }
 
         Application.Current.Resources["SystemAccentColor"] = color;
+        _ownedSystemAccent = color;
+        _systemAccentOverridden = true;
 
         // Took from: https://stackoverflow.com/questions/31831917/change-accent-color-in-windows-10-uwp/31844773
         var brushes = new string[]
@@ -408,7 +439,7 @@ public static class ThemeSettingsService
         {
             try
             {
-                ((SolidColorBrush)Application.Current.Resources[brush]).Color = color;
+                SetOwnedSolidBrush(brush, color);
             }
             catch (Exception ex)
             {
@@ -419,7 +450,7 @@ public static class ThemeSettingsService
         try
         {
             // Overwrite MenuFlyoutSubItemRevealBackgroundSubMenuOpened resource color
-            ((RevealBackgroundBrush)Application.Current.Resources["SystemControlHighlightAccent3RevealBackgroundBrush"]).Color = color;
+            SetOwnedRevealBrush("SystemControlHighlightAccent3RevealBackgroundBrush", color);
         }
         catch (Exception)
         {

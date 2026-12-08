@@ -41,7 +41,7 @@ public sealed partial class NotepadsMainPage
 
         if (!_context.IsPrimaryInstance)
         {
-            MainMenuButton.Foreground = new SolidColorBrush(ThemeSettingsService.AppAccentColor);
+            MainMenuButton.Foreground = new SolidColorBrush(ThemeSettingsService.GetEffectiveAccentColor());
             MenuSettingsButton.IsEnabled = false;
         }
 

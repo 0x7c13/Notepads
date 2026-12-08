@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Önizleme güncelleniyor…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Bu bağlantı açılamadı.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Kaydırmayı eşitle</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>Bu kodlama tüm karakterleri temsil edemiyor. UTF-8 veya başka bir Unicode kodlaması seçip yeniden kaydedin.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Kapat</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

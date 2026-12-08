@@ -45,6 +45,7 @@ public partial class InAppNotification
 
     private void DismissTimer_Tick(object sender, object e)
     {
+        if (!IsLoaded) { _dismissTimer.Stop(); return; }
         Dismiss(InAppNotificationDismissKind.Timeout);
     }
 
@@ -53,10 +54,15 @@ public partial class InAppNotification
         lock (_openAnimationTimer)
         {
             _openAnimationTimer.Stop();
-            if (!IsLoaded) return;
-            Opened?.Invoke(this, EventArgs.Empty);
-            if (!IsLoaded) return; // An Opened subscriber can remove the control.
-            SetValue(AutomationProperties.NameProperty, "Notification");
+            if (!IsLoaded || _state != NotificationState.Open || !_openPending) return;
+            var generation = _generation;
+            if (!_openedRaised)
+            {
+                _openedRaised = true;
+                Opened?.Invoke(this, EventArgs.Empty);
+            }
+            if (!IsLoaded || _state != NotificationState.Open || generation != _generation) return;
+            _openPending = false;
             peer = FrameworkElementAutomationPeer.CreatePeerForElement(ContentTemplateRoot ?? this);
             if (Content?.GetType() == typeof(string))
             {
@@ -69,14 +75,16 @@ public partial class InAppNotification
     {
         if (peer != null)
         {
-            peer.SetFocus();
+            NotificationAnnounced(message);
             peer.RaiseNotificationEvent(
                 AutomationNotificationKind.Other,
                 AutomationNotificationProcessing.ImportantMostRecent,
-                "New notification" + message,
+                message,
                 Guid.NewGuid().ToString());
         }
     }
+
+    partial void NotificationAnnounced(string message);
 
     private void ClosingAnimationTimer_Tick(object sender, object e)
     {
@@ -87,10 +95,19 @@ public partial class InAppNotification
     {
         lock (_closingAnimationTimer)
         {
-            if (!_closingAnimationTimer.IsEnabled) return;
+            if (_state != NotificationState.Closing) return;
             // Retire first: a Closed subscriber may unload or reopen the control.
+            ++_generation;
             _closingAnimationTimer.Stop();
-            Closed?.Invoke(this, new InAppNotificationClosedEventArgs(_lastDismissKind));
+            var dismissKind = _lastDismissKind;
+            _state = NotificationState.Closed;
+            _currentDuration = 0;
+            _openPending = false;
+            _openedRaised = false;
+            _displayedNotification = null;
+            Visibility = Visibility.Collapsed;
+            Closed?.Invoke(this, new InAppNotificationClosedEventArgs(dismissKind));
+            PumpIdleQueue();
         }
     }
 }

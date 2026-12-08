@@ -11,7 +11,7 @@
     mc:Ignorable="d"
     UseLayoutRounding="True"
     SizeChanged="FindAllArea_SizeChanged"
-    Background="{ThemeResource SystemControlForegroundTransparentBrush}">
+    Background="{ThemeResource SystemControlTransparentBrush}">
 
     <UserControl.Resources>
         <ResourceDictionary>
@@ -40,7 +40,7 @@
                     <SolidColorBrush x:Key="FindAllBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}"/>
                     <SolidColorBrush x:Key="FindAllHeaderBrush" Color="{ThemeResource SystemColorWindowColor}"/>
                     <SolidColorBrush x:Key="SplitViewBackgroundThemeBrush"
-                                     Color="{ThemeResource SystemColorHighlightColor}"/>
+                                     Color="{ThemeResource SystemColorWindowColor}"/>
                     <SolidColorBrush x:Key="GridSplitterBackgroundThemeBrush"
                                      Color="{ThemeResource SystemColorHighlightColor}"/>
                 </ResourceDictionary>

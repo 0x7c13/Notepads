@@ -253,6 +253,7 @@ internal static class DiffViewTests
         void NewPainted(Editor sender, PaintedEventArgs args) => newRows.Add(sender.FirstVisibleLine);
         oldView.Editor.Painted += OldPainted;
         newView.Editor.Painted += NewPainted;
+        var previousContent = Window.Current.Content;
         try
         {
             var newPaint = EditorTestLayout.AfterPaintAsync(newView.Editor, () => { });
@@ -268,7 +269,7 @@ internal static class DiffViewTests
         {
             oldView.Editor.Painted -= OldPainted;
             newView.Editor.Painted -= NewPainted;
-            Window.Current.Content = null;
+            Window.Current.Content = previousContent;
         }
     }
 
@@ -276,7 +277,7 @@ internal static class DiffViewTests
     {
         var preferences = ApplicationPreferences.EditorReadingAids;
         var previousContent = Window.Current.Content;
-        var accent = ThemeSettingsService.AppAccentColor;
+        using var appearance = NotepadsIntegrationTests.AppearanceFeatureTests.PreserveAppearance();
         try
         {
             ApplicationPreferences.EditorReadingAids = preferences & ~ReadingAids.Whitespace;
@@ -369,8 +370,6 @@ internal static class DiffViewTests
         {
             Window.Current.Content = previousContent;
             ApplicationPreferences.EditorReadingAids = preferences;
-            ThemeSettingsService.AppAccentColor = accent;
-            ThemeSettingsService.SetRequestedAccentColor();
         }
     }
 
@@ -381,26 +380,34 @@ internal static class DiffViewTests
             Width = 620, Height = 400,
             HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
         };
-        Window.Current.Content = editor;
-        await Task.Delay(100);
-        editor.TextWrapping = TextWrapping.Wrap;
-        await editor.LoadTextAsync(new string('a', 20000));
-        await Task.Delay(100);
-        var native = Native(editor);
-        Require(native.WrapCount(0) > native.LinesOnScreen * 2, "ordinary wrapped page fixture spans screens");
-        native.SetSel(0, 0);
-        native.ChooseCaretX();
-        native.PageDown();
-        var pageDownPosition = native.CurrentPos;
-        Require(native.CurrentPos > 0 && native.LineFromPosition(native.CurrentPos) == 0, "ordinary PageDown traverses display rows of a wrapped source line");
-        native.PageUp();
-        Require(native.PointYFromPosition(native.CurrentPos) == native.PointYFromPosition(0),
-            $"ordinary PageUp returns to the first wrapped display row (Down={pageDownPosition}, Up={native.CurrentPos}, Top={native.FirstVisibleLine})");
-        native.StutteredPageDown();
-        var downPosition = native.CurrentPos;
-        Require(downPosition > 0, "ordinary stuttered PageDown moves within a wrapped line");
-        native.StutteredPageUp();
-        Require(native.CurrentPos < downPosition, "ordinary stuttered PageUp uses display rows");
+        var previousContent = Window.Current.Content;
+        try
+        {
+            Window.Current.Content = editor;
+            await Task.Delay(100);
+            editor.TextWrapping = TextWrapping.Wrap;
+            await editor.LoadTextAsync(new string('a', 20000));
+            await Task.Delay(100);
+            var native = Native(editor);
+            Require(native.WrapCount(0) > native.LinesOnScreen * 2, "ordinary wrapped page fixture spans screens");
+            native.SetSel(0, 0);
+            native.ChooseCaretX();
+            native.PageDown();
+            var pageDownPosition = native.CurrentPos;
+            Require(native.CurrentPos > 0 && native.LineFromPosition(native.CurrentPos) == 0, "ordinary PageDown traverses display rows of a wrapped source line");
+            native.PageUp();
+            Require(native.PointYFromPosition(native.CurrentPos) == native.PointYFromPosition(0),
+                $"ordinary PageUp returns to the first wrapped display row (Down={pageDownPosition}, Up={native.CurrentPos}, Top={native.FirstVisibleLine})");
+            native.StutteredPageDown();
+            var downPosition = native.CurrentPos;
+            Require(downPosition > 0, "ordinary stuttered PageDown moves within a wrapped line");
+            native.StutteredPageUp();
+            Require(native.CurrentPos < downPosition, "ordinary stuttered PageUp uses display rows");
+        }
+        finally
+        {
+            Window.Current.Content = previousContent;
+        }
     }
 
     private static async Task LoadPairAsync(TextEditorCore old, TextEditorCore current, string oldText, string newText)

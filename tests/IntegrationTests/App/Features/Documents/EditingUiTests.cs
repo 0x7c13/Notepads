@@ -80,7 +80,7 @@ internal static class EditingUiTests
         await UntilUiAsync(() => find.TestFindInput.Text == "cat" && find.TestReplaceVisible &&
             find.TestReplaceButton.IsEnabled && find.TestReplaceAllButton.IsEnabled,
             "The actual replace toggle must show and enable replacement controls for a nonempty query.", () => find.TestInputState);
-        AccessibilityFeatureTests.CheckFindIcons(find);
+        await AccessibilityFeatureTests.CheckFindIconsAsync(find);
         find.TestReplaceInput.Text = "dog";
         var routed = 0;
         FindAndReplaceEventArgs lastRequest = null;
@@ -125,7 +125,7 @@ internal static class EditingUiTests
             goTo.TestInput.Text == "2" && goTo.TestInput.SelectionStart == 0 && goTo.TestInput.SelectionLength == 1,
             "Go To must prefill, focus and select the current one-based line.",
             () => $"text=[{goTo.TestInput.Text}], selection=[{goTo.TestInput.SelectionStart},{goTo.TestInput.SelectionLength}], focus={goTo.TestInput.FocusState}");
-        AccessibilityFeatureTests.CheckGoToIcons(goTo);
+        await AccessibilityFeatureTests.CheckGoToIconsAsync(goTo);
         foreach (var rejected in new[] { "0", "4", "-1", "2 0", "no", "2147483648" })
         {
             var validation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>Aktualizowanie podglądu…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>Nie można otworzyć tego łącza.</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>Synchronizuj przewijanie</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>To kodowanie nie obsługuje wszystkich znaków. Wybierz UTF-8 lub inne kodowanie Unicode i zapisz ponownie.</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Zamknij</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

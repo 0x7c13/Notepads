@@ -352,4 +352,6 @@
   <data name="MarkdownPreview_Loading" xml:space="preserve"><value>ପୂର୍ବାବଲୋକନ ଅଦ୍ୟତନ ହେଉଛି…</value></data>
   <data name="MarkdownPreview_LinkFailed" xml:space="preserve"><value>ଏହି ଲିଙ୍କ୍ ଖୋଲାଯାଇପାରିଲା ନାହିଁ।</value></data>
   <data name="MarkdownPreview_ScrollSync" xml:space="preserve"><value>ସ୍କ୍ରୋଲିଂ ସିଙ୍କ୍ କରନ୍ତୁ</value></data>
+  <data name="FileSaveErrorDialog_UnrepresentableEncoding" xml:space="preserve"><value>ଏହି ଏନକୋଡିଂ ସମସ୍ତ ଅକ୍ଷରକୁ ପ୍ରତିନିଧିତ୍ୱ କରିପାରିବ ନାହିଁ। UTF-8 କିମ୍ବା ଅନ୍ୟ ଏକ Unicode ଏନକୋଡିଂ ବାଛନ୍ତୁ ଏବଂ ପୁଣି ସଞ୍ଚୟ କରନ୍ତୁ।</value></data>
+  <data name="InAppNotification_DismissButton.[using:Windows.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>ବନ୍ଦ କର</value><comment>Localized accessible name of the notification close button.</comment></data>
 </root>

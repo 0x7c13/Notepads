@@ -4,9 +4,11 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
+using Notepads.Presentation.Helpers;
+using Windows.UI.Core;
 using Windows.UI.Xaml.Controls;
 
 namespace Notepads.Presentation.Controls.Dialog;
@@ -14,67 +16,32 @@ namespace Notepads.Presentation.Controls.Dialog;
 public static class DialogManager
 {
     public static NotepadsDialog ActiveDialog;
+    private static readonly DialogQueue<NotepadsDialog, ContentDialogResult?> Queue = new(new Adapter());
 
-    private static TaskCompletionSource<bool> _dialogAwaiter = new();
+    public static Task<ContentDialogResult?> OpenDialogAsync(NotepadsDialog dialog, bool awaitPreviousDialog,
+        CancellationToken cancellation = default) => Queue.OpenAsync(dialog, awaitPreviousDialog, cancellation);
 
-    public static async Task<ContentDialogResult?> OpenDialogAsync(NotepadsDialog dialog, bool awaitPreviousDialog)
+    internal static Task DispatchCancellationAsync(Func<DispatchedHandler, Task<bool>> dispatch, Action action) =>
+        DispatcherExtensions.DispatchAsync(dispatch, () => { action(); return Task.CompletedTask; });
+
+    internal sealed class Adapter : IDialogQueueAdapter<NotepadsDialog, ContentDialogResult?>
     {
-        try
+        public async Task<ContentDialogResult?> ShowAsync(NotepadsDialog dialog) => await dialog.ShowAsync();
+        public void Hide(NotepadsDialog dialog) => dialog.Hide();
+        public void MarkAborted(NotepadsDialog dialog) => dialog.IsAborted = true;
+        public void ActiveChanged(NotepadsDialog dialog) => ActiveDialog = dialog;
+        public Task DispatchAsync(NotepadsDialog dialog, Action action)
         {
-            return await OpenDialogInternalAsync(dialog, awaitPreviousDialog);
-        }
-        catch (Exception ex)
-        {
-            var activeDialogTitle = string.Empty;
-            var pendingDialogTitle = string.Empty;
-            if (ActiveDialog?.Title is string activeTitle)
+            if (dialog.Dispatcher.HasThreadAccess)
             {
-                activeDialogTitle = activeTitle;
+                action();
+                return Task.CompletedTask;
             }
-            if (dialog?.Title is string pendingTitle)
-            {
-                pendingDialogTitle = pendingTitle;
-            }
-            AnalyticsService.TrackEvent("FailedToOpenDialog", new Dictionary<string, string>()
-            {
-                { "Message", ex.Message },
-                { "Exception", ex.ToString() },
-                { "ActiveDialogTitle", activeDialogTitle },
-                { "PendingDialogTitle", pendingDialogTitle }
-            });
+            return DispatchCancellationAsync(async callback =>
+                await dialog.Dispatcher.TryRunAsync(CoreDispatcherPriority.Normal, callback), action);
         }
 
-        return null;
-    }
-
-    private static async Task<ContentDialogResult> OpenDialogInternalAsync(NotepadsDialog dialog, bool awaitPreviousDialog)
-    {
-        TaskCompletionSource<bool> currentAwaiter = _dialogAwaiter;
-        TaskCompletionSource<bool> nextAwaiter = new TaskCompletionSource<bool>();
-        _dialogAwaiter = nextAwaiter;
-
-        if (ActiveDialog != null)
-        {
-            if (awaitPreviousDialog)
-            {
-                await currentAwaiter.Task;
-            }
-            else
-            {
-                ActiveDialog.IsAborted = true;
-                ActiveDialog.Hide();
-            }
-        }
-
-        ActiveDialog = dialog;
-
-        try
-        {
-            return await ActiveDialog.ShowAsync();
-        }
-        finally
-        {
-            nextAwaiter.SetResult(true);
-        }
+        public void ReportFailure(NotepadsDialog dialog, Exception error) =>
+            AnalyticsService.TrackEvent("FailedToOpenDialog");
     }
 }

@@ -43,7 +43,7 @@
                     </LinearGradientBrush>
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
-                    <SolidColorBrush x:Key="ComboBoxItemPillFillBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <SolidColorBrush x:Key="ComboBoxItemPillFillBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
                     <SolidColorBrush x:Key="ListViewItemSelectionIndicatorBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
                     <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPointerOverBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
                     <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" Color="{ThemeResource SystemColorHighlightTextColor}"/>
@@ -318,8 +318,8 @@
 
         <Grid Grid.Row="1" x:Name="StatusBar" Height="25" x:Load="false">
             <Grid.Resources>
-                <SolidColorBrush x:Key="StatusIndicatorPointerOverBrush" Color="{ThemeResource SystemRevealListLowColor}" />
                 <Style TargetType="Button" x:Key="StatusBarButtonStyle">
+                    <Setter Property="Foreground" Value="{ThemeResource NotepadsStatusForegroundBrush}"/>
                     <Setter Property="Height" Value="25"/>
                     <Setter Property="MinHeight" Value="0"/>
                     <Setter Property="MinWidth" Value="0"/>
@@ -335,18 +335,25 @@
                                                   Content="{TemplateBinding Content}"
                                                   Padding="{TemplateBinding Padding}"
                                                   Background="{TemplateBinding Background}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  BorderThickness="{TemplateBinding BorderThickness}"
+                                                  BorderBrush="{TemplateBinding BorderBrush}"
                                                   HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}">
                                     <VisualStateManager.VisualStateGroups>
                                         <VisualStateGroup x:Name="CommonStates">
                                             <VisualState x:Name="Normal"/>
                                             <VisualState x:Name="PointerOver">
                                                 <VisualState.Setters>
-                                                    <Setter Target="Presenter.Background" Value="{StaticResource StatusIndicatorPointerOverBrush}"/>
+                                                    <Setter Target="Presenter.Background" Value="{ThemeResource NotepadsStatusPointerBackgroundBrush}"/>
+                                                    <Setter Target="Presenter.BorderBrush" Value="{ThemeResource NotepadsStatusPointerBorderBrush}"/>
+                                                    <Setter Target="Presenter.BorderThickness" Value="{ThemeResource NotepadsStatusPointerBorderThickness}"/>
                                                 </VisualState.Setters>
                                             </VisualState>
                                             <VisualState x:Name="Pressed">
                                                 <VisualState.Setters>
-                                                    <Setter Target="Presenter.Background" Value="{StaticResource StatusIndicatorPointerOverBrush}"/>
+                                                    <Setter Target="Presenter.Background" Value="{ThemeResource NotepadsStatusPointerBackgroundBrush}"/>
+                                                    <Setter Target="Presenter.BorderBrush" Value="{ThemeResource NotepadsStatusPointerBorderBrush}"/>
+                                                    <Setter Target="Presenter.BorderThickness" Value="{ThemeResource NotepadsStatusPointerBorderThickness}"/>
                                                 </VisualState.Setters>
                                             </VisualState>
                                             <VisualState x:Name="Disabled"/>
@@ -364,7 +371,6 @@
                     <Setter Property="FontSize" Value="11"/>
                     <Setter Property="FontWeight" Value="Normal"/>
                     <Setter Property="Opacity" Value="1.0"/>
-                    <Setter Property="Foreground" Value="{ThemeResource SystemControlForegroundBaseMediumHighBrush}"/>
                 </Style>
             </Grid.Resources>
             <Grid.ColumnDefinitions>
@@ -387,7 +393,7 @@
                       Click="StatusBarComponent_OnClick">
 
                     <Viewbox>
-                        <FontIcon x:Name="FileModificationStateIndicatorIcon" Foreground="{StaticResource SystemControlForegroundAccentBrush}"/>
+                        <FontIcon x:Name="FileModificationStateIndicatorIcon" Foreground="{ThemeResource SystemControlForegroundAccentBrush}"/>
                     </Viewbox>
                     <Button.ContextFlyout>
                         <MenuFlyout x:Name="FileModifiedOutsideFlyout" Placement="TopEdgeAlignedLeft" Closing="StatusBarFlyout_OnClosing">
@@ -475,7 +481,7 @@
                     Click="StatusBarComponent_OnClick">
 
                 <TextBlock x:Name="ModificationIndicator" Style="{StaticResource StatusBarTextBlockStyle}"
-                           Foreground="{StaticResource SystemControlForegroundAccentBrush}"
+                           Foreground="{ThemeResource SystemControlForegroundAccentBrush}"
                            ToolTipService.ToolTip="Alt+D"
                            AutomationProperties.AccessibilityView="Raw"
                            />

@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading.Tasks;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Notepads.Presentation.Workspace;
@@ -26,6 +27,7 @@ public sealed partial class GoToControl : UserControl
 
     private int _currentLine;
     private int _maxLine;
+    private volatile bool _disposed;
     private readonly ResourceLoader _resourceLoader = ResourceLoader.GetForCurrentView();
 
     public void SetLineData(int currentLine, int maxLine)
@@ -38,7 +40,7 @@ public sealed partial class GoToControl : UserControl
     {
         InitializeComponent();
 
-        SetSelectionHighlightColor(ThemeSettingsService.AppAccentColor);
+        SetSelectionHighlightColor(ThemeSettingsService.GetEffectiveAccentColor());
         ThemeSettingsService.OnAccentColorChanged += ThemeSettingsService_OnAccentColorChanged;
 
         Loaded += GoToControl_Loaded;
@@ -46,6 +48,8 @@ public sealed partial class GoToControl : UserControl
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         Loaded -= GoToControl_Loaded;
         ThemeSettingsService.OnAccentColorChanged -= ThemeSettingsService_OnAccentColorChanged;
     }
@@ -57,11 +61,11 @@ public sealed partial class GoToControl : UserControl
 
     private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color)
     {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            SetSelectionHighlightColor(color);
-        });
+        await UpdateAccentAsync();
     }
+
+    private Task UpdateAccentAsync() => this.UpdatePresentationAsync(() => !_disposed,
+        () => SetSelectionHighlightColor(ThemeSettingsService.GetEffectiveAccentColor()));
 
     public double GetHeight()
     {

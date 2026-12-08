@@ -80,7 +80,7 @@ public sealed partial class NotepadsCore : INotepadsCore
     private readonly Dictionary<Guid, ActiveTabTransfer> _transfers = new();
     private readonly HashSet<ITextEditor> _ownedEditors = new();
 
-    private bool _disposed;
+    private volatile bool _disposed;
     private readonly HashSet<Task> _pendingWork = new();
     private readonly TaskCompletionSource<object> _disposalCompletion = new(
         TaskCreationOptions.RunContinuationsAsynchronously);
@@ -255,23 +255,18 @@ public sealed partial class NotepadsCore : INotepadsCore
         }
     }
 
-    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color)
+    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color) => await UpdateAccentPresentationAsync();
+
+    private Task UpdateAccentPresentationAsync() => _dispatcher.UpdatePresentationAsync(() => !_disposed, () =>
     {
-        if (_disposed) return;
-        try
+        if (_sets.Items == null) return;
+        var color = ThemeSettingsService.GetEffectiveAccentColor();
+        foreach (SetsViewItem item in _sets.Items)
         {
-            await _dispatcher.CallOnUIThreadAsync(() =>
-            {
-                if (_disposed || _sets.Items == null) return;
-                foreach (SetsViewItem item in _sets.Items)
-                {
-                    item.Icon.Foreground = new SolidColorBrush(color);
-                    item.SelectionIndicatorForeground = new SolidColorBrush(color);
-                }
-            });
+            item.Icon.Foreground = new SolidColorBrush(color);
+            item.SelectionIndicatorForeground = new SolidColorBrush(color);
         }
-        catch (Exception ex) when (_disposed) { LoggingService.LogException(ex); }
-    }
+    });
 
     public Guid DocumentOwnerId => _context.DocumentOwnerId;
 
@@ -594,11 +589,11 @@ public sealed partial class NotepadsCore : INotepadsCore
                 VerticalContentAlignment = VerticalAlignment.Stretch,
                 Content = CreatePendingContent(tab)
             },
-            SelectionIndicatorForeground = new SolidColorBrush(ThemeSettingsService.AppAccentColor),
+            SelectionIndicatorForeground = new SolidColorBrush(ThemeSettingsService.GetEffectiveAccentColor()),
             Icon = new FontIcon
             {
                 Glyph = "\uF127", FontSize = 1.5, Width = 3, Height = 3,
-                Foreground = new SolidColorBrush(ThemeSettingsService.AppAccentColor),
+                Foreground = new SolidColorBrush(ThemeSettingsService.GetEffectiveAccentColor()),
                 Visibility = tab.IsModified ? Visibility.Visible : Visibility.Collapsed
             },
             ContextFlyout = new TabContextFlyout(this, tab, _saveTextEditorAsAsync, _renameTextEditorAsync)
