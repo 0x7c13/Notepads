@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Notepads.Features.Preferences;
 using Notepads.Features.WebSearch;
 using Notepads.Infrastructure.Diagnostics;
+using Notepads.Infrastructure.Settings;
 using Notepads.Presentation.Input;
 using Windows.System;
 using Windows.UI.Xaml;
@@ -24,13 +25,13 @@ public sealed partial class TextEditorCore
         [
             new(VirtualKeyModifiers.Control, VirtualKey.Z, () => Undo()),
             new(VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.Z, () => Redo()),
-            new(VirtualKeyModifiers.Control, VirtualKey.C, () => CopyTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty)),
-            new(VirtualKeyModifiers.Control, VirtualKey.X, () => CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty)),
-            new(VirtualKeyModifiers.Control, VirtualKey.V, async () => await PastePlainTextFromWindowsClipboardAsync(null)),
-            new(VirtualKeyModifiers.Shift, VirtualKey.Insert, async () => await PastePlainTextFromWindowsClipboardAsync(null)),
-            new(VirtualKeyModifiers.Control, VirtualKey.Insert, () => CopyTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty)),
-            new(VirtualKeyModifiers.Shift, VirtualKey.Delete, () => CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty)),
-            new(VirtualKeyModifiers.Menu, VirtualKey.Z, () => TextWrapping = TextWrapping == TextWrapping.NoWrap ? TextWrapping.Wrap : TextWrapping.NoWrap),
+            new(VirtualKeyModifiers.Control, VirtualKey.C, () => { if (CanSelect) CopyTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
+            new(VirtualKeyModifiers.Control, VirtualKey.X, () => { if (CanEdit) CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
+            new(VirtualKeyModifiers.Control, VirtualKey.V, () => PasteFromKeyboardCommand()),
+            new(VirtualKeyModifiers.Shift, VirtualKey.Insert, () => PasteFromKeyboardCommand()),
+            new(VirtualKeyModifiers.Control, VirtualKey.Insert, () => { if (CanSelect) CopyTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
+            new(VirtualKeyModifiers.Shift, VirtualKey.Delete, () => { if (CanEdit) CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
+            new(VirtualKeyModifiers.Menu, VirtualKey.Z, () => ToggleWordWrapFromCommand()),
             new(VirtualKeyModifiers.Control, VirtualKey.L, () => SetReadingOrderFromCommand(false)),
             new(VirtualKeyModifiers.Control, VirtualKey.R, () => SetReadingOrderFromCommand(true)),
             new(VirtualKeyModifiers.Control, VirtualKey.Add, () => IncreaseFontSize(0.1)),
@@ -41,13 +42,13 @@ public sealed partial class TextEditorCore
             new(VirtualKeyModifiers.Control, VirtualKey.NumberPad0, () => ResetFontSizeToDefault()),
             new(VirtualKeyModifiers.None, VirtualKey.F5, () => TypeText(DateTime.Now.ToString(CultureInfo.CurrentCulture))),
             new(VirtualKeyModifiers.Control, VirtualKey.E, async () => await SearchInWebAsync()),
-            new(VirtualKeyModifiers.Control, VirtualKey.D, () => Native.SelectionDuplicate()),
+            new(VirtualKeyModifiers.Control, VirtualKey.D, () => { if (CanEdit) Native.SelectionDuplicate(); }),
             new(VirtualKeyModifiers.Control, VirtualKey.J, () => JoinText()),
             new(VirtualKeyModifiers.None, VirtualKey.Tab, () => ChangeIndentation(false)),
             new(VirtualKeyModifiers.Shift, VirtualKey.Tab, () => ChangeIndentation(true)),
             new(VirtualKeyModifiers.None, VirtualKey.Back, () => DeleteBackWithUnindent()),
-            new(VirtualKeyModifiers.Menu, VirtualKey.Up, () => Native.MoveSelectedLinesUp()),
-            new(VirtualKeyModifiers.Menu, VirtualKey.Down, () => Native.MoveSelectedLinesDown()),
+            new(VirtualKeyModifiers.Menu, VirtualKey.Up, () => { if (CanEdit) Native.MoveSelectedLinesUp(); }),
+            new(VirtualKeyModifiers.Menu, VirtualKey.Down, () => { if (CanEdit) Native.MoveSelectedLinesDown(); }),
             new(VirtualKeyModifiers.Menu, VirtualKey.Left, () => MoveWords(false)),
             new(VirtualKeyModifiers.Menu, VirtualKey.Right, () => MoveWords(true)),
             new(VirtualKeyModifiers.None, VirtualKey.Enter, () => EnterWithAutoIndentation()),
@@ -55,15 +56,24 @@ public sealed partial class TextEditorCore
         ]);
     }
 
+    private void PasteFromKeyboardCommand()
+    {
+        var work = PastePlainTextFromWindowsClipboardForCommandAsync(CaptureOwnerCommandAdmission?.Invoke());
+        ObservePasteCommandTask(work);
+    }
+
+    partial void ObservePasteCommandTask(Task work);
+
     private void SetReadingOrderFromCommand(bool rightToLeft)
     {
         // Diff snapshots inherit one reading order when prepared. Switching
         // only the focused pane would make the comparison inconsistent.
-        if (!_disposed && IsEnabled && !_diffPreview) RightToLeftReadingOrder = rightToLeft;
+        if (!_disposed && IsInputEnabled && !_diffPreview) RightToLeftReadingOrder = rightToLeft;
     }
 
     private void JoinText()
     {
+        if (!CanEdit) return;
         var first = Native.LineFromPosition(Native.SelectionStart);
         var last = Native.LineFromPosition(Native.SelectionEnd);
         if (last > first && Native.SelectionEnd == Native.PositionFromLine(last)) last--;
@@ -78,6 +88,7 @@ public sealed partial class TextEditorCore
 
     private void MoveWords(bool right)
     {
+        if (!CanEdit) return;
         var start = Native.SelectionStart;
         var end = Native.SelectionEnd;
         if (start == end)
@@ -115,6 +126,7 @@ public sealed partial class TextEditorCore
     private bool _hasAddedLogEntry;
     public void TryInsertNewLogEntry()
     {
+        if (!CanEdit) return;
         if (_hasAddedLogEntry || Native.Length < 4 || Native.GetCharAt(0) != '.'
             || Native.GetCharAt(1) != 'L' || Native.GetCharAt(2) != 'O' || Native.GetCharAt(3) != 'G')
         {
@@ -131,14 +143,23 @@ public sealed partial class TextEditorCore
             SetScrollViewerInitPosition(0, 0);
     }
 
+    internal void ToggleWordWrapFromCommand()
+    {
+        if (CanSelect) TextWrapping = TextWrapping == TextWrapping.NoWrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
+    }
+
     public async Task SearchInWebAsync()
     {
         try
         {
-            if (!HasSelection) return;
+            if (!CanSelect || !HasSelection) return;
 
             var text = GetSelectedText().Trim();
-            if (text.Length > 2000) text = text.Substring(0, 2000);
+            if (text.Length > 2000)
+            {
+                var length = char.IsHighSurrogate(text[1999]) && char.IsLowSurrogate(text[2000]) ? 1999 : 2000;
+                text = text[..length];
+            }
 
             if (Uri.TryCreate(text, UriKind.Absolute, out var url) &&
                 (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps))
@@ -148,7 +169,8 @@ public sealed partial class TextEditorCore
             else
             {
                 var searchUrl = SearchUrls.GetSearchUrlBySearchEngine(ApplicationPreferences.EditorDefaultSearchEngine, ApplicationPreferences.EditorCustomMadeSearchUrl);
-                await Launcher.LaunchUriAsync(new Uri(string.Format(searchUrl, Uri.EscapeDataString(text))));
+                if (SearchTemplateValidator.TryCreateSearchUri(searchUrl, Uri.EscapeDataString(text), out var searchUri))
+                    await Launcher.LaunchUriAsync(searchUri);
             }
         }
         catch (Exception ex)

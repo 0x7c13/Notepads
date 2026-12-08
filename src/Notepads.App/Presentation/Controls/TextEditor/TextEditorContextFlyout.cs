@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading.Tasks;
 using Notepads.Features.Documents.FileTypes;
 using Windows.ApplicationModel.Resources;
 using Windows.System;
@@ -32,6 +33,9 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
     private bool _previewScrollSyncRegistered, _updatingPreviewScrollSync;
     private MenuFlyoutItem _share;
     private Control _presenter;
+    private bool _disposed;
+    private bool CanExecuteCommand => !_disposed && _textEditorCore.IsInputEnabled &&
+        (_textEditor is not TextEditor editor || editor.CanExecuteSourceCommand);
 
     private readonly ITextEditor _textEditor;
     private readonly TextEditorCore _textEditorCore;
@@ -63,6 +67,8 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         Opening -= TextEditorContextFlyout_Opening;
         if (_previewScrollSyncRegistered)
         {
@@ -88,7 +94,8 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
             _presenter.FlowDirection = owner.FlowDirection;
         }
 
-        if (!_textEditorCore.HasSelection)
+        var admitted = CanExecuteCommand;
+        if (!admitted || !_textEditorCore.HasSelection)
         {
             PrepareForInsertionMode();
         }
@@ -97,25 +104,29 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
             PrepareForSelectionMode();
         }
 
-        Undo.IsEnabled = _textEditorCore.IsEnabled && _textEditorCore.CanUndo;
-        Redo.IsEnabled = _textEditorCore.IsEnabled && _textEditorCore.CanRedo;
-        Cut.IsEnabled = _textEditorCore.IsEnabled && _textEditorCore.HasSelection;
-        Copy.IsEnabled = _textEditorCore.HasSelection;
-        Paste.IsEnabled = _textEditorCore.IsEnabled;
-        _lineTools.IsEnabled = _textEditorCore.CanTransformSelectedLines;
+        Undo.IsEnabled = admitted && _textEditorCore.CanEdit && _textEditorCore.CanUndo;
+        Redo.IsEnabled = admitted && _textEditorCore.CanEdit && _textEditorCore.CanRedo;
+        Cut.IsEnabled = admitted && _textEditorCore.CanEdit && _textEditorCore.HasSelection;
+        Copy.IsEnabled = admitted && _textEditorCore.CanSelect && _textEditorCore.HasSelection;
+        SelectAll.IsEnabled = admitted && _textEditorCore.CanSelect;
+        Paste.IsEnabled = admitted && _textEditorCore.CanEdit;
+        _lineTools.IsEnabled = admitted && _textEditorCore.CanTransformSelectedLines;
 
-        PreviewToggle.IsEnabled = _textEditorCore.IsEnabled && _textEditor.Mode == TextEditorMode.Editing;
+        PreviewToggle.IsEnabled = admitted && _textEditor.Mode == TextEditorMode.Editing;
         PreviewToggle.Visibility = FileTypeUtility.IsPreviewSupported(_textEditor.FileType, _textEditor.DocumentLanguage?.Id) ? Visibility.Visible : Visibility.Collapsed;
         bool sync = true;
-        bool hasPreview = _textEditor is TextEditor editor && editor.TryGetMarkdownScrollSync(out sync);
+        bool hasPreview = admitted && _textEditor is TextEditor editor && editor.TryGetMarkdownScrollSync(out sync);
         PreviewScrollSync.Visibility = hasPreview ? Visibility.Visible : Visibility.Collapsed;
         PreviewScrollSync.IsEnabled = hasPreview;
         _updatingPreviewScrollSync = true;
         try { PreviewScrollSync.IsChecked = sync; }
         finally { _updatingPreviewScrollSync = false; }
+        WordWrap.IsEnabled = admitted;
+        WebSearch.IsEnabled = admitted && _textEditorCore.CanSelect && _textEditorCore.HasSelection;
+        Share.IsEnabled = admitted && _textEditorCore.CanSelect;
         WordWrap.Icon.Visibility = (_textEditorCore.TextWrapping == TextWrapping.Wrap) ? Visibility.Visible : Visibility.Collapsed;
-        RightToLeftReadingOrder.IsEnabled = _textEditorCore.IsEnabled;
-        RightToLeftReadingOrder.Icon.Visibility = _textEditorCore.RightToLeftReadingOrder ? Visibility.Visible : Visibility.Collapsed;
+        RightToLeftReadingOrder.IsEnabled = admitted;
+        RightToLeftReadingOrder.Icon.Visibility = admitted && _textEditorCore.RightToLeftReadingOrder ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public void PrepareForInsertionMode()
@@ -143,7 +154,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 Key = VirtualKey.X,
                 IsEnabled = false,
             });
-            _cut.Click += (sender, args) => ((TextEditor)_textEditor).CutSelectedTextToWindowsClipboard(null);
+            _cut.Click += (sender, args) => ExecuteCommand(() => ((TextEditor)_textEditor).CutSelectedTextToWindowsClipboard(null));
             return _cut;
         }
     }
@@ -161,7 +172,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 Key = VirtualKey.C,
                 IsEnabled = false,
             });
-            _copy.Click += (sender, args) => _textEditor.CopyTextToWindowsClipboard(null);
+            _copy.Click += (sender, args) => ExecuteCommand(() => _textEditor.CopyTextToWindowsClipboard(null));
             return _copy;
         }
     }
@@ -179,7 +190,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 Key = VirtualKey.V,
                 IsEnabled = false,
             });
-            _paste.Click += async (sender, args) => await _textEditorCore.PastePlainTextFromWindowsClipboardAsync(null);
+            _paste.Click += async (sender, args) => await PasteFromContextAsync();
             return _paste;
         }
     }
@@ -197,7 +208,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 Key = VirtualKey.Z,
                 IsEnabled = false,
             });
-            _undo.Click += (sender, args) => _textEditorCore.Undo();
+            _undo.Click += (sender, args) => ExecuteCommand(_textEditorCore.Undo);
             return _undo;
         }
     }
@@ -216,7 +227,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 IsEnabled = false,
             });
             _redo.KeyboardAcceleratorTextOverride = "Ctrl+Shift+Z";
-            _redo.Click += (sender, args) => _textEditorCore.Redo();
+            _redo.Click += (sender, args) => ExecuteCommand(_textEditorCore.Redo);
             return _redo;
         }
     }
@@ -234,7 +245,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 Key = VirtualKey.A,
                 IsEnabled = false,
             });
-            _selectAll.Click += (sender, args) => _textEditorCore.SelectAll();
+            _selectAll.Click += (sender, args) => ExecuteCommand(_textEditorCore.SelectAll);
             return _selectAll;
         }
     }
@@ -260,7 +271,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 Key = VirtualKey.E,
                 IsEnabled = false,
             });
-            _webSearch.Click += async (sender, args) => await _textEditorCore.SearchInWebAsync();
+            _webSearch.Click += async (sender, args) => await SearchWebFromContextAsync();
 
             return _webSearch;
         }
@@ -273,7 +284,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
             if (_share != null) return _share;
 
             _share = new MenuFlyoutItem { Icon = new SymbolIcon(Symbol.Share), Text = _resourceLoader.GetString("TextEditor_ContextFlyout_ShareButtonDisplayText") };
-            _share.Click += (sender, args) => Windows.ApplicationModel.DataTransfer.DataTransferManager.ShowShareUI();
+            _share.Click += (sender, args) => ShareFromContext();
             return _share;
         }
     }
@@ -300,13 +311,52 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
                 IsEnabled = false,
             });
             _wordWrap.Icon.Visibility = _textEditorCore.TextWrapping == TextWrapping.Wrap ? Visibility.Visible : Visibility.Collapsed;
-            _wordWrap.Click += (sender, args) =>
-            {
-                _textEditorCore.TextWrapping = _textEditorCore.TextWrapping == TextWrapping.Wrap ? TextWrapping.NoWrap : TextWrapping.Wrap;
-                _wordWrap.Icon.Visibility = _textEditorCore.TextWrapping == TextWrapping.Wrap ? Visibility.Visible : Visibility.Collapsed;
-            };
+            _wordWrap.Click += (sender, args) => ToggleWordWrapFromContext();
             return _wordWrap;
         }
+    }
+
+    // A retained flyout item can outlive the Opening projection or its owner.
+    // All user callbacks share invocation admission; internal restoration keeps
+    // using the core configuration and cleanup methods directly.
+    private void ExecuteCommand(Action command)
+    {
+        if (CanExecuteCommand) command();
+    }
+
+    private Task ExecuteCommandAsync(Func<Task> command)
+    {
+        var work = CanExecuteCommand ? command() : Task.CompletedTask;
+        ObserveContextCommandTask(work);
+        return work;
+    }
+    partial void ObserveContextCommandTask(Task work);
+
+    private Func<bool> CaptureCommandAdmission()
+    {
+        var ownerAdmission = _textEditor is TextEditor editor ? editor.CaptureSourceCommandAdmission() : null;
+        return () => !_disposed && _textEditorCore.IsInputEnabled && ownerAdmission?.Invoke() != false;
+    }
+
+    private Task SearchWebFromContextAsync() => ExecuteCommandAsync(_textEditorCore.SearchInWebAsync);
+
+    private Task PasteFromContextAsync() => ExecuteCommandAsync(() =>
+        _textEditorCore.PastePlainTextFromWindowsClipboardForCommandAsync(CaptureCommandAdmission()));
+
+    private void ShareFromContext()
+    {
+        if (!CanExecuteCommand || !_textEditorCore.CanSelect) return;
+        var handled = false;
+        BeforeShowShareUI(ref handled);
+        if (!handled) Windows.ApplicationModel.DataTransfer.DataTransferManager.ShowShareUI();
+    }
+    partial void BeforeShowShareUI(ref bool handled);
+
+    private void ToggleWordWrapFromContext()
+    {
+        if (!CanExecuteCommand) return;
+        _textEditorCore.ToggleWordWrapFromCommand();
+        _wordWrap.Icon.Visibility = _textEditorCore.TextWrapping == TextWrapping.Wrap ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public MenuFlyoutItem RightToLeftReadingOrder
@@ -326,7 +376,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
             };
             _rightToLeftReadingOrder.Click += (_, _) =>
             {
-                if (!_textEditorCore.IsEnabled) return;
+                if (!CanExecuteCommand) return;
                 _textEditorCore.RightToLeftReadingOrder = !_textEditorCore.RightToLeftReadingOrder;
                 _rightToLeftReadingOrder.Icon.Visibility = _textEditorCore.RightToLeftReadingOrder ? Visibility.Visible : Visibility.Collapsed;
             };
@@ -349,7 +399,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
             _previewScrollSyncCallback = _previewScrollSync.RegisterPropertyChangedCallback(
                 ToggleMenuFlyoutItem.IsCheckedProperty, (_, _) =>
                 {
-                    if (!_updatingPreviewScrollSync && _textEditor is TextEditor editor)
+                    if (!_updatingPreviewScrollSync && CanExecuteCommand && _textEditor is TextEditor editor)
                         editor.SetMarkdownScrollSync(_previewScrollSync.IsChecked);
                 });
             _previewScrollSyncRegistered = true;

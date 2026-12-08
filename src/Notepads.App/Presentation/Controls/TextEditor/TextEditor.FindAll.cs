@@ -165,6 +165,7 @@ public sealed partial class TextEditor
 
     private void FindAllClose_Click(object sender, RoutedEventArgs args)
     {
+        if (!CanExecuteSourceCommand || !IsLoaded || FindAllPanel?.Visibility != Visibility.Visible) return;
         HideFindAndReplaceControl();
         TextEditorCore.Focus(FocusState.Programmatic);
     }
@@ -181,16 +182,19 @@ public sealed partial class TextEditor
 
     private void FindAllList_ItemClick(object sender, ItemClickEventArgs args)
     {
-        if (!_disposed && _findAllResults != null)
-        {
-            var index = _findAllResults.Rows.IndexOf((DocumentSearchRow)args.ClickedItem);
-            if (TextEditorCore.NavigateSearchResult(_findAllResults, index)) TextEditorCore.Focus(FocusState.Programmatic);
-        }
+        if (!CanExecuteSourceCommand || _findAllResults == null) return;
+        NavigateFindAllResult(_findAllResults.Rows.IndexOf((DocumentSearchRow)args.ClickedItem));
+    }
+
+    private void NavigateFindAllResult(int index)
+    {
+        if (!CanExecuteSourceCommand || _findAllResults == null) return;
+        if (TextEditorCore.NavigateSearchResult(_findAllResults, index)) TextEditorCore.Focus(FocusState.Programmatic);
     }
 
     private void FindAllList_PreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (_disposed || args.Handled || args.Key != VirtualKey.Enter || _findAllResults == null) return;
+        if (!CanExecuteSourceCommand || args.Handled || args.Key != VirtualKey.Enter || _findAllResults == null) return;
         var window = Window.Current.CoreWindow;
         if (window.GetKeyState(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down) ||
             window.GetKeyState(VirtualKey.Menu).HasFlag(CoreVirtualKeyStates.Down)) return;
@@ -203,6 +207,7 @@ public sealed partial class TextEditor
 
     private void ConfirmFindAllResult()
     {
+        if (!CanExecuteSourceCommand || _findAllResults == null) return;
         if (TextEditorCore.NavigateSearchResult(_findAllResults, FindAllList.SelectedIndex))
         {
             CancelSearch();

@@ -78,8 +78,7 @@ public sealed partial class TextEditor
         var committed = false;
         await RunDocumentOperationAsync(async cancellation =>
         {
-            var wasEnabled = TextEditorCore.IsEnabled;
-            TextEditorCore.IsEnabled = false;
+            var inputDisable = TextEditorCore.AcquireInputDisable();
             try
             {
                 using var reader = TextEditorCore.AcquireDocumentReader();
@@ -95,7 +94,7 @@ public sealed partial class TextEditor
             finally
             {
                 _transferCommitInProgress = false;
-                if (!_disposed) TextEditorCore.IsEnabled = wasEnabled;
+                inputDisable.Dispose();
             }
         });
         return committed;
@@ -316,11 +315,11 @@ public sealed partial class TextEditor
         {
             using var content = (pendingBaseline ?? prepared.Baseline).Retain();
             var wasLoaded = _loaded;
-            var wasEnabled = TextEditorCore.IsEnabled;
+            IDisposable inputDisable = null;
             _loaded = false;
-            TextEditorCore.IsEnabled = false;
             try
             {
+                inputDisable = TextEditorCore.AcquireInputDisable();
                 var sequence = TextEditorCore.DocumentSequence;
                 await TextEditorCore.LoadBaselineAsync(content, preserveUndo, cancellationToken);
                 if (_disposed) return;
@@ -356,9 +355,9 @@ public sealed partial class TextEditor
             }
             finally
             {
-                if (!_disposed) TextEditorCore.IsEnabled = wasEnabled;
+                inputDisable?.Dispose();
             }
-            if (!_disposed && !cancellationToken.IsCancellationRequested && metadata != null && TextEditorCore.IsEnabled)
+            if (!_disposed && !cancellationToken.IsCancellationRequested && metadata != null && TextEditorCore.IsInputEnabled)
                 SetMarkdownPreviewOpen(metadata.IsContentPreviewPanelOpened, restoreViewport: true);
         }
         finally { if (!adopted) prepared.Dispose(); }
@@ -375,9 +374,8 @@ public sealed partial class TextEditor
     {
         var file = EditingFile;
         if (file == null) return;
-        var wasEnabled = TextEditorCore.IsEnabled;
         var version = TextEditorCore.ContentVersion;
-        TextEditorCore.IsEnabled = false;
+        var inputDisable = TextEditorCore.AcquireInputDisable();
         try
         {
             var options = new DocumentLoadOptions(encoding, ApplicationPreferences.EditorDefaultDecoding, decodingMode);
@@ -396,15 +394,13 @@ public sealed partial class TextEditor
             EncodingChanged?.Invoke(this, EventArgs.Empty);
             StartCheckingFileStatusPeriodically();
             CloseSideBySideDiffViewer();
-            // Closing diff restores editing; preserve that enabled state.
-            wasEnabled |= TextEditorCore.IsEnabled;
             HideGoToControl();
             FileReloaded?.Invoke(this, EventArgs.Empty);
             AnalyticsService.TrackEvent(encoding == null ? "OnFileReloaded" : "OnFileReopenedWithEncoding");
         }
         finally
         {
-            if (!_disposed) TextEditorCore.IsEnabled = wasEnabled;
+            inputDisable.Dispose();
         }
     }
 
@@ -437,7 +433,7 @@ public sealed partial class TextEditor
             metadata.FirstVisibleDocumentLine, metadata.FirstVisibleSubLine, rowOffset: metadata.FirstVisibleRowOffset);
         TextEditorCore.ClearUndoQueue();
         RefreshModificationState();
-        if (TextEditorCore.IsEnabled) SetMarkdownPreviewOpen(metadata.IsContentPreviewPanelOpened, restoreViewport: true);
+        if (TextEditorCore.IsInputEnabled) SetMarkdownPreviewOpen(metadata.IsContentPreviewPanelOpened, restoreViewport: true);
     }
 
     public Task RestoreAsync(DocumentSnapshot snapshot, StorageFile file, DocumentMetadata metadata,
@@ -457,15 +453,18 @@ public sealed partial class TextEditor
                 throw new InvalidOperationException("Recovery requires a new editor.");
             using var capture = new DocumentRecoveryState(savedSnapshot, recoveryBaseline, journal,
                 checkpoint, metadata, textDirty, checked((long)checkpoint.CommittedDocumentByteLength));
-            var saved = capture.SavedSnapshot.Retain();
-            var recovery = capture.RecoveryBaseline.Retain();
+            DocumentSnapshot saved = null;
+            DocumentBaseline recovery = null;
             DocumentJournal candidateJournal = null;
+            IDisposable inputDisable = null;
             var adopted = false;
-            var wasEnabled = TextEditorCore.IsEnabled;
-            _loaded = false;
-            TextEditorCore.IsEnabled = false;
+            var wasLoaded = _loaded;
             try
             {
+                saved = capture.SavedSnapshot.Retain();
+                recovery = capture.RecoveryBaseline.Retain();
+                _loaded = false;
+                inputDisable = TextEditorCore.AcquireInputDisable();
                 candidateJournal = await DocumentJournal.CreateAsync(DocumentOwnerId, cancellation);
                 await TextEditorCore.RestoreBaselineAsync(recovery, capture.Checkpoint, cancellation);
                 if (_disposed) return;
@@ -482,17 +481,30 @@ public sealed partial class TextEditor
                 AdoptSnapshot(saved, file, textDirty);
                 ResetEditorState(capture.MetaData);
             }
+            catch
+            {
+                // Rejected admission never replaced the old document. Later
+                // recovery failures retain their existing unready policy.
+                if (inputDisable == null && !_disposed) _loaded = wasLoaded;
+                throw;
+            }
             finally
             {
-                if (!adopted)
+                try
                 {
-                    saved.Dispose();
-                    recovery.Dispose();
-                    candidateJournal?.Dispose();
+                    if (!adopted)
+                    {
+                        try { saved?.Dispose(); }
+                        finally
+                        {
+                            try { recovery?.Dispose(); }
+                            finally { candidateJournal?.Dispose(); }
+                        }
+                    }
                 }
-                if (!_disposed) TextEditorCore.IsEnabled = wasEnabled;
+                finally { inputDisable?.Dispose(); }
             }
-            if (!_disposed && !cancellation.IsCancellationRequested && TextEditorCore.IsEnabled)
+            if (!_disposed && !cancellation.IsCancellationRequested && TextEditorCore.IsInputEnabled)
                 SetMarkdownPreviewOpen(capture.MetaData.IsContentPreviewPanelOpened, restoreViewport: true);
         });
     }

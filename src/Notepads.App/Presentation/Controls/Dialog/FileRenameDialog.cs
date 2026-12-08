@@ -4,7 +4,6 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Collections.Generic;
 using Notepads.Features.Documents.FileTypes;
 using Notepads.Features.Documents.IO;
 using Notepads.Infrastructure.Diagnostics;
@@ -72,17 +71,14 @@ public sealed partial class FileRenameDialog : NotepadsDialog
 
         PrimaryButtonClick += (sender, args) => TryRename();
 
-        AnalyticsService.TrackEvent("FileRenameDialogOpened", new Dictionary<string, string>()
-        {
-            { "FileExists", fileExists.ToString() },
-        });
+        AnalyticsService.TrackEvent("FileRenameDialogOpened");
     }
 
     private bool TryRename()
     {
-        UpdateValidation();
+        var filename = UpdateValidation();
         if (!IsPrimaryButtonEnabled) return false;
-        _confirmedAction(_fileNameTextBox.Text.Trim());
+        _confirmedAction(filename);
         return true;
     }
 
@@ -102,9 +98,9 @@ public sealed partial class FileRenameDialog : NotepadsDialog
         if (args.IsContentChanging) UpdateValidation();
     }
 
-    private void UpdateValidation()
+    private string UpdateValidation()
     {
-        var newFilename = _fileNameTextBox.Text;
+        var newFilename = NormalizedFilename;
         var isFilenameValid = FileNameRules.IsFilenameValid(newFilename, out var error);
         var nameChanged = _allowUnchangedName || string.Compare(_originalFilename, newFilename, StringComparison.OrdinalIgnoreCase) != 0;
         var isExtensionSupported = false;
@@ -141,5 +137,8 @@ public sealed partial class FileRenameDialog : NotepadsDialog
         }
 
         IsPrimaryButtonEnabled = isFilenameValid && nameChanged && isExtensionSupported;
+        return newFilename;
     }
+
+    private string NormalizedFilename => _fileNameTextBox.Text.Trim();
 }

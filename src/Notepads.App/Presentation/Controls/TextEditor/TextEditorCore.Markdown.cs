@@ -29,7 +29,7 @@ public sealed partial class TextEditorCore
     internal bool TryGetMarkdownSearchMatch(out MarkdownSearchMatch match)
     {
         match = _markdownSearchMatch.GetValueOrDefault();
-        return _markdownSearchMatch.HasValue && MarkdownCanRead && IsEnabled &&
+        return _markdownSearchMatch.HasValue && MarkdownCanRead && IsInputEnabled &&
             match.Attachment == _view.DocumentAttachmentGeneration && match.NativeRevision == Native.DocumentRevision &&
             match.SelectionRevision == Native.SelectionRevision && match.ContentVersion == ContentVersion &&
             match.Start >= 0 && match.End >= match.Start && match.End <= Native.Length &&
@@ -38,7 +38,7 @@ public sealed partial class TextEditorCore
 
     private void PublishMarkdownSearchMatch(long start, long end, ulong attachment, ulong revision, long contentVersion)
     {
-        if (!MarkdownCanRead || !IsEnabled || attachment != _view.DocumentAttachmentGeneration ||
+        if (!MarkdownCanRead || !IsInputEnabled || attachment != _view.DocumentAttachmentGeneration ||
             revision != Native.DocumentRevision || contentVersion != ContentVersion || start < 0 || end < start ||
             end > Native.Length || Native.SelectionStart != start || Native.SelectionEnd != end) return;
         _markdownSearchMatch = new(++_markdownSearchSerial, start, end, attachment, revision,
@@ -102,11 +102,11 @@ public sealed partial class TextEditorCore
     internal long MarkdownViewportByte => _view.ViewportSourceByte;
 
     internal (double Progress, double Extent, double ViewportHeight) MarkdownScrollMetrics =>
-        MarkdownCanRead && IsEnabled ? (_view.VerticalScrollProgress, _view.VerticalScrollExtent, _view.ActualHeight) : (-1, 0, 0);
+        MarkdownCanRead && IsInputEnabled ? (_view.VerticalScrollProgress, _view.VerticalScrollExtent, _view.ActualHeight) : (-1, 0, 0);
 
     internal bool MarkdownSetScrollEndpoint(double progress)
     {
-        if (!MarkdownCanRead || !IsEnabled) return false;
+        if (!MarkdownCanRead || !IsInputEnabled) return false;
         bool admitted = _view.TrySetVerticalScrollProgress(progress);
         if (!admitted) _markdownViewportAwaitingLayout = true;
         return admitted;
@@ -143,14 +143,14 @@ public sealed partial class TextEditorCore
 
     internal bool MarkdownSetViewportBetweenSourcePositions(long start, long end, double progress)
     {
-        if (!MarkdownCanRead || start < 0 || end < start || end > Native.Length ||
+        if (!MarkdownCanRead || !IsInputEnabled || start < 0 || end < start || end > Native.Length ||
             !double.IsFinite(progress) || progress < 0 || progress > 1) return false;
         var attachment = _view.DocumentAttachmentGeneration;
         var revision = Native.DocumentRevision;
         var length = Native.Length;
         var version = ContentVersion;
         bool admitted = _view.SetViewportBetweenSourcePositions(start, end, progress);
-        if (!MarkdownCanRead || attachment != _view.DocumentAttachmentGeneration ||
+        if (!MarkdownCanRead || !IsInputEnabled || attachment != _view.DocumentAttachmentGeneration ||
             revision != Native.DocumentRevision || length != Native.Length || version != ContentVersion) return false;
         // No timer or Rendering retry: an unavailable native layout gets one wake
         // from its next actual Painted notification, just like viewport sampling.
@@ -160,14 +160,14 @@ public sealed partial class TextEditorCore
 
     internal void MarkdownSetCaretByte(long position)
     {
-        if (MarkdownCanRead && IsEnabled) Native.SetEmptySelection(Math.Clamp(position, 0, Native.Length));
+        if (MarkdownCanRead && IsInputEnabled) Native.SetEmptySelection(Math.Clamp(position, 0, Native.Length));
     }
 
     internal void MarkdownRevealByte(long position) => MarkdownRevealByte(position, false);
 
     internal void MarkdownRevealByte(long position, bool alignToTop)
     {
-        if (!MarkdownCanRead) return;
+        if (!MarkdownCanRead || !IsInputEnabled) return;
         position = Math.Clamp(position, 0, Native.Length);
         if (alignToTop) _view.RevealSourceByte(position);
         else Native.ScrollRange(position, position);
@@ -258,6 +258,6 @@ public sealed partial class TextEditorCore
 
     private void MarkdownEnabledChanged(object sender, DependencyPropertyChangedEventArgs args)
     {
-        if (!IsEnabled) ClearMarkdownSearchMatch();
+        if (!IsInputEnabled) ClearMarkdownSearchMatch();
     }
 }

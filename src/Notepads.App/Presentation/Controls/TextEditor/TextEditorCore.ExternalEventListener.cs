@@ -3,6 +3,8 @@
 //  See LICENSE.txt in the project root for license information.
 // ---------------------------------------------------------------------------------------------
 
+using System;
+using System.Threading.Tasks;
 using Notepads.Features.Preferences;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
@@ -45,107 +47,56 @@ public sealed partial class TextEditorCore
         ThemeSettingsService.OnAccentColorChanged -= ThemeSettingsService_OnAccentColorChanged;
     }
 
-    private async void EditorSettingsService_OnFontFamilyChanged(object sender, string fontFamily)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
+    // Resolve values when the update actually applies, including after a move
+    // reservation releases a coalesced preference callback.
+    private Task UpdatePreferencePresentationAsync(string name, Action update) =>
+        this.UpdatePresentationAsync(() => !_disposed, () => ApplyOrDeferMoveSetting(name, update));
+
+    private async void EditorSettingsService_OnFontFamilyChanged(object sender, string fontFamily) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnFontFamilyChanged), () =>
         {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnFontFamilyChanged), () =>
-            {
-                FontFamily = new FontFamily(fontFamily);
-                ApplyFont();
-            });
+            FontFamily = new FontFamily(ApplicationPreferences.EditorFontFamily);
+            ApplyFont();
         });
-    }
 
-    private async void EditorSettingsService_OnDefaultTabIndentsChanged(object sender, int indentation)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() => ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnDefaultTabIndentsChanged),
-            () => IndentationChanged?.Invoke(this, System.EventArgs.Empty)));
-    }
+    private async void EditorSettingsService_OnDefaultTabIndentsChanged(object sender, int indentation) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnDefaultTabIndentsChanged),
+            () => IndentationChanged?.Invoke(this, EventArgs.Empty));
 
-    private async void EditorSettingsService_OnFontSizeChanged(object sender, int fontSize)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
+    private async void EditorSettingsService_OnFontSizeChanged(object sender, int fontSize) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnFontSizeChanged), () => FontSize = ApplicationPreferences.EditorFontSize);
+
+    private async void EditorSettingsService_OnFontStyleChanged(object sender, FontSlant fontStyle) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnFontStyleChanged), () =>
         {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnFontSizeChanged), () => FontSize = fontSize);
+            FontStyle = ApplicationPreferences.EditorFontStyle.ToFontStyle();
+            ApplyFont();
         });
-    }
 
-    private async void EditorSettingsService_OnFontStyleChanged(object sender, FontSlant fontStyle)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
+    private async void EditorSettingsService_OnFontWeightChanged(object sender, ushort fontWeight) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnFontWeightChanged), () =>
         {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnFontStyleChanged), () =>
-            {
-                FontStyle = fontStyle.ToFontStyle();
-                ApplyFont();
-            });
+            FontWeight = ApplicationPreferences.EditorFontWeight.ToFontWeight();
+            ApplyFont();
         });
-    }
 
-    private async void EditorSettingsService_OnFontWeightChanged(object sender, ushort fontWeight)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnFontWeightChanged), () =>
-            {
-                FontWeight = fontWeight.ToFontWeight();
-                ApplyFont();
-            });
-        });
-    }
+    private async void EditorSettingsService_OnDefaultTextWrappingChanged(object sender, bool textWrapping) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnDefaultTextWrappingChanged),
+            () => TextWrapping = ApplicationPreferences.EditorDefaultWordWrap.ToTextWrapping());
 
-    private async void EditorSettingsService_OnDefaultTextWrappingChanged(object sender, bool textWrapping)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnDefaultTextWrappingChanged), () => TextWrapping = textWrapping.ToTextWrapping());
-        });
-    }
+    private async void EditorSettingsService_OnDefaultDisplayLineNumbersViewStateChanged(object sender, bool displayLineNumbers) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnDefaultDisplayLineNumbersViewStateChanged),
+            () => DisplayLineNumbers = ApplicationPreferences.EditorDisplayLineNumbers);
 
-    private async void EditorSettingsService_OnDefaultDisplayLineNumbersViewStateChanged(object sender, bool displayLineNumbers)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnDefaultDisplayLineNumbersViewStateChanged), () => DisplayLineNumbers = displayLineNumbers);
-        });
-    }
+    private async void EditorSettingsService_OnDefaultLineHighlighterViewStateChanged(object sender, bool displayLineHighlighter) =>
+        await UpdatePreferencePresentationAsync(nameof(EditorSettingsService_OnDefaultLineHighlighterViewStateChanged),
+            () => DisplayLineHighlighter = ApplicationPreferences.EditorDisplayLineHighlighter);
 
-    private async void EditorSettingsService_OnDefaultLineHighlighterViewStateChanged(object sender, bool displayLineHighlighter)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
+    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color) =>
+        await UpdatePreferencePresentationAsync(nameof(ThemeSettingsService_OnAccentColorChanged), () =>
         {
-            if (_disposed) return;
-            ApplyOrDeferMoveSetting(nameof(EditorSettingsService_OnDefaultLineHighlighterViewStateChanged), () => DisplayLineHighlighter = displayLineHighlighter);
-        });
-    }
-
-    private async void ThemeSettingsService_OnAccentColorChanged(object sender, Color color)
-    {
-        if (_disposed) return;
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (_disposed) return;
             // A contrast-scheme switch also arrives here: refresh every system color, not only the selection.
-            ApplyOrDeferMoveSetting(nameof(ThemeSettingsService_OnAccentColorChanged), () =>
-            {
-                if (_accessibility.HighContrast) ApplyTheme();
-                else ApplySelectionAppearance();
-            });
+            if (_accessibility.HighContrast) ApplyTheme();
+            else ApplySelectionAppearance();
         });
-    }
 }

@@ -18,7 +18,7 @@ public sealed partial class TextEditor
         TextEditorCore.GetLanguageDetectionSample());
     public string LanguageOverride { get; private set; }
     public EditorSyntaxPauseReason SyntaxHighlightingPauseReason => TextEditorCore.SyntaxPauseReason;
-    public bool CanChangeLanguage => !_disposed && !_recoveryTransition && !_transferCommitInProgress && TextEditorCore.IsEnabled;
+    public bool CanChangeLanguage => IsEffectivelyEnabled && !_recoveryTransition && !_transferCommitInProgress;
 
     public void SetLanguageOverride(string id)
     {

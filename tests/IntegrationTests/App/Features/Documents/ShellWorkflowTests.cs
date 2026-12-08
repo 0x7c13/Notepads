@@ -256,6 +256,66 @@ internal static class ShellWorkflowTests
             await longEditor.TestNativeCore.SearchInWebAsync();
             Check(TestLauncher.Requests.Single().Uri.Query == "?q=" + new string('x', 2000),
                 "Web search must enforce its 2000-character outbound selection limit.");
+            foreach (var (selected, expected) in new[]
+            {
+                (new string('x', 1999) + "😀tail", new string('x', 1999)),
+                (new string('x', 1998) + "😀tail", new string('x', 1998) + "😀")
+            })
+            {
+                var scalarEditor = await OpenAsync(host, $"web-search-surrogate-{expected.Length}.txt", Encoding.UTF8.GetBytes(selected));
+                scalarEditor.TestNativeCore.SelectAll();
+                TestLauncher.Reset();
+                await scalarEditor.TestNativeCore.SearchInWebAsync();
+                Check(TestLauncher.Requests.Single().Uri.Query == "?q=" + Uri.EscapeDataString(expected) &&
+                    scalarEditor.GetText() == selected && !scalarEditor.IsModified,
+                    "The 2000-unit query limit preserves a surrogate pair ending at the boundary and backs off before a pair crossing it.");
+                Selection(scalarEditor, 0, selected.Length, "Bounded web search preserves the original Unicode selection.");
+            }
+            foreach (var rejected in new[]
+            {
+                "https://search.example.test/?q={{0}}",
+                "https://search.example.test/?q={1}",
+                "file:///C:/search/{0}",
+                "https://search.example.test/?q=" + string.Concat(Enumerable.Repeat("{0,999999}", 300))
+            })
+            {
+                TestLauncher.Reset();
+                var acceptedEngine = ApplicationPreferences.EditorDefaultSearchEngine;
+                var acceptedTemplate = ApplicationPreferences.EditorCustomMadeSearchUrl;
+                try
+                {
+                    ApplicationPreferences.SetSearchSelection(SearchEngine.Custom, rejected);
+                    throw new InvalidOperationException("An invalid custom search choice was accepted.");
+                }
+                catch (ArgumentException) { }
+                Check(ApplicationPreferences.EditorDefaultSearchEngine == acceptedEngine &&
+                    ApplicationPreferences.EditorCustomMadeSearchUrl == acceptedTemplate &&
+                    TestLauncher.Requests.Count == 0 && longEditor.GetText() == longQuery && !longEditor.IsModified,
+                    "Invalid custom choices are rejected before persistence or outbound dispatch, preserving the accepted pair and document.");
+                Selection(longEditor, 0, 2001, "Rejected custom selection preserves the original query selection.");
+            }
+            // This template is valid at admission but exceeds the outbound
+            // budget with the actual maximum-length query. Exercise the command.
+            ApplicationPreferences.SetSearchSelection(SearchEngine.Custom,
+                "https://search.example.test/?q=" + string.Concat(Enumerable.Repeat("{0}", 40)));
+            TestLauncher.Reset();
+            await longEditor.TestNativeCore.SearchInWebAsync();
+            Check(TestLauncher.Requests.Count == 0 && longEditor.GetText() == longQuery && !longEditor.IsModified,
+                "A valid custom template whose actual expansion exceeds the URL budget never dispatches or alters the document.");
+            Selection(longEditor, 0, 2001, "Oversized custom expansion preserves the original query selection.");
+            TestLauncher.Reset();
+            editor.TestNativeCore.SetTextSelectionPosition(0, 35);
+            await editor.TestNativeCore.SearchInWebAsync();
+            Check(TestLauncher.Requests.Single().Uri.AbsoluteUri == "https://example.test/path?q=one",
+                "A direct HTTP(S) selection remains usable independently of the custom search template.");
+            const string formattedTemplate = "https://search.example.test/?q={0,20:ignored}&again={0}&literal={{x}}&scope=中文";
+            ApplicationPreferences.SetSearchSelection(SearchEngine.Custom, formattedTemplate);
+            TestLauncher.Reset();
+            editor.TestNativeCore.SetTextSelectionPosition(36, 43);
+            await editor.TestNativeCore.SearchInWebAsync();
+            Check(TestLauncher.Requests.Single().Uri.OriginalString == string.Format(formattedTemplate, Uri.EscapeDataString("Ω & two")),
+                "Bounded outbound formatting preserves alignment, format specifiers, repeated slots, escaped braces and exactly one query escape.");
+            ApplicationPreferences.SetSearchSelection(SearchEngine.Custom, "https://search.example.test/?q={0}");
             TestLauncher.Failure = new IOException("Injected browser failure");
             await longEditor.TestNativeCore.SearchInWebAsync();
             Check(longEditor.GetText() == longQuery && !longEditor.IsModified,
@@ -267,7 +327,7 @@ internal static class ShellWorkflowTests
             TestLauncher.Reset();
             ApplicationPreferences.SetSearchSelection(engine, template);
         }
-        log.AppendLine("PASS: shell/web-search selection admission, direct URLs, query escaping, length cap and failure preservation use the outbound launcher boundary.");
+        log.AppendLine("PASS: shell/web-search selection admission, direct URLs, bounded template/query expansion, query escaping and failure preservation use the outbound launcher boundary.");
     }
 
     internal static async Task RunPrintingAsync(StringBuilder log)

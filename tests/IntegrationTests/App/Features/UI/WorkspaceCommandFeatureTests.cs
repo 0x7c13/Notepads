@@ -55,18 +55,21 @@ internal static class WorkspaceCommandFeatureTests
         await TabDragContractsTests.RunAsync(host, log);
         await VerifyUnverifiedMoveAsync(host);
         await VerifyTransferCleanupAfterCloseAsync(host);
+        var editor = Editor(first);
+        var nativeCore = editor.TestNativeCore;
         core.SwitchTo(first);
-        await UntilAsync(() => page.TestStatusModified, "Editing updates the selected status modification marker.");
+        await UntilAsync(() => page.TestStatusModified && ReferenceEquals(core.GetSelectedReadyEditor(), editor) &&
+            editor.IsLoaded && nativeCore.IsLoaded && editor.CanExecuteOuterCommand && editor.CanExecuteSourceCommand,
+            "Switching back loads the selected ready editor, admits outer/source commands, and updates the selected status modification marker.");
         page.TestRefreshMenu();
         Check(Enabled("MenuSaveButton") && Enabled("MenuSaveAllButton"), "Typing enables both real save commands.");
 
-        var editor = Editor(first);
-        var nativeCore = editor.TestNativeCore;
         var menu = (TextEditorContextFlyout)editor.GetContextFlyout();
         nativeCore.SetTextSelectionPosition(0, 0);
         menu.TestFeatureRefresh();
         Check(menu.Undo.IsEnabled && !menu.Redo.IsEnabled && !menu.Cut.IsEnabled && !menu.Copy.IsEnabled &&
-            menu.WebSearch.Visibility == Visibility.Collapsed, "Insertion context exposes undo and hides selection-only commands.");
+            menu.WebSearch.Visibility == Visibility.Collapsed,
+            $"Insertion context exposes undo and hides selection-only commands (undo={menu.Undo.IsEnabled}, redo={menu.Redo.IsEnabled}, cut={menu.Cut.IsEnabled}, copy={menu.Copy.IsEnabled}, webSearch={menu.WebSearch.Visibility}, editorLoaded={editor.IsLoaded}, coreLoaded={nativeCore.IsLoaded}, outer={editor.CanExecuteOuterCommand}, source={editor.CanExecuteSourceCommand}, canUndo={nativeCore.CanUndo}, hasSelection={nativeCore.HasSelection}).");
         Invoke(menu.SelectAll);
         menu.TestFeatureRefresh();
         Check(nativeCore.GetSelectedText() == "first Ω\rsecond 😀" && menu.Cut.IsEnabled && menu.Copy.IsEnabled &&
@@ -195,10 +198,12 @@ internal static class WorkspaceCommandFeatureTests
         await UntilAsync(() => !placeholder.IsLoaded && !placeholder.TestHasResources,
             "Closing the loading tab releases its animation and compositor resources.");
         core.SwitchTo(first);
-        await UntilAsync(() => Named<Button>(page, "LineColumnIndicatorButton").Visibility == Visibility.Visible &&
+        await UntilAsync(() => ReferenceEquals(core.GetSelectedReadyEditor(), editor) &&
+            editor.IsLoaded && nativeCore.IsLoaded && editor.CanExecuteOuterCommand && editor.CanExecuteSourceCommand &&
+            Named<Button>(page, "LineColumnIndicatorButton").Visibility == Visibility.Visible &&
             AutomationProperties.GetName(Named<Button>(page, "LineColumnIndicatorButton")) == page.TestStatusPosition &&
             !string.IsNullOrWhiteSpace(page.TestStatusPosition),
-            "Returning to a ready tab restores the visible position button and its UIA name.");
+            "Returning to a ready tab loads the editor, admits outer/source commands, and restores the visible position button and its UIA name.");
         page.TestRefreshMenu();
         Check(Enabled("MenuFindButton") && page.TestFeatureStatusInteractive,
             "Returning to a ready tab restores search and status interaction.");

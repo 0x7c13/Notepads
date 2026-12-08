@@ -17,13 +17,13 @@ public sealed partial class TextEditor
     internal async Task TransformSelectedLinesAsync(SelectedLineOperation operation)
     {
         using var request = new CancellationTokenSource();
-        if (!CanChangeIndentation || !TextEditorCore.TryBeginLineTransformation(request)) return;
+        if (!CanExecuteSourceCommand || !CanChangeIndentation || !TextEditorCore.TryBeginLineTransformation(request)) return;
         try
         {
             await RunDocumentOperationAsync(async cancellation =>
             {
-                if (!CanChangeIndentation) return;
-                if (!await TextEditorCore.TransformSelectedLinesAsync(operation, cancellation))
+                if (!CanExecuteSourceCommand || !CanChangeIndentation) return;
+                if (!await TextEditorCore.TransformSelectedLinesAsync(operation, cancellation) && CanExecuteSourceCommand)
                     NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_LineLimit"), 3000);
             }, request.Token);
         }
@@ -31,7 +31,7 @@ public sealed partial class TextEditor
         catch (Exception error)
         {
             LoggingService.LogError($"[{nameof(TextEditor)}] Line operation failed: {error.Message}");
-            if (!_disposed) NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_OperationFailed"), 3000);
+            if (CanExecuteSourceCommand) NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_OperationFailed"), 3000);
         }
         finally { TextEditorCore.EndLineTransformation(); }
     }

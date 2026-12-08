@@ -55,6 +55,8 @@ public sealed partial class TextEditorCore
         }
     }
 
+    partial void NativeIndentationReplacementStarted();
+
     internal async Task ConvertIndentationAsync(bool useTabs, Guid ownerId, CancellationToken cancellation = default)
     {
         if (!CanConvertIndentation || useTabs && _language.Id == "yaml") return;
@@ -77,8 +79,7 @@ public sealed partial class TextEditorCore
         GetScrollViewerPosition(out var horizontal, out var vertical);
         GetViewportAnchor(out var documentLine, out var subLine);
         var rowOffset = FirstVisibleRowOffset;
-        var enabled = IsEnabled;
-        IsEnabled = false;
+        var inputDisable = AcquireInputDisable();
         DocumentBaseline candidate = null;
         var changed = false;
         try
@@ -103,7 +104,12 @@ public sealed partial class TextEditorCore
             }
             using var source = await candidate.OpenReadStreamAsync(cancellation);
             using var stream = source.AsInputStream();
-            await Native.LoadUtf8WithUndoTokenAsync(stream, (ulong)candidate.ByteLength, undoToken).AsCompletionTask(cancellation);
+            await RunNativeLexerOperationAsync(() =>
+            {
+                var work = Native.LoadUtf8WithUndoTokenAsync(stream, (ulong)candidate.ByteLength, undoToken).AsCompletionTask(cancellation);
+                NativeIndentationReplacementStarted();
+                return work;
+            });
             if (_disposed) return;
             ApplyConvertedIndentation(targetOverride);
             if (rectangularBounds)
@@ -168,8 +174,8 @@ public sealed partial class TextEditorCore
         }
         finally
         {
-            candidate?.Dispose();
-            if (!_disposed) IsEnabled = enabled;
+            try { candidate?.Dispose(); }
+            finally { inputDisable.Dispose(); }
         }
     }
 }

@@ -34,11 +34,16 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
     private bool _coarse;
     private bool _synchronizing;
     private bool _disposed;
+    private bool _whitespaceVisible;
+    private bool _updatingWhitespaceToggle;
     private int _currentHunk = -1;
     private double _horizontalOffset;
     private long _verticalRow;
     private double _verticalOffset;
     internal bool HasChanges => _changeRows.Length != 0;
+    internal Func<bool> OwnerCommandAdmission { get; set; }
+    private bool CanExecuteOwnerCommand() => !_disposed && IsEnabled && OwnerCommandAdmission?.Invoke() != false;
+    private bool CanExecuteUserCommand(Control command) => CanExecuteOwnerCommand() && (command == null || command.IsEnabled);
     public event EventHandler CloseRequested;
     public event EventHandler<double> ZoomChanged;
 
@@ -47,11 +52,18 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
         InitializeComponent();
         OldEditor.ConfigureDiffPreview();
         NewEditor.ConfigureDiffPreview();
+        OldEditor.DiffOwnerCommandAdmission = CanExecuteOwnerCommand;
+        NewEditor.DiffOwnerCommandAdmission = CanExecuteOwnerCommand;
         var whitespaceLabel = _resources.GetString("DiffViewer_Whitespace");
         WhitespaceLabel.Text = whitespaceLabel;
         AutomationProperties.SetName(WhitespaceToggle, whitespaceLabel);
         ToolTipService.SetToolTip(WhitespaceToggle, whitespaceLabel);
-        WhitespaceToggle.IsChecked = ApplicationPreferences.EditorReadingAids.HasFlag(ReadingAids.Whitespace);
+        _whitespaceVisible = ApplicationPreferences.EditorReadingAids.HasFlag(ReadingAids.Whitespace);
+        _updatingWhitespaceToggle = true;
+        try { WhitespaceToggle.IsChecked = _whitespaceVisible; }
+        finally { _updatingWhitespaceToggle = false; }
+        OldEditor.SetDiffWhitespaceVisible(_whitespaceVisible);
+        NewEditor.SetDiffWhitespaceVisible(_whitespaceVisible);
         OldEditor.ViewportChanged += OnViewportChanged;
         NewEditor.ViewportChanged += OnViewportChanged;
         OldEditor.ScrollStarted += OnScrollStarted;
@@ -75,10 +87,18 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
 
     private void WhitespaceToggle_Changed(object sender, RoutedEventArgs args)
     {
-        if (_disposed) return;
+        if (_disposed || _updatingWhitespaceToggle) return;
+        if (!CanExecuteUserCommand(WhitespaceToggle))
+        {
+            _updatingWhitespaceToggle = true;
+            try { WhitespaceToggle.IsChecked = _whitespaceVisible; }
+            finally { _updatingWhitespaceToggle = false; }
+            return;
+        }
         // This is a per-view comparison aid; changing it does not alter the
         // source editor's saved preference or rebuild either snapshot.
         var visible = WhitespaceToggle.IsChecked == true;
+        _whitespaceVisible = visible;
         OldEditor.SetDiffWhitespaceVisible(visible);
         NewEditor.SetDiffWhitespaceVisible(visible);
     }
@@ -94,9 +114,9 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
     {
         var flyout = new MenuFlyout();
         var copy = new MenuFlyoutItem { Text = _resources.GetString("TextEditor_ContextFlyout_CopyButtonDisplayText") };
-        copy.Click += (_, _) => editor.CopyDiffSelection();
+        copy.Click += (_, _) => { if (CanExecuteUserCommand(copy)) editor.CopyDiffSelection(); };
         var selectAll = new MenuFlyoutItem { Text = _resources.GetString("TextEditor_ContextFlyout_SelectAllButtonDisplayText") };
-        selectAll.Click += (_, _) => editor.SelectDiffDocument();
+        selectAll.Click += (_, _) => { if (CanExecuteUserCommand(selectAll)) editor.SelectDiffDocument(); };
         flyout.Items.Add(copy);
         flyout.Items.Add(selectAll);
         return flyout;
@@ -230,7 +250,10 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
         finally { _synchronizing = false; }
     }
 
-    private static void OnCopyRequested(object sender, EventArgs args) => ((TextEditorCore)sender).CopyDiffSelection();
+    private void OnCopyRequested(object sender, EventArgs args)
+    {
+        if (CanExecuteOwnerCommand()) ((TextEditorCore)sender).CopyDiffSelection();
+    }
 
     private void Navigate(int direction)
     {
@@ -264,13 +287,22 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
         NewEditor.Loaded -= OnEditorLoaded;
         if (!_disposed) NewEditor.Focus(FocusState.Programmatic);
     }
-    private void CloseButton_Click(object sender, RoutedEventArgs args) => CloseRequested?.Invoke(this, EventArgs.Empty);
-    private void PreviousButton_Click(object sender, RoutedEventArgs args) => Navigate(-1);
-    private void NextButton_Click(object sender, RoutedEventArgs args) => Navigate(1);
+    private void CloseButton_Click(object sender, RoutedEventArgs args)
+    {
+        if (CanExecuteUserCommand(CloseButton)) CloseRequested?.Invoke(this, EventArgs.Empty);
+    }
+    private void PreviousButton_Click(object sender, RoutedEventArgs args)
+    {
+        if (CanExecuteUserCommand(PreviousButton)) Navigate(-1);
+    }
+    private void NextButton_Click(object sender, RoutedEventArgs args)
+    {
+        if (CanExecuteUserCommand(NextButton)) Navigate(1);
+    }
 
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
-        if (args.Handled) return;
+        if (args.Handled || !CanExecuteOwnerCommand()) return;
         var window = CoreWindow.GetForCurrentThread();
         var alt = window.GetKeyState(VirtualKey.Menu).HasFlag(CoreVirtualKeyStates.Down);
         var shift = window.GetKeyState(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
@@ -285,6 +317,9 @@ public sealed partial class SideBySideDiffViewer : UserControl, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        OwnerCommandAdmission = null;
+        OldEditor.DiffOwnerCommandAdmission = null;
+        NewEditor.DiffOwnerCommandAdmission = null;
         NewEditor.Loaded -= OnEditorLoaded;
         PreviewKeyDown -= OnPreviewKeyDown;
         OldEditor.ViewportChanged -= OnViewportChanged;

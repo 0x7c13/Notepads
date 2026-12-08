@@ -16,7 +16,7 @@ public sealed partial class TextEditorContextFlyout
     private MenuFlyoutItem ToolItem(string resource, Action action)
     {
         var item = new MenuFlyoutItem { Text = _resourceLoader.GetString(resource) };
-        item.Click += (_, _) => action();
+        item.Click += (_, _) => ExecuteCommand(action);
         return item;
     }
 

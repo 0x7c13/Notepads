@@ -708,7 +708,10 @@ public sealed partial class NotepadsCore : INotepadsCore
     private void TextEditor_Loaded(object sender, RoutedEventArgs e)
     {
         if (sender is not ITextEditor textEditor) return;
-        if (GetTab(textEditor) is WorkspaceTab tab) tab.HasBeenPresented = true;
+        // Cache selection also uses this notification before a deferred Loaded
+        // admission. Keep status/focus replay, but only mark a ready view shown.
+        if (GetTab(textEditor) is WorkspaceTab tab &&
+            (textEditor is not TextEditor editor || editor.IsPresentationEnabled)) tab.HasBeenPresented = true;
         TextEditorLoaded?.Invoke(this, textEditor);
     }
 

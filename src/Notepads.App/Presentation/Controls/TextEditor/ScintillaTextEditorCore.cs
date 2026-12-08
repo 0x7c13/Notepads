@@ -54,7 +54,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private readonly AccessibilitySettings _accessibility = new();
     private Editor Native => _view.Editor;
     private readonly KeyboardCommandHandler _keyboardCommandHandler;
-    private bool _disposed;
+    private volatile bool _disposed;
     private bool _settingText;
     private bool _displayLineNumbers;
     private bool _displayLineHighlighter;
@@ -69,6 +69,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private int? _firstVisibleDocumentLine;
     private int _firstVisibleSubLine;
     private int _lineNumberDigits;
+    private long _loadGeneration;
+    internal Func<Func<bool>> CaptureOwnerCommandAdmission { get; set; }
 
     public event EventHandler TextChanging;
     public event RoutedEventHandler TextChanged;
@@ -80,7 +82,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public event EventHandler<double> FontSizeChanged;
     public event EventHandler<double> FontZoomFactorChanged;
 
-    private bool CanEdit => !_disposed && IsEnabled && !Native.ReadOnly;
+    internal bool CanEdit => IsInputEnabled && IsDiffOwnerAdmitted && !Native.ReadOnly;
+    internal bool CanSelect => IsInputEnabled && !_movingToWindow && IsDiffOwnerAdmitted;
 
     public bool HasSelection => !Native.SelectionEmpty;
     public bool IsDocumentEmpty => Native.Length == 0;
@@ -99,7 +102,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         get => Native.Bidirectional == Bidirectional.R2l;
         set
         {
-            if (_movingToWindow || RightToLeftReadingOrder == value) return;
+            if (_disposed || _movingToWindow || RightToLeftReadingOrder == value) return;
             Native.Bidirectional = value ? Bidirectional.R2l : Bidirectional.L2r;
             UpdateLineNumberMargin();
             HideLineNumberGlow();
@@ -111,7 +114,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         get => _textWrapping;
         set
         {
-            if (_movingToWindow) return;
+            if (_disposed || _movingToWindow) return;
             if (_diffPreview) value = TextWrapping.NoWrap;
             _textWrapping = value;
             Native.WrapMode = value == TextWrapping.NoWrap ? Wrap.None : Wrap.Word;
@@ -124,7 +127,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         get => _fontSize;
         set
         {
-            if (_movingToWindow || double.IsNaN(value) || double.IsInfinity(value)) return;
+            if (_disposed || _movingToWindow || double.IsNaN(value) || double.IsInfinity(value)) return;
             var fontSize = Math.Max(_minimumZoomFactor * ApplicationPreferences.EditorFontSize / 100,
                 Math.Min(_maximumZoomFactor * ApplicationPreferences.EditorFontSize / 100, value));
             if (fontSize != _fontSize)
@@ -146,14 +149,18 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public bool DisplayLineNumbers
     {
         get => _displayLineNumbers;
-        set { _displayLineNumbers = _diffPreview || value; UpdateLineNumberMargin(); }
+        set { if (_disposed) return; _displayLineNumbers = _diffPreview || value; UpdateLineNumberMargin(); }
     }
 
     public bool DisplayLineHighlighter
     {
         get => _displayLineHighlighter;
-        set { _displayLineHighlighter = !_diffPreview && value; ApplyCaretLineAppearance(); }
+        set { if (_disposed) return; _displayLineHighlighter = !_diffPreview && value; ApplyCaretLineAppearance(); }
     }
+
+    private readonly ControlDisableState _inputDisableState;
+    internal IDisposable AcquireInputDisable() => _inputDisableState.Acquire();
+    internal void RetireInputDisable() => _inputDisableState.Retire();
 
     public TextEditorCore()
     {
@@ -161,6 +168,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         // Native BiDi places text and the gutter without reflecting their glyphs.
         FlowDirection = FlowDirection.LeftToRight;
         _view = new EditorBaseControl();
+        _inputDisableState = new(this, _view, () => _disposed);
         _view.MouseWheelZoomEnabled = false;
         _lineNumberGlowStart = new GradientStop { Color = Colors.Transparent };
         _lineNumberGlowCenter = new GradientStop { Color = Colors.Transparent };
@@ -223,7 +231,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         Native.UpdateUI += OnNativeUpdateUI;
         Loaded += MarkdownViewport_Loaded;
         Unloaded += MarkdownViewport_Unloaded;
-        IsEnabledChanged += MarkdownEnabledChanged;
+        Unloaded += OnCoreUnloaded;
+        HookInputEnablement();
         Native.SavePointReached += OnSavePointReached;
         Native.SavePointLeft += OnSavePointLeft;
         _keyboardCommandHandler = GetKeyboardCommandHandler();
@@ -258,13 +267,9 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     private void OnActualThemeChanged(FrameworkElement sender, object args) => ApplyTheme();
 
-    private async void OnAppThemeChanged(object sender, ElementTheme theme)
-    {
-        await Dispatcher.CallOnUIThreadAsync(() =>
-        {
-            if (!_disposed) ApplyTheme();
-        });
-    }
+    private async void OnAppThemeChanged(object sender, ElementTheme theme) => await UpdateThemeAsync();
+
+    private Task UpdateThemeAsync() => this.UpdatePresentationAsync(() => !_disposed, () => ApplyTheme());
 
     private void OnNativeDpiChanged(object sender, double scale)
     {
@@ -273,7 +278,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     }
 
     private async void OnHighContrastChanged(AccessibilitySettings sender, object args) =>
-        await Dispatcher.CallOnUIThreadAsync(() => ApplyTheme());
+        await UpdateThemeAsync();
 
     private static int ToScintillaColor(Color color) => color.R | color.G << 8 | color.B << 16;
 
@@ -286,6 +291,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     private void ApplyTheme(bool force = false)
     {
+        if (_disposed) return;
         var palette = EditorColorPalette.ForTheme(ThemeSettingsService.ThemeMode, _accessibility.HighContrast);
         // Restyling re-wraps the whole document. Light and dark palettes are shared,
         // so a repeated theme notification skips it; high contrast always reapplies.
@@ -350,11 +356,18 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         Native.CaretLineVisible = _displayLineHighlighter && !_accessibility.HighContrast;
     }
 
+    private static int ToNativeFontSize(double size)
+    {
+        var fractional = Math.Round(size * 75); // XAML DIPs -> hundredths of a point
+        if (double.IsNaN(fractional) || fractional < 1) return 1;
+        return fractional >= int.MaxValue ? int.MaxValue : (int)fractional;
+    }
+
     private void ApplyFont()
     {
-        if (_view == null) return;
+        if (_disposed || _view == null) return;
         Native.StyleSetFont((int)StylesCommon.Default, FontFamily.Source);
-        Native.StyleSetSizeFractional((int)StylesCommon.Default, (int)Math.Round(_fontSize * 75)); // XAML DIPs -> points
+        Native.StyleSetSizeFractional((int)StylesCommon.Default, ToNativeFontSize(_fontSize));
         Native.StyleSetItalic((int)StylesCommon.Default, FontStyle != FontStyle.Normal);
         Native.StyleSetWeight((int)StylesCommon.Default, (WinUIEditor.FontWeight)FontWeight.Weight);
         // StyleClearAll copies the new default font to every style.
@@ -538,19 +551,31 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     private async Task LoadNativeDocumentAsync(Func<Task> loadAsync)
     {
+        IDisposable inputDisable = null;
+        Exception failure = null;
         _settingText = true;
-        var enabled = IsEnabled;
-        IsEnabled = false;
+        var syntaxInstallationFailed = false;
         try
         {
+            inputDisable = AcquireInputDisable();
+            var memoryPausedAtEntry = Native.SyntaxHighlightingPauseReason == EditorSyntaxPauseReason.Memory;
             await loadAsync();
             if (_disposed) return;
-            InstallSyntaxProfile();
+            // Native content has committed even if a later lexer allocation
+            // fails. Publish its versions and selection exactly once.
             Native.SetEmptySelection(0);
             ContentVersion++;
             LeadingTextVersion++;
             ResetDetectedIndentation();
             UpdateLineNumberMargin();
+            // A full load retries a preexisting pause, and a fresh attachment
+            // needs its lexer. Keep a new post-publication OOM latched unless
+            // a newer language/profile request actually requires installation.
+            if (_syntaxInstallPending || memoryPausedAtEntry || Native.SyntaxHighlightingPauseReason != EditorSyntaxPauseReason.Memory)
+            {
+                try { InstallSyntaxProfile(); }
+                catch { syntaxInstallationFailed = true; throw; }
+            }
             // Reveal only after the final metrics are installed. A detached
             // editor must wait for its real DPI and viewport before shaping.
             if (!_view.IsViewportRestorePending)
@@ -559,11 +584,18 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
                 else if (!_diffPreview) SetScrollViewerInitPosition(0, 0);
             }
         }
+        catch (Exception error) { failure = error; throw; }
         finally
         {
-            if (!_disposed) IsEnabled = enabled;
             _settingText = false;
-            NotifyMarkdownReset();
+            // A rejected install remains pending for a future admission, rather
+            // than retrying the same allocation inside this failure's unwind.
+            try { DrainDeferredNativePresentation(failure, !syntaxInstallationFailed); }
+            finally
+            {
+                inputDisable?.Dispose();
+                NotifyMarkdownReset();
+            }
         }
         if (!_disposed) TextChanged?.Invoke(this, new RoutedEventArgs());
     }
@@ -608,7 +640,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     }
 
     public string GetSelectedText() => Native.GetSelText();
-    public void SelectAll() => Native.SelectAll();
+    public void SelectAll() { if (CanSelect) Native.SelectAll(); }
     public void Undo()
     {
         if (!CanEdit) return;
@@ -643,7 +675,13 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         var start = Native.PositionFromLine(line);
         var index = Native.IndexPositionFromLine(line, LineCharacterIndexType.Utf16);
         var result = Native.PositionRelativeCodeUnits(start, position - index);
-        return result < 0 ? Native.Length : result;
+        if (result < 0) return Native.Length;
+        // CountCodeUnits excludes an incomplete final scalar. A smaller round
+        // trip identifies the API's surrogate midpoint, without mistaking a
+        // standalone malformed byte for a continuation inside a valid scalar.
+        if (Native.CountCodeUnits(start, result) < position - index)
+            result = Native.PositionRelativeCodeUnits(result, 1);
+        return result;
     }
 
     public void GetTextSelectionPosition(out int startPosition, out int endPosition)
@@ -698,7 +736,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     public bool GoTo(int line)
     {
-        if (line < 1 || line > Native.LineCount) return false;
+        if (!CanSelect || line < 1 || line > Native.LineCount) return false;
         Native.GotoLine(line - 1);
         MarkdownNavigateRequested?.Invoke(this, EventArgs.Empty);
         return true;
@@ -767,37 +805,99 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     }
     public void SelectCurrentLine()
     {
+        if (!CanSelect) return;
         var line = Native.LineFromPosition(Native.CurrentPos);
         Native.SetSel(Native.PositionFromLine(line), Native.PositionFromLine(line + 1));
     }
 
     public void SmartlyTrimTextSelection()
     {
-        if (Native.SelectionIsRectangle || Native.Selections != 1) return;
+        if (!CanSelect || !HasSelection) return;
+        GetClipboardText(smartCopy: true, out var start, out var end, out var selectionChanges);
+        if (selectionChanges) ApplyClipboardSelection(start, end);
+    }
+
+    // Computing a clipboard payload never expands or trims native selection.
+    // Only a successful clipboard transaction may commit the returned range.
+    internal string GetClipboardText(bool smartCopy, out long start, out long end, out bool selectionChanges)
+    {
+        start = Native.SelectionStart;
+        end = Native.SelectionEnd;
+        selectionChanges = false;
+        if (!HasSelection)
+        {
+            var line = Native.LineFromPosition(Native.CurrentPos);
+            start = Native.PositionFromLine(line);
+            end = Native.PositionFromLine(line + 1);
+            if (end < 0) end = Native.Length;
+            selectionChanges = true;
+            return Native.GetLine(line);
+        }
         var text = GetSelectedText();
-        if (string.IsNullOrWhiteSpace(text)) return;
+        if (!smartCopy || Native.SelectionIsRectangle || Native.Selections != 1 || string.IsNullOrWhiteSpace(text)) return text;
         var trimmedStart = text.AsSpan().TrimStart(" \t\r");
         var leading = text.AsSpan(0, text.Length - trimmedStart.Length);
         var offset = leading.LastIndexOf('\r') + 1;
         var trailing = trimmedStart.Length - trimmedStart.TrimEnd(" \t\r").Length;
-        Native.SetSel(Native.SelectionStart + Encoding.UTF8.GetByteCount(text.AsSpan(0, offset)),
-            Native.SelectionEnd - Encoding.UTF8.GetByteCount(text.AsSpan(text.Length - trailing)));
+        start += Encoding.UTF8.GetByteCount(text.AsSpan(0, offset));
+        end -= Encoding.UTF8.GetByteCount(text.AsSpan(text.Length - trailing));
+        selectionChanges = offset != 0 || trailing != 0;
+        return text.Substring(offset, text.Length - offset - trailing);
     }
 
-    public async Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args)
+    internal void ApplyClipboardSelection(long start, long end)
+    {
+        if (CanSelect) Native.SetSel(start, end);
+    }
+
+    public Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args) =>
+        PastePlainTextFromWindowsClipboardAsync(args, null);
+
+    internal Task PastePlainTextFromWindowsClipboardForCommandAsync(Func<bool> canExecute) =>
+        PastePlainTextFromWindowsClipboardAsync(null, canExecute);
+
+    private void OnCoreUnloaded(object sender, RoutedEventArgs e) => _loadGeneration++;
+
+    private async Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args, Func<bool> canExecute)
     {
         if (args != null) args.Handled = true;
-        if (!CanEdit) return;
+        canExecute ??= CaptureOwnerCommandAdmission?.Invoke();
+        if (!CanEdit || canExecute?.Invoke() == false) return;
+        var wasLoaded = IsLoaded;
+        var loadGeneration = _loadGeneration;
+        var attachment = _view.DocumentAttachmentGeneration;
+        var documentRevision = Native.DocumentRevision;
+        var selectionRevision = Native.SelectionRevision;
+        var contentVersion = ContentVersion;
+        var disableGeneration = _inputDisableState.Generation;
+        var inputDisableGeneration = _inputDisableGeneration;
         try
         {
             var data = Clipboard.GetContent();
-            if (data.Contains(StandardDataFormats.Text)) TypeText(await data.GetTextAsync());
+            if (data.Contains(StandardDataFormats.Text))
+            {
+                var text = await data.GetTextAsync();
+                if (CanEdit &&
+                    attachment == _view.DocumentAttachmentGeneration &&
+                    Native.DocumentRevision == documentRevision &&
+                    Native.SelectionRevision == selectionRevision &&
+                    ContentVersion == contentVersion &&
+                    _inputDisableState.Generation == disableGeneration &&
+                    _inputDisableGeneration == inputDisableGeneration &&
+                    _loadGeneration == loadGeneration &&
+                    (!wasLoaded || IsLoaded) &&
+                    canExecute?.Invoke() != false)
+                {
+                    TypeText(text);
+                }
+            }
         }
         catch (Exception ex) { LoggingService.LogError($"[{nameof(TextEditorCore)}] Paste failed: {ex.Message}"); }
     }
 
     private void OnEditorPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        if (!IsInputEnabled || !IsDiffOwnerAdmitted) return;
         // Apply the preceding closer before TSF observes the next key and
         // snapshots its insertion range. Editing between KeyDown and TextUpdating
         // can otherwise cancel that key's pending text update.
@@ -821,6 +921,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs args)
     {
+        if (!IsInputEnabled || !IsDiffOwnerAdmitted) return;
         var properties = args.GetCurrentPoint(_view).Properties;
         if (!args.KeyModifiers.HasFlag(VirtualKeyModifiers.Control) ||
             args.KeyModifiers.HasFlag(VirtualKeyModifiers.Shift) || properties.IsHorizontalMouseWheel)
@@ -837,9 +938,11 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        DiffOwnerCommandAdmission = null;
+        CaptureOwnerCommandAdmission = null;
         ClearMarkdownSearchMatch();
-        IsEnabledChanged -= MarkdownEnabledChanged;
-        IsEnabled = false;
+        UnhookInputEnablement();
+        RetireInputDisable();
         if (_indentationStatusTimer != null)
         {
             _indentationStatusTimer.Stop();
@@ -852,6 +955,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         Native.Painted -= OnNativeMarkdownPainted;
         Loaded -= MarkdownViewport_Loaded;
         Unloaded -= MarkdownViewport_Unloaded;
+        Unloaded -= OnCoreUnloaded;
         _markdownViewportAwaitingLayout = false;
         _readingTimer?.Stop();
         if (_readingTimer != null) _readingTimer.Tick -= ReadingTimer_Tick;

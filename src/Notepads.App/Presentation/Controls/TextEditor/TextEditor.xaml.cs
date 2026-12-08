@@ -106,7 +106,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         {
             if (SplitPanel != null && SplitPanel.Visibility == Visibility.Visible)
             {
-                ShowHideContentPreview();
+                CloseSplitView();
             }
         }
     }
@@ -162,6 +162,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private readonly SemaphoreSlim _fileStatusSemaphoreSlim = new(1, 1);
     private bool _disposed;
+    private readonly ControlDisableState _inputDisableState;
 
     private readonly KeyboardCommandHandler _keyboardCommandHandler;
 
@@ -184,6 +185,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     public TextEditor()
     {
         InitializeComponent();
+        _inputDisableState = new(this, InputGate, () => _disposed);
         _findAllHeightCallback = FindAllResultsRow.RegisterPropertyChangedCallback(RowDefinition.HeightProperty, FindAllHeightChanged);
 
         TextEditorCore.TextChanging += TextEditorCore_OnTextChanging;
@@ -199,6 +201,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         TextEditorCore.KeyDown += TextEditorCore_OnKeyDown;
         TextEditorCore.CopyTextToWindowsClipboardRequested += TextEditorCore_CopyTextToWindowsClipboardRequested;
         TextEditorCore.CutSelectedTextToWindowsClipboardRequested += TextEditorCore_CutSelectedTextToWindowsClipboardRequested;
+        TextEditorCore.CaptureOwnerCommandAdmission = CaptureSourceCommandAdmission;
         TextEditorCore.ContextFlyout = new TextEditorContextFlyout(this, TextEditorCore);
 
         // Init shortcuts
@@ -206,6 +209,11 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
         base.Loaded += TextEditor_Loaded;
         base.Unloaded += TextEditor_Unloaded;
+        _isEnabledCallback = RegisterPropertyChangedCallback(Control.IsEnabledProperty, OnIsEnabledPropertyChanged);
+        _inputGateIsEnabledCallback = InputGate.RegisterPropertyChangedCallback(Control.IsEnabledProperty, OnIsEnabledPropertyChanged);
+        IsEnabledChanged += TextEditor_IsEnabledChanged;
+        InputGate.IsEnabledChanged += PrivateInputGateChanged;
+        TextEditorCore.InputEnabledChanged += CoreInputEnabledChanged;
         base.PreviewKeyDown += TextEditor_PreviewKeyDown;
         base.KeyDown += TextEditor_KeyDown;
 
@@ -216,20 +224,20 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void TextEditor_KeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (!CanExecuteOuterCommand) return;
         KeyDown?.Invoke(this, e);
     }
 
     private void TextEditor_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Handled) return;
+        if (e.Handled || !CanExecuteOuterCommand) return;
         if (_markdownPreview is { } markdown &&
             TryHandleMarkdownPreviewKey(markdown, e)) return;
         if (e.Key == VirtualKey.Escape &&
-            (FindAllPanel?.Visibility == Visibility.Visible || FindAndReplacePlaceholder?.Visibility == Visibility.Visible ||
-             GoToPlaceholder?.Visibility == Visibility.Visible || _isContentPreviewPanelOpened || _diffGeneration != null))
+            (FindAllPanel?.Visibility == Visibility.Visible || FindAndReplacePlaceholder?.IsOpen == true ||
+             GoToPlaceholder?.IsOpen == true || _isContentPreviewPanelOpened || _diffGeneration != null))
         {
-            OnEscapeKeyDown();
-            e.Handled = true;
+            e.Handled = TryHandleEscapeCommand();
             return;
         }
 
@@ -250,6 +258,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (_disposed) return;
         _disposed = true;
         var failures = new List<Exception>();
+        BeginShutdown(_inputDisableState.Retire, failures);
+        BeginShutdown(TextEditorCore.RetireInputDisable, failures);
         BeginShutdown(StopContentPreview, failures);
         BeginShutdown(CancelSearch, failures);
         BeginShutdown(CloseSideBySideDiffViewer, failures);
@@ -269,8 +279,6 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         FindAllResultsRow.UnregisterPropertyChangedCallback(RowDefinition.HeightProperty, _findAllHeightCallback);
         base.SizeChanged -= FindAllArea_SizeChanged;
         FindAllHost.SizeChanged -= FindAllArea_SizeChanged;
-        TextEditorCore.IsEnabled = false;
-
         TextEditorCore.TextChanging -= TextEditorCore_OnTextChanging;
         TextEditorCore.TextChanged -= TextEditorCore_OnTitleTextChanged;
         TextEditorCore.TextChanged -= FindAllDocumentChanged;
@@ -293,6 +301,19 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
         base.Loaded -= TextEditor_Loaded;
         base.Unloaded -= TextEditor_Unloaded;
+        if (_isEnabledCallback is long isEnabledCallback)
+        {
+            _isEnabledCallback = null;
+            UnregisterPropertyChangedCallback(Control.IsEnabledProperty, isEnabledCallback);
+        }
+        if (_inputGateIsEnabledCallback is long inputGateCallback)
+        {
+            _inputGateIsEnabledCallback = null;
+            InputGate.UnregisterPropertyChangedCallback(Control.IsEnabledProperty, inputGateCallback);
+        }
+        IsEnabledChanged -= TextEditor_IsEnabledChanged;
+        InputGate.IsEnabledChanged -= PrivateInputGateChanged;
+        TextEditorCore.InputEnabledChanged -= CoreInputEnabledChanged;
         base.PreviewKeyDown -= TextEditor_PreviewKeyDown;
         base.KeyDown -= TextEditor_KeyDown;
 
@@ -306,12 +327,14 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
         if (FindAndReplacePlaceholder != null && FindAndReplacePlaceholder.Content is FindAndReplaceControl findAndReplaceControl)
         {
+            FindAndReplacePlaceholder.Retire();
             findAndReplaceControl.Dispose();
             UnloadObject(FindAndReplacePlaceholder);
         }
 
         if (GoToPlaceholder != null && GoToPlaceholder.Content is GoToControl goToControl)
         {
+            GoToPlaceholder.Retire();
             goToControl.Dispose();
             UnloadObject(GoToPlaceholder);
         }
@@ -395,47 +418,191 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     }
 
     private bool _cachedPresentationHidden;
+    private long _sourcePresentationEpoch;
+    private long? _isEnabledCallback;
+    private long? _inputGateIsEnabledCallback;
+    private bool _presentationLoadPending;
+    private bool _presentationLogPending;
+    private bool _presentationLogHandled;
+    private bool _presentationActivated;
+    private bool _presentationEverLoaded;
+    private bool _fileStatusCheckingPaused;
+    private bool IsOuterInputEnabled => !_disposed && IsEnabled && !_inputDisableState.IsDisabled && InputGate.IsEnabled;
+    private bool IsEffectivelyEnabled => IsOuterInputEnabled && TextEditorCore.IsInputEnabled;
+    // Shared logical outer admission (routed keys, Escape, Diff toggle, and
+    // source/diff commands): rejects once detached after entering the visual
+    // tree while preserving never-loaded standalone/pre-layout APIs.
+    internal bool CanExecuteOuterCommand => IsOuterInputEnabled && !_windowMoveActive &&
+        !_cachedPresentationHidden && (!_presentationEverLoaded || IsLoaded);
+    // User commands require the current editing surface. Internal restoration,
+    // configuration and cancellation retain their own ownership contracts.
+    internal bool CanExecuteSourceCommand => CanExecuteOuterCommand && TextEditorCore.IsInputEnabled &&
+        Mode == TextEditorMode.Editing;
+    // Published Diff panes run independently of the hidden source's persistent
+    // fence, yet still obey outer logical input, move, cache, and publication.
+    internal bool CanExecuteDiffCommand => CanExecuteOuterCommand && IsDiffPresentationReady;
+    internal Func<bool> CaptureSourceCommandAdmission()
+    {
+        var epoch = _sourcePresentationEpoch;
+        var outerDisable = _inputDisableState.Generation;
+        return () => CanExecuteSourceCommand && _sourcePresentationEpoch == epoch &&
+            _inputDisableState.Generation == outerDisable;
+    }
+    // A published diff presents independent read-only panes while its hidden
+    // source remains fenced. Source commands and .LOG still require core input.
+    internal bool IsPresentationEnabled => IsOuterInputEnabled && IsLoaded && !_cachedPresentationHidden &&
+        (Mode == TextEditorMode.Editing ? TextEditorCore.IsInputEnabled : IsDiffPresentationReady);
 
     private void TextEditor_Loaded(object sender, RoutedEventArgs e)
     {
-        Loaded?.Invoke(this, e);
         if (_disposed) return;
+        _presentationEverLoaded = true;
+        _presentationLoadPending = true;
+        _fileStatusCheckingPaused = false;
+        _presentationLogPending = !_presentationLogHandled;
         // An evicted cached editor can attach through the normal Loaded path.
         _markdownPreview?.SetCachedPresentationVisible(!_cachedPresentationHidden);
-        if (!_disposed && !_cachedPresentationHidden) ActivatePresentation();
+        if (!_disposed && !_cachedPresentationHidden) ActivatePresentation(e);
+        ReconcileFindOptionProjection();
     }
 
     internal bool SetCachedPresentationVisible(bool visible)
     {
         if (_disposed || _cachedPresentationHidden == !visible) return false;
         _cachedPresentationHidden = !visible;
+        if (!visible) _sourcePresentationEpoch++;
         _markdownPreview?.SetCachedPresentationVisible(visible);
         if (_disposed || _cachedPresentationHidden != !visible) return false;
-        if (!visible) StopCheckingFileStatus();
-        else if (IsLoaded) ActivatePresentation();
+        if (!visible) CancelFileStatusCheck();
+        else
+        {
+            if (IsLoaded)
+            {
+                // A newly selected cached tab starts a new visible admission; a
+                // pause from this tab's earlier window activation is no longer current.
+                _fileStatusCheckingPaused = false;
+                ActivatePresentation();
+            }
+            ReconcileFindOptionProjection();
+        }
         return true;
     }
 
-    private void ActivatePresentation()
+    internal event EventHandler InputReadinessChanged;
+    private bool _inputPresentationQueued;
+
+    private void OnIsEnabledPropertyChanged(DependencyObject sender, DependencyProperty dp)
     {
-        StartCheckingFileStatusPeriodically();
+        if (_disposed) return;
+        // Advance at the effective disable transition before a later re-enable
+        // can admit a fresh deferred command; never run presentation work inline.
+        if (sender is Control control && !control.IsEnabled) _sourcePresentationEpoch++;
+    }
+
+    private void TextEditor_IsEnabledChanged(object sender, DependencyPropertyChangedEventArgs args)
+    {
+        if (_disposed) return;
+        // A stale deferred false notification after re-enable must not revoke a
+        // newly admitted command; keep counting only while outer IsEnabled is still false.
+        if (args.NewValue is false && !IsEnabled) _sourcePresentationEpoch++;
+        // Only a real public outer/ancestor enable starts a new modal admission.
+        // Private operation releases must preserve an explicit polling pause.
+        if ((bool)args.NewValue && IsEnabled) _fileStatusCheckingPaused = false;
+        QueueInputPresentation();
+    }
+
+    private void PrivateInputGateChanged(object sender, DependencyPropertyChangedEventArgs args) => QueueInputPresentation();
+    private void CoreInputEnabledChanged(object sender, EventArgs args) => QueueInputPresentation();
+
+    private async void QueueInputPresentation()
+    {
+        if (_disposed || _inputPresentationQueued) return;
+        _inputPresentationQueued = true;
+        var invoked = false;
+        try
+        {
+            await Dispatcher.TryRunAsync(CoreDispatcherPriority.Normal, () =>
+            {
+                invoked = true;
+                _inputPresentationQueued = false;
+                if (_disposed) return;
+                try
+                {
+                    if (!IsPresentationEnabled) CancelFileStatusCheck();
+                    else ActivatePresentation();
+                    ReconcileFindOptionProjection();
+                    InputReadinessChanged?.Invoke(this, EventArgs.Empty);
+                }
+                catch (Exception error) { LoggingService.LogException(error); }
+            });
+            if (!invoked) _inputPresentationQueued = false;
+        }
+        catch (Exception error)
+        {
+            if (!invoked) _inputPresentationQueued = false;
+            if (!_disposed) LoggingService.LogException(error);
+        }
+    }
+
+    private void ReconcileFindOptionProjection()
+    {
+        if (CanExecuteSourceCommand && FindAndReplacePlaceholder?.IsOpen == true &&
+            FindAndReplacePlaceholder.Content is FindAndReplaceControl find)
+        {
+            find.ReconcileOptionProjection();
+        }
+    }
+
+    private void ActivatePresentation(RoutedEventArgs loadedArgs = null)
+    {
+        if (!IsPresentationEnabled) return;
+        if (!_presentationLoadPending && !_presentationActivated) return;
+        if (_presentationLoadPending)
+        {
+            _presentationLoadPending = false;
+            _presentationActivated = true;
+            Loaded?.Invoke(this, loadedArgs ?? new RoutedEventArgs());
+            if (!IsPresentationEnabled) return;
+        }
+        ResumeFileStatusChecking();
+        // Re-enabling an existing presentation only resumes polling. A .LOG
+        // append (or moved-document skip) belongs to its actual Loaded admission.
+        if (!_presentationLogPending || !TextEditorCore.IsInputEnabled) return;
+        _presentationLogPending = false;
 
         // Insert "Legacy Windows Notepad" style date and time if document starts with ".LOG"
         if (_windowMoveActive) _deferredMoveLogEntry = true;
-        else if (_skipMovedAttachmentLogEntry) _skipMovedAttachmentLogEntry = false;
-        else TextEditorCore.TryInsertNewLogEntry();
+        else
+        {
+            _presentationLogHandled = true;
+            if (_skipMovedAttachmentLogEntry) _skipMovedAttachmentLogEntry = false;
+            else TextEditorCore.TryInsertNewLogEntry();
+        }
     }
 
     private void TextEditor_Unloaded(object sender, RoutedEventArgs e)
     {
+        _presentationEverLoaded = true;
+        _sourcePresentationEpoch++;
+        _presentationLoadPending = false;
+        _presentationLogPending = false;
         _cachedPresentationHidden = false;
-        StopCheckingFileStatus();
+        CancelFileStatusCheck();
     }
 
     public void StartCheckingFileStatusPeriodically()
     {
-        if (_disposed || _cachedPresentationHidden || EditingFile == null) return;
-        StopCheckingFileStatus();
+        _fileStatusCheckingPaused = false;
+        ResumeFileStatusChecking();
+    }
+
+    private void ResumeFileStatusChecking()
+    {
+        // Current-view readiness admits a visible diff independently of its
+        // fenced source; it never overrides a window pause or foreground check.
+        if (_fileStatusCheckingPaused || !IsPresentationEnabled || EditingFile == null ||
+            Window.Current.CoreWindow.ActivationMode != CoreWindowActivationMode.ActivatedInForeground) return;
+        CancelFileStatusCheck();
         var cancellationTokenSource = new CancellationTokenSource();
         _fileStatusCheckerCancellationTokenSource = cancellationTokenSource;
         _fileStatusCheckerCompletion = CheckFileStatusPeriodicallyAsync(_fileStatusCheckerCompletion, cancellationTokenSource);
@@ -452,8 +619,15 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(_fileStatusCheckerDelayInSec), cancellationToken);
-                    LoggingService.LogInfo($"[{nameof(TextEditor)}] Checking file status for \"{EditingFile.Path}\".", consoleOnly: true);
-                    await CheckAndUpdateFileStatusAsync(cancellationToken);
+                    try { await CheckAndUpdateFileStatusAsync(cancellationToken); }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _disposed) { throw; }
+                    catch (ObjectDisposedException) { throw; }
+                    catch (Exception error)
+                    {
+                        // A provider can fail one metadata observation. Keep
+                        // this owner and its normal finite interval for retry.
+                        LoggingService.LogError($"[{nameof(TextEditor)}] File status observation failed: {error.Message}");
+                    }
                     await Task.Delay(TimeSpan.FromSeconds(_fileStatusCheckerPollingRateInSec), cancellationToken);
                 }
             }, cancellationToken);
@@ -468,7 +642,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         }
         catch (Exception ex)
         {
-            LoggingService.LogError($"[{nameof(TextEditor)}] Failed to check status for file [{EditingFile?.Path}]: {ex.Message}");
+            LoggingService.LogError($"[{nameof(TextEditor)}] File status polling stopped unexpectedly: {ex.Message}");
         }
         finally
         {
@@ -479,6 +653,12 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     }
 
     public void StopCheckingFileStatus()
+    {
+        _fileStatusCheckingPaused = true;
+        CancelFileStatusCheck();
+    }
+
+    private void CancelFileStatusCheck()
     {
         if (_fileStatusCheckerCancellationTokenSource?.IsCancellationRequested == false)
         {
@@ -516,6 +696,9 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             }
             else
             {
+                Task metadataObservation = null;
+                BeforeFileStatusMetadataRead(file, cancellationToken, ref metadataObservation);
+                if (metadataObservation != null) await metadataObservation;
                 long fileModifiedTime = await FileStorage.GetDateModifiedAsync(file, cancellationToken);
                 newState = fileModifiedTime != savedSnapshot.DateModifiedFileTime ?
                     FileModificationState.Modified : FileModificationState.Untouched;
@@ -541,6 +724,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             _fileStatusSemaphoreSlim.Release();
         }
     }
+
+    partial void BeforeFileStatusMetadataRead(StorageFile file, CancellationToken cancellation, ref Task observation);
 
     private KeyboardCommandHandler GetKeyboardCommandHandler()
     {
@@ -608,7 +793,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     public bool IsEditorEnabled()
     {
-        return TextEditorCore.IsEnabled;
+        return TextEditorCore.IsInputEnabled;
     }
 
     public string GetContentForSharing()
@@ -620,7 +805,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     public void TypeText(string text)
     {
-        if (TextEditorCore.IsEnabled)
+        if (TextEditorCore.IsInputEnabled)
         {
             TextEditorCore.TypeText(text);
         }
@@ -647,10 +832,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             args.Handled = true;
         }
 
-        if (ApplicationPreferences.IsSmartCopyEnabled)
-        {
-            TextEditorCore.SmartlyTrimTextSelection();
-        }
+        if (!CanExecuteSourceCommand || !TextEditorCore.CanSelect) return;
 
         CopyTextToWindowsClipboardInternal(true);
     }
@@ -662,6 +844,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             args.Handled = true;
         }
 
+        if (!CanExecuteSourceCommand || !TextEditorCore.CanEdit) return;
+
         if (CopyTextToWindowsClipboardInternal(false))
         {
             TextEditorCore.DeleteSelection();
@@ -670,23 +854,14 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private bool CopyTextToWindowsClipboardInternal(bool clearLineSelection)
     {
-        var selectedCurrentLine = false;
-        var copied = false;
-        var cursorPosition = 0;
+        if (!CanExecuteSourceCommand || !TextEditorCore.CanSelect) return false;
         try
         {
             DataPackage dataPackage = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-
             var isTextSelected = TextEditorCore.HasSelection;
-            TextEditorCore.GetTextSelectionPosition(out cursorPosition, out _);
-
-            if (!isTextSelected)
-            {
-                selectedCurrentLine = true;
-                TextEditorCore.SelectCurrentLine();
-            }
-
-            var text = LineEndingUtility.ApplyLineEnding(TextEditorCore.GetSelectedText(), GetLineEnding());
+            var text = TextEditorCore.GetClipboardText(clearLineSelection && ApplicationPreferences.IsSmartCopyEnabled,
+                out var start, out var end, out var selectionChanges);
+            text = LineEndingUtility.ApplyLineEnding(text, GetLineEnding());
             dataPackage.SetText(text);
 
             if (!Clipboard.SetContentWithOptions(dataPackage, new ClipboardContentOptions() { IsAllowedInHistory = true, IsRoamable = true }))
@@ -694,19 +869,14 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
                 return false;
             }
             Clipboard.Flush(); // This method allows the content to remain available after the application shuts down.
-            copied = true;
+            if (selectionChanges && (!clearLineSelection || isTextSelected))
+                TextEditorCore.ApplyClipboardSelection(start, end);
             return true;
         }
         catch (Exception ex)
         {
             LoggingService.LogError($"[{nameof(TextEditor)}] Failed to copy plain text to Windows clipboard: {ex.Message}");
             return false;
-        }
-        finally
-        {
-            // Only a successful Cut keeps the temporary line selection for deletion.
-            if (selectedCurrentLine && (clearLineSelection || !copied))
-                TextEditorCore.SetTextSelectionPosition(cursorPosition, cursorPosition);
         }
     }
 
@@ -728,23 +898,27 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         return !IsTextModified;
     }
 
-    private void OnEscapeKeyDown()
+    private void OnEscapeKeyDown() => TryHandleEscapeCommand();
+
+    private bool TryHandleEscapeCommand()
     {
+        if (!CanExecuteOuterCommand) return false;
         // Diff owns Escape while preparing or displayed. The hidden source can
         // still have a logically visible Find All panel to restore on return.
         if (_diffGeneration != null)
         {
             CancelSearch();
             CloseSideBySideDiffViewer();
-            return;
+            return true;
         }
+        if (!CanExecuteSourceCommand) return false;
         CancelSearch();
-        if (FindAllPanel?.Visibility == Visibility.Visible || FindAndReplacePlaceholder?.Visibility == Visibility.Visible)
+        if (FindAllPanel?.Visibility == Visibility.Visible || FindAndReplacePlaceholder?.IsOpen == true)
         {
             HideFindAndReplaceControl();
             TextEditorCore.Focus(FocusState.Programmatic);
         }
-        else if (GoToPlaceholder != null && GoToPlaceholder.Visibility == Visibility.Visible)
+        else if (GoToPlaceholder?.IsOpen == true)
         {
             HideGoToControl();
             TextEditorCore.Focus(FocusState.Programmatic);
@@ -753,6 +927,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         {
             CloseSplitView(retainMarkdownForReopen: true);
         }
+        return true;
     }
 
     private void TextEditorCore_OnSelectionChanged(object sender, RoutedEventArgs e)
@@ -767,10 +942,11 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void TextEditorCore_OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (!IsLoaded || !CanExecuteSourceCommand) return;
         var ctrl = Window.Current.CoreWindow.GetKeyState(VirtualKey.Control);
         var alt = Window.Current.CoreWindow.GetKeyState(VirtualKey.Menu);
 
-        if (FindAndReplacePlaceholder?.Visibility == Visibility.Visible && !ctrl.HasFlag(CoreVirtualKeyStates.Down) && !alt.HasFlag(CoreVirtualKeyStates.Down))
+        if (FindAndReplacePlaceholder?.IsOpen == true && !ctrl.HasFlag(CoreVirtualKeyStates.Down) && !alt.HasFlag(CoreVirtualKeyStates.Down))
         {
             if (e.Key == VirtualKey.F3)
             {
@@ -807,7 +983,18 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void FindAndReplaceControl_OnToggleReplaceModeButtonClicked(object sender, bool showReplaceBar)
     {
+        if (_disposed || !IsLoaded || FindAndReplacePlaceholder?.IsOpen != true) return;
         ShowFindAndReplaceControl(showReplaceBar);
+    }
+
+    private void FindAndReplaceControl_OnKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (FindAndReplacePlaceholder?.IsOpen == true) TextEditorCore_OnKeyDown(sender, e);
+    }
+
+    private void GoToControl_OnKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (GoToPlaceholder?.IsOpen == true) TextEditorCore_OnKeyDown(sender, e);
     }
 
     private void TextEditorCore_OnSizeChanged(object sender, SizeChangedEventArgs e)
@@ -826,10 +1013,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     public void ShowFindAndReplaceControl(bool showReplaceBar)
     {
-        if (!TextEditorCore.IsEnabled || Mode != TextEditorMode.Editing)
-        {
-            return;
-        }
+        if (!CanExecuteSourceCommand) return;
 
         GoToPlaceholder?.Dismiss();
 
@@ -841,17 +1025,20 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         var findAndReplace = (FindAndReplaceControl)FindAndReplacePlaceholder.Content;
 
         if (findAndReplace == null) return;
+        findAndReplace.OwnerCommandAdmission ??= () => CanExecuteSourceCommand && FindAndReplacePlaceholder?.IsOpen == true;
 
         UpdateFindAndReplaceWidth(TextEditorCore.ActualWidth);
         FindAndReplacePlaceholder.Height = findAndReplace.GetHeight(showReplaceBar);
         findAndReplace.ShowReplaceBar(showReplaceBar);
 
-        if (FindAndReplacePlaceholder.Visibility == Visibility.Collapsed)
+        if (!FindAndReplacePlaceholder.IsOpen)
         {
             FindAndReplacePlaceholder.Show();
         }
 
+        if (!FindAndReplacePlaceholder.IsOpen) return;
         findAndReplace.Focus(TextEditorCore.GetSearchString(), FindAndReplaceMode.FindOnly);
+        findAndReplace.ReconcileOptionProjection();
     }
 
     public void HideFindAndReplaceControl()
@@ -862,31 +1049,41 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         FindAndReplacePlaceholder?.Dismiss();
     }
 
-    private async void FindAndReplaceControl_OnFindAndReplaceButtonClicked(object sender, FindAndReplaceEventArgs e)
+    private async void FindAndReplaceControl_OnFindAndReplaceButtonClicked(object sender, FindAndReplaceEventArgs e) =>
+        await HandleFindAndReplaceButtonAsync(sender, e);
+
+    private async Task HandleFindAndReplaceButtonAsync(object sender, FindAndReplaceEventArgs e)
     {
+        if (!CanExecuteSourceCommand || FindAndReplacePlaceholder?.IsOpen != true) return;
+        var control = FindAndReplacePlaceholder.Content as FindAndReplaceControl;
+        if (control == null) return;
         TextEditorCore.Focus(FocusState.Programmatic);
         var search = InitiateFindAndReplaceAsync(e);
         var version = _searchRequestVersion;
         var found = await search;
-        if (_disposed || version != _searchRequestVersion) return;
+        Task continuationWait = null;
+        BeforeFindControlContinuation(ref continuationWait);
+        if (continuationWait != null) await continuationWait;
+        if (!IsCurrentFindControl(control, version)) return;
         if (e.FindAndReplaceMode == FindAndReplaceMode.FindAll)
         {
             // Let the flyout finish its own focus restoration, including when a
             // short literal search completes synchronously inside Click.
             await Task.Delay(10);
-            if (!_disposed && version == _searchRequestVersion && IsLoaded)
+            if (IsCurrentFindControl(control, version))
             {
                 if (found && _findAllResults?.Rows.Count > 0)
                 {
                     FindAllList.SelectedIndex = 0;
                     FindAllList.ScrollIntoView(FindAllList.SelectedItem);
                     FindAllList.UpdateLayout();
+                    if (!IsCurrentFindControl(control, version)) return;
                     // Keep the initial selection subtle. Pointer focus suppresses
                     // the focus rectangle; arrow/Tab navigation restores it.
                     if (FindAllList.ContainerFromIndex(0) is ListViewItem firstResult)
                         firstResult.Focus(FocusState.Pointer);
                 }
-                else if (FindAndReplacePlaceholder?.Visibility == Visibility.Visible)
+                else if (FindAndReplacePlaceholder?.IsOpen == true)
                     FindAndReplaceControl.Focus(string.Empty, FindAndReplaceMode.FindOnly);
             }
             return;
@@ -901,10 +1098,16 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
                 // Wait for layout to refresh (ScrollViewer scroll to the found text) before focusing
                 await Task.Delay(10);
             }
-            if (!_disposed && version == _searchRequestVersion && FindAndReplacePlaceholder?.Visibility == Visibility.Visible)
+            if (IsCurrentFindControl(control, version))
                 FindAndReplaceControl.Focus(string.Empty, e.FindAndReplaceMode);
         }
     }
+
+    partial void BeforeFindControlContinuation(ref Task wait);
+
+    private bool IsCurrentFindControl(FindAndReplaceControl control, long version) =>
+        CanExecuteSourceCommand && IsLoaded && version == _searchRequestVersion &&
+        FindAndReplacePlaceholder?.IsOpen == true && ReferenceEquals(FindAndReplacePlaceholder.Content, control);
 
     private void FindAndReplacePlaceholder_Closed(object sender, InAppNotificationClosedEventArgs e)
     {
@@ -917,15 +1120,16 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void FindAndReplaceControl_OnDismissKeyDown(object sender, RoutedEventArgs e)
     {
+        if (!CanExecuteSourceCommand || FindAndReplacePlaceholder?.IsOpen != true) return;
         HideFindAndReplaceControl();
         TextEditorCore.Focus(FocusState.Programmatic);
     }
 
     public void ShowGoToControl()
     {
-        if (!TextEditorCore.IsEnabled || Mode != TextEditorMode.Editing) return;
+        if (!CanExecuteSourceCommand) return;
 
-        FindAndReplacePlaceholder?.Dismiss();
+        HideFindAndReplaceControl();
 
         if (GoToPlaceholder == null)
             FindName("GoToPlaceholder"); // Lazy loading
@@ -933,12 +1137,14 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         var goToControl = (GoToControl)GoToPlaceholder.Content;
 
         if (goToControl == null) return;
+        goToControl.OwnerCommandAdmission ??= () => CanExecuteSourceCommand && GoToPlaceholder?.IsOpen == true;
 
         GoToPlaceholder.Height = goToControl.GetHeight();
 
-        if (GoToPlaceholder.Visibility == Visibility.Collapsed)
+        if (!GoToPlaceholder.IsOpen)
             GoToPlaceholder.Show();
 
+        if (!GoToPlaceholder.IsOpen) return;
         GetLineColumnSelection(out var startLine, out _, out _, out _, out _, out var lineCount);
         goToControl.SetLineData(startLine, lineCount);
         goToControl.Focus();
@@ -951,6 +1157,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void GoToControl_OnGoToButtonClicked(object sender, GoToEventArgs e)
     {
+        if (!CanExecuteSourceCommand || !TextEditorCore.CanSelect || GoToPlaceholder?.IsOpen != true) return;
         var found = false;
 
         if (int.TryParse(e.SearchLine, out var line))
@@ -977,7 +1184,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void GoToControl_OnDismissKeyDown(object sender, RoutedEventArgs e)
     {
-        GoToPlaceholder.Dismiss();
+        if (!CanExecuteSourceCommand || GoToPlaceholder?.IsOpen != true) return;
+        HideGoToControl();
         TextEditorCore.Focus(FocusState.Programmatic);
     }
 }

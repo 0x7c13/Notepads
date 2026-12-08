@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Notepads.Controls;
 using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
+using Notepads.Presentation.Workspace;
 using NotepadsIntegrationTests;
 using Windows.System;
 using Windows.UI.Core;
@@ -23,6 +24,15 @@ namespace NotepadsWorkspaceTests;
 
 internal static class EditingUiTests
 {
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Method, Name = "HandleFindAndReplaceButtonAsync")]
+    private static extern Task HandleFindButtonAsync(TextEditor editor, object sender, FindAndReplaceEventArgs request);
+
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Method, Name = "FindAndReplaceControl_OnKeyDown")]
+    private static extern void FindPanelKeyDown(TextEditor editor, object sender, KeyRoutedEventArgs args);
+
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Method, Name = "GoToControl_OnKeyDown")]
+    private static extern void GoToPanelKeyDown(TextEditor editor, object sender, KeyRoutedEventArgs args);
+
     internal static async Task RunAsync(StringBuilder log)
     {
         await ControlsMigrationTests.RunAsync(log);
@@ -163,7 +173,197 @@ internal static class EditingUiTests
         // Drain callbacks before host disposal; no synthetic physical keyboard or clipboard input.
         await editor.Dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
         log.AppendLine("PASS: editing/go-to validates actual TextBox input, live button binding, current-line prefill and panel exclusivity.");
+        await CheckPanelReopenDuringCloseAsync(editor, log);
+        await CheckClosingPanelEventsAsync(host, editor, log);
         await CheckPanelCloseAcrossTabsAsync(host, editor, log);
+    }
+
+    private static async Task CheckClosingPanelEventsAsync(FeatureTestHost host, TextEditor editor, StringBuilder log)
+    {
+        var notifications = new System.Collections.Generic.List<string>();
+        var recorder = new ClosingPanelNotifications(notifications);
+        var oldFindDuration = editor.TestFindNotification.AnimationDuration;
+        var oldGoToDuration = editor.TestGoToNotification.AnimationDuration;
+        NotificationCenter.Instance.SetNotificationDelegate(recorder);
+        try
+        {
+            editor.ShowGoToControl();
+            var goTo = editor.TestGoToControl;
+            await UntilAsync(() => goTo.IsLoaded, "Go To is realized for actual closing-panel button events.");
+            goTo.TestInput.Text = "3";
+            editor.TestGoToNotification.AnimationDuration = TimeSpan.FromMinutes(1);
+            editor.ShowFindAndReplaceControl(false);
+            var find = editor.TestFindControl;
+            await UntilAsync(() => find.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "Find owns focus while the old Go To bar is visibly closing.");
+            Check(!editor.TestGoToNotification.IsOpen && editor.TestGoToVisible,
+                "The old Go To buttons remain visually present during their pending close.");
+            GoToPanelKeyDown(editor, goTo, null);
+            editor.TestNativeCore.SetTextSelectionPosition(0, 0);
+            Invoke(goTo.TestSearchButton);
+            Invoke(NotepadsIntegrationTests.FeatureUI.Named<Button>(goTo, "DismissButton"));
+            Selection(editor, 0, 0, "Closing Go To submit cannot navigate the caret");
+            Check(notifications.Count == 0 && editor.TestFindNotification.IsOpen &&
+                ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "Closing Go To submit/dismiss cannot navigate, notify or steal the new Find input's focus.");
+            editor.TestFindNotification.AnimationDuration = TimeSpan.FromMinutes(1);
+            editor.ShowGoToControl();
+            await UntilAsync(() => ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
+                "Go To owns focus while the old Find bar is visibly closing.");
+            Check(!editor.TestFindNotification.IsOpen && editor.TestFindVisible,
+                "Find's dismiss button remains visible for the closing animation regression.");
+            FindPanelKeyDown(editor, find, null);
+            Invoke(NotepadsIntegrationTests.FeatureUI.Named<Button>(find, "ToggleReplaceModeButton"));
+            Check(!editor.TestFindNotification.IsOpen && !editor.TestSearchPending,
+                "The actual closing Find toggle and its key boundary cannot reopen the retired panel or launch search.");
+            Invoke(NotepadsIntegrationTests.FeatureUI.Named<Button>(find, "DismissButton"));
+            Check(notifications.Count == 0 && editor.TestGoToNotification.IsOpen &&
+                ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
+                "Closing Find dismiss cannot steal focus from the active Go To bar.");
+            editor.TestNativeCore.SetTextSelectionPosition(0, 3);
+            editor.ShowFindAndReplaceControl(false);
+            Check(find.TestFindInput.Text == "cat", "Rejecting a stale closing toggle cannot suppress the next explicit Find prefill.");
+        }
+        finally
+        {
+            NotificationCenter.Instance.ClearNotificationDelegate(recorder);
+            NotificationCenter.Instance.SetNotificationDelegate(host.Page);
+            editor.TestFindNotification.Retire();
+            editor.TestGoToNotification.Retire();
+            editor.TestFindNotification.AnimationDuration = oldFindDuration;
+            editor.TestGoToNotification.AnimationDuration = oldGoToDuration;
+        }
+        var detached = (TextEditor)await host.Core.CreateNewTextEditorAsync("unloaded panel retirement");
+        detached.ShowFindAndReplaceControl(false);
+        var detachedFind = detached.TestFindNotification;
+        detached.ShowGoToControl();
+        var detachedGoTo = detached.TestGoToNotification;
+        detached.Dispose();
+        await detached.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(15));
+        FindPanelKeyDown(detached, null, null);
+        GoToPanelKeyDown(detached, null, null);
+        Check(!detachedFind.IsOpen && !detachedGoTo.IsOpen && detachedFind.TestTimersStopped && detachedGoTo.TestTimersStopped,
+            "Disposing never-loaded Find/Go To placeholders permanently retires their logical state and every timer.");
+        log.AppendLine("PASS: actual closing Go To submit/dismiss and Find dismiss buttons preserve selection, notifications and the newly active panel's focus.");
+    }
+
+    private sealed class ClosingPanelNotifications(System.Collections.Generic.List<string> notifications) : INotificationDelegate
+    {
+        public void PostNotification(string notification, int duration) => notifications.Add(notification);
+    }
+
+    private static async Task CheckPanelReopenDuringCloseAsync(TextEditor editor, StringBuilder log)
+    {
+        foreach (var isFind in new[] { true, false })
+        {
+            void Open()
+            {
+                if (isFind) editor.ShowFindAndReplaceControl(showReplaceBar: false);
+                else editor.ShowGoToControl();
+            }
+            Open();
+            var panel = isFind ? editor.TestFindNotification : editor.TestGoToNotification;
+            var input = isFind ? editor.TestFindControl.TestFindInput : editor.TestGoToControl.TestInput;
+            var duration = panel.AnimationDuration;
+            var closed = 0;
+            void Closed(object sender, InAppNotificationClosedEventArgs args) => closed++;
+            panel.Closed += Closed;
+            try
+            {
+                await UntilAsync(() => panel.IsOpen && panel.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), input),
+                    "The actual panel input must own focus before dismiss-and-reopen.");
+                editor.TestEscape();
+                Check(!panel.IsOpen && panel.Visibility == Visibility.Visible,
+                    "Escape enters logical Closing while the animation still leaves the panel visible.");
+                Open();
+                Check(panel.IsOpen && panel.Visibility == Visibility.Visible && closed == 0,
+                    "An immediate Find/Go To open command cancels its pending close instead of being discarded by visual visibility.");
+                await Task.Delay(duration + TimeSpan.FromMilliseconds(75));
+                await editor.Dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
+                Check(panel.IsOpen && panel.Visibility == Visibility.Visible && closed == 0 && ReferenceEquals(FocusManager.GetFocusedElement(), input),
+                    "The reopened panel remains logically open and focused after the old animation duration without a stale Closed event.");
+                editor.TestEscape();
+                await UntilAsync(() => closed == 1 && !panel.IsOpen && panel.Visibility == Visibility.Collapsed,
+                    "A later independent close still completes once after rapid reopening.");
+            }
+            finally
+            {
+                panel.Closed -= Closed;
+                panel.AnimationDuration = duration;
+                panel.Retire();
+            }
+        }
+
+        editor.ShowFindAndReplaceControl(showReplaceBar: false);
+        var find = editor.TestFindControl;
+        var findPanel = editor.TestFindNotification;
+        var findDuration = findPanel.AnimationDuration;
+        Task searchWork = null;
+        try
+        {
+            await UntilAsync(() => findPanel.IsOpen && find.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "The real Find input is ready for the delayed-focus race.");
+            findPanel.AnimationDuration = TimeSpan.FromMinutes(1);
+            find.TestFindInput.Text = "cat";
+            await editor.WaitForDocumentOperationsAsync();
+            editor.TestNativeCore.SetTextSelectionPosition(0, 3);
+            searchWork = HandleFindButtonAsync(editor, find.TestFindInput,
+                new FindAndReplaceEventArgs(new SearchContext("cat", matchCase: true, matchWholeWord: true),
+                    string.Empty, FindAndReplaceMode.FindOnly));
+            Check(Selected(editor, 16, 19) && !searchWork.IsCompleted,
+                "The production input handler reaches its real 10ms refocus delay after synchronous literal search.");
+            editor.ShowGoToControl();
+            var goTo = editor.TestGoToControl;
+            Check(!findPanel.IsOpen && findPanel.Visibility == Visibility.Visible && editor.TestGoToNotification.IsOpen &&
+                ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
+                "Switching to Go To transfers focus while Find remains visually present only for its closing animation.");
+            await searchWork.WaitAsync(TimeSpan.FromSeconds(15));
+            Check(editor.TestGoToNotification.IsOpen && !findPanel.IsOpen && ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
+                "Completion of the actual delayed Find handler cannot steal focus back into its logically closing bar.");
+            editor.TestEscape();
+            Check(!editor.TestGoToNotification.IsOpen,
+                "Escape targets the logically open Go To panel even while an older Find close remains visually visible.");
+        }
+        finally
+        {
+            findPanel.Retire();
+            editor.TestGoToNotification?.Retire();
+            findPanel.AnimationDuration = findDuration;
+            if (searchWork != null) await searchWork.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        editor.ShowFindAndReplaceControl(showReplaceBar: false);
+        try
+        {
+            await UntilAsync(() => findPanel.IsOpen && find.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "Find must reopen before the actual Find All transition fixture.");
+            find.TestRegex.IsChecked = false;
+            find.TestMatchCase.IsChecked = true;
+            find.TestWholeWord.IsChecked = true;
+            find.TestOptionsChanged();
+            find.TestFindInput.Text = "cat";
+            NotepadsIntegrationTests.FeatureUI.Invoke(NotepadsIntegrationTests.FeatureUI.Named<MenuFlyoutItem>(find, "FindAllButton"));
+            await UntilAsync(() => editor.TestFindAllVisible && editor.TestFindAllList.Items.Count == 2 &&
+                editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem item && item.FocusState == FocusState.Pointer,
+                "The production Find All menu must publish and focus its actual populated results before switching panels.");
+            findPanel.AnimationDuration = TimeSpan.FromMinutes(1);
+            editor.ShowGoToControl();
+            Check(!findPanel.IsOpen && findPanel.Visibility == Visibility.Visible && !editor.TestFindAllVisible &&
+                editor.TestFindAllList.ItemsSource == null && !editor.TestSearchPending && editor.TestGoToNotification.IsOpen &&
+                ReferenceEquals(FocusManager.GetFocusedElement(), editor.TestGoToControl.TestInput),
+                "Go To synchronously clears Find All and search state while the Find bar is still visually closing.");
+            editor.TestEscape();
+            Check(!editor.TestGoToNotification.IsOpen && !editor.TestFindAllVisible,
+                "The first Escape closes Go To instead of being intercepted by Find All during the old Find close animation.");
+        }
+        finally
+        {
+            editor.HideFindAndReplaceControl();
+            findPanel.Retire();
+            editor.TestGoToNotification?.Retire();
+            findPanel.AnimationDuration = findDuration;
+        }
+        log.AppendLine("PASS: actual Find/Go To rapid closing-phase reopen survives the old timer; delayed Find focus and Escape respect the logically active panel.");
+        log.AppendLine("PASS: actual Find All menu/results to Go To synchronously clears search UI, so one Escape closes Go To during Find's visible close animation.");
     }
 
     private static async Task CheckPanelCloseAcrossTabsAsync(FeatureTestHost host, TextEditor editor, StringBuilder log)
@@ -220,11 +420,17 @@ internal static class EditingUiTests
                         try { editor.TestEscape(); }
                         finally { panel.Closing -= CancelClose; }
                     }
+                    var draft = isFind ? "cat draft preserved" : "3";
+                    input.Text = draft;
+                    editor.TestNativeCore.Focus(FocusState.Programmatic);
                     await SwitchAwayAsync();
                     Check(closed == 0 && panel.Visibility == Visibility.Visible,
                         "Unloading an open panel or a cancelled close must preserve its open state.");
                     host.Core.SwitchTo(originalTab);
                     await UntilAsync(() => editor.IsLoaded && panel.IsLoaded, "Returning must reattach the same panel.");
+                    await editor.Dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
+                    Check(input.Text == draft && panel.IsOpen && editor.TestNativeCore.TestFeatureNative.Focus,
+                        "Tab return alone preserves the panel draft and the host's editor focus before any explicit Open command.");
                     Open();
                     await UntilAsync(() => ReferenceEquals(FocusManager.GetFocusedElement(), input),
                         "A preserved panel must remain focusable after returning.");

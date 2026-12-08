@@ -49,20 +49,17 @@ public sealed partial class TextEditor
 
     private async Task<bool> InitiateFindAndReplaceAsync(FindAndReplaceEventArgs request)
     {
+        if (!CanExecuteSourceCommand || request?.SearchContext == null || string.IsNullOrEmpty(request.SearchContext.SearchText))
+            return false;
         ClearMarkdownSearch();
         CancelSearch();
-        if (_disposed || !TextEditorCore.IsEnabled || Mode != TextEditorMode.Editing ||
-            request.SearchContext == null || string.IsNullOrEmpty(request.SearchContext.SearchText))
-        {
-            return false;
-        }
 
         _markdownSearchContext = request.SearchContext;
         if (request.FindAndReplaceMode != FindAndReplaceMode.FindAll) ClearFindAllResults();
         var version = _searchRequestVersion;
         using var cancellation = new CancellationTokenSource();
         _searchCancellation = cancellation;
-        if (FindAndReplacePlaceholder?.Visibility == Visibility.Visible)
+        if (FindAndReplacePlaceholder?.IsOpen == true)
             _lastSearchContext = request.SearchContext;
 
         var result = new EditorSearchResult { Status = EditorSearchStatus.Canceled };
@@ -72,7 +69,7 @@ public sealed partial class TextEditor
             if (request.FindAndReplaceMode == FindAndReplaceMode.FindAll) BeginFindAll(request.SearchContext);
             await _documentOperations.RunAsync(async token =>
             {
-                if (_disposed || version != _searchRequestVersion || Mode != TextEditorMode.Editing) return;
+                if (!CanExecuteSourceCommand || version != _searchRequestVersion) return;
                 var previous = request.SearchDirection == SearchDirection.Previous;
                 switch (request.FindAndReplaceMode)
                 {
@@ -106,7 +103,16 @@ public sealed partial class TextEditor
                 (allResults == null || result.Status is not (EditorSearchStatus.Found or EditorSearchStatus.NotFound))) InvalidateFindAll();
         }
 
-        if (_disposed || cancellation.IsCancellationRequested || version != _searchRequestVersion) return false;
+        Task completionWait = null;
+        BeforeSearchResultPresentation(ref completionWait);
+        if (completionWait != null) await completionWait;
+        if (!CanExecuteSourceCommand || cancellation.IsCancellationRequested || version != _searchRequestVersion)
+        {
+            // A completed Find All still owns its running marker even when the
+            // presentation gate refuses the result. Retire that bookkeeping.
+            if (_findAllRunning && version == _searchRequestVersion) InvalidateFindAll();
+            return false;
+        }
         if (allResults != null && result.Status is EditorSearchStatus.Found or EditorSearchStatus.NotFound)
         {
             ShowFindAllResults(allResults, request.SearchContext);
@@ -130,4 +136,6 @@ public sealed partial class TextEditor
         NotificationCenter.Instance.PostNotification(message, 2000);
         return false;
     }
+
+    partial void BeforeSearchResultPresentation(ref Task wait);
 }

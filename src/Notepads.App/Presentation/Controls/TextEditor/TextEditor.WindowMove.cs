@@ -35,10 +35,8 @@ public sealed partial class TextEditor
         {
             await RunDocumentOperationAsync(async token =>
             {
-                var enabled = TextEditorCore.IsEnabled;
-                var viewEnabled = IsEnabled;
-                IsEnabled = false; // Includes the diff panes, not just the hidden source editor.
-                TextEditorCore.IsEnabled = false;
+                using var viewInputDisable = _inputDisableState.Acquire(); // Includes the diff panes.
+                using var coreInputDisable = TextEditorCore.AcquireInputDisable();
                 try
                 {
                     using var capture = TextEditorCore.BeginWindowMove();
@@ -52,11 +50,15 @@ public sealed partial class TextEditor
                 {
                     _windowMoveActive = false;
                     TextEditorCore.EndWindowMove();
+                    viewInputDisable.Dispose();
+                    coreInputDisable.Dispose();
                     if (!_disposed)
                     {
-                        IsEnabled = viewEnabled;
-                        TextEditorCore.IsEnabled = enabled;
-                        if (_deferredMoveLogEntry && IsLoaded) TextEditorCore.TryInsertNewLogEntry();
+                        if (_deferredMoveLogEntry && IsLoaded)
+                        {
+                            _presentationLogHandled = true;
+                            TextEditorCore.TryInsertNewLogEntry();
+                        }
                     }
                     _deferredMoveLogEntry = false;
                 }

@@ -58,7 +58,11 @@ public sealed partial class TextEditorCore
             if (!_disposed && pending != null)
                 foreach (var apply in pending.Values) apply();
         }
-        finally { NotifyMarkdownAvailabilityChanged(); }
+        finally
+        {
+            NotifyMarkdownAvailabilityChanged();
+            QueueReadingAids();
+        }
     }
 
     // Called on the UI thread inside each external-settings dispatch. Coalesce by

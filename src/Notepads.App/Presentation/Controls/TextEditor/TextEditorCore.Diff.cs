@@ -23,6 +23,8 @@ public sealed partial class TextEditorCore
     private long _diffHighlightRow;
     private long _diffHighlightCount;
     private int _diffHighlightColor;
+    internal Func<bool> DiffOwnerCommandAdmission { get; set; }
+    private bool IsDiffOwnerAdmitted => !_diffPreview || DiffOwnerCommandAdmission?.Invoke() != false;
     internal event EventHandler ViewportChanged;
     internal event EventHandler ScrollStarted;
     internal void CancelScrollAnimation() => _view.CancelScrollAnimation();
@@ -107,6 +109,18 @@ public sealed partial class TextEditorCore
 
     internal void SetDiffViewport(long row, double leadingOffset, double rowOffset = 0) => _view.SetDisplayViewport(row, leadingOffset, rowOffset);
 
-    internal void CopyDiffSelection() => Native.Copy();
-    internal void SelectDiffDocument() => Native.SelectAll();
+    internal void CopyDiffSelection()
+    {
+        if (!CanSelect) return;
+        var handled = false;
+        BeforeCopyDiffSelection(ref handled);
+        if (!handled) Native.Copy();
+    }
+
+    partial void BeforeCopyDiffSelection(ref bool handled);
+
+    internal void SelectDiffDocument()
+    {
+        if (CanSelect) Native.SelectAll();
+    }
 }

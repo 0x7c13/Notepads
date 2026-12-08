@@ -50,6 +50,7 @@ public sealed partial class TextEditor
 
     private bool HandleMarkdownPreviewCommand(VirtualKey key, VirtualKeyModifiers modifiers)
     {
+        if (!CanExecuteSourceCommand) return false;
         if (key == VirtualKey.F3 && modifiers is VirtualKeyModifiers.None or VirtualKeyModifiers.Shift)
         {
             if (string.IsNullOrEmpty(_lastSearchContext?.SearchText)) ShowFindAndReplaceControl(false);
@@ -64,7 +65,7 @@ public sealed partial class TextEditor
     internal bool TryGetMarkdownScrollSync(out bool enabled)
     {
         enabled = true;
-        if (_disposed || Mode != TextEditorMode.Editing || !TextEditorCore.IsEnabled ||
+        if (!CanExecuteSourceCommand ||
             !IsMarkdownPreviewSupported || !_isContentPreviewPanelOpened ||
             _markdownPreview is not { IsExtensionEnabled: true } preview) return false;
         enabled = preview.FollowSource;
@@ -79,6 +80,7 @@ public sealed partial class TextEditor
 
     private void ToggleMarkdownPreview()
     {
+        if (!CanExecuteSourceCommand) return;
         if (_isContentPreviewPanelOpened) CloseSplitView(retainMarkdownForReopen: true);
         else SetMarkdownPreviewOpen(true);
     }
@@ -101,7 +103,7 @@ public sealed partial class TextEditor
             return;
         }
         if (_isContentPreviewPanelOpened) return;
-        if (!IsMarkdownPreviewSupported || !TextEditorCore.IsEnabled || Mode != TextEditorMode.Editing) return;
+        if (!IsMarkdownPreviewSupported || !TextEditorCore.IsInputEnabled || Mode != TextEditorMode.Editing) return;
         FindName(nameof(SplitPanel));
         FindName(nameof(GridSplitter));
         MarkdownExtensionView extension = null;

@@ -118,12 +118,12 @@ internal static class IndentationTests
         using (var cancellation = new CancellationTokenSource())
         {
             var conversion = core.ConvertIndentationAsync(true, Guid.NewGuid(), cancellation.Token);
-            Check(!core.IsEnabled, "Conversion disables editing before its first asynchronous boundary.");
+            Check(!core.IsInputEnabled && !core.TestInputGate.IsEnabled, "Conversion disables editing before its first asynchronous boundary.");
             core.TypeText("blocked input");
             cancellation.Cancel();
             try { await conversion; throw new InvalidOperationException("Conversion ignored cancellation."); }
             catch (OperationCanceledException) { }
-            Check(core.IsEnabled && core.GetText() == spaces && !core.CanUndo && !native.ReadOnly,
+            Check(core.IsInputEnabled && core.GetText() == spaces && !core.CanUndo && !native.ReadOnly,
                 "Cancellation retains the original bytes and undo history, restores input, and releases the read lease.");
         }
         native.ReadOnly = true;

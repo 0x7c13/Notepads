@@ -25,11 +25,16 @@ public sealed partial class TextEditor
 
     private void RestoreIndentationOverride(int value) => TextEditorCore.SetIndentationOverride(value);
 
-    public Task ConvertIndentationAsync(bool useTabs) => RunDocumentOperationAsync(async cancellation =>
+    public Task ConvertIndentationAsync(bool useTabs)
     {
-        if (!CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return;
-        await TextEditorCore.ConvertIndentationAsync(useTabs, DocumentOwnerId, cancellation);
-    });
+        // Reject before RunDocumentOperationAsync can cancel an existing search.
+        if (!CanExecuteSourceCommand || !CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return Task.CompletedTask;
+        return RunDocumentOperationAsync(async cancellation =>
+        {
+            if (!CanExecuteSourceCommand || !CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return;
+            await TextEditorCore.ConvertIndentationAsync(useTabs, DocumentOwnerId, cancellation);
+        });
+    }
 
     private void OnIndentationChanged(object sender, EventArgs args) => IndentationChanged?.Invoke(this, EventArgs.Empty);
     private void OnIndentationOverrideChanged(object sender, EventArgs args) => IndentationOverrideChanged?.Invoke(this, EventArgs.Empty);

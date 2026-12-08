@@ -4,9 +4,13 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 using Notepads.Features.Documents.FileTypes;
 using Notepads.Infrastructure.Diagnostics;
+using Notepads.Infrastructure.Threading;
 using Notepads.Presentation.Theming;
+using Windows.Foundation;
 using Windows.UI.Core;
 using WinUIEditor;
 
@@ -16,6 +20,11 @@ public sealed partial class TextEditorCore
 {
     private SyntaxLanguageProfile _syntaxProfile;
     private string _syntaxProfileKey;
+    private SyntaxLanguageProfile _desiredSyntaxProfile;
+    private string _desiredSyntaxProfileKey;
+    private bool _syntaxInstallPending;
+    private bool _installingSyntaxProfile;
+    private int _nativeLexerOperations;
     private bool _languageDetectionQueued;
     private EditorSyntaxPauseReason _syntaxPauseReason;
     internal event EventHandler LanguageDetectionRequested;
@@ -26,10 +35,14 @@ public sealed partial class TextEditorCore
     {
         _language = language;
         var profileKey = language.Id + (fileName?.EndsWith(".jsonc", StringComparison.OrdinalIgnoreCase) == true ? ":jsonc" : string.Empty);
-        if (_syntaxProfileKey == profileKey) return;
-        _syntaxProfileKey = profileKey;
-        _syntaxProfile = SyntaxLanguageProfile.Create(language.Id, fileName);
-        if (!_settingText) InstallSyntaxProfile();
+        if (_desiredSyntaxProfileKey != profileKey)
+        {
+            _desiredSyntaxProfile = SyntaxLanguageProfile.Create(language.Id, fileName);
+            _desiredSyntaxProfileKey = profileKey;
+            _syntaxInstallPending = true;
+        }
+        if (_syntaxProfileKey != profileKey) _syntaxInstallPending = true;
+        if (!_settingText && _syntaxInstallPending) InstallSyntaxProfile();
     }
 
     internal string GetLanguageDetectionSample()
@@ -44,14 +57,78 @@ public sealed partial class TextEditorCore
 
     private void InstallSyntaxProfile()
     {
-        if (_disposed || _syntaxProfile == null) return;
-        Native.SetLexerLanguage(_syntaxProfile.Lexer, _syntaxProfile.Keywords,
-            _syntaxProfile.PropertyNames, _syntaxProfile.PropertyValues);
-        // A lexer reset can preserve all style bytes (e.g. plain text), so it
-        // must invalidate the cached pair even without a ChangeStyle event.
-        InvalidateBraceStyles();
-        ApplySyntaxColors();
-        UpdateSyntaxStatus();
+        if (_disposed || _desiredSyntaxProfile == null) return;
+        _syntaxInstallPending = true;
+        // Regex and undoable stream replacement own native style storage until
+        // actual WinRT completion. Ordinary readers and read-only documents do not.
+        if (_nativeLexerOperations != 0 || _installingSyntaxProfile) return;
+        _installingSyntaxProfile = true;
+        try
+        {
+            do
+            {
+                var profile = _desiredSyntaxProfile;
+                var key = _desiredSyntaxProfileKey;
+                _syntaxInstallPending = false;
+                try
+                {
+                    BeforeSyntaxProfileInstallation();
+                    Native.SetLexerLanguage(profile.Lexer, profile.Keywords, profile.PropertyNames, profile.PropertyValues);
+                }
+                catch { _syntaxInstallPending = true; throw; }
+                // These caches describe the installed lexer, not a request that
+                // native code rejected or a newer request from a reentrant event.
+                _syntaxProfile = profile;
+                _syntaxProfileKey = key;
+                SyntaxProfileInstalled();
+                if (_disposed) return;
+                InvalidateBraceStyles();
+                ApplySyntaxColors();
+                UpdateSyntaxStatus();
+            } while (_syntaxInstallPending && !_disposed && _nativeLexerOperations == 0);
+        }
+        finally { _installingSyntaxProfile = false; }
+    }
+
+    partial void BeforeSyntaxProfileInstallation();
+    partial void SyntaxProfileInstalled();
+
+    private Task<EditorSearchResult> RunNativeRegexAsync(Func<IAsyncOperation<EditorSearchResult>> start,
+        CancellationToken cancellation) =>
+        RunNativeLexerOperationAsync(() => start().AsCompletionTask(cancellation));
+
+    private Task RunNativeLexerOperationAsync(Func<Task> start) =>
+        RunNativeLexerOperationAsync(async () => { await start(); return true; });
+
+    private async Task<T> RunNativeLexerOperationAsync<T>(Func<Task<T>> start)
+    {
+        ++_nativeLexerOperations; // Admit before the native factory can publish callbacks.
+        Exception failure = null;
+        try { return await start(); }
+        catch (Exception error) { failure = error; throw; }
+        finally
+        {
+            // The supplied task must drain actual native completion, including
+            // cancellation, before deferred style storage can be changed.
+            if (--_nativeLexerOperations == 0) DrainDeferredNativePresentation(failure);
+        }
+    }
+
+    private void DrainDeferredNativePresentation(Exception operationFailure = null, bool installPendingSyntax = true)
+    {
+        if (_disposed || _settingText || _nativeLexerOperations != 0) return;
+        try
+        {
+            if (installPendingSyntax && _syntaxInstallPending) InstallSyntaxProfile();
+            else UpdateSyntaxStatus();
+        }
+        catch (Exception error) when (operationFailure != null)
+        {
+            // Keep the original load/search failure. InstallSyntaxProfile retains
+            // the desired request if its independent installation also fails.
+            LoggingService.LogError($"[{nameof(TextEditorCore)}] Deferred syntax installation failed after native work failed: {error.Message}");
+        }
+        finally { QueueReadingAids(); }
     }
 
     internal void RetrySyntaxHighlighting()

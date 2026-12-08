@@ -16,6 +16,7 @@ using Notepads.Features.Sessions.Contracts;
 using Notepads.Features.Sessions.Contracts.Legacy;
 using Notepads.Features.Sessions.Recovery;
 using Notepads.Presentation.Controls.Dialog;
+using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Theming;
 using Notepads.Presentation.Views.MainPage;
@@ -283,14 +284,44 @@ internal static partial class WorkspaceShutdownTests
     private static async Task VerifyEditorPreferencePresentationAsync()
     {
         await using var host = await FeatureTestHost.CreateAsync();
+        var core = ((TextEditor)host.Core.GetSelectedReadyEditor()).TestNativeCore;
+        var font = ApplicationPreferences.EditorFontFamily;
+        var size = ApplicationPreferences.EditorFontSize;
+        var style = ApplicationPreferences.EditorFontStyle;
+        var weight = ApplicationPreferences.EditorFontWeight;
+        var wrap = ApplicationPreferences.EditorDefaultWordWrap;
+        var numbers = ApplicationPreferences.EditorDisplayLineNumbers;
+        var highlight = ApplicationPreferences.EditorDisplayLineHighlighter;
+        var aids = ApplicationPreferences.EditorReadingAids;
         var status = ApplicationPreferences.ShowStatusBar;
         try
         {
+            ApplicationPreferences.EditorFontFamily = "Arial";
+            ApplicationPreferences.EditorFontSize = 22;
+            ApplicationPreferences.EditorFontStyle = FontSlant.Italic;
+            ApplicationPreferences.EditorFontWeight = 700;
+            ApplicationPreferences.EditorDefaultWordWrap = true;
+            ApplicationPreferences.EditorDisplayLineNumbers = false;
+            ApplicationPreferences.EditorDisplayLineHighlighter = false;
+            ApplicationPreferences.EditorReadingAids = ReadingAids.Whitespace;
             ApplicationPreferences.ShowStatusBar = false;
-            await Task.Run(() => host.Page.TestStatusVisibilityEvent(true));
-            await host.Page.Dispatcher.CallOnUIThreadAsync(() => { });
-            Check(!host.Page.TestStatusBarVisible,
-                "Background status notifications apply latest preferences instead of their stale event payloads.");
+            await Task.Run(() => { core.TestStalePreferenceEvents(); host.Page.TestStatusVisibilityEvent(true); });
+            await core.Dispatcher.CallOnUIThreadAsync(() => { });
+            Check(core.FontFamily.Source == "Arial" && core.FontSize == 22 && core.FontStyle == Windows.UI.Text.FontStyle.Italic &&
+                core.FontWeight.Weight == 700 && core.TextWrapping != TextWrapping.NoWrap && !core.DisplayLineNumbers &&
+                !core.DisplayLineHighlighter && !host.Page.TestStatusBarVisible,
+                "Background editor/status notifications apply latest preferences instead of their stale event payloads.");
+
+            var capture = core.BeginWindowMove();
+            try
+            {
+                ApplicationPreferences.EditorFontSize = 31;
+                core.TestFontSizePreferenceEvent(9);
+                await core.Dispatcher.CallOnUIThreadAsync(() => { });
+                ApplicationPreferences.EditorFontSize = 33;
+            }
+            finally { capture.Dispose(); core.EndWindowMove(); }
+            Check(core.FontSize == 33, "A coalesced preference reads the latest value when its move reservation releases.");
 
             host.Page.TestBindPresentation();
             ApplicationPreferences.ShowStatusBar = true;
@@ -303,6 +334,14 @@ internal static partial class WorkspaceShutdownTests
         }
         finally
         {
+            ApplicationPreferences.EditorFontFamily = font;
+            ApplicationPreferences.EditorFontSize = size;
+            ApplicationPreferences.EditorFontStyle = style;
+            ApplicationPreferences.EditorFontWeight = weight;
+            ApplicationPreferences.EditorDefaultWordWrap = wrap;
+            ApplicationPreferences.EditorDisplayLineNumbers = numbers;
+            ApplicationPreferences.EditorDisplayLineHighlighter = highlight;
+            ApplicationPreferences.EditorReadingAids = aids;
             ApplicationPreferences.ShowStatusBar = status;
             host.Page.TestBindPresentation();
         }

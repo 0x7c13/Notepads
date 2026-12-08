@@ -20,12 +20,16 @@ public sealed partial class TextEditor
         Justification = "The document coordinator owns preparing generations; CloseSideBySideDiffViewer disposes ready generations, including shutdown.")]
     private DiffGeneration _diffGeneration;
 
+    private bool IsDiffPresentationReady => Mode == TextEditorMode.DiffPreview &&
+        _diffGeneration is { Preparing: false } generation &&
+        ReferenceEquals(DiffPresenter.Content, generation.Viewer);
+
     private sealed partial class DiffGeneration : IDisposable
     {
         public CancellationTokenSource Cancellation { get; }
-        public SideBySideDiffViewer Viewer { get; } = new();
+        public SideBySideDiffViewer Viewer { get; }
         public bool Preparing { get; set; } = true;
-        public bool PreviousEnabled { get; }
+        public IDisposable InputDisable { get; }
         public int? SourceDocumentLine { get; }
         public int SourceSubLine { get; }
         public double SourceHorizontalOffset { get; }
@@ -33,8 +37,6 @@ public sealed partial class TextEditor
         public double SourceRowOffset { get; }
         public DiffGeneration(TextEditorCore source, CancellationToken lifetime)
         {
-            Cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-            PreviousEnabled = source.IsEnabled;
             // Diff zoom changes the hidden source's metrics. Retain the same
             // document anchor and leading-edge DIPs used by session restoration,
             // rather than display rows and physical pixels from the old layout.
@@ -45,18 +47,49 @@ public sealed partial class TextEditor
             SourceHorizontalOffset = horizontal;
             SourceVerticalOffset = vertical;
             SourceRowOffset = source.FirstVisibleRowOffset;
+            IDisposable inputDisable = null;
+            CancellationTokenSource cancellation = null;
+            SideBySideDiffViewer viewer = null;
+            try
+            {
+                // Reject input admission before constructing either globally
+                // subscribed diff core. Own every completed construction until
+                // the generation can be published by its caller.
+                InputDisable = inputDisable = source.AcquireInputDisable();
+                Cancellation = cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+                Viewer = viewer = new SideBySideDiffViewer();
+                AfterViewerCreated(viewer);
+            }
+            catch
+            {
+                try { viewer?.Dispose(); }
+                finally
+                {
+                    try { cancellation?.Dispose(); }
+                    finally { inputDisable?.Dispose(); }
+                }
+                throw;
+            }
         }
+        static partial void AfterViewerCreated(SideBySideDiffViewer viewer);
+
         public void Dispose()
         {
             try { Viewer.Dispose(); }
-            finally { Cancellation.Dispose(); }
+            finally
+            {
+                try { InputDisable.Dispose(); }
+                finally { Cancellation.Dispose(); }
+            }
         }
     }
 
-    public async Task OpenSideBySideDiffViewerAsync()
+    public Task OpenSideBySideDiffViewerAsync() => OpenSideBySideDiffViewerAsync(requireSourceAdmission: false);
+
+    private async Task OpenSideBySideDiffViewerAsync(bool requireSourceAdmission)
     {
-        if (_disposed || _windowMoveActive) return;
-        try { await PrepareDiffPreviewAsync(); }
+        if (_disposed || _windowMoveActive || (requireSourceAdmission && !CanExecuteSourceCommand)) return;
+        try { await PrepareDiffPreviewAsync(requireSourceAdmission); }
         catch (OperationCanceledException) when (_disposed) { }
         catch (ObjectDisposedException) when (_disposed) { }
         catch (Exception exception)
@@ -66,9 +99,10 @@ public sealed partial class TextEditor
         }
     }
 
-    private Task PrepareDiffPreviewAsync() => RunDocumentOperationAsync(async cancellation =>
+    private Task PrepareDiffPreviewAsync(bool requireSourceAdmission) => RunDocumentOperationAsync(async cancellation =>
     {
-        if (_disposed || _windowMoveActive || _diffGeneration != null || LastSavedSnapshot == null) return;
+        if (_disposed || _windowMoveActive || _diffGeneration != null || LastSavedSnapshot == null ||
+            (requireSourceAdmission && !CanExecuteSourceCommand)) return;
         if (!TextEditorCore.IsDocumentModified)
         {
             NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("DiffViewer_NoChanges"), 2500);
@@ -82,7 +116,7 @@ public sealed partial class TextEditor
         try
         {
             if (preview != null) preview.IsExtensionEnabled = false;
-            TextEditorCore.IsEnabled = false;
+            generation.Viewer.OwnerCommandAdmission = () => CanExecuteDiffCommand && ReferenceEquals(_diffGeneration, generation);
             generation.Viewer.CloseRequested += DiffViewer_CloseRequested;
             generation.Viewer.ZoomChanged += DiffViewer_ZoomChanged;
             var prepared = await generation.Viewer.PrepareAsync(baseline, TextEditorCore,
@@ -109,6 +143,9 @@ public sealed partial class TextEditor
             Mode = TextEditorMode.DiffPreview;
             ApplyFindAllHeight();
             published = true;
+            // Publishing retains the source fence, so no release event can
+            // replay a Loaded admission or resume current-view polling for us.
+            QueueInputPresentation();
             generation.Viewer.FocusEditor();
         }
         catch (OperationCanceledException) when (generation.Cancellation.IsCancellationRequested) { }
@@ -123,10 +160,10 @@ public sealed partial class TextEditor
             {
                 if (ReferenceEquals(_diffGeneration, generation)) CloseSideBySideDiffViewer();
                 generation.Preparing = false;
+                QueueInputPresentation();
                 generation.Dispose();
                 if (!_disposed)
                 {
-                    TextEditorCore.IsEnabled = generation.PreviousEnabled;
                     RestoreDiffSourceViewport(generation);
                     if (preview != null && ReferenceEquals(preview, _markdownPreview))
                         preview.IsExtensionEnabled = true;
@@ -149,11 +186,13 @@ public sealed partial class TextEditor
         EditorRowDefinition.Height = new GridLength(1, GridUnitType.Star);
         Mode = TextEditorMode.Editing;
         ApplyFindAllHeight();
+        // A nested source owner can outlive this generation; reconcile the
+        // visible mode even when retiring the diff produces no native DP edge.
+        QueueInputPresentation();
         if (generation.Preparing) return; // Its coordinator operation drains and disposes it.
         generation.Dispose();
         if (!_disposed)
         {
-            TextEditorCore.IsEnabled = generation.PreviousEnabled;
             RestoreDiffSourceViewport(generation);
         }
     }
@@ -166,15 +205,24 @@ public sealed partial class TextEditor
         TextEditorCore.Focus(FocusState.Programmatic);
     }
 
-    private void DiffViewer_CloseRequested(object sender, EventArgs args) => CloseSideBySideDiffViewer();
+    private void DiffViewer_CloseRequested(object sender, EventArgs args)
+    {
+        if (CanExecuteDiffCommand && ReferenceEquals(_diffGeneration?.Viewer, sender))
+            CloseSideBySideDiffViewer();
+    }
     private void DiffViewer_ZoomChanged(object sender, double zoom)
     {
         if (!_windowMoveActive) TextEditorCore.SetFontZoomFactor(zoom);
     }
     public async Task ToggleDiffPreviewAsync()
     {
-        if (_windowMoveActive) return;
-        if (_diffGeneration != null) CloseSideBySideDiffViewer();
-        else await OpenSideBySideDiffViewerAsync();
+        if (_diffGeneration != null)
+        {
+            if (!CanExecuteOuterCommand) return;
+            CloseSideBySideDiffViewer();
+            return;
+        }
+        if (!CanExecuteSourceCommand) return;
+        await OpenSideBySideDiffViewerAsync(requireSourceAdmission: true);
     }
 }

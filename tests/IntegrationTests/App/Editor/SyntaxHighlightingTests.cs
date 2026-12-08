@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Notepads.Features.Documents.FileTypes;
 using Notepads.Features.Documents.Storage;
+using Notepads.Infrastructure.Threading;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Theming;
 using Windows.UI.Xaml;
@@ -149,6 +150,7 @@ internal static class SyntaxHighlightingTests
         Check(native.StyleGetFore(5) == dark && native.EndStyled == styledBeforeZoom, "zoom keeps palette and lexer progress");
 
         CheckAdmission(native);
+        await CheckRegexPublicationAsync(native);
         await CheckWrappedLanguageChangeAsync(core, native);
         Checkpoint("Streamed replacement");
         await CheckStreamedReplacementAsync(core, native);
@@ -188,6 +190,9 @@ internal static class SyntaxHighlightingTests
         native.WrapMode = WinUIEditor.Wrap.None;
         Checkpoint("Optional style allocation failures");
         await CheckStyleAllocationFailureAsync(core, native);
+        await CheckStyleFailureLatchAsync(core, native);
+        await CheckRegexStyleFailureAsync(core, native);
+        await NotepadsIntegrationTests.ManagedRegexSyntaxTests.CheckPostCommitSyntaxStatusAsync(core);
         log.AppendLine("PASS: optional style allocation failures preserve text, undo/redo and explicit recovery.");
         Checkpoint("Optional lexer allocation failures");
         await CheckLexerAllocationFailureAsync(core, native);
@@ -235,12 +240,98 @@ internal static class SyntaxHighlightingTests
         native.Redo();
         Check(core.GetText().EndsWith("  ", StringComparison.Ordinal), "memory fallback retains redo");
 
+        var reloadInstallsBefore = core.TestSyntaxInstallCount;
         await core.LoadBaselineAsync(baseline, false);
         Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.None, "complete reload retries optional syntax memory");
+        Check(core.TestSyntaxInstallCount == reloadInstallsBefore + 1 && core.SyntaxPauseReason == WinUIEditor.EditorSyntaxPauseReason.None,
+            "A complete reload makes one legitimate retry of its preexisting memory pause.");
+        var preservedPauseBefore = native.SyntaxHighlightingPauseReason;
+        var preservedInstallsBefore = core.TestSyntaxInstallCount;
         native.PrivateLexerCall(FailStyleAllocation, 1);
         await core.LoadBaselineAsync(baseline, true);
+        var preservedPause = native.SyntaxHighlightingPauseReason;
+        var preservedUndo = native.CanUndo();
+        var preservedBytes = native.Length;
+        var preservedOptions = native.DocumentOptions;
+        var preservedManagedPause = core.SyntaxPauseReason;
+        var preservedPending = core.TestSyntaxInstallPending;
+        var preservedInstalls = core.TestSyntaxInstallCount;
+        var preservedText = core.GetText();
         Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory && native.CanUndo() && core.GetText() == "{\"ok\":true}\r",
-            "post-publication style allocation failure preserves a successful replacement and undo");
+            $"post-publication style allocation failure preserves a successful replacement and undo: beforePause={preservedPauseBefore}, nativePause={preservedPause}, canUndo={preservedUndo}, textMatches={preservedText == "{\"ok\":true}\r"}, utf16Length={preservedText.Length}, documentBytes={preservedBytes}, options={preservedOptions}, managedPause={preservedManagedPause}, pending={preservedPending}, installs={preservedInstallsBefore}->{preservedInstalls}");
+        Check(preservedManagedPause == WinUIEditor.EditorSyntaxPauseReason.Memory && !preservedPending &&
+            preservedInstalls == preservedInstallsBefore,
+            "A fresh post-publication memory pause is reported by managed completion without an unrequested second style allocation.");
+        core.RetrySyntaxHighlighting();
+    }
+
+    private static Task CheckStyleFailureLatchAsync(TextEditorCore core, WinUIEditor.Editor native)
+    {
+        var profile = SyntaxLanguageProfile.Create("json", "sample.json");
+        core.SetSyntaxLanguage(DocumentLanguages.Find("json"), "sample.json");
+        native.SetText("{\"ok\":true}");
+        native.SetLexerLanguage(string.Empty, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>());
+        try
+        {
+            native.PrivateLexerCall(FailStyleAllocation, 1);
+            Configure(native, profile);
+            Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory &&
+                (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+                "The latch fixture first reaches a real optional storage allocation failure");
+        }
+        finally { native.PrivateLexerCall(FailStyleAllocation, 0); }
+        native.SetText(new string('x', 65537));
+        Configure(native, profile);
+        Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.LongLine &&
+            (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+            "A successful threshold pause replaces the old allocation failure instead of falsely latching Memory");
+        native.DeleteRange(4, native.Length - 4);
+        Check(native.GetText(native.Length) == "xxxx" && native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.None &&
+            (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0,
+            "The real threshold-paused lexer resumes automatically when the document becomes eligible");
+        core.RetrySyntaxHighlighting();
+        return Task.CompletedTask;
+    }
+
+    private static async Task CheckRegexStyleFailureAsync(TextEditorCore core, WinUIEditor.Editor native)
+    {
+        Configure(native, SyntaxLanguageProfile.Create("json", "sample.json"));
+        native.SetText("{\"ok\":true}");
+        var result = await native.ReplaceRegexAsync("true", false, "false", 0, false, true).AsCompletionTask(default);
+        Check(result.Status == WinUIEditor.EditorSearchStatus.Found && core.GetText() == "{\"ok\":false}",
+            "the style-policy fixture commits an actual syntax-enabled regex replacement");
+        native.SetSel(native.Length, native.Length);
+        try
+        {
+            native.PrivateLexerCall(FailStyleAllocation, 2);
+            native.PasteText(" ");
+            Check(core.GetText() == "{\"ok\":false} " && native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory &&
+                (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+                "regex replacement preserves optional style OOM fallback for the next real typing edit");
+        }
+        finally { native.PrivateLexerCall(FailStyleAllocation, 0); }
+
+        core.RetrySyntaxHighlighting();
+        native.SetText("{\"ok\":true}");
+        var operation = native.ReplaceRegexAsync("true", false, "false", 0, false, true);
+        try
+        {
+            Check(native.ReadOnly, "the in-flight regex owns its real byte/undo read lease before UI styling");
+            native.PrivateLexerCall(FailSyntaxAllocation, 6);
+            native.Colourise(0, -1);
+            Check(native.ReadOnly && native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory &&
+                (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+                "an actual lexer OOM drops optional storage while regex publication is still in flight");
+        }
+        finally
+        {
+            try { result = await operation.AsCompletionTask(default); }
+            finally { native.PrivateLexerCall(FailSyntaxAllocation, 0); }
+        }
+        Check(result.Status == WinUIEditor.EditorSearchStatus.Found && core.GetText() == "{\"ok\":false}" &&
+            native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory &&
+            (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) != 0,
+            "candidate publication cannot resurrect styles after an in-flight memory pause");
         core.RetrySyntaxHighlighting();
     }
 
@@ -264,17 +355,23 @@ internal static class SyntaxHighlightingTests
             native.Undo();
             Check(native.DocumentSequence == 2 && core.GetText() == "{\"ok\":true}\r",
                 "journal undo remains consistent after optional allocation failure");
+            var styleRetryInstalls = core.TestSyntaxInstallCount;
             native.PrivateLexerCall(FailStyleAllocation, 1);
             await core.LoadBaselineAsync(baseline, true);
             Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory && native.DocumentSequence == 3,
                 "optional post-publication failure does not interrupt replacement journal commit");
+            Check(core.TestSyntaxInstallCount == styleRetryInstalls + 1,
+                "A full load that began memory-paused still attempts its one explicit style retry.");
             // Points 1-5: shared state, factory, lex interface, keywords and properties.
             for (var point = 1; point <= 5; point++)
             {
+                var configurationInstalls = core.TestSyntaxInstallCount;
                 native.PrivateLexerCall(FailSyntaxAllocation, (ulong)point);
                 await core.LoadBaselineAsync(baseline, true);
                 Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.Memory && native.DocumentSequence == (ulong)(3 + point),
                     "complete optional configuration failure preserves journal commit at point " + point);
+                Check(core.TestSyntaxInstallCount == configurationInstalls + 1,
+                    "Each existing configuration fault is reached by one real full-load retry, rather than silently skipped: " + point);
             }
             using var checkpoint = native.AcquireJournalCheckpoint();
             await checkpoint.FlushAsync();
@@ -426,6 +523,52 @@ internal static class SyntaxHighlightingTests
         log.AppendLine($"  load+visible={initial} ms; initially styled={initialStyled} bytes.");
         log.AppendLine($"  distant scroll={scroll} ms; edit={edit} ms; app-memory delta={memoryDelta} bytes.");
         log.AppendLine("  No frame-rate/size guarantee.");
+    }
+
+    private static async Task CheckRegexPublicationAsync(WinUIEditor.Editor native)
+    {
+        var profile = SyntaxLanguageProfile.Create("json", "sample.json");
+        Configure(native, profile);
+        native.SetText(new string('x', 65537));
+        Check(native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.LongLine,
+            "regex publication starts from a paused document with no optional style storage");
+        var operation = native.ReplaceRegexAsync("^x+$", false, "{\"ok\":true}", 0, false, true);
+        var rejected = false;
+        var rejectedRaw = false;
+        var result = default(WinUIEditor.EditorSearchResult);
+        // The worker owns a read lease until its public operation completes.
+        // Always drain it before asserting admission or touching the document.
+        try
+        {
+            try { Configure(native, profile); }
+            catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { rejected = true; }
+            try { native.SetILexer(0); }
+            catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { rejectedRaw = true; }
+        }
+        finally { result = await operation.AsCompletionTask(default); }
+        Check(rejected, "an active regex read lease rejects changing lexer/style storage");
+        Check(rejectedRaw, "the raw lexer setter observes the same actual in-flight regex admission");
+        Check(result.Status == WinUIEditor.EditorSearchStatus.Found && native.GetText(native.Length) == "{\"ok\":true}" &&
+            native.SyntaxHighlightingPauseReason == WinUIEditor.EditorSyntaxPauseReason.None,
+            "regex Replace All publishes eligible short text from its paused source");
+        native.Colourise(0, -1);
+        Check(native.GetStyleAt(6) == 11,
+            "committed regex replacement restores actual token styles without reinstalling its language");
+
+        // The low-level control can use SCI_SETILEXER/manual styling without
+        // the optional SetLexerLanguage controller installed by TextEditorCore.
+        var rawView = new WinUIEditor.EditorBaseControl();
+        var raw = rawView.Editor;
+        raw.CodePage = 65001;
+        raw.SetText("abc");
+        Check((raw.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0, "a generic native document starts with mandatory style storage");
+        var rawResult = await raw.ReplaceRegexAsync("b", false, "B", 0, false, true).AsCompletionTask(default);
+        raw.StartStyling(0, 0);
+        raw.SetStyling(raw.Length, 7);
+        Check(rawResult.Status == WinUIEditor.EditorSearchStatus.Found && raw.GetText(raw.Length) == "aBc" &&
+            (raw.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0 && raw.GetStyleAt(1) == 7,
+            "regex publication preserves the generic native lexer's required style storage");
+        GC.KeepAlive(rawView);
     }
 
     private static void CheckAdmission(WinUIEditor.Editor native)

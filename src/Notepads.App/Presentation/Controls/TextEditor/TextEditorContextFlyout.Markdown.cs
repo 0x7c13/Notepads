@@ -38,6 +38,7 @@ public sealed partial class TextEditorContextFlyout
             });
             _previewToggle.Click += (sender, args) =>
             {
+                if (!CanExecuteCommand) return;
                 if (FileTypeUtility.IsPreviewSupported(_textEditor.FileType, _textEditor.DocumentLanguage?.Id))
                 {
                     _textEditor.ShowHideContentPreview();

@@ -46,6 +46,7 @@ internal static partial class WorkspaceShutdownTests
         await VerifyNotificationOpeningQueueAsync();
         await VerifyNotificationClosingApprovalAsync();
         await VerifyNotificationDeferredTimersAsync();
+        await VerifyClosePresentationFencesAsync(log);
         await VerifyStartupRecoveryDialogAdmissionAsync(log);
         await VerifyStartupRecoveryCloseRaceAsync(log, discard: false);
         await VerifyStartupRecoveryCloseRaceAsync(log, discard: true);

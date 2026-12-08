@@ -34,11 +34,13 @@ internal static class EditorToolsFeatureTests
 {
     internal static async Task RunAsync(StringBuilder log)
     {
+        await AppOperationBoundaryTests.RunAsync(log);
         await using var host = await FeatureTestHost.CreateAsync();
         var editor = (TextEditor)host.Core.GetSelectedTab().ReadyEditor;
         var core = editor.TestNativeCore;
         var native = core.TestFeatureNative;
         var preferences = ApplicationPreferences.EditorReadingAids;
+        await ManagedRegexSyntaxTests.RunAsync(host, log);
         try
         {
             var settings = await SettingsAsync<TextAndEditorSettingsPage>(host.Page, "TextAndEditor");

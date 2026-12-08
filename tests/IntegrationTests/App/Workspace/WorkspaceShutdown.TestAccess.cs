@@ -5,6 +5,7 @@
 
 using System;
 using System.Threading.Tasks;
+using Notepads.Features.Preferences;
 using Windows.UI;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Media;
@@ -44,5 +45,26 @@ namespace Notepads.Presentation.Views.MainPage
         internal Action TestAfterTabCloseRestorationResumed;
         partial void TabCloseRestorationResumed() => TestAfterTabCloseRestorationResumed?.Invoke();
         internal bool TestTabCloseTailPending => !_tabCloseTail.IsCompleted;
+    }
+}
+
+namespace Notepads.Presentation.Controls.TextEditor
+{
+    public sealed partial class TextEditorCore
+    {
+        internal void TestStalePreferenceEvents()
+        {
+            EditorSettingsService_OnFontFamilyChanged(this, "Consolas");
+            EditorSettingsService_OnFontSizeChanged(this, 9);
+            EditorSettingsService_OnFontStyleChanged(this, FontSlant.Normal);
+            EditorSettingsService_OnFontWeightChanged(this, 400);
+            EditorSettingsService_OnDefaultTextWrappingChanged(this, false);
+            EditorSettingsService_OnDefaultDisplayLineNumbersViewStateChanged(this, true);
+            EditorSettingsService_OnDefaultLineHighlighterViewStateChanged(this, true);
+            EditorSettingsService_OnDefaultTabIndentsChanged(this, 2);
+            OnReadingAidsChanged(this, EventArgs.Empty);
+            ThemeSettingsService_OnAccentColorChanged(this, Colors.Red);
+        }
+        internal void TestFontSizePreferenceEvent(int staleValue) => EditorSettingsService_OnFontSizeChanged(this, staleValue);
     }
 }

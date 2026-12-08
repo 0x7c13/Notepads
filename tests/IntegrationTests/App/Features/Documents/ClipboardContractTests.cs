@@ -11,6 +11,7 @@ using Notepads.Features.Preferences;
 using Notepads.Presentation.Controls.TextEditor;
 using NotepadsIntegrationTests;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.System;
 using static NotepadsWorkspaceTests.DocumentFeatureAssertions;
 using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
@@ -76,6 +77,8 @@ internal static class ClipboardContractTests
             log.AppendLine("PASS: clipboard/smart-copy trims blank lines and trailing whitespace while retaining indentation.");
 
             VerifyRejectedCut(editor, log);
+            await VerifyCutAdmissionAsync(host, log);
+            await VerifyRejectedSmartCopyAsync(host, log);
         }
         finally
         {
@@ -92,6 +95,8 @@ internal static class ClipboardContractTests
         {
             var editor = await OpenAsync(host, "rejected-cut.txt", [0x61, 0x6c, 0x70, 0x68, 0x61, 0x0d, 0x0a, 0x62, 0x65, 0x74, 0x61]);
             VerifyRejectedCut(editor, log);
+            await VerifyCutAdmissionAsync(host, log);
+            await VerifyRejectedSmartCopyAsync(host, log);
         }
         finally
         {
@@ -125,5 +130,170 @@ internal static class ClipboardContractTests
         editor.CutSelectedTextToWindowsClipboard(null);
         Selection(editor, 1, 4, "Rejected Cut must preserve an existing nonempty selection");
         log.AppendLine("PASS: clipboard/rejected-cut preserves text, save point and caret.");
+    }
+
+    private static async Task VerifyCutAdmissionAsync(FeatureTestHost host, StringBuilder log)
+    {
+        var editor = await OpenAsync(host, "cut-admission.txt", Encoding.UTF8.GetBytes("alpha\r\nbeta"));
+        var core = editor.TestNativeCore;
+        var native = core.TestFeatureNative;
+        var menu = (TextEditorContextFlyout)editor.GetContextFlyout();
+        ApplicationPreferences.IsSmartCopyEnabled = false;
+        native.SetSel(native.Length, native.Length);
+        core.TypeText("!");
+        core.TypeText("?");
+        core.Undo();
+        core.SetTextSelectionPosition(1, 4);
+        menu.TestFeatureRefresh();
+        Check(core.CanUndo && core.CanRedo && menu.Undo.IsEnabled && menu.Redo.IsEnabled &&
+            menu.Cut.IsEnabled && menu.Copy.IsEnabled && menu.Paste.IsEnabled,
+            "The admission fixture must start with real undo and redo history plus enabled mutation commands.");
+        var text = editor.GetText();
+        var modified = editor.IsModified;
+        var cutRequests = 0;
+        void CutRequested(object sender, EventArgs args) => cutRequests++;
+        core.CutSelectedTextToWindowsClipboardRequested += CutRequested;
+        try
+        {
+            foreach (var state in new[] { "read lease", "read-only", "disabled" })
+            {
+                var enabled = core.IsEnabled;
+                var readOnly = native.ReadOnly;
+                using var reader = state == "read lease" ? native.AcquireUtf8Reader() : null;
+                try
+                {
+                    if (state == "read-only") native.ReadOnly = true;
+                    if (state == "disabled") core.IsEnabled = false;
+                    Check(!core.CanEdit, "The fixture must reject mutation during " + state + ".");
+                    foreach (var hasSelection in new[] { false, true })
+                    {
+                        var start = hasSelection ? 1 : 2;
+                        var end = hasSelection ? 4 : 2;
+                        core.SetTextSelectionPosition(start, end);
+                        menu.TestFeatureRefresh();
+                        Check(!menu.Undo.IsEnabled && !menu.Redo.IsEnabled && !menu.Cut.IsEnabled && !menu.Paste.IsEnabled &&
+                            menu.Copy.IsEnabled == (hasSelection && state != "disabled") && menu.SelectAll.IsEnabled == (state != "disabled"),
+                            "Context mutation commands share the actual admission gate while Copy retains selection-based availability: " + state);
+                        foreach (var command in new (string Name, Action Run)[]
+                        {
+                            ("outer Cut", () => editor.CutSelectedTextToWindowsClipboard(null)),
+                            ("Ctrl+X", () => Check(core.TestHandleCoreCommand(VirtualKey.X, VirtualKeyModifiers.Control), "Ctrl+X must reach its real registered command.")),
+                            ("Shift+Delete", () => Check(core.TestHandleCoreCommand(VirtualKey.Delete, VirtualKeyModifiers.Shift), "Shift+Delete must reach its real registered command."))
+                        })
+                        {
+                            TestClipboard.Reset();
+                            var sentinel = new DataPackage();
+                            sentinel.SetText("untouched clipboard sentinel Ω");
+                            TestClipboard.SetContent(sentinel);
+                            var revision = native.DocumentRevision;
+                            var contentVersion = core.ContentVersion;
+                            var undoPosition = native.UndoCurrent;
+                            command.Run();
+                            Check(await TestClipboard.GetContent().GetTextAsync() == "untouched clipboard sentinel Ω" &&
+                                TestClipboard.LastOptions == null && TestClipboard.FlushCount == 0,
+                                "Rejected " + command.Name + " must not write or flush the clipboard during " + state + ".");
+                            Selection(editor, start, end, "Rejected " + command.Name + " preserves caret/selection during " + state);
+                            Check(editor.GetText() == text && editor.IsModified == modified && native.DocumentRevision == revision &&
+                                core.ContentVersion == contentVersion && native.UndoCurrent == undoPosition && cutRequests == 0,
+                                "Rejected Cut preserves document revision/save point/undo and does not publish a keyboard Cut request: " + state);
+                        }
+                    }
+                    if (state == "disabled")
+                    {
+                        core.SetTextSelectionPosition(1, 4);
+                        TestClipboard.Reset();
+                        var sentinel = new DataPackage();
+                        sentinel.SetText("disabled Copy sentinel");
+                        TestClipboard.SetContent(sentinel);
+                        var selectionRevision = native.SelectionRevision;
+                        var copyRequests = 0;
+                        void CopyRequested(object sender, EventArgs args) => ++copyRequests;
+                        core.CopyTextToWindowsClipboardRequested += CopyRequested;
+                        try
+                        {
+                            Check(core.TestHandleCoreCommand(VirtualKey.C, VirtualKeyModifiers.Control) &&
+                                core.TestHandleCoreCommand(VirtualKey.Insert, VirtualKeyModifiers.Control),
+                                "Both Copy keyboard aliases reach their real command adapters while disabled.");
+                        }
+                        finally { core.CopyTextToWindowsClipboardRequested -= CopyRequested; }
+                        editor.CopyTextToWindowsClipboard(null);
+                        core.SelectAll();
+                        Check(await TestClipboard.GetContent().GetTextAsync() == "disabled Copy sentinel" &&
+                            TestClipboard.LastOptions == null && TestClipboard.FlushCount == 0 && native.SelectionRevision == selectionRevision && copyRequests == 0,
+                            "Disabled Copy and Select All reject both clipboard and selection effects.");
+                        Selection(editor, 1, 4, "Disabled Copy/Select All preserve the original range");
+                    }
+                    if (state != "disabled")
+                    {
+                        TestClipboard.Reset();
+                        core.SetTextSelectionPosition(1, 4);
+                        editor.CopyTextToWindowsClipboard(null);
+                        Check(await TestClipboard.GetContent().GetTextAsync() == "lph" && TestClipboard.FlushCount == 1,
+                            "Read-only and leased documents must retain legal Copy: " + state);
+                        Selection(editor, 1, 4, "Legal read-only Copy preserves its selection");
+                        editor.ShowFindAndReplaceControl(showReplaceBar: false);
+                        Check(editor.TestFindNotification.IsOpen, "Read-only and leased documents must retain legal Find: " + state);
+                        editor.HideFindAndReplaceControl();
+                        core.SelectAll();
+                        Selection(editor, 0, editor.GetText().Length, "Read-only and leased documents retain legal Select All");
+                    }
+                }
+                finally
+                {
+                    core.IsEnabled = enabled;
+                    if (state == "read-only") native.ReadOnly = readOnly;
+                }
+            }
+            core.SetTextSelectionPosition(1, 4);
+            menu.TestFeatureRefresh();
+            Check(core.CanEdit && menu.Undo.IsEnabled && menu.Redo.IsEnabled && menu.Cut.IsEnabled && menu.Paste.IsEnabled,
+                "Releasing the edit guards must restore mutation-menu admission without discarding undo/redo history.");
+        }
+        finally
+        {
+            core.CutSelectedTextToWindowsClipboardRequested -= CutRequested;
+            TestClipboard.Reset();
+        }
+        log.AppendLine("PASS: clipboard/rejected-cut blocks outer Cut, Ctrl+X and Shift+Delete before clipboard/selection effects under leases, read-only and disabled states; mutation menus agree and read-only Copy/Find remain usable.");
+    }
+
+    private static async Task VerifyRejectedSmartCopyAsync(FeatureTestHost host, StringBuilder log)
+    {
+        const string original = "\r  Ω value  \r  ";
+        var editor = await OpenAsync(host, "rejected-smart-copy.txt", Encoding.UTF8.GetBytes(original));
+        var core = editor.TestNativeCore;
+        var native = core.TestFeatureNative;
+        ApplicationPreferences.IsSmartCopyEnabled = true;
+        foreach (var failure in new[] { "rejected", "write", "flush" })
+        {
+            TestClipboard.Reset();
+            var sentinel = new DataPackage();
+            sentinel.SetText("failed Smart Copy sentinel");
+            TestClipboard.SetContent(sentinel);
+            if (failure == "rejected") TestClipboard.AcceptWrites = false;
+            else if (failure == "write") TestClipboard.WriteFailure = new InvalidOperationException("Unavailable clipboard.");
+            else TestClipboard.FlushFailure = new InvalidOperationException("Unavailable clipboard persistence.");
+            native.SetSel(native.Length, 0); // Keep the directed selection, not just its sorted endpoints.
+            var anchor = native.Anchor;
+            var caret = native.CurrentPos;
+            var selectionRevision = native.SelectionRevision;
+            var revision = native.DocumentRevision;
+            editor.CopyTextToWindowsClipboard(null);
+            Check(native.Anchor == anchor && native.CurrentPos == caret && native.SelectionRevision == selectionRevision &&
+                native.DocumentRevision == revision && editor.GetText() == original && !editor.IsModified,
+                "Failed Smart Copy preserves the exact directed selection and its revision without compensating SetSel: " + failure);
+            Check(TestClipboard.FlushCount == (failure == "flush" ? 1 : 0), "Smart Copy flush follows actual write admission.");
+            if (failure != "flush")
+                Check(await TestClipboard.GetContent().GetTextAsync() == "failed Smart Copy sentinel",
+                    "Refused or throwing Smart Copy publication leaves the sentinel clipboard intact.");
+        }
+        TestClipboard.Reset();
+        core.SetTextSelectionPosition(0, original.Length);
+        editor.CopyTextToWindowsClipboard(null);
+        Check(await TestClipboard.GetContent().GetTextAsync() == "  Ω value" && TestClipboard.FlushCount == 1,
+            "Successful Smart Copy still publishes trimmed Unicode text and requests persistence once.");
+        Selection(editor, 1, 10, "Only successful Smart Copy commits its trimmed selection");
+        Check(!editor.IsModified, "Successful Smart Copy preserves document/save-point state.");
+        log.AppendLine("PASS: clipboard/rejected-smart-copy leaves directed selection and SelectionRevision intact for refusal/write/flush failure; success alone commits the trim.");
     }
 }

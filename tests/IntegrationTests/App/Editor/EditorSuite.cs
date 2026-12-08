@@ -81,6 +81,7 @@ internal static partial class EditorSuite
                 return;
             }
             await CheckColdNativeFactoryAsync();
+            using var appearance = NotepadsIntegrationTests.AppearanceFeatureTests.PreserveAppearance();
             log.AppendLine("PASS: journal static factory activates from packaged metadata before any native editor exists.");
             WriteDiagnostic("Constructing native control");
             // Keep fit/overflow assertions independent of the remembered UWP
@@ -123,8 +124,15 @@ internal static partial class EditorSuite
             var nativeView = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
             var native = nativeView.Editor;
             if (string.IsNullOrEmpty(arguments) || arguments is "--editor" or "--automation-navigation" or "--native-faults")
+                await CheckQueuedThemeDisposalAsync(log);
+            if (string.IsNullOrEmpty(arguments) || arguments is "--editor" or "--automation-navigation" or "--native-faults")
             {
+                TextStoreReadTests.Run(log);
+                await TextStoreReadTests.CheckDeferredDispatchAsync(log);
+                CheckFontSizeBoundaries(log);
             }
+            if (string.IsNullOrEmpty(arguments) || arguments == "--editor")
+                await RegexReplacementProgressTests.RunAsync(log);
             if (arguments == "--automation-navigation")
             {
                 await AutomationNavigationTests.RunAsync(log, core);
@@ -1874,6 +1882,82 @@ internal static partial class EditorSuite
 
     // Restyling re-wraps a wrapped document. A tab switch, a repeated theme
     // notification or an unchanged font size must keep the applied styles.
+    private static void CheckFontSizeBoundaries(StringBuilder log)
+    {
+        // Keep extreme style values on an unloaded view, and restore them
+        // synchronously before anything can lay out or render the font.
+        using var core = new TextEditorCore();
+        var native = ((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        var initialSize = core.FontSize;
+        var initialZoom = core.GetFontZoomFactor();
+        var initialNative = native.StyleGetSizeFractional(DefaultStyle);
+        foreach (var invalid in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+        {
+            core.FontSize = invalid;
+            core.SetFontZoomFactor(invalid);
+            Check(core.FontSize == initialSize && core.GetFontZoomFactor() == initialZoom &&
+                native.StyleGetSizeFractional(DefaultStyle) == initialNative,
+                "Non-finite public font and zoom inputs preserve valid managed and native state");
+        }
+        foreach (var (size, expected) in new[]
+        {
+            (0.0, 1), (14.0, 1050), (int.MaxValue / 375 * 5.0, int.MaxValue / 375 * 375),
+            (int.MaxValue / 75.0 + 1, int.MaxValue), (double.MaxValue, int.MaxValue)
+        })
+        {
+            var actual = TextEditorCore.TestNativeFontSize(size);
+            Check(actual == expected && actual > 0, "Font conversion clamps the rounded fractional size before its native int cast");
+            try
+            {
+                native.StyleSetSizeFractional(DefaultStyle, actual);
+                Check(native.StyleGetSizeFractional(DefaultStyle) == expected,
+                    "The native style stores a positive fractional size at the maximum supported base-font and zoom boundary");
+            }
+            finally { native.StyleSetSizeFractional(DefaultStyle, initialNative); }
+        }
+        log.AppendLine("PASS: non-finite font/zoom inputs preserve state; extreme finite sizes clamp before the actual native fractional-size boundary.");
+    }
+
+    private static async Task CheckQueuedThemeDisposalAsync(StringBuilder log)
+    {
+        var fixture = new TextEditorCore();
+        var view = (WinUIEditor.EditorBaseControl)((Grid)fixture.Content).Children[0];
+        var native = view.Editor;
+        var appearances = 0;
+        fixture.AppearanceChanged += (_, _) => appearances++;
+        try
+        {
+            fixture.TestInvalidateThemePalette();
+            await fixture.TestQueueThemeUpdateAsync();
+            Check(appearances == 1, "A live system theme notification still applies native colors and publishes AppearanceChanged");
+            appearances = 0;
+            fixture.TestInvalidateThemePalette();
+            native.StyleSetFore(DefaultStyle, 0x123456);
+            var handedOff = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var background = Task.Run(async () =>
+            {
+                var queued = fixture.TestQueueThemeUpdateAsync();
+                handedOff.TrySetResult(queued);
+                await queued;
+            });
+            // Hold the UI thread until the production notification has queued.
+            // Disposal then precedes its callback without depending on timing.
+            Check(handedOff.Task.Wait(TimeSpan.FromSeconds(5)), "The background system notification queued its UI update");
+            Check(!handedOff.Task.GetAwaiter().GetResult().IsCompleted,
+                "The system notification is still queued behind the UI thread before disposal");
+            fixture.Dispose();
+            var afterDisposal = native.StyleGetFore(DefaultStyle);
+            await background.WaitAsync(TimeSpan.FromSeconds(5));
+            fixture.TestForceThemeUpdate();
+            Check(appearances == 0 && native.StyleGetFore(DefaultStyle) == afterDisposal,
+                "A theme callback queued before disposal and a direct forced refresh leave the disposed native view untouched");
+            await Task.Run(() => fixture.TestQueueThemeUpdateAsync()).WaitAsync(TimeSpan.FromSeconds(5));
+            Check(appearances == 0, "A late background notification is rejected before accessing a retired view dispatcher");
+        }
+        finally { fixture.Dispose(); }
+        log.AppendLine("PASS: live theme notifications publish appearance; queued and late notifications cannot restyle a disposed native editor.");
+    }
+
     private static async Task CheckThemeAppliesOnlyOnChangeAsync(Panel host, TextEditorCore core, WinUIEditor.Editor native)
     {
         const int sentinel = 0x123456;
@@ -2146,6 +2230,36 @@ internal static partial class EditorSuite
         Equal("cat dog", core.GetText(), "backward replacement edits selected match");
         Equal("cat", core.GetSelectedText(), "backward replacement selects previous match");
 
+        var selfContaining = new SearchContext("foo");
+        core.SetText("foo foo");
+        core.SetTextSelectionPosition(4, 7);
+        Check((await core.ReplaceAsync(selfContaining, "foobar", true)).Status == WinUIEditor.EditorSearchStatus.Found,
+            "backward self-containing replacement succeeds");
+        Equal("foo foobar", core.GetText(), "backward replacement changes the original second match once");
+        Check(native.SelectionStart == 0 && native.SelectionEnd == 3, "backward replacement selects the preceding original match");
+        Check((await core.ReplaceAsync(selfContaining, "foobar", true)).Status == WinUIEditor.EditorSearchStatus.Found,
+            "backward replacement reaches the first original match");
+        Equal("foobar foobar", core.GetText(), "backward replacement does not expand the inserted text");
+        Check((await core.ReplaceAsync(selfContaining, "foobar", true)).Status == WinUIEditor.EditorSearchStatus.NotFound,
+            "backward replacement stops at BOF");
+        Equal("foobar foobar", core.GetText(), "BOF replacement leaves content unchanged");
+        core.Undo();
+        Equal("foo foobar", core.GetText(), "one undo restores one backward replacement");
+        core.Redo();
+        Equal("foobar foobar", core.GetText(), "redo repeats only that replacement");
+        foreach (var previous in new[] { false, true })
+        {
+            core.SetText("unchanged selection");
+            core.SetTextSelectionPosition(2, 8);
+            var anchorBefore = native.Anchor;
+            var caretBefore = native.CurrentPos;
+            Check((await core.ReplaceAsync(new SearchContext("absent"), "anything", previous)).Status == WinUIEditor.EditorSearchStatus.NotFound,
+                "unmatched literal replacement reports not found");
+            Check(native.Anchor == anchorBefore && native.CurrentPos == caretBefore,
+                "unmatched literal replacement preserves selection orientation and endpoints");
+            Equal("unchanged selection", core.GetText(), "unmatched replacement preserves all text");
+        }
+
         WriteDiagnostic("Search behavior: regex selection and replacements");
         var regex = new SearchContext("^a(\\d)$", useRegex: true);
         core.SetText("a1\ra2");
@@ -2282,6 +2396,17 @@ internal static partial class EditorSuite
             Check((await core.FindAsync(empty)).Status == WinUIEditor.EditorSearchStatus.Found, "zero-width next progresses and wraps");
             core.GetTextSelectionPosition(out var start, out var end);
             Check(start == position && end == position, "zero-width navigation uses scalar boundaries");
+        }
+        core.SetText("a\rb");
+        core.SetTextSelectionPosition(0, 0);
+        var lineStart = new SearchContext("^", useRegex: true);
+        foreach (var (previous, position) in new[] { (false, 0), (false, 2), (true, 0), (false, 2) })
+        {
+            Check((await core.FindAsync(lineStart, previous)).Status == WinUIEditor.EditorSearchStatus.Found,
+                "Reversing zero-width search direction progresses from the current match.");
+            core.GetTextSelectionPosition(out var start, out var end);
+            Check(start == position && end == position,
+                "Zero-width line-start Next/Next/Previous/Next visits 0, 2, 0, 2 without repeating the current empty match.");
         }
         core.SetText("");
         core.SetTextSelectionPosition(0, 0);

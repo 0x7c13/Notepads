@@ -102,3 +102,17 @@ namespace Notepads.Controls
             $"showDepth={_showDepth}, retireDepth={_retireDepth}, advancing={_advancingQueue}, pumping={_pumpingQueue}";
     }
 }
+
+namespace Notepads.Presentation.Controls.TextEditor
+{
+    public sealed partial class TextEditor
+    {
+        internal bool TestPollingActive => _fileStatusCheckerCancellationTokenSource is { IsCancellationRequested: false };
+        internal void TestLoadedCallback() => TextEditor_Loaded(this, null);
+        internal string TestPresentationState =>
+            $"loaded={IsLoaded}, enabled={IsEnabled}, nativeLoaded={TextEditorCore.IsLoaded}, nativeEnabled={TextEditorCore.IsEnabled}, " +
+            $"polling={TestPollingActive}, disposed={_disposed}, cachedHidden={_cachedPresentationHidden}, " +
+            $"loadPending={_presentationLoadPending}, activated={_presentationActivated}, " +
+            $"logPending={_presentationLogPending}, logHandled={_presentationLogHandled}";
+    }
+}

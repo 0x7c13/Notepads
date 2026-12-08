@@ -22,6 +22,7 @@ internal static class TestClipboard
     internal static Exception FlushFailure { get; set; }
     internal static int FlushCount { get; private set; }
     internal static ClipboardContentOptions LastOptions { get; private set; }
+    internal static DataPackage CurrentPackage => _content;
     public static DataPackageView GetContent() => UseSystemClipboard
         ? Windows.ApplicationModel.DataTransfer.Clipboard.GetContent() : _content.GetView();
     public static void SetContent(DataPackage content) => _content = content;

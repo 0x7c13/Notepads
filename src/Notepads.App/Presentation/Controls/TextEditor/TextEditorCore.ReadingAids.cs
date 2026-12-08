@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using Notepads.Features.Preferences;
 using Notepads.Presentation.Helpers;
@@ -25,7 +26,7 @@ public sealed partial class TextEditorCore
     private (long Version, long Caret, long Anchor, long SampleStart, long SampleEnd, ReadingAids Aids)? _readingState;
 
     private async void OnReadingAidsChanged(object sender, EventArgs args) =>
-        await Dispatcher.CallOnUIThreadAsync(() => ApplyOrDeferMoveSetting(nameof(OnReadingAidsChanged), ApplyReadingAids));
+        await UpdatePreferencePresentationAsync(nameof(OnReadingAidsChanged), ApplyReadingAids);
 
     private void ApplyReadingAids()
     {
@@ -60,7 +61,8 @@ public sealed partial class TextEditorCore
 
     private void QueueReadingAids()
     {
-        if (_disposed || _diffPreview || _updatingReadingAids || !IsLoaded) return;
+        if (_disposed || _diffPreview || _updatingReadingAids || !IsLoaded || !IsInputEnabled ||
+            _movingToWindow || _settingText || _nativeLexerOperations != 0) return;
         if (_readingTimer == null)
         {
             _readingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
@@ -73,18 +75,24 @@ public sealed partial class TextEditorCore
     private void ReadingTimer_Tick(object sender, object args)
     {
         _readingTimer.Stop();
-        if (_disposed || !IsLoaded || !IsEnabled || _movingToWindow) return;
-        // A native worker may hold a read lease. Refresh after it has drained.
-        if (Native.ReadOnly) { QueueReadingAids(); return; }
+        if (_disposed || !IsLoaded || !IsInputEnabled || _movingToWindow) return;
         RefreshReadingAids();
     }
 
     private void ReadingAids_Unloaded(object sender, RoutedEventArgs args) => _readingTimer?.Stop();
     private void ReadingAids_Loaded(object sender, RoutedEventArgs args) => QueueReadingAids();
+    private void ReadingAids_EnabledChanged(object sender, DependencyPropertyChangedEventArgs args)
+    {
+        if (IsInputEnabled) QueueReadingAids();
+        else _readingTimer?.Stop();
+    }
 
     internal void RefreshReadingAids()
     {
-        if (_disposed || _diffPreview || Native.ReadOnly) return;
+        // Ordinary reader leases and permanent read-only mode permit these
+        // read/indicator operations. Real managed workers replay on completion.
+        if (_disposed || _diffPreview || !IsLoaded || !IsInputEnabled || _movingToWindow ||
+            _settingText || _nativeLexerOperations != 0) return;
         _updatingReadingAids = true;
         try
         {
@@ -127,28 +135,54 @@ public sealed partial class TextEditorCore
         var length = Native.Length;
         var to = last < 0 || last + 1 >= Native.LineCount ? length : Native.PositionFromLine(last + 1);
         to = Math.Min(to, from + ReadingSampleBytes);
-        while (to < length && (Native.GetCharAt(to) & 0xc0) == 0x80) to--;
+        while (to > from && to < length && (Native.GetCharAt(to) & 0xc0) == 0x80) to--;
         return (from, to);
     }
 
     private void HighlightOccurrences(long start, long end, (long Start, long End) sampleRange)
     {
-        var query = ReadRange(start, end);
+        var queryBytes = ReadReadingBytes(start, end);
+        // Decode only for the whitespace/control filter; matching and native
+        // offsets keep the original counted bytes, including malformed input.
+        var query = Encoding.UTF8.GetString(queryBytes);
         if (string.IsNullOrWhiteSpace(query) || query.AsSpan().IndexOfAny('\r', '\n', '\0') >= 0) return;
-        var sample = ReadRange(sampleRange.Start, sampleRange.End);
+        var sample = ReadReadingBytes(sampleRange.Start, sampleRange.End);
         int offset = 0, count = 0;
-        long byteOffset = sampleRange.Start;
         while (offset < sample.Length && count < 1000)
         {
-            var found = sample.AsSpan(offset).IndexOf(query.AsSpan(), StringComparison.Ordinal);
+            var found = sample.AsSpan(offset).IndexOf(queryBytes.AsSpan());
             if (found < 0) break;
-            byteOffset += Encoding.UTF8.GetByteCount(sample.AsSpan(offset, found));
-            var bytes = Encoding.UTF8.GetByteCount(query);
-            Native.IndicatorFillRange(byteOffset, bytes);
-            offset += found + query.Length;
-            byteOffset += bytes;
+            Native.IndicatorFillRange(sampleRange.Start + offset + found, queryBytes.Length);
+            offset += found + queryBytes.Length;
             count++;
         }
+    }
+
+    private byte[] ReadReadingBytes(long start, long end)
+    {
+        var count = checked((int)(end - start));
+        // The counted copy remains legal under an ordinary read lease and keeps
+        // arbitrary byte edges/NULs intact. GetTargetTextWriteBuffer copies its
+        // counted bytes without a terminator; restore the caller's target range.
+        var bytes = new byte[count];
+        if (count == 0) return bytes;
+        var previousStart = Native.TargetStart;
+        var previousEnd = Native.TargetEnd;
+        var previousStartSpace = Native.TargetStartVirtualSpace;
+        var previousEndSpace = Native.TargetEndVirtualSpace;
+        try
+        {
+            Native.SetTargetRange(start, end);
+            if (Native.GetTargetTextWriteBuffer(bytes.AsBuffer()) != count)
+                throw new InvalidOperationException("The reading-aid document range changed during its counted copy.");
+        }
+        finally
+        {
+            Native.SetTargetRange(previousStart, previousEnd);
+            Native.TargetStartVirtualSpace = previousStartSpace;
+            Native.TargetEndVirtualSpace = previousEndSpace;
+        }
+        return bytes;
     }
 
     // Bounded, style-aware ASCII brace scan. A missing pair can mean the budget
@@ -162,12 +196,13 @@ public sealed partial class TextEditorCore
         var opening = brace is '(' or '[' or '{';
         var opposite = brace switch { '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', _ => '{' };
         var start = opening ? position + 1 : Math.Max(0, position - ReadingSampleBytes);
-        while (start < Native.Length && (Native.GetCharAt(start) & 0xc0) == 0x80) start++;
         var length = (int)Math.Min(ReadingSampleBytes, opening ? Native.Length - start : position - start);
-        while (start + length < Native.Length && (Native.GetCharAt(start + length) & 0xc0) == 0x80) length--;
         if (length <= 0) return (-1, -1);
-        var bytes = Encoding.UTF8.GetBytes(ReadRange(start, start + length));
+        // Only ASCII brace bytes are interpreted. Raw non-ASCII bytes need
+        // no alignment, and must not shift either edge outside this budget.
+        var bytes = ReadReadingBytes(start, start + length);
         var style = Native.GetStyleAt(position);
+        var endStyled = Native.EndStyled;
         var depth = 1;
         var candidates = 0;
         for (var i = opening ? 0 : bytes.Length - 1; i >= 0 && i < bytes.Length; i += opening ? 1 : -1)
@@ -175,7 +210,7 @@ public sealed partial class TextEditorCore
             if (bytes[i] != brace && bytes[i] != opposite) continue;
             if (++candidates > 4096) break;
             var at = start + i;
-            if (at <= Native.EndStyled && Native.GetStyleAt(at) != style) continue;
+            if (position < endStyled && at < endStyled && Native.GetStyleAt(at) != style) continue;
             depth += bytes[i] == brace ? 1 : -1;
             if (depth == 0) return (position, at);
         }

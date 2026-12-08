@@ -85,6 +85,15 @@
         </ResourceDictionary>
     </UserControl.Resources>
     
+    <ContentControl x:Name="InputGate" IsTabStop="False" Padding="0" BorderThickness="0"
+                    HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+        <ContentControl.Template>
+            <ControlTemplate TargetType="ContentControl">
+                <ContentPresenter Content="{TemplateBinding Content}"
+                                  HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+            </ControlTemplate>
+        </ContentControl.Template>
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition x:Name="EditorRowDefinition" Height="*"/>
@@ -198,7 +207,7 @@
                                                               OnDismissKeyDown="FindAndReplaceControl_OnDismissKeyDown"
                                                               SearchQueryChanged="FindAllQueryChanged"
                                                               OnToggleReplaceModeButtonClicked="FindAndReplaceControl_OnToggleReplaceModeButtonClicked"
-                                                              OnFindReplaceControlKeyDown="TextEditorCore_OnKeyDown"
+                                                              OnFindReplaceControlKeyDown="FindAndReplaceControl_OnKeyDown"
                                                               OnFindAndReplaceButtonClicked="FindAndReplaceControl_OnFindAndReplaceButtonClicked"/>
                     </controls:InAppNotification.Content>
                 </controls:InAppNotification>
@@ -221,7 +230,7 @@
                         <goTo:GoToControl x:Name="GoToControl"
                                           Width="250"
                                           OnDismissKeyDown="GoToControl_OnDismissKeyDown"
-                                          OnGoToControlKeyDown="TextEditorCore_OnKeyDown"
+                                          OnGoToControlKeyDown="GoToControl_OnKeyDown"
                                           OnGoToButtonClicked="GoToControl_OnGoToButtonClicked"/>
                     </controls:InAppNotification.Content>
                 </controls:InAppNotification>
@@ -264,4 +273,5 @@
             </controls:GridSplitter>
         </Grid>
     </Grid>
+    </ContentControl>
 </UserControl>

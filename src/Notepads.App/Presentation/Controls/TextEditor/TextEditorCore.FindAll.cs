@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
-using Notepads.Infrastructure.Threading;
 using Notepads.Presentation.Controls.FindAndReplace;
 using WinUIEditor;
 
@@ -25,7 +24,7 @@ public sealed partial class TextEditorCore
     {
         var rows = new List<DocumentSearchRow>();
         var summary = SearchResult(EditorSearchStatus.NotFound);
-        if (_disposed || !IsEnabled || _movingToWindow) return new(summary, rows, false);
+        if (!CanSelect) return new(summary, rows, false);
         if (string.IsNullOrEmpty(context?.SearchText)) return new(summary, rows, false);
         if (context.SearchText.Length > SearchPatternLimit)
             return new(SearchResult(EditorSearchStatus.ResourceLimit), rows, false);
@@ -38,7 +37,7 @@ public sealed partial class TextEditorCore
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (_disposed || !IsEnabled || _movingToWindow || Native.DocumentRevision != revision)
+            if (!CanSelect || Native.DocumentRevision != revision)
                 return new(SearchResult(EditorSearchStatus.Stale), [], false);
             if (position > Native.Length) break;
             if (watch.Elapsed.TotalSeconds >= 5) { limited = true; break; }
@@ -46,9 +45,9 @@ public sealed partial class TextEditorCore
             if (context.UseRegex)
             {
                 // Use the same ICU engine, timeout and draining read lease as Find Next.
-                match = await Native.FindRegexAsync(context.SearchText, context.MatchCase, position, false,
-                    false, excludedEmpty).AsCompletionTask(cancellation);
-                if (_disposed || !IsEnabled || Native.DocumentRevision != revision)
+                match = await RunNativeRegexAsync(() => Native.FindRegexAsync(context.SearchText, context.MatchCase, position, false,
+                    false, excludedEmpty), cancellation);
+                if (!CanSelect || Native.DocumentRevision != revision)
                     return new(SearchResult(EditorSearchStatus.Stale), [], false);
             }
             else
@@ -80,7 +79,7 @@ public sealed partial class TextEditorCore
             var snippetStart = Native.PositionFromLine(line);
             if (match.Start - snippetStart > 160) snippetStart = match.Start;
             var snippetEnd = Math.Min(Native.GetLineEndPosition(line), snippetStart + 256);
-            while (snippetEnd < Native.Length && (Native.GetCharAt(snippetEnd) & 0xc0) == 0x80) snippetEnd--;
+            while (snippetEnd > snippetStart && snippetEnd < Native.Length && (Native.GetCharAt(snippetEnd) & 0xc0) == 0x80) snippetEnd--;
             var snippet = ReadRange(snippetStart, snippetEnd).Replace('\0', '\u2400').Replace('\t', ' ');
             if (snippetStart != Native.PositionFromLine(line)) snippet = "…" + snippet;
             if (snippetEnd < Native.GetLineEndPosition(line)) snippet += "…";
@@ -95,7 +94,7 @@ public sealed partial class TextEditorCore
             }
         }
         cancellation.ThrowIfCancellationRequested();
-        if (_disposed || Native.DocumentRevision != revision) return new(SearchResult(EditorSearchStatus.Stale), [], false);
+        if (!CanSelect || Native.DocumentRevision != revision) return new(SearchResult(EditorSearchStatus.Stale), [], false);
         summary.Status = rows.Count == 0 ? EditorSearchStatus.NotFound : EditorSearchStatus.Found;
         summary.MatchCount = (ulong)rows.Count;
         summary.Revision = revision;
@@ -104,7 +103,7 @@ public sealed partial class TextEditorCore
 
     internal bool NavigateSearchResult(DocumentSearchResults results, int index)
     {
-        if (!CanEdit || _movingToWindow || results.Summary.Revision != Native.DocumentRevision ||
+        if (!CanSelect || results.Summary.Revision != Native.DocumentRevision ||
             index < 0 || index >= results.Rows.Count) return false;
         var row = results.Rows[index];
         var attachment = _view.DocumentAttachmentGeneration;
