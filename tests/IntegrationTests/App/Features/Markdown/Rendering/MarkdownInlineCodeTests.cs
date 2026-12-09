@@ -59,7 +59,7 @@ internal static partial class MarkdownFeatureTests
             double[] Bounds(string text)
             {
                 Find(text).GetBoundingRectangles(out var rectangles);
-                return rectangles;
+                return rectangles ?? Array.Empty<double>();
             }
             var identity = preview.GetSelection();
             var start = (ulong)preview.DisplayedText.IndexOf("rustfmt", StringComparison.Ordinal);
@@ -129,8 +129,7 @@ internal static partial class MarkdownFeatureTests
                     preview.SelectRange(identity.DocumentId, identity.Revision, identity.TextGeneration, start + 1, 3);
                     Check(preview.GetSelection().Start == start + 1 && preview.GetSelection().Length == 3,
                         "A partial code selection retains the actual UTF16 range.");
-                    var mapped = await preview.MapPreviewSpanAsync(identity.DocumentId, identity.Revision,
-                        identity.TextGeneration, start + 1, start + 4, MarkdownPositionAffinity.After);
+                    var mapped = await MapSettledPreviewSpanAsync(preview, identity, start + 1, start + 4, log);
                     var bytes = Encoding.UTF8.GetBytes(source);
                     Check(Encoding.UTF8.GetString(bytes, (int)mapped.Start.SourceByteOffset,
                         (int)(mapped.End.SourceByteOffset - mapped.Start.SourceByteOffset)) == "ust",

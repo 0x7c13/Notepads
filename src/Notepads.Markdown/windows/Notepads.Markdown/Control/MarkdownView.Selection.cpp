@@ -582,6 +582,73 @@ namespace winrt::Notepads::Markdown::implementation
         return CurrentReadingAction(action) && _selectionAnchor == anchor && _selectionActive == active &&
                _readingCaretTrailing == trailingCaret;
     }
+    void MarkdownView::FlushPendingAutomationNotifications(ReadingAction const &action) noexcept
+    {
+        if (!CurrentReadingAction(action)) return;
+        if (_automationStructurePending)
+            RaiseReadingStructureChanged();
+        else if (_automationPropertiesPending)
+            RefreshReadingAutomationProperties();
+    }
+
+    bool MarkdownView::RefreshReadingAutomationProperties() noexcept
+    {
+        try
+        {
+            auto lifetime = get_strong();
+            auto generation = ++_automationNotificationGeneration;
+            _automationPropertiesPending = true;
+            if (!ReadingAvailable()) return false;
+            ReadingAction action{_presented.frame, _automationSnapshot, _presented.serial};
+            if (!CurrentReadingAction(action)) return false;
+            auto taskGeneration = _taskInteractionGeneration;
+            auto peers = _readingPeers;
+            if (peers && peers->snapshot == action.snapshot)
+            {
+                for (auto const &entry : peers->peers)
+                {
+                    // A client can replace the document or change task mode inside
+                    // any synchronous notification. Never continue an obsolete tail.
+                    if (!CurrentReadingAction(action) || generation != _automationNotificationGeneration ||
+                        taskGeneration != _taskInteractionGeneration || peers != _readingPeers)
+                        return false;
+                    auto peer = entry;
+                    try
+                    {
+                        if (peer && !peer->RefreshAutomationProperties()) return false;
+                    }
+                    catch (...) { return false; }
+                }
+            }
+            if (!CurrentReadingAction(action) || generation != _automationNotificationGeneration ||
+                taskGeneration != _taskInteractionGeneration) return false;
+            _automationPropertiesPending = false;
+            return true;
+        }
+        catch (...) { return false; }
+    }
+
+    void MarkdownView::RaiseReadingStructureChanged() noexcept
+    {
+        auto generation = ++_automationStructureGeneration;
+        _automationStructurePending = true;
+        try
+        {
+            auto lifetime = get_strong();
+            if (!RefreshReadingAutomationProperties()) return;
+            auto peer = Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::FromElement(*this);
+            if (generation != _automationStructureGeneration) return;
+            _automationStructurePending = false;
+            if (peer)
+                peer.RaiseStructureChangedEvent(
+                    Windows::UI::Xaml::Automation::Peers::AutomationStructureChangeType::ChildrenInvalidated, nullptr);
+        }
+        catch (...)
+        {
+            if (generation == _automationStructureGeneration) _automationStructurePending = true;
+        }
+    }
+
     void MarkdownView::RaiseReadingTextChanged()
     {
         auto lifetime = get_strong();
@@ -591,19 +658,14 @@ namespace winrt::Notepads::Markdown::implementation
             auto peer = Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::FromElement(*this);
             if (peer)
             {
-                peer.InvalidatePeer();
-                if (!ReadingAvailable() || snapshot != _automationSnapshot)
-                    return;
                 peer.RaiseAutomationEvent(
                     Windows::UI::Xaml::Automation::Peers::AutomationEvents::TextPatternOnTextChanged);
-                if (!ReadingAvailable() || snapshot != _automationSnapshot)
-                    return;
-                peer.RaiseAutomationEvent(Windows::UI::Xaml::Automation::Peers::AutomationEvents::StructureChanged);
             }
         }
         catch (...)
         {
         }
+        if (ReadingAvailable() && snapshot == _automationSnapshot) RaiseReadingStructureChanged();
     }
     void MarkdownView::NotifyDisclosureChanges(ReadingAction const &action,
         ::Notepads::Markdown::Native::ReadingVisibility const &previous)
@@ -612,9 +674,6 @@ namespace winrt::Notepads::Markdown::implementation
         if (!current || current->disclosures.size() != previous.disclosures.size())
             return;
         bool changed{};
-        auto peers = _readingPeers;
-        auto const &desc = *action.snapshot->descriptors;
-        using namespace Windows::UI::Xaml::Automation;
         for (size_t i = 0; i < current->disclosures.size(); ++i)
         {
             auto const &before = previous.disclosures[i];
@@ -624,33 +683,13 @@ namespace winrt::Notepads::Markdown::implementation
             if (!CurrentReadingAction(action))
                 return;
             changed = true;
-            if (!peers || peers->snapshot != action.snapshot ||
-                !ReadingChildVisible(*action.snapshot, desc.disclosures[i].text))
-                continue;
-            auto peer = peers->peers[desc.objects.size() + desc.links.size() + i];
-            if (!peer)
-                continue;
-            try
-            {
-                auto state = [](uint32_t expanded) { return expanded ? ExpandCollapseState::Expanded : ExpandCollapseState::Collapsed; };
-                peer->RaisePropertyChangedEvent(ExpandCollapsePatternIdentifiers::ExpandCollapseStateProperty(),
-                                                box_value(state(before.expanded)), box_value(state(after.expanded)));
-            }
-            catch (...)
-            {
-            }
+            _automationStructurePending = true;
         }
         if (changed && CurrentReadingAction(action))
         {
             try
             {
-                auto peer = Peers::FrameworkElementAutomationPeer::FromElement(*this);
-                if (peer)
-                {
-                    peer.InvalidatePeer();
-                    if (CurrentReadingAction(action))
-                        peer.RaiseAutomationEvent(Peers::AutomationEvents::StructureChanged);
-                }
+                RaiseReadingStructureChanged();
             }
             catch (...)
             {
@@ -721,6 +760,9 @@ namespace winrt::Notepads::Markdown::implementation
         auto peer = Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::FromElement(*this);
         if (!peer)
             peer = Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(*this);
+        // XAML may refuse to create a peer for an element being collapsed or
+        // detached. Its children have no screen rectangle in that state.
+        if (!peer) return {};
         auto bounds = peer.GetBoundingRectangle();
         auto scaleX = ActualWidth() > 0 ? bounds.Width / ActualWidth() : 1.0;
         auto scaleY = ActualHeight() > 0 ? bounds.Height / ActualHeight() : scaleX;
@@ -833,6 +875,7 @@ namespace winrt::Notepads::Markdown::implementation
     com_ptr<implementation::ReadingObjectProvider> MarkdownView::ReadingPeer(
         std::shared_ptr<TextSnapshot const> const &snapshot, ReadingChildKind kind, size_t index)
     {
+        auto lifetime = get_strong();
         CheckLiveRange(*snapshot);
         auto const &desc = *snapshot->descriptors;
         if (!ReadingChildVisible(*snapshot, desc.Child(kind, index)))
@@ -858,10 +901,18 @@ namespace winrt::Notepads::Markdown::implementation
                 slot += desc.tables.size();
             break;
         }
-        auto &peer = _readingPeers->peers[slot];
-        if (!peer)
-            peer = make_self<implementation::ReadingObjectProvider>(get_weak(), snapshot, kind, index);
-        return peer;
+        auto cache = _readingPeers;
+        if (!cache->peers[slot])
+        {
+            auto action = CaptureReadingAction();
+            auto taskGeneration = _taskInteractionGeneration;
+            auto created = make_self<implementation::ReadingObjectProvider>(get_weak(), snapshot, kind, index);
+            created->InitializeAutomationProperties();
+            if (!CurrentReadingAction(action) || cache != _readingPeers || taskGeneration != _taskInteractionGeneration)
+                throw hresult_error(UIA_E_ELEMENTNOTAVAILABLE);
+            if (!cache->peers[slot]) cache->peers[slot] = std::move(created);
+        }
+        return cache->peers[slot];
     }
     Windows::UI::Xaml::Automation::Provider::IRawElementProviderSimple MarkdownView::ReadingObjectProvider(
         std::shared_ptr<TextSnapshot const> const &snapshot, ReadingChildKind kind, size_t index)
@@ -1060,41 +1111,8 @@ namespace winrt::Notepads::Markdown::implementation
             _focusedAction = {};
         if (_pressedAction.kind == Kind::Task)
             StopReadingDrag();
-        // Cached adapters must observe capability changes as well as visual changes.
-        auto snapshot = _automationSnapshot;
-        auto peers = _readingPeers;
-        if (snapshot && peers && peers->snapshot == snapshot)
-        {
-            auto const &objects = snapshot->descriptors->objects;
-            for (size_t index = 0; index < objects.size(); ++index)
-            {
-                if (!ReadingAvailable() || snapshot != _automationSnapshot || peers != _readingPeers)
-                    break;
-                auto peer = peers->peers[index];
-                if (objects[index].kind == ::Notepads::Markdown::Native::ReadingObjectKind::Task && peer)
-                {
-                    try
-                    {
-                        peer->InvalidatePeer();
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
-        }
-        try
-        {
-            auto peer = Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::FromElement(*this);
-            if (peer)
-            {
-                peer.InvalidatePeer();
-                peer.RaiseAutomationEvent(Windows::UI::Xaml::Automation::Peers::AutomationEvents::StructureChanged);
-            }
-        }
-        catch (...)
-        {
-        }
+        // Retained adapters receive explicit capability deltas before structure.
+        RaiseReadingStructureChanged();
         if (ReadingAvailable())
             DrawPreview();
     }

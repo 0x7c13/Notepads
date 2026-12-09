@@ -320,6 +320,13 @@ namespace winrt::Notepads::Markdown::implementation
 #endif
 
       private:
+        friend struct ReadingObjectProvider;
+        bool _automationStructurePending{};
+        bool _automationPropertiesPending{};
+        uint64_t _automationNotificationGeneration{}, _automationStructureGeneration{};
+        uint64_t _diagramInspectionNotificationGeneration{};
+        bool RefreshReadingAutomationProperties() noexcept;
+        void RaiseReadingStructureChanged() noexcept;
         // Outlive this view's private graphics references.
         std::shared_ptr<ID3D11Device> _d3dLease;
         ::Notepads::Markdown::Native::ReadingSearchGate _readingSearch;
@@ -562,6 +569,7 @@ namespace winrt::Notepads::Markdown::implementation
             }
         };
         void NotifyDisclosureChanges(ReadingAction const &action, ::Notepads::Markdown::Native::ReadingVisibility const &previous);
+        void FlushPendingAutomationNotifications(ReadingAction const &action) noexcept;
         ReadingAction CaptureReadingAction() const;
         Markdown::MarkdownFragmentResult TryScrollToReadingTarget(ReadingAction const &action, double target, bool externalScroll = false);
         Markdown::MarkdownFragmentResult NavigateToHeadingTarget(guid document, uint64_t revision, uint64_t textGeneration,

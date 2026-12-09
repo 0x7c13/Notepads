@@ -521,6 +521,7 @@ namespace winrt::Notepads::Markdown::implementation
 
     void MarkdownView::NotifyImageFramePublished()
     {
+        auto lifetime = get_strong();
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
         namespace UiTrace = ::Notepads::Markdown::Native::StartupTrace;
         UiTrace::UiScope uiTrace{UiTrace::Phase::UiNotifyPublished, UiTrace::Phase::UiNotifyPublishedEnd, _previewLayoutGeneration};
@@ -542,8 +543,16 @@ namespace winrt::Notepads::Markdown::implementation
         bool diagramsChanged = diagramGeneration != _publishedDiagramGeneration;
         if (!imagesChanged && !mathChanged && !diagramsChanged)
             return;
-        _publishedDiagramGeneration = diagramGeneration;
         auto peers = _readingPeers;
+        auto taskGeneration = _taskInteractionGeneration;
+        auto notificationGeneration = ++_automationNotificationGeneration;
+        bool pendingBefore = std::exchange(_automationPropertiesPending, true);
+        bool completed = true;
+        auto stillCurrent = [&]
+        {
+            return CurrentReadingAction(action) && peers == _readingPeers &&
+                taskGeneration == _taskInteractionGeneration && notificationGeneration == _automationNotificationGeneration;
+        };
         if (peers && _readingSource && peers->snapshot->token == _readingSource->textGeneration)
         {
             // Resource updates target their own semantic peers. Invalidating links
@@ -551,25 +560,33 @@ namespace winrt::Notepads::Markdown::implementation
             auto const &objects = peers->snapshot->descriptors->objects;
             for (size_t index = 0; index < objects.size(); ++index)
             {
-                if (!_readingSource || peers->snapshot->token != _readingSource->textGeneration)
+                if (!stillCurrent())
                     break;
                 auto const &object = objects[index];
-                auto const &peer = peers->peers[index];
+                auto peer = peers->peers[index];
                 if (!peer)
                     continue;
                 using Kind = ::Notepads::Markdown::Native::ReadingObjectKind;
-                if (object.kind == Kind::Math && mathChanged && CurrentReadingAction(action) &&
-                    ReadingChildVisible(*peers->snapshot, object.text))
-                    peer->UpdateMathHelpText(ReadingMathDescription(object.object, object.syntax));
-                if ((object.kind == Kind::Math && mathArtifactChanged && CurrentReadingAction(action)) ||
+                if ((object.kind == Kind::Math && mathChanged) ||
                     (object.kind == Kind::Image && imagesChanged) ||
                     (object.kind == Kind::Diagram && diagramsChanged))
-                    peer->InvalidatePeer();
+                {
+                    try
+                    {
+                        if (!peer->RefreshAutomationProperties()) completed = false;
+                    }
+                    catch (...) { completed = false; }
+                    if (!stillCurrent()) break;
+                }
             }
         }
+        // Publish retry intent before calling clients. A nested publication can
+        // share these resource identities but must still finish the unsent peers.
+        if (stillCurrent() && completed) _automationPropertiesPending = pendingBefore;
         // A UIA notification can publish a newer Frame synchronously.
         if (_presented.frame == frame)
         {
+            _publishedDiagramGeneration = diagramGeneration;
             _publishedMathGeneration = mathGeneration;
             _publishedMathLayoutGeneration = mathLayoutGeneration;
         }
@@ -2214,6 +2231,10 @@ namespace winrt::Notepads::Markdown::implementation
         NotifyImageFramePublished();
         if (!CurrentReadingAction(action))
             return;
+        // Only interrupted semantic notifications need a retry. Ordinary scroll
+        // publications must not enumerate every previously accessed peer.
+        FlushPendingAutomationNotifications(action);
+        if (!CurrentReadingAction(action)) return;
         RaiseViewportChanged();
         if (!CurrentReadingAction(action))
             return;
@@ -2876,6 +2897,7 @@ namespace winrt::Notepads::Markdown::implementation
             return false;
         auto previousInspection = _presented.inspection;
         _presented = std::move(candidate);
+        ReadingAction action{_presented.frame, _automationSnapshot, _presented.serial};
         CompleteImageAnchor(*_presented.frame);
         _viewportFailed.reset();
         if (_presented.serial != originalSerial)
@@ -2884,12 +2906,16 @@ namespace winrt::Notepads::Markdown::implementation
             UpdateReadingLinkCursor();
         }
         UpdateCodeCopyButton();
+        NotifyDiagramInspectionPublished(previousInspection);
+        if (!CurrentReadingAction(action)) return false;
         if (_presented.frame && _presented.frame->images != originalFrame->images)
         {
             RefreshReadingHover();
             NotifyImageFramePublished();
         }
-        NotifyDiagramInspectionPublished(previousInspection);
+        if (!CurrentReadingAction(action)) return false;
+        FlushPendingAutomationNotifications(action);
+        if (!CurrentReadingAction(action)) return false;
         if (previousInspection && !_presented.inspection)
             QueuePreviewHighlights();
         return true;

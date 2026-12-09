@@ -189,6 +189,9 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         ArgumentNullException.ThrowIfNull(editor);
         if (_disposed || _owner != null) throw new InvalidOperationException("A preview can bind to one live editor.");
         _owner = editor;
+        // The editor stays attached while the preview enters its reopen cache.
+        // Its theme event also reconciles inherited changes after reparenting.
+        editor.ActualThemeChanged += ViewThemeChanged;
         _editor = editor.MarkdownCore;
         _session = new MarkdownSourceSession(_editor, _view);
         ApplyFrontMatterStyle();
@@ -228,7 +231,13 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         return this.UpdatePresentationAsync(() => !_disposed, ApplyFrontMatterStyle);
     }
 
-    private void ViewLoaded(object sender, RoutedEventArgs args) => UpdateActive();
+    private async void ViewLoaded(object sender, RoutedEventArgs args)
+    {
+        UpdateActive();
+        // Inherited theme propagation can finish after Loaded. Reconcile on the
+        // owning dispatcher rather than retaining the detached Bind-time palette.
+        await DispatchThemeAsync();
+    }
     private void ViewUnloaded(object sender, RoutedEventArgs args)
     {
         StopActive(preserveDocument: true);
@@ -386,6 +395,7 @@ public sealed partial class MarkdownExtensionView : UserControl, IDisposable
         }
         if (_owner != null)
         {
+            _owner.ActualThemeChanged -= ViewThemeChanged;
             _owner.FileSaved -= ResourceFileSaved;
             _owner.FileRenamed -= ResourceContextChanged;
             _owner.FileReloaded -= ResourceContextChanged;

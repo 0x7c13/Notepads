@@ -304,6 +304,14 @@ internal sealed partial class MarkdownKeyboardFixture : IAsyncDisposable
             "\nmarkdownSelectionLength=" + (selection?.Length ?? 0) +
             "\nmarkdownImageLoaded=" + imageLoaded +
             "\nmarkdownTheme=" + _host.Page.ActualTheme +
+            "\nmarkdownConfiguredTheme=" + ThemeSettingsService.ThemeMode +
+            "\nmarkdownEditorTheme=" + _editor.ActualTheme +
+            "\nmarkdownExtensionTheme=" + extension?.ActualTheme +
+            "\nmarkdownExtensionLoaded=" + extension?.IsLoaded +
+            "\nmarkdownExtensionActive=" + extension?.TestIsActive +
+            "\nmarkdownExtensionEnabled=" + extension?.IsExtensionEnabled +
+            "\nmarkdownNativeTheme=" + preview?.ActualTheme +
+            "\nmarkdownNativeIdentity=" + (preview == null ? "" : ((WinRT.IWinRTObject)preview).NativeObject.ThisPtr.ToString("X")) +
             "\nmarkdownThemeGeneration=" + (preview?.ThemeGeneration ?? 0) +
             "\nmarkdownSurface=" + (preview?.IsSurfaceReady == true) +
             "\nmarkdownRenderError64=" + Encode(preview?.RenderingError ?? "") + "\n";

@@ -48,7 +48,7 @@ internal static partial class MarkdownFeatureTests
             var range = document.FindText(value, last, false);
             Check(range != null && range.GetText(-1) == value, "Script text is reachable through UI Automation.");
             range.GetBoundingRectangles(out var rectangles);
-            Check(rectangles.Length == 4, "The fixture's script range is visible on one line.");
+            Check(rectangles is { Length: 4 }, "The fixture's script range is visible on one line.");
             return rectangles;
         }
         var normal = Bounds("Base");
@@ -107,8 +107,7 @@ internal static partial class MarkdownFeatureTests
         var selection = text.GetSelection();
         Check(selection.Length == 1 && selection[0].GetText(-1) == "ead",
             "Ruby annotation supports selecting an interior range.");
-        var mapped = await preview.MapPreviewSpanAsync(identity.DocumentId, identity.Revision, identity.TextGeneration,
-            annotation + 1, annotation + 4, MarkdownPositionAffinity.After);
+        var mapped = await MapSettledPreviewSpanAsync(preview, identity, annotation + 1, annotation + 4, log);
         var canonical = editor.GetText();
         var sourceStart = (ulong)Encoding.UTF8.GetByteCount(canonical.AsSpan(0,
             canonical.IndexOf("reading", StringComparison.Ordinal) + 1));
@@ -158,7 +157,7 @@ internal static partial class MarkdownFeatureTests
                 var range = text.DocumentRange.FindText(value, last, false);
                 Check(range != null && range.GetText(-1) == value, "Script preview exposes exact authored text: " + value);
                 range.GetBoundingRectangles(out var rectangles);
-                return rectangles;
+                return rectangles ?? Array.Empty<double>();
             }
             var sourceView = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
             var scroll = Descendants(preview).OfType<ScrollViewer>().Single(item => item.Name == "PreviewScrollViewer");
@@ -267,8 +266,7 @@ internal static partial class MarkdownFeatureTests
                         viewportAfterSelection.PreviewUtf16Offset == viewportBeforeSelection.PreviewUtf16Offset &&
                         viewportAfterSelection.OffsetWithinLine == viewportBeforeSelection.OffsetWithinLine,
                         "Painting a real script selection preserves its exact text, geometry and published layout.");
-                    var mapped = await preview.MapPreviewSpanAsync(identity.DocumentId, identity.Revision,
-                        identity.TextGeneration, raisedStart + 1, raisedStart + 4, MarkdownPositionAffinity.After);
+                    var mapped = await MapSettledPreviewSpanAsync(preview, identity, raisedStart + 1, raisedStart + 4, log);
                     var bytes = Encoding.UTF8.GetBytes(source);
                     Check(Encoding.UTF8.GetString(bytes, (int)mapped.Start.SourceByteOffset,
                         (int)(mapped.End.SourceByteOffset - mapped.Start.SourceByteOffset)) == "ais",

@@ -30,22 +30,94 @@ namespace winrt::Notepads::Markdown::implementation
         _state =
             std::allocate_shared<State>(::Notepads::Markdown::Native::ReadingAllocator<State>{snapshot->main->Memory()},
                                         State{std::move(owner), snapshot, kind, index, span});
-        if (kind == ReadingChildKind::Object && descriptors.objects[index].kind == ReadingObjectKind::Math)
-        {
-            auto const &object = descriptors.objects[index];
-            _mathHelpText = Owner()->ReadingMathDescription(object.object, object.syntax);
-        }
     }
-    void ReadingObjectProvider::UpdateMathHelpText(hstring value)
+    void ReadingObjectProvider::InitializeAutomationProperties()
     {
-        if (_mathHelpText == value)
-            return;
-        auto previous = std::exchange(_mathHelpText, std::move(value));
+        auto lifetime = get_strong();
+        auto state = _state;
+        auto name = GetNameCore();
+        auto help = GetHelpTextCore();
+        auto type = 50000 + static_cast<int32_t>(GetAutomationControlTypeCore());
+        auto focusable = IsKeyboardFocusableCore();
+        auto offscreen = IsOffscreenCore();
+        auto expanded = state->kind == ReadingChildKind::Disclosure
+            ? ExpandCollapseState() : Windows::UI::Xaml::Automation::ExpandCollapseState::Collapsed;
+        _automationName = std::move(name);
+        _automationHelpText = std::move(help);
+        _automationControlType = type;
+        _automationFocusable = focusable;
+        _automationOffscreen = offscreen;
+        _automationExpandState = expanded;
+        _automationPropertiesInitialized = true;
+    }
+
+    bool ReadingObjectProvider::RefreshAutomationProperties()
+    {
+        auto lifetime = get_strong();
+        auto state = _state;
+        auto owner = state->owner.get();
+        if (!owner || !owner->ReadingAvailable() || owner->_automationSnapshot != state->snapshot)
+            return false;
+        auto action = owner->CaptureReadingAction();
+        auto taskGeneration = owner->_taskInteractionGeneration;
+        auto notificationGeneration = owner->_automationNotificationGeneration;
+        auto epoch = ++_automationNotificationEpoch;
+        auto stillCurrent = [&]
+        {
+            return _automationNotificationEpoch == epoch && owner->CurrentReadingAction(action) &&
+                owner->_automationNotificationGeneration == notificationGeneration &&
+                owner->_taskInteractionGeneration == taskGeneration;
+        };
         using Windows::UI::Xaml::Automation::AutomationElementIdentifiers;
-        RaisePropertyChangedEvent(AutomationElementIdentifiers::HelpTextProperty(), box_value(previous), box_value(_mathHelpText));
+        auto raise = [&](auto property, auto &baseline, auto value)
+        {
+            if (!stillCurrent()) return false;
+            if (baseline != value)
+            {
+                auto previous = std::exchange(baseline, value);
+                try
+                {
+                    RaisePropertyChangedEvent(property, box_value(previous), box_value(value));
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
-        ++_mathHelpTextChanges;
+                    if (property == AutomationElementIdentifiers::HelpTextProperty() && state->kind == ReadingChildKind::Object &&
+                        state->snapshot->descriptors->objects[state->index].kind == ReadingObjectKind::Math)
+                        ++_mathHelpTextChanges;
+                    // Observe the real callout boundary; a test may reenter or
+                    // throw here, but does not stand in for an external UIA client.
+                    auto observe = _automationNotificationForDiagnostics;
+                    if (observe) observe(property, box_value(previous), box_value(value));
 #endif
+                }
+                catch (...)
+                {
+                    // Retry a failed callout, but never roll back a newer nested
+                    // notification's baseline.
+                    if (_automationNotificationEpoch == epoch) baseline = previous;
+                    throw;
+                }
+            }
+            return stillCurrent();
+        };
+        bool visible = owner->ReadingChildVisible(*state->snapshot, state->span);
+        if (!_automationPropertiesInitialized)
+        {
+            if (visible) InitializeAutomationProperties();
+            return stillCurrent();
+        }
+        // Hidden task peers keep their capability baseline until reveal. Refresh
+        // it before announcing the new child tree, including interrupted batches.
+        if (visible)
+        {
+            if (!raise(AutomationElementIdentifiers::NameProperty(), _automationName, GetNameCore())) return false;
+            if (!raise(AutomationElementIdentifiers::HelpTextProperty(), _automationHelpText, GetHelpTextCore())) return false;
+            if (!raise(AutomationElementIdentifiers::ControlTypeProperty(), _automationControlType,
+                50000 + static_cast<int32_t>(GetAutomationControlTypeCore()))) return false;
+            if (!raise(AutomationElementIdentifiers::IsKeyboardFocusableProperty(), _automationFocusable, IsKeyboardFocusableCore())) return false;
+            if (state->kind == ReadingChildKind::Disclosure &&
+                !raise(Windows::UI::Xaml::Automation::ExpandCollapsePatternIdentifiers::ExpandCollapseStateProperty(),
+                    _automationExpandState, ExpandCollapseState())) return false;
+        }
+        return raise(AutomationElementIdentifiers::IsOffscreenProperty(), _automationOffscreen, !visible || IsOffscreenCore());
     }
     com_ptr<MarkdownView> ReadingObjectProvider::Owner() const
     {

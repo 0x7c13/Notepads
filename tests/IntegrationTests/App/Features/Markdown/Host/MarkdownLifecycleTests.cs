@@ -14,6 +14,7 @@ using Notepads.Markdown;
 using Notepads.Features.Preferences;
 using Notepads.Presentation.Controls.Markdown;
 using Notepads.Presentation.Controls.TextEditor;
+using Notepads.Presentation.Theming;
 using NotepadsWorkspaceTests;
 using Windows.Storage;
 using Windows.Storage.Streams;
@@ -36,6 +37,7 @@ internal static partial class MarkdownFeatureTests
     internal static async Task RunCacheLifecycleAsync(StringBuilder log)
     {
         await ExplicitReopenAsync(log);
+        await ExplicitReopenThemeAsync(log);
         await LifecycleAsync(log);
         await ClosingActiveCacheEntryAsync(log);
         await CachedStaleUnloadedAsync(log);
@@ -43,6 +45,54 @@ internal static partial class MarkdownFeatureTests
         await FailedNoteAdmissionsAsync(log);
         await NativeTerminalNoteAdmissionsAsync(log);
         await SynchronousNoteRefundRefillAsync(log);
+    }
+
+    private static async Task ExplicitReopenThemeAsync(StringBuilder log)
+    {
+        var originalTheme = ThemeSettingsService.ThemeMode;
+        var originalWindowsTheme = ThemeSettingsService.UseWindowsTheme;
+        await using var host = await FeatureTestHost.CreateAsync();
+        const string source = "# Cached theme\r\rThe same preview follows its owning editor's effective theme.";
+        try
+        {
+            var editor = await OpenAsync(host, "reopen-theme.md", Encoding.UTF8.GetBytes(source));
+            editor.ShowHideContentPreview();
+            var extension = await CurrentAsync(editor);
+            var view = extension.PreviewView;
+            var submissions = extension.SourceSession.FullSubmissions;
+            editor.ShowHideContentPreview();
+            await extension.SuspensionCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            Check(editor.TestHasMarkdownReopenEntry, "The theme regression actually admits the explicit reopen cache.");
+            editor.ShowHideContentPreview();
+            Check(ReferenceEquals(await CurrentAsync(editor), extension), "The theme regression reattaches the same cached owner.");
+
+            var target = host.Page.ActualTheme == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
+            var generation = view.ThemeGeneration;
+            ThemeSettingsService.SetTheme(target);
+            await UntilAsync(() => extension.ActualTheme == target && view.ThemeGeneration > generation &&
+                view.IsSurfaceReady && extension.SourceSession.IsCurrent,
+                "A theme change after an actual cache hit reaches the same live native preview.");
+            await CurrentAsync(editor);
+
+            editor.ShowHideContentPreview();
+            await extension.SuspensionCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            generation = view.ThemeGeneration;
+            target = target == ElementTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
+            ThemeSettingsService.SetTheme(target);
+            await editor.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+            Check(view.ThemeGeneration == generation && editor.TestHasMarkdownReopenEntry && !extension.TestIsActive,
+                "Changing theme while dormant does not restart or repaint the retained preview.");
+            editor.ShowHideContentPreview();
+            Check(ReferenceEquals(await CurrentAsync(editor), extension), "Dormant theme changes preserve the same cached owner.");
+            await UntilAsync(() => extension.ActualTheme == target && view.ThemeGeneration > generation &&
+                view.IsSurfaceReady && extension.SourceSession.IsCurrent,
+                "Explicit reopen applies the latest inherited theme after a dormant change.");
+            Check(ReferenceEquals(view, extension.PreviewView) && editor.GetText() == source &&
+                extension.SourceSession.FullSubmissions == submissions,
+                "Theme reconciliation preserves native view identity, exact source and the accepted model without recopying it.");
+            log.AppendLine("PASS: Markdown.ExplicitReopenTheme — live and dormant theme changes after real cache hits converge on the same native view; dormant changes do no hidden work or source resubmission.");
+        }
+        finally { ThemeSettingsService.SetTheme(originalWindowsTheme ? ElementTheme.Default : originalTheme); }
     }
 
     private static async Task CachedStaleUnloadedAsync(StringBuilder log)

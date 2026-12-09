@@ -127,8 +127,7 @@ internal static partial class MarkdownFeatureTests
             log.AppendLine($"OBS: Markdown.HtmlControls atomic Main selection length={selectedObject.Length}; escaped='{escapedObject}'.");
             Check(selectedObject == "\ufffc",
                 $"UIA object selection retains one atomic Main U+FFFC; actual length={selectedObject.Length}, escaped='{escapedObject}'.");
-            var mapped = await preview.MapPreviewSpanAsync(identity.DocumentId, identity.Revision,
-                identity.TextGeneration, objectStart, objectStart + 1, MarkdownPositionAffinity.After);
+            var mapped = await MapSettledPreviewSpanAsync(preview, identity, objectStart, objectStart + 1, log);
             var mappedSource = Encoding.UTF8.GetString(bytes, (int)mapped.Start.SourceByteOffset,
                 (int)(mapped.End.SourceByteOffset - mapped.Start.SourceByteOffset));
             Check(mappedSource.Contains("input", StringComparison.OrdinalIgnoreCase) &&

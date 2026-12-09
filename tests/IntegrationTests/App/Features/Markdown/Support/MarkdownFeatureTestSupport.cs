@@ -108,6 +108,52 @@ internal static partial class MarkdownFeatureTests
             anchor.TextGeneration == selection.TextGeneration;
     }
 
+    private static async Task<MarkdownMappedSpan> MapSettledPreviewSpanAsync(MarkdownView view,
+        MarkdownSelection identity, ulong start, ulong end, StringBuilder log)
+    {
+        Check(identity.IsAvailable, "A selection mapping starts with an available reading identity.");
+        for (var attempt = 0; ; attempt++)
+        {
+            // Selection painting can overlap a queued layout. Drain rendering before
+            // mapping, then retain the original text identity across the worker await.
+            await TabDragTestHost.FrameAsync();
+            await UntilAsync(() =>
+            {
+                if (!view.IsLoaded)
+                    throw new InvalidOperationException("The selection mapping's original view was unloaded.");
+                var current = view.GetSelection();
+                var anchor = view.GetViewportAnchor();
+                if (current.IsAvailable && (current.DocumentId != identity.DocumentId ||
+                    current.Revision != identity.Revision || current.TextGeneration != identity.TextGeneration))
+                    throw new InvalidOperationException("The selection mapping's original reading identity was replaced.");
+                if (anchor.IsAvailable && (anchor.DocumentId != identity.DocumentId ||
+                    anchor.Revision != identity.Revision || anchor.TextGeneration != identity.TextGeneration))
+                    throw new InvalidOperationException("The selection mapping's original viewport identity was replaced.");
+                return view.IsSurfaceReady && string.IsNullOrEmpty(view.RenderingError) &&
+                    current.IsAvailable && anchor.IsAvailable &&
+                    anchor.DocumentId == identity.DocumentId && anchor.Revision == identity.Revision &&
+                    anchor.TextGeneration == identity.TextGeneration;
+            }, "Selection mapping waits for the original document, revision and text generation to be readable.", 5000);
+            try
+            {
+                var mapped = await view.MapPreviewSpanAsync(identity.DocumentId, identity.Revision,
+                    identity.TextGeneration, start, end, MarkdownPositionAffinity.After);
+                Check(mapped.Start.DocumentId == identity.DocumentId && mapped.End.DocumentId == identity.DocumentId &&
+                    mapped.Start.Revision == identity.Revision && mapped.End.Revision == identity.Revision &&
+                    mapped.Start.TextGeneration == identity.TextGeneration && mapped.End.TextGeneration == identity.TextGeneration,
+                    "Both mapped endpoints retain the original document, revision and text generation.");
+                log.AppendLine($"OBS: Markdown.SelectionMapping attempts={attempt + 1}; document={identity.DocumentId}; revision={identity.Revision}; textGeneration={identity.TextGeneration}; span={start}..{end}.");
+                return mapped;
+            }
+            catch (Exception error) when (attempt == 0 && unchecked((uint)error.HResult) == 0x80040201)
+            {
+                // UIA_E_ELEMENTNOTAVAILABLE can arise at the native completion's
+                // live-frame check. Retry it once; stale identities and other errors fail.
+                log.AppendLine("OBS: Markdown.SelectionMapping retries UIA_E_ELEMENTNOTAVAILABLE once with the original reading identity.");
+            }
+        }
+    }
+
     private static byte[] ReadCurrentBytes(TextEditorCore core)
     {
         using var bytes = new MemoryStream();

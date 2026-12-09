@@ -304,12 +304,7 @@ namespace winrt::Notepads::Markdown::implementation
     {
         try
         {
-            auto peer = FrameworkElementAutomationPeer::FromElement(*this);
-            if (peer && ReadingAvailable())
-            {
-                peer.InvalidatePeer();
-                peer.RaiseAutomationEvent(AutomationEvents::StructureChanged);
-            }
+            RaiseReadingStructureChanged();
         }
         catch (...) {}
     }

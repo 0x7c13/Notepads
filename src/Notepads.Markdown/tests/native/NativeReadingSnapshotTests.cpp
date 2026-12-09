@@ -25,6 +25,7 @@
 #include "NativeTaskInteractionTests.h"
 #include "Reading/NativeSourceNavigation.h"
 #include "Control/MarkdownOutline.h"
+#include "Control/MarkdownView.ReadingState.h"
 #include "Control/MarkdownView.h"
 #include "Control/PreviewUpdate.h"
 #include "Control/PrintPagination.h"
@@ -180,6 +181,206 @@ namespace winrt::Notepads::Markdown::implementation
                 if (objects[index].kind == ReadingObjectKind::Math && ordinal-- == 0)
                     return owner->ReadingPeer(snapshot, ReadingChildKind::Object, index);
             return {};
+        }
+
+        static void CheckAutomationNotifications(Markdown::MarkdownView const &view)
+        {
+            using namespace ::Notepads::Markdown::Native;
+            using namespace Windows::UI::Xaml::Automation;
+            using namespace Windows::UI::Xaml::Automation::Peers;
+            auto require = [](bool value, wchar_t const *message)
+            {
+                if (!value) throw hresult_error(E_FAIL, message);
+            };
+            view.TaskInteractionEnabled(true);
+            auto owner = get_self<MarkdownView>(view);
+            auto snapshot = owner->AutomationSnapshot();
+            std::array<com_ptr<ReadingObjectProvider>, 2> peers;
+            size_t count{};
+            for (size_t i = 0; i < snapshot->descriptors->objects.size(); ++i)
+                if (snapshot->descriptors->objects[i].kind == ReadingObjectKind::Task && count < peers.size())
+                    peers[count++] = owner->ReadingPeer(snapshot, ReadingChildKind::Object, i);
+            require(count == 2, L"Notification fixture retains two actual task peers.");
+            std::array<uint32_t, 4> observed{};
+            bool throwOnce{}, reenter{}, sawObsoleteType{}, nestedFailure{}, nestedFailureReached{};
+            auto clear = [&] { for (auto &peer : peers) peer->_automationNotificationForDiagnostics = {}; };
+            try
+            {
+                for (size_t i = 0; i < peers.size(); ++i)
+                {
+                    peers[i]->_automationNotificationForDiagnostics = [&, i](auto property, auto before, auto after)
+                    {
+                        size_t bit = 4;
+                        if (property == AutomationElementIdentifiers::NameProperty()) bit = 0;
+                        if (property == AutomationElementIdentifiers::HelpTextProperty()) bit = 1;
+                        if (property == AutomationElementIdentifiers::ControlTypeProperty()) bit = 2;
+                        if (property == AutomationElementIdentifiers::IsKeyboardFocusableProperty()) bit = 3;
+                        if (bit == 4) return;
+                        ++observed[bit];
+                        if (bit < 2)
+                            require(unbox_value<hstring>(before) != unbox_value<hstring>(after),
+                                L"String property notification carries distinct exact HSTRING values.");
+                        if (bit == 2)
+                        {
+                            auto oldType = unbox_value<int32_t>(before), newType = unbox_value<int32_t>(after);
+                            require((oldType == 50002 && newType == 50020) || (oldType == 50020 && newType == 50002),
+                                L"ControlType notifications use UIA Int32 CheckBox/Text IDs, not SDK enum payloads.");
+                            if (reenter && newType == 50020) sawObsoleteType = true;
+                        }
+                        if (bit == 3)
+                            require(unbox_value<bool>(before) != unbox_value<bool>(after),
+                                L"Focusable notifications carry distinct Boolean values.");
+                        if (i == 0 && bit == 0 && throwOnce)
+                        {
+                            throwOnce = false;
+                            throw hresult_error(E_FAIL, L"Injected event-boundary failure.");
+                        }
+                        if (i == 0 && bit == 0 && reenter && !view.TaskInteractionEnabled())
+                            view.TaskInteractionEnabled(true);
+                        if (i == 1 && bit == 0 && nestedFailure)
+                        {
+                            nestedFailure = false;
+                            nestedFailureReached = true;
+                            // Seed an unsent earlier value to distinguish a nested
+                            // same-publication failure from a frame/task change.
+                            peers[0]->_automationName = L"Unchecked task";
+                            throwOnce = true;
+                            owner->RaiseReadingStructureChanged();
+                        }
+                    };
+                }
+                auto all = [&](uint32_t expected)
+                {
+                    return std::all_of(observed.begin(), observed.end(), [&](auto value) { return value == expected; });
+                };
+                view.TaskInteractionEnabled(false);
+                require(all(2), L"Both retained tasks receive Name, HelpText, ControlType and focusable deltas.");
+                view.TaskInteractionEnabled(false);
+                require(all(2), L"Unchanged interaction mode emits no duplicate deltas.");
+                view.TaskInteractionEnabled(true);
+                require(all(4), L"Both retained tasks receive every reverse capability delta.");
+                observed.fill(0);
+                view.TaskInteractionEnabled(false);
+                // Exercise the event failure directly, before DrawPreview's
+                // publication tail can legitimately complete the retry.
+                peers[0]->_automationName = L"Unchecked task";
+                throwOnce = true;
+                owner->RaiseReadingStructureChanged();
+                require(owner->_automationPropertiesPending && owner->_automationStructurePending &&
+                    peers[0]->_automationName == L"Unchecked task",
+                    L"Failed notification retains retry intent and restores its unsent baseline.");
+                owner->RaiseReadingStructureChanged();
+                require(!owner->_automationPropertiesPending && !owner->_automationStructurePending &&
+                    peers[0]->_automationName == L"Unchecked task (read only)" &&
+                    peers[1]->_automationName == L"Checked task (read only)",
+                    L"A later semantic delivery retries failed and unsent properties before clearing pending structure.");
+                view.TaskInteractionEnabled(true);
+                observed.fill(0);
+                reenter = true;
+                view.TaskInteractionEnabled(false);
+                require(view.TaskInteractionEnabled() && !sawObsoleteType && observed[0] == 2 &&
+                    observed[1] == 0 && observed[2] == 0 && observed[3] == 0,
+                    L"Nested task-mode ABA preserves the newer baseline and aborts every obsolete capability tail.");
+                require(peers[0]->GetPatternCore(PatternInterface::Toggle) && peers[1]->GetPatternCore(PatternInterface::Toggle),
+                    L"Retained adapters keep the current Toggle capability after notification reentry.");
+                reenter = false;
+                nestedFailure = true;
+                view.TaskInteractionEnabled(false);
+                require(nestedFailureReached && !owner->_automationPropertiesPending && !owner->_automationStructurePending &&
+                    peers[0]->_automationName == L"Unchecked task (read only)" &&
+                    peers[1]->_automationName == L"Checked task (read only)",
+                    L"An outer batch preserves a same-publication nested failure until DrawPreview completes its retry.");
+            }
+            catch (...) { clear(); throw; }
+            clear();
+        }
+
+        static com_ptr<ReadingObjectProvider> DisclosurePeer(Markdown::MarkdownView const &view)
+        {
+            using namespace ::Notepads::Markdown::Native;
+            auto owner = get_self<MarkdownView>(view);
+            return owner->ReadingPeer(owner->AutomationSnapshot(), ReadingChildKind::Disclosure, 0);
+        }
+
+        static std::shared_ptr<std::vector<Windows::UI::Xaml::Automation::ExpandCollapseState>> ObserveDisclosure(
+            com_ptr<ReadingObjectProvider> const &peer)
+        {
+            using Windows::UI::Xaml::Automation::ExpandCollapseState;
+            auto values = std::make_shared<std::vector<ExpandCollapseState>>();
+            peer->_automationNotificationForDiagnostics = [values](auto property, auto before, auto after)
+            {
+                if (property == Windows::UI::Xaml::Automation::ExpandCollapsePatternIdentifiers::ExpandCollapseStateProperty())
+                {
+                    (void)unbox_value<ExpandCollapseState>(before);
+                    values->push_back(unbox_value<ExpandCollapseState>(after));
+                }
+            };
+            return values;
+        }
+
+        static bool AutomationSettled(Markdown::MarkdownView const &view, bool expanded)
+        {
+            using namespace ::Notepads::Markdown::Native;
+            auto owner = get_self<MarkdownView>(view);
+            if (!owner->ReadingAvailable() || owner->_automationStructurePending || owner->_automationPropertiesPending)
+                return false;
+            auto peer = DisclosurePeer(view);
+            if (peer->ExpandCollapseState() != (expanded ? Windows::UI::Xaml::Automation::ExpandCollapseState::Expanded
+                : Windows::UI::Xaml::Automation::ExpandCollapseState::Collapsed)) return false;
+            if (expanded)
+            {
+                auto snapshot = owner->AutomationSnapshot();
+                for (size_t i = 0; i < snapshot->descriptors->objects.size(); ++i)
+                    if (snapshot->descriptors->objects[i].kind == ReadingObjectKind::Task)
+                    {
+                        auto task = owner->ReadingPeer(snapshot, ReadingChildKind::Object, i);
+                        if (task->_automationControlType != 50020 || task->_automationFocusable ||
+                            task->_automationName != task->GetNameCore()) return false;
+                    }
+            }
+            return true;
+        }
+
+        static std::shared_ptr<std::array<uint32_t, 4>> ObserveHiddenTask(Markdown::MarkdownView const &view)
+        {
+            using namespace ::Notepads::Markdown::Native;
+            using namespace Windows::UI::Xaml::Automation;
+            auto owner = get_self<MarkdownView>(view);
+            auto snapshot = owner->AutomationSnapshot();
+            for (size_t i = 0; i < snapshot->descriptors->objects.size(); ++i)
+            {
+                auto const &object = snapshot->descriptors->objects[i];
+                if (object.kind != ReadingObjectKind::Task || !object.checked) continue;
+                auto peer = owner->ReadingPeer(snapshot, ReadingChildKind::Object, i);
+                auto counts = std::make_shared<std::array<uint32_t, 4>>();
+                peer->_automationNotificationForDiagnostics = [counts](auto property, auto, auto)
+                {
+                    if (property == AutomationElementIdentifiers::NameProperty()) ++(*counts)[0];
+                    if (property == AutomationElementIdentifiers::HelpTextProperty()) ++(*counts)[1];
+                    if (property == AutomationElementIdentifiers::ControlTypeProperty()) ++(*counts)[2];
+                    if (property == AutomationElementIdentifiers::IsKeyboardFocusableProperty()) ++(*counts)[3];
+                };
+                return counts;
+            }
+            throw hresult_error(E_FAIL, L"Hidden task fixture did not retain its actual checked task.");
+        }
+
+        static bool HiddenTaskBaselinePreserved(Markdown::MarkdownView const &view)
+        {
+            using namespace ::Notepads::Markdown::Native;
+            auto owner = get_self<MarkdownView>(view);
+            auto cache = owner->_readingPeers;
+            if (!cache || owner->_taskInteractionEnabled) return false;
+            for (size_t i = 0; i < cache->snapshot->descriptors->objects.size(); ++i)
+            {
+                auto const &object = cache->snapshot->descriptors->objects[i];
+                if (object.kind != ReadingObjectKind::Task || !object.checked) continue;
+                auto peer = cache->peers[i];
+                return peer && peer->_automationControlType == 50002 && peer->_automationFocusable &&
+                    peer->_automationName == L"Checked task" &&
+                    peer->_automationHelpText == L"Requests a task state change from the document host";
+            }
+            return false;
         }
     };
 }
@@ -1884,11 +2085,11 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                                    L"Live publication fixture did not attach.");
 
             auto const source = math ? std::string_view{"$MMMMMMMMMMMMMMMMMMMM$\n\n$x$"}
-                                     : std::string_view{"# Retained subject\n\nThe accepted source survives the stale notification."};
+                                     : std::string_view{"# Retained subject\n\n- [ ] First\n\n<details open>\n<summary>Options</summary>\n\n- [x] Second\n\n</details>\n\nThe accepted source survives the stale notification."};
             guid document{0x86610043, 0x7734, 0x4602, {0xa8, 0xf2, 0x8d, 0x43, 0x5a, 0x97, 0x1a, 0x73}};
             auto update = view.SetDocumentWithExtensionsAsync(document, 1,
                 {reinterpret_cast<uint8_t const *>(source.data()), static_cast<uint32_t>(source.size())},
-                math ? MarkdownExtensions::Math : MarkdownExtensions::None);
+                math ? MarkdownExtensions::Math : MarkdownExtensions::HtmlBlocks);
             co_await WaitForPreview(dispatcher, context, [&] { return update.Status() != AsyncStatus::Started; },
                                    L"Initial publication did not complete.");
             auto initial = update.GetResults();
@@ -1896,6 +2097,28 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
 
             if (!math)
             {
+                Access::CheckAutomationNotifications(view);
+                view.TaskInteractionEnabled(true);
+                auto disclosure = Access::DisclosurePeer(view);
+                auto states = Access::ObserveDisclosure(disclosure);
+                auto hiddenChanges = Access::ObserveHiddenTask(view);
+                disclosure->Collapse();
+                co_await WaitForPreview(dispatcher, context, [&] { return Access::AutomationSettled(view, false); },
+                    L"Collapsed disclosure notification did not settle.");
+                // Hidden task mode changes retain their unsent baselines until
+                // the disclosure republishes its actual visible child tree.
+                view.TaskInteractionEnabled(false);
+                if (!Access::HiddenTaskBaselinePreserved(view) ||
+                    !std::all_of(hiddenChanges->begin(), hiddenChanges->end(), [](auto value) { return value == 0; }))
+                    throw hresult_error(E_FAIL, L"Hidden task must retain its enabled baseline without announcing capability changes.");
+                disclosure->Expand();
+                co_await WaitForPreview(dispatcher, context, [&] { return Access::AutomationSettled(view, true); },
+                    L"Revealed task capability deltas did not settle before child structure.");
+                if (states->size() != 2 || states->front() != Windows::UI::Xaml::Automation::ExpandCollapseState::Collapsed ||
+                    states->back() != Windows::UI::Xaml::Automation::ExpandCollapseState::Expanded)
+                    throw hresult_error(E_FAIL, L"Real disclosure transitions must emit correctly boxed enum state deltas in both directions.");
+                if (!std::all_of(hiddenChanges->begin(), hiddenChanges->end(), [](auto value) { return value == 1; }))
+                    throw hresult_error(E_FAIL, L"Reveal must announce all four withheld task capability deltas exactly once.");
                 co_await CheckRefreshViewportWait(view, dispatcher, context);
                 // Simulate the late native notification without detaching XAML.
                 Access::DeliverUnload(view);
@@ -1963,7 +2186,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
             CoreValidation::CheckResult check{
                 math ? L"reading_math_help_text_on_relayout" : L"reading_cached_preview_after_stale_native_unload",
                 true, 0, math ? L"Same peer and artifact generation, with HelpText notifications on Ready–Limited–Ready."
-                              : L"Forced NotLoaded Refresh preserves its terminal receipt and reaches an independent Ready frame. Real native teardown while XAML is still attached; visible matching cache resumes, hidden and wrong revision do not."};
+                              : L"Explicit task property deltas, exact UIA payloads, failure retry and nested-mode ABA; no obsolete tail. Forced NotLoaded Refresh preserves its terminal receipt and reaches an independent Ready frame. Real native teardown while XAML is still attached; visible matching cache resumes, hidden and wrong revision do not."};
             try
             {
                 co_await CheckLivePublication(dispatcher, context, math);

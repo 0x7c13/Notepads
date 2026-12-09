@@ -271,6 +271,7 @@ namespace NotepadsIntegrationTests
                 SetNativeTheme(view, dark: false);
                 await ProvisionalAsync(view, original, label + "-provisional", log);
                 var provisional = Observe(view, "wrapped");
+                var provisionalProbe = CaptureBodyProbe(view);
                 var anchor = view.GetViewportAnchor();
                 Check(provisional.Offset > original.Offset && provisional.Within < original.Within,
                     "The retained tall-object displacement reaches a later real body line in the shorter Pending geometry.");
@@ -305,9 +306,7 @@ namespace NotepadsIntegrationTests
                     AssertPreserved(view, "atomic", original, after);
                 else
                 {
-                    AssertPreserved(view, "wrapped", provisional, after);
-                    Check(after.Offset > original.Offset,
-                        "The newer admitted body-line intent survives resource completion instead of returning to the obsolete tall-object anchor.");
+                    AssertSameRowBodyPreserved(view, original, provisional, provisionalProbe, after);
                 }
                 var source = view.GetSourceState();
                 Check(source.StateKnown && source.DocumentId == document && source.Revision == 1 && view.DisplayedText == text && Selection(view) == selection,
@@ -415,6 +414,75 @@ namespace NotepadsIntegrationTests
                 Check(before.ProbeY.HasValue && after.ProbeY.HasValue && Math.Abs(after.ProbeY.Value - before.ProbeY.Value) <= 1.1,
                     "The independent native UIA glyph rectangle in the actually presented frame retains its screen Y within one physical pixel.");
         }
+
+        private readonly record struct BodyProbe(string Text, ulong Offset, double ScreenY, double FirstLineHeight);
+
+        private static BodyProbe CaptureBodyProbe(MarkdownView view)
+        {
+            var reading = Reading(view);
+            var visible = reading.GetVisibleRanges();
+            Check(visible.Length > 0, "The actual native frame exposes a visible text range.");
+            var first = visible[0].Clone();
+            first.MoveEndpointByRange(TextPatternRangeEndpoint.End, first, TextPatternRangeEndpoint.Start);
+            first.ExpandToEnclosingUnit(TextUnit.Line);
+            first.GetBoundingRectangles(out var firstRects);
+            Check(firstRects is { Length: >= 4 } && firstRects.Length % 4 == 0,
+                "The first visible provisional line exposes an independent native UIA screen rectangle.");
+            var next = first.Clone();
+            next.MoveEndpointByRange(TextPatternRangeEndpoint.End, next, TextPatternRangeEndpoint.Start);
+            Check(next.Move(TextUnit.Line, 1) == 1, "A following body line exists in the provisional viewport.");
+            next.ExpandToEnclosingUnit(TextUnit.Line);
+            var probeText = next.GetText(-1);
+            var displayed = view.DisplayedText;
+            var probeStart = displayed.IndexOf(probeText, StringComparison.Ordinal);
+            Check(probeText.Length > 0 && probeStart >= 0 && displayed.LastIndexOf(probeText, StringComparison.Ordinal) == probeStart,
+                "The following provisional body line is uniquely identified in the public Main text.");
+            next.GetBoundingRectangles(out var probeRects);
+            Check(probeRects is { Length: >= 4 } && probeRects.Length % 4 == 0 && RectSpanHeight(probeRects) > 1,
+                "The following provisional body line exposes an independent native UIA screen rectangle.");
+            return new BodyProbe(probeText, checked((ulong)probeStart), MinRectTop(probeRects), RectSpanHeight(firstRects));
+        }
+
+        private static void AssertSameRowBodyPreserved(MarkdownView view, Observation original, Observation provisional,
+            BodyProbe provisionalProbe, Observation after)
+        {
+            Check(after.Document == provisional.Document && after.Revision == provisional.Revision &&
+                after.Text == provisional.Text && after.Layout > provisional.Layout,
+                "A newer actual presented layout retains the original document/text identity.");
+            Check(after.Offset > original.Offset && after.Offset <= provisionalProbe.Offset,
+                "The newer admitted body-line intent survives resource completion instead of returning to the obsolete tall-object anchor.");
+            var reading = Reading(view);
+            var probe = reading.DocumentRange.FindText(provisionalProbe.Text, false, false);
+            Check(probe != null, "The provisional body probe remains in the settled reading text.");
+            probe.GetBoundingRectangles(out var afterProbeRects);
+            Check(afterProbeRects is { Length: >= 4 } && afterProbeRects.Length % 4 == 0,
+                "The provisional body probe remains visible in the settled frame.");
+            var afterProbeY = MinRectTop(afterProbeRects);
+            Check(Math.Abs(afterProbeY - provisionalProbe.ScreenY) <= 1.1,
+                $"The independent native UIA screen Y of the provisional body line survives resource completion within one physical pixel: {provisionalProbe.ScreenY:R}->{afterProbeY:R}.");
+            if (after.Offset == provisional.Offset)
+                Check(Math.Abs(after.Within - provisional.Within) <= PixelTolerance(view),
+                    $"The within-line/object reading position survives relayout within one physical pixel: {provisional.Within:R}->{after.Within:R}.");
+            else if (after.Offset < provisional.Offset)
+            {
+                var visible = reading.GetVisibleRanges();
+                Check(visible.Length > 0, "The settled frame exposes a visible text range.");
+                var first = visible[0].Clone();
+                first.MoveEndpointByRange(TextPatternRangeEndpoint.End, first, TextPatternRangeEndpoint.Start);
+                first.ExpandToEnclosingUnit(TextUnit.Line);
+                first.GetBoundingRectangles(out var firstRects);
+                Check(firstRects is { Length: >= 4 } && firstRects.Length % 4 == 0 && RectSpanHeight(firstRects) <= 1.1,
+                    "A quantization-induced step to the preceding display line may expose at most one physical pixel of that line.");
+            }
+            else
+                Check(provisionalProbe.FirstLineHeight <= 1.1,
+                    "A quantization-induced step to the following display line may occur only when the old first line exposed at most one physical pixel.");
+        }
+
+        private static double MinRectTop(double[] rects) =>
+            Enumerable.Range(0, rects.Length / 4).Min(i => rects[i * 4 + 1]);
+        private static double RectSpanHeight(double[] rects) =>
+            Enumerable.Range(0, rects.Length / 4).Max(i => rects[i * 4 + 1] + rects[i * 4 + 3]) - MinRectTop(rects);
 
         private readonly record struct Observation(Guid Document, ulong Revision, ulong Text, ulong Layout, ulong Offset,
             double Within, ulong End, double Y, double Extent, double Width, double Height, double? ProbeY);

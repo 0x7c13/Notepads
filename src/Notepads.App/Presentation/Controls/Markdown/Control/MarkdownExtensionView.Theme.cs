@@ -36,7 +36,7 @@ public sealed partial class MarkdownExtensionView
     private ulong _themeGeneration;
     private (ElementTheme Theme, Color Accent, string CodeFont, double FontSize)? _appliedStandardTheme;
 
-    private void ViewThemeChanged(FrameworkElement sender, object args) { if (_active) ApplyPreviewTheme(); }
+    private async void ViewThemeChanged(FrameworkElement sender, object args) => await DispatchThemeAsync();
     private void EditorFontChanged(object sender, double args) { if (_active) ApplyPreviewTheme(); }
     private void EditorFontFamilyChanged(DependencyObject sender, DependencyProperty property)
     {

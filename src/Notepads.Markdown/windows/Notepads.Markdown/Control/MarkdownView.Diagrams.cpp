@@ -460,18 +460,27 @@ namespace winrt::Notepads::Markdown::implementation
     {
         try
         {
+            auto lifetime = get_strong();
             using namespace Windows::UI::Xaml::Automation;
             auto snapshot = _automationSnapshot;
             auto const current = _presented.inspection;
             auto const publication = _presented.serial;
             auto const attachment = _previewSurfaceSerial;
+            if ((!previous && !current) || !snapshot || !snapshot->descriptors || !ReadingAvailable())
+                return;
+            // A nested ordinary draw with unchanged inspection is not a newer
+            // notification and must not consume an outstanding capability delta.
+            if (previous && current && previous->state == current->state &&
+                previous->placement.clip.right == current->placement.clip.right &&
+                previous->placement.clip.bottom == current->placement.clip.bottom)
+                return;
+            auto inspectionGeneration = ++_diagramInspectionNotificationGeneration;
             auto stillCurrent = [&]
             {
                 return publication == _presented.serial && attachment == _previewSurfaceSerial &&
+                    inspectionGeneration == _diagramInspectionNotificationGeneration &&
                     _automationSnapshot == snapshot && ReadingAvailable();
             };
-            if ((!previous && !current) || !snapshot || !snapshot->descriptors || !stillCurrent())
-                return;
             if (previous.has_value() != current.has_value())
             {
                 UpdateNoteEmbeds();
@@ -504,7 +513,20 @@ namespace winrt::Notepads::Markdown::implementation
                 if (!before || !after)
                 {
                     if (stillCurrent())
-                        peer->InvalidatePeer();
+                    {
+                        auto taskGeneration = _taskInteractionGeneration;
+                        auto notificationGeneration = _automationNotificationGeneration;
+                        auto mayRetry = [&]
+                        {
+                            return stillCurrent() && taskGeneration == _taskInteractionGeneration &&
+                                notificationGeneration == _automationNotificationGeneration;
+                        };
+                        try
+                        {
+                            if (!peer->RefreshAutomationProperties() && mayRetry()) _automationPropertiesPending = true;
+                        }
+                        catch (...) { if (mayRetry()) _automationPropertiesPending = true; }
+                    }
                     raise(TransformPattern2Identifiers::CanZoomProperty(), before != nullptr, after != nullptr);
                     return;
                 }

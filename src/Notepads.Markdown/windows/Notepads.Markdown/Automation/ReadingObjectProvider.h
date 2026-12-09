@@ -5,6 +5,9 @@
 #pragma once
 #include "ReadingObjectProvider.g.h"
 #include "Control/MarkdownView.h"
+#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
+#include <functional>
+#endif
 
 namespace Notepads::Markdown::Native
 {
@@ -28,7 +31,8 @@ namespace winrt::Notepads::Markdown::implementation
         hstring GetClassNameCore();
         hstring GetNameCore();
         hstring GetHelpTextCore();
-        void UpdateMathHelpText(hstring value);
+        void InitializeAutomationProperties();
+        bool RefreshAutomationProperties();
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
         uint32_t MathHelpTextChangesForDiagnostics() const noexcept { return _mathHelpTextChanges; }
 #endif
@@ -79,6 +83,11 @@ namespace winrt::Notepads::Markdown::implementation
         HRESULT __stdcall GetObjectIdentity(uint64_t *token, uint32_t *start, uint32_t *end) noexcept override;
 
       private:
+#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
+        friend struct PreviewPublicationTestAccess;
+        std::function<void(Windows::UI::Xaml::Automation::AutomationProperty const &,
+            Windows::Foundation::IInspectable const &, Windows::Foundation::IInspectable const &)> _automationNotificationForDiagnostics;
+#endif
         struct State
         {
             weak_ref<MarkdownView> owner;
@@ -88,7 +97,14 @@ namespace winrt::Notepads::Markdown::implementation
             ::Notepads::Markdown::Native::ReadingSpan span;
         };
         std::shared_ptr<State> _state;
-        hstring _mathHelpText;
+        // Explicit, synchronous deltas avoid XAML's deferred InvalidatePeer work
+        // outliving a detached synthetic peer. Unsent values remain unchanged.
+        hstring _automationName, _automationHelpText;
+        int32_t _automationControlType{};
+        Windows::UI::Xaml::Automation::ExpandCollapseState _automationExpandState{
+            Windows::UI::Xaml::Automation::ExpandCollapseState::Collapsed};
+        bool _automationFocusable{}, _automationOffscreen{}, _automationPropertiesInitialized{};
+        uint64_t _automationNotificationEpoch{};
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
         uint32_t _mathHelpTextChanges{};
 #endif

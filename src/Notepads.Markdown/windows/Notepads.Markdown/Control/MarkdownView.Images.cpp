@@ -1317,9 +1317,14 @@ namespace winrt::Notepads::Markdown::implementation
         // A status-only change, or pixels outside the measured band, changes
         // no pixel on this surface. The new snapshot still retires any old band.
         _presented.frame = std::move(next);
+        ReadingAction action{_presented.frame, _automationSnapshot, _presented.serial};
         CompleteImageAnchor(*_presented.frame);
         RefreshReadingHover();
-        NotifyImageFramePublished();
+        if (CurrentReadingAction(action))
+        {
+            NotifyImageFramePublished();
+            FlushPendingAutomationNotifications(action);
+        }
         return true;
     }
     void MarkdownView::ResetImageAnimation() noexcept

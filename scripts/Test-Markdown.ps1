@@ -195,7 +195,10 @@ try {
     Check ((State).markdownPreviewFocused -eq 'True') 'Preview copying must keep keyboard focus in the preview.'
     $report.Cases.Add('Physical mouse selection and CtrlC export exact text/image alt through a real clipboard canary')
 
-    foreach ($theme in @('Light', 'Dark')) {
+    # Both screenshots must follow a real transition. Applying the current
+    # effective theme is intentionally idempotent and need not advance native state.
+    $themes = if ((State).markdownTheme -eq 'Light') { @('Dark', 'Light') } else { @('Light', 'Dark') }
+    foreach ($theme in $themes) {
         $before = State
         $null = Invoke-EditorTestCommand $session "markdown-theme|$theme"
         $null = Wait-State { param($state) (Current $state) -and $state.markdownTheme -eq $theme -and [long]$state.markdownThemeGeneration -gt [long]$before.markdownThemeGeneration } "The real $theme theme did not reach the current preview."
