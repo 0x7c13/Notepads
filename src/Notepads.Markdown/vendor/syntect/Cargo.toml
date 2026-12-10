@@ -178,6 +178,8 @@ optional = true
 
 [dependencies.fancy-regex]
 version = "0.16.2"
+path = "../fancy-regex-0.16.2"
+features = ["notepads-low-memory"]
 optional = true
 
 [dependencies.flate2]

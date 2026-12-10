@@ -1,4 +1,5 @@
 /target/
+/tests/regex-source/target/
 /artifacts/
 /windows/packages/
 **/bin/

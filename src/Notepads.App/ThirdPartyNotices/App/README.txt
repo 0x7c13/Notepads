@@ -22,14 +22,17 @@ https://github.com/CharsetDetector/UTF-unknown/tree/4654fbf0cdb47705e74a2c74bae2
 Microsoft.Services.Store.Engagement includes the original SDK License.rtf and
 Redist.txt. These are package terms, not a replacement with a generic MIT text.
 
-Outstanding provenance/license verification
---------------------------------------------
+Win2D binary license source
+---------------------------
 
 Win2D.uwp 1.28.3 contains no license text. Its nuspec points to the Microsoft
-Win2D binary EULA URL; on 2026-12-03 that URL redirected to a generic Microsoft
-Learn page. Win2D.uwp/BINARY-LICENSE-STATUS.txt records this unresolved source.
-The repository's source MIT license is not substituted for the binary EULA.
-The applicable original binary EULA still needs confirmation before release.
+Win2D binary EULA URL, which now redirects to a generic Microsoft Learn page.
+The original Microsoft-hosted page was recovered from an Internet Archive
+capture and is retained byte-for-byte as
+Win2D.uwp/Microsoft-Win2D-EULA-2014.html. Its title and terms identify it as
+the Microsoft Win2D license; Inventory.json records the original URL, capture
+timestamp, and hash. The source repository's MIT license is not substituted.
+Win2D.uwp/BINARY-LICENSE-STATUS.txt records this provenance and limitation.
 
 The copied DispatcherQueueHelper.cs and ThemeListener.cs headers identify
 WindowsCommunityToolkit commit 8464f8e5263686c1484732bdea86ebba3f30a075. The

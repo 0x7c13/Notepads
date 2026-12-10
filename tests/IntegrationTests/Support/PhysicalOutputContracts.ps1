@@ -1024,7 +1024,7 @@ if(@($rows|Where-Object Error).Count){throw 'Contract entry boundary failed; ins
             $stub=[IO.Path]::Combine($ciRoot,'Test.ps1');[IO.File]::WriteAllText($stub,$stubs[0].Value)
             $launcher=[IO.Path]::Combine($ciRoot,'Test-CIUI.ps1');[IO.File]::Copy($launcherSource,$launcher)
             $configuration=if($lane-eq'E2E'){'Release'}else{'Debug'}
-            $groups=if($lane-eq'E2E'){@('UIAutomation','DragDrop','TabDragging','AppLifecycle','WindowMoveBroker','MarkdownCoreInterop','MarkdownCoreImages','Editor','FutureFeature')}else{@('NativeFaults')}
+            $groups=if($lane-eq'E2E'){@('UIAutomation','DragDrop','TabDragging','AppLifecycle','WindowMoveBroker','MarkdownCoreInterop','MarkdownCoreImages','Search','Diff','NativeStorage','SessionResilience','Editor','FutureFeature')}else{@('NativeFaults')}
             [IO.File]::WriteAllText([IO.Path]::Combine($ciRoot,'case.json'),(@{Mode=$mode;Configuration=$configuration;Groups=($groups-join',')}|ConvertTo-Json))
             $failure=$null
             New-PSDrive -Name C -PSProvider FileSystem -Root $shadow -Scope Local|Out-Null

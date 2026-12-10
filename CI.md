@@ -7,19 +7,27 @@ temporary certificate on their disposable VM; no publishing credentials are used
 
 ## Automatic checks
 
-[ci.yml](.github/workflows/ci.yml) runs on pull request updates, pushes to `master`,
-merge queues and manual dispatch. Feature branch pushes are checked through their
+[ci.yml](.github/workflows/ci.yml) runs on pull request updates, pushes to `master`
+and `v2`, merge queues and manual dispatch. Other feature branch pushes are checked through their
 PR instead of starting a duplicate run. New runs cancel superseded runs on the same
 PR/ref. There are no path filters that could leave a required check pending.
 
 | Job | What must pass |
 | --- | --- |
-| Managed Tests | actionlint; all pure unit tests; runner/header/localization checks; real-storage recovery tests; isolated metrics-failure processes; architecture guard negative fixtures |
+| Managed Tests | actionlint; source/project/package version consistency; release-evidence contracts; all pure unit tests; runner/header/localization checks; real-storage recovery tests; isolated metrics-failure processes; architecture guard negative fixtures |
 | Native Tests | NativeDiff, NativeBidi and RegexText C++ executables plus all Markdown Rust layers, Release x64 |
 | Native AOT / x86, x64, ARM64 | Production AOT publish; architecture/package guards; self-contained offline artifact and installer validation; x64 also installs and exercises the Production package |
 | E2E Tests | x64 Release AOT App tests, external UI Automation and cross-process drag tests on a hosted interactive desktop |
 | Resilience Tests | Dedicated Debug host: optional style/lexer allocation failures, editing/undo recovery and journal integrity |
 | CI Gate | Every job above succeeded, including every architecture; failure, cancellation or an unexpected skip fails the gate |
+
+After every required job passes, the gate downloads that run's evidence and
+publishes a 90-day `release-evidence` artifact. Its JSON records the workflow
+commit SHA, run URL, test job results and evidence artifact names, each
+architecture's `.msixupload` SHA-256, and hashes of the included symbol archives
+and PDBs. The upload package keeps the matching symbols together with each
+architecture's package. A release candidate must use artifacts from the exact
+successful run for its final commit.
 
 Configure **`CI Gate`** as the required branch/ruleset check. Managed Tests and
 Native Tests run in parallel first. Only after both succeed do the three Native
@@ -30,7 +38,8 @@ one fails. Unit fixtures parallelize inside their runner; source and headless
 groups share one build.
 The desktop job matrix gives E2E and fault injection separate VMs and builds.
 E2E runs all default Release App groups from `Test.ps1 -Suite Integration -List`,
-plus `UIAutomation`, `DragDrop`, `TabDragging`, `AppLifecycle` and `WindowMoveBroker`. The last two share a separate
+plus `UIAutomation`, `DragDrop`, `TabDragging`, `AppLifecycle`, `WindowMoveBroker`,
+`Search`, `Diff`, `NativeStorage` and `SessionResilience`. The lifecycle groups share a separate
 Release AOT host with the actual App/bootstrap/router for OS activation tests.
 The Debug lane runs only the default fault
 group, without repeating ordinary syntax or storage tests; those already run in
@@ -178,8 +187,9 @@ to change a local or self-hosted machine. It also removes the foreground-lock de
 on its disposable desktop so the input driver can switch between verified test
 windows. An adequate newer framework is retained.
 `Test-CIUI.ps1 -Lane E2E` selects all default Release App groups, the external
-`UIAutomation`, `DragDrop` and `TabDragging` groups, plus `AppLifecycle` and
-`WindowMoveBroker`. `-Lane Faults` selects the default Debug group on a separate
+`UIAutomation`, `DragDrop` and `TabDragging` groups, plus `AppLifecycle`,
+`WindowMoveBroker`, `MarkdownCoreInterop`, `MarkdownCoreImages`, `Search`, `Diff`,
+`NativeStorage` and `SessionResilience`. `-Lane Faults` selects the default Debug group on a separate
 VM. Unsupported configurations or an empty lane fail instead of silently reducing
 coverage. The dedicated `--native-faults` phase rejects Release execution because
 the native injection hooks are compiled only in Debug.
@@ -244,6 +254,7 @@ Run from the repository root in PowerShell 7.4+:
 ```powershell
 ./scripts/Initialize-RustToolchain.ps1
 ./scripts/Test-Workflows.ps1
+./scripts/Test-CIReleaseEvidence.ps1
 ./scripts/Test.ps1 -Suite All -Configuration Release -Group Runner,Headers,Localization,Storage,MetricsInitialization,MetricsCounter,MetricsDuration,ArchitectureSelfTest
 ./scripts/Test.ps1 -Suite Integration -Configuration Release -Group NativeDiff,NativeBidi,RegexText -Platform x64
 ./src/Notepads.Markdown/scripts/Test-Rust.ps1 -Layer All -Target x86_64-pc-windows-msvc

@@ -53,6 +53,7 @@ internal static partial class MarkdownFeatureTests
         await RunCacheReflowAndAutomationAsync(log, "image", previewLed: true);
     }
     internal static Task RunWrappedStabilityAsync(StringBuilder log) => WrappedViewportAsync(log);
+    internal static Task RunDisclosuresAsync(StringBuilder log) => DisclosuresAsync(log);
 
     internal static async Task RunQuickWinsAsync(StringBuilder log)
     {
@@ -526,14 +527,44 @@ internal static partial class MarkdownFeatureTests
         await UntilAsync(() => preview.GetViewportAnchor().IsAvailable &&
             Pattern("Inner disclosure")?.ExpandCollapseState == ExpandCollapseState.Collapsed,
             "The disclosure closes before testing supersession.");
+        var scroll = (ScrollViewer)preview.FindDescendant("PreviewScrollViewer");
+        var extent = (FrameworkElement)scroll.Content;
+        var scale = preview.XamlRoot.RasterizationScale;
+        string ScrollState() => $"progress={preview.VerticalScrollProgress}; offset={scroll.VerticalOffset}; " +
+            $"maximum={scroll.ScrollableHeight}; viewport={scroll.ViewportHeight}; extent={scroll.ExtentHeight}; " +
+            $"requestedExtent={extent.Height}; layout={preview.GetViewportAnchor().LayoutGeneration}";
+        bool ExpandedViewportReady()
+        {
+            if (!preview.GetViewportAnchor().IsAvailable ||
+                Pattern("Inner disclosure")?.ExpandCollapseState != ExpandCollapseState.Expanded ||
+                scroll.ScrollableHeight <= 0 ||
+                !(Math.Abs(scroll.ScrollableHeight - Math.Max(0, extent.Height - scroll.ViewportHeight)) * scale <= 1))
+                return false;
+            var geometry = CoreValidationProbe.GetStartupHeadingGeometry(preview, heading);
+            return geometry.Length == 8 &&
+                Math.Abs(geometry[0] - Math.Floor(scroll.VerticalOffset * scale + 0.5) / scale) < 0.0001;
+        }
+        string firstPublication = null;
+        void ObserveExpansion(MarkdownView sender, object args) => firstPublication ??= ScrollState();
         var headingStart = (ulong)preview.DisplayedText.IndexOf(heading, StringComparison.Ordinal);
-        preview.RevealRange(initial.DocumentId, initial.Revision, initial.TextGeneration, headingStart, (ulong)heading.Length, true, true);
-        Check(preview.TrySetVerticalScrollProgress(0), "A newer scroll request takes authority while disclosure layout is pending.");
-        await UntilAsync(() => preview.GetViewportAnchor().IsAvailable &&
-            Pattern("Inner disclosure")?.ExpandCollapseState == ExpandCollapseState.Expanded,
-            "The staged disclosure expansion completes after the newer scroll request.");
+        preview.ViewportChanged += ObserveExpansion;
+        try
+        {
+            preview.RevealRange(initial.DocumentId, initial.Revision, initial.TextGeneration, headingStart, (ulong)heading.Length, true, true);
+            Check(preview.TrySetVerticalScrollProgress(0), "A newer scroll request takes authority while disclosure layout is pending.");
+            // An expanded frame can publish before XAML measures its new extent.
+            // Wait for measurement and the frame at the actual offset, not the
+            // expected top position: a superseded reveal must still fail below.
+            await UntilAsync(ExpandedViewportReady,
+                "The staged disclosure expansion is measured and painted at the actual scroll offset.");
+        }
+        finally
+        {
+            preview.ViewportChanged -= ObserveExpansion;
+            log.AppendLine($"OBS: Markdown.Disclosures first publication: {firstPublication}; settled: {ScrollState()}.");
+        }
         Check(preview.VerticalScrollProgress == 0 && !Visible(heading),
-            "The superseded disclosure reveal preserves the newer top viewport.");
+            $"The superseded disclosure reveal preserves the newer top viewport. Observed {ScrollState()}.");
         var final = preview.GetSelection();
         Check(initial.TextGeneration == final.TextGeneration && document.GetText(-1) == preview.DisplayedText && editor.GetText() == canonical,
             "Disclosure interactions preserve the original source and text identity.");

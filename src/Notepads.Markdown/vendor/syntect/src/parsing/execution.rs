@@ -4,7 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 //! Borrowed, block-scoped cooperative execution control. No TLS or platform callbacks.
-//! Opaque regex calls, lazy context decoding, OnceCell waits and allocation cannot be preempted.
+//! Opaque regex calls, lazy context decoding, OnceCell/index-mutex waits and allocation cannot be preempted.
 
 use std::error::Error;
 use std::fmt;

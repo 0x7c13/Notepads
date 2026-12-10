@@ -244,7 +244,8 @@ try {
             $case.Configuration = if ($lane -eq 'E2E') { 'Release' } else { 'Debug' }
             $case.Groups = if ($lane -eq 'E2E') {
                 @('UIAutomation', 'DragDrop', 'TabDragging', 'AppLifecycle', 'WindowMoveBroker',
-                    'MarkdownCoreInterop', 'MarkdownCoreImages', 'Editor', 'FutureFeature') -join ','
+                    'MarkdownCoreInterop', 'MarkdownCoreImages', 'Search', 'Diff', 'NativeStorage',
+                    'SessionResilience', 'Editor', 'FutureFeature') -join ','
             } else { 'NativeFaults' }
             $case | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $ciFixtureRoot 'case.json'))
             $marker = Join-Path $ciFixtureRoot 'invoked.txt'

@@ -3,12 +3,16 @@
 #  See LICENSE.txt in the project root for license information.
 # ---------------------------------------------------------------------------------------------
 
-param([Parameter(Mandatory)][string] $Path, [string[]] $ExpectedArchitectures)
+param([Parameter(Mandatory)][string] $Path, [string[]] $ExpectedArchitectures, [string] $ExpectedVersion = '')
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $architectures = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 . (Join-Path $PSScriptRoot 'DevBuildTools.ps1')
+if ($ExpectedVersion) {
+    if ($ExpectedVersion -notmatch '^\d+(\.\d+){0,3}$') { throw 'ExpectedVersion must contain one to four numeric components.' }
+    $ExpectedVersion = (($ExpectedVersion -split '\.') + @('0', '0', '0'))[0..3] -join '.'
+}
 
 function Test-Package($Archive, [string] $Name, [bool] $StoreUpload, $SymbolPackages) {
     $entry = $Archive.GetEntry('AppxManifest.xml')
@@ -26,6 +30,12 @@ function Test-Package($Archive, [string] $Name, [bool] $StoreUpload, $SymbolPack
     $architecture = $identity.GetAttribute('ProcessorArchitecture')
     $null = $architectures.Add($architecture)
     if ($Archive.GetEntry('Notepads.exe')) {
+        # The validator is also distributed without a source checkout. CI passes
+        # its checked project version explicitly; resource/other-app packages
+        # must not be mistaken for the Notepads application.
+        if ($ExpectedVersion -and $identity.GetAttribute('Version') -cne $ExpectedVersion) {
+            throw "Package version $($identity.GetAttribute('Version')) does not match expected version ${ExpectedVersion}: $Name"
+        }
         if ($null -ne $SymbolPackages) { $SymbolPackages.Add([IO.Path]::GetFileNameWithoutExtension($Name)) }
         $dependencies = @($manifest.Package.Dependencies.PackageDependency.Name)
         $hasVCLibs = 'Microsoft.VCLibs.140.00' -in $dependencies -or 'Microsoft.VCLibs.140.00.Debug' -in $dependencies
@@ -52,6 +62,7 @@ function Test-Package($Archive, [string] $Name, [bool] $StoreUpload, $SymbolPack
             'Microsoft.Services.Store.Engagement/License.rtf', 'Microsoft.Services.Store.Engagement/Redist.txt',
             'UTF.Unknown/README.md', 'UTF.Unknown/MPL-1.1.txt', 'UTF.Unknown/gpl-2.0.txt', 'UTF.Unknown/lgpl-2.1.txt',
             'Win2D.uwp/win2d.uwp.nuspec', 'Win2D.uwp/Win2d.githash.txt', 'Win2D.uwp/BINARY-LICENSE-STATUS.txt',
+            'Win2D.uwp/Microsoft-Win2D-EULA-2014.html',
             'CommunityToolkit.Uwp.Extensions/License.md', 'CommunityToolkit.Uwp.Converters/License.md',
             'CommunityToolkit.Uwp.Helpers/License.md', 'WindowsCommunityToolkit.Source/License.md')) {
             $notice = $Archive.GetEntry('ThirdPartyNotices/App/' + $required)

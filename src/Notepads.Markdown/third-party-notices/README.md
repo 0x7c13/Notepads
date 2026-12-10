@@ -63,6 +63,9 @@ Resolve current product dependencies from the active Cargo.toml/Cargo.lock;
 Current package notice coverage combines MarkdownCore with
 `NativeSvg/dependency-notices.json` and `NativeSvg/supplemental-inventory.json`.
 The MarkdownCore snapshot preserves its captured lock, version, feature and notice hashes.
+`MarkdownCore/current-forks.json` separately records the current local fancy-regex
+0.16.2 fork, syntect manifest wiring, and their modification notices. The original
+MIT license bodies and historical registry identities are preserved.
 
 SVG scalar roles use Unicode 17.0.0
 [GraphemeBreakProperty data](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakProperty.txt).

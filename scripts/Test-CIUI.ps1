@@ -17,7 +17,7 @@ $groups = @($appGroups | Where-Object Configuration -eq $configuration | ForEach
 if (!$groups.Count) { throw "No default App test groups were discovered for $configuration." }
 if ($Lane -eq 'E2E') {
     $groups = @('UIAutomation', 'DragDrop', 'TabDragging', 'AppLifecycle', 'WindowMoveBroker',
-        'MarkdownCoreInterop', 'MarkdownCoreImages') + $groups
+        'MarkdownCoreInterop', 'MarkdownCoreImages', 'Search', 'Diff', 'NativeStorage', 'SessionResilience') + $groups
 }
 Write-Host ("$Lane groups ($configuration): " + ($groups -join ', '))
 & (Join-Path $PSScriptRoot 'Test.ps1') -Suite Integration -Group $groups -Configuration $configuration -Platform x64

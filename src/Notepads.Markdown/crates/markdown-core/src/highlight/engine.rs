@@ -4,8 +4,9 @@
 // ---------------------------------------------------------------------------------------------
 
 //! Fixed lexical assets only. Syntect's parser/ops/scope/regex allocations remain third-party
-//! temporaries/lazy caches, not root-metered actual bytes or a hard RSS bound. No dynamic grammar,
-//! dynamic scope name, extra SyntaxSet copy, theme engine, or per-block shared regex cache is added.
+//! temporaries/lazy caches, not root-metered actual bytes or a hard RSS bound. Deserialized grammar
+//! regexes may share compiled owners through syntect's bounded weak index; dynamic backreference
+//! patterns bypass that index. No dynamic grammar/scope name or extra SyntaxSet copy is added.
 
 use super::storage::GrowingRows;
 use super::work::{Monitor, Work};

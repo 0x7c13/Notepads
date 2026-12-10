@@ -2,7 +2,7 @@
 
 This file explains every retained fork. [vendor/forks.json](vendor/forks.json) binds
 the exact upstream archive SHA and lists every current modified, added and omitted
-file with hashes. Dependency versions were retained; registry conversion is not an upgrade.
+file with hashes. Product dependency versions were retained; source selection is not an upgrade.
 The Core and All Rust test entry points verify the listed local file hashes,
 omitted paths and counts in this document. These checks run offline.
 
@@ -473,17 +473,35 @@ Relative to the exact release: 13 modified files, 2 added files, 0 omitted files
 
 Suppress dead_code only on the retained x86_64 Paeth helper when building other architectures.
 
+### fancy-regex 0.16.2
+
+Path: `vendor/fancy-regex-0.16.2`; scope: **product**.
+
+Add the default-disabled `notepads-low-memory` feature at the shared delegated-regex compiler. When enabled, disable eager one-pass capture tables. Full and hybrid DFA acceleration and cache-pool capacity/sharding retain their upstream defaults, including reuse of warm scratch state during concurrent searches. Syntax, Unicode behavior, Oniguruma compatibility, backtracking limits and typed failures are unchanged. This entry covers ordinary regexes and delegates inside the Fancy VM without changing existing builder-option propagation. The VM's temporary Unicode case-insensitive backreference matcher remains unchanged.
+
+Current consumer: `vendor/syntect/Cargo.toml` enables this profile for the fixed process-wide syntax set used by `crates/markdown-core/src/highlight/engine.rs`. Cargo features unify for the same package identity; future consumers must account for this profile. The registry `fancy-regex` 0.14.0 dependency is unchanged.
+
+The fork requires exactly regex-automata 0.4.18, matching the existing product lock. The syntax-pack generator lock is aligned from 0.4.19 to 0.4.18; its fixed grammar inputs and generated pack bytes are unchanged. The separate syntect development/test lock is aligned from regex-automata 0.4.9 / regex-syntax 0.8.5 to the product's 0.4.18 / 0.8.11. The module and Math locks change fancy-regex 0.16.2 from registry to local source without changing its version. The fancy-regex archive's own historical development lock is retained as upstream provenance, not used as the current product/test graph. Its original bytes and hash are unchanged; the local `.gitignore` removes the `Cargo.lock` exclusion so ordinary Git staging and source snapshots include that provenance file.
+
+The fancy-regex patch adds no interner; syntect separately shares compiled grammar expressions as described below. The existing cache-pool behavior and owner fast path are unchanged. This profile does not bound whole-process memory or the number of search caches retained after concurrent matching. Allocation and timing effects depend on workload and concurrency; results do not imply the same reduction for every short file, private bytes or RSS. Source provenance and upstream MIT terms are retained in `NOTEPADS-UPSTREAM.json`, `NOTEPADS-PATCH.md` and `LICENSE`; current notice supplementation is in `third-party-notices/MarkdownCore/current-forks.json`. Historical notice inventories keep their captured registry identity.
+
+Regression sources: `vendor/fancy-regex-0.16.2/tests/{captures,finding,matching,regex_options}.rs`, `tests/regex-source/lib.rs`, `crates/markdown-core/src/highlight/tests.rs`. The module Core/All entry points run the regex-source bridge against the actual vendored adapter and execution source. Retained upstream tests are separate from those entry points; source parity, measured performance and actual AOT/UI qualification require their corresponding validation.
+
+Relative to the exact release: 3 modified files, 2 added files, 0 omitted files. Exact paths and both hashes are in the ledger.
+
 ### syntect 5.3.0
 
 Path: `vendor/syntect`; scope: **product**.
 
-Add borrowed per-block ExecutionControl/ExecutionMonitor with cooperative parser/include/cache/capture/scope checkpoints. Add parse_line_with_control, typed cancellation/deadline/work/resource/backend regex failures and terminal-control poisoning/reuse rejection. Use fallible once-cell compilation and propagate real regex compile/search failures without treating failure as no match.
+Add borrowed per-block ExecutionControl/ExecutionMonitor with cooperative parser/include/cache/capture/scope checkpoints. Add parse_line_with_control, typed cancellation/deadline/work/resource/backend regex failures and terminal-control poisoning/reuse rejection. Use fallible once-cell compilation and propagate real regex compile/search failures without treating failure as no match. The active Cargo manifest selects the local fancy-regex 0.16.2 fork and explicitly enables its default-disabled memory profile.
+
+Share successfully compiled expressions from deserialized grammar regexes through a bounded Weak index. Dynamically constructed regexes, including substituted capture/backreference patterns, bypass this index. Cloning preserves eligibility and serialization remains a pattern string. The index starts at 64 entries and grows fallibly to at most 8192 entries, with bucket capacity at most twice that bound, at most 1 MiB of retained key capacity, and a 16 KiB expression-length admission limit. While saturated admissions keep failing, expired-key sweeps occur at most once per 64 publish attempts; successful insertion or reuse of an expired same-key entry resets the cooldown. Compilation, matching and strong-Arc destruction run outside its mutex. Allocation failure or mutex poisoning bypasses optional reuse. These bounds cover index metadata rather than compiled models, concurrent scratch pools or whole-process memory; compiled objects retain no request control, monitor or source model.
 
 Current consumers: `crates/markdown-core/src/highlight/engine.rs:107-111`, `crates/markdown-core/src/highlight/work.rs:72`.
 
-Regression sources: `crates/markdown-core/src/highlight/tests.rs`, `vendor/syntect/src/parsing/execution.rs`, `vendor/syntect/src/parsing/parser.rs`, `vendor/syntect/src/parsing/regex.rs`.
+Regression sources: `crates/markdown-core/src/highlight/tests.rs`, `tests/regex-source/lib.rs`, `vendor/syntect/src/parsing/execution.rs`, `vendor/syntect/src/parsing/parser.rs`, `vendor/syntect/src/parsing/regex.rs`, `vendor/syntect/src/parsing/regex_shared.rs`.
 
-Relative to the exact release: 4 modified files, 5 added files, 0 omitted files. Exact paths and both hashes are in the ledger.
+Relative to the exact release: 6 modified files, 6 added files, 0 omitted files. Exact paths and both hashes are in the ledger.
 
 ## First-party libraries
 

@@ -26,6 +26,8 @@ Note: This repository follows [conventional commits](https://www.conventionalcom
 
 V2 is work in progress. Only compatibility with released V1 data is required;
 intermediate V2 development formats are not release contracts.
+After the first 2.0.0 release, its persisted formats and settings become released
+data contracts; see [upgrade compatibility and fixture retention](docs/v2-upgrade-compatibility.md).
 
 On a Windows x64 or ARM64 machine, download/clone this repository, open Windows
 PowerShell in its root, and run:

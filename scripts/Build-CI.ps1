@@ -61,7 +61,10 @@ try {
 
     $uploads = @(Get-ChildItem -Force -LiteralPath ('FileSystem::' + $packageRoot) -Recurse -File | Where-Object Extension -in '.msixupload', '.appxupload')
     if ($uploads.Count -ne 1) { throw "Expected exactly one fresh upload package; found $($uploads.Count)." }
-    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path ('FileSystem::' + $uploads[0].FullName) -ExpectedArchitectures @($Platform) |
+    [xml]$appProject = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $repo 'src/Notepads.App/Notepads.App.csproj')) -Raw
+    $expectedVersion = $appProject.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+    if (!$expectedVersion) { throw 'Application project Version is missing.' }
+    & (Join-Path $PSScriptRoot 'Test-AppPackage.ps1') -Path ('FileSystem::' + $uploads[0].FullName) -ExpectedArchitectures @($Platform) -ExpectedVersion $expectedVersion |
         Tee-Object -LiteralPath ('FileSystem::' + (Join-Path $runRoot 'Package.log'))
     $report.Packages = @($uploads | ForEach-Object {
         [ordered]@{ Name = $_.Name; Length = $_.Length; Sha256 = (Get-FileHash -LiteralPath ('FileSystem::' + $_.FullName) -Algorithm SHA256).Hash }

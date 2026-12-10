@@ -3976,6 +3976,7 @@ foreach ($engine in @((Join-Path $PSHOME 'pwsh.exe'), (Join-Path $env:SystemRoot
 }
 $checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $fixtureRoot 'checks.json')) -Encoding utf8
 Write-Output "PASS: Runner contracts ($($checks.Count) checks); private evidence: $fixtureRoot"
+Invoke-RunnerFixture (Join-Path $PSScriptRoot 'V1UpgradeContracts.ps1') (Join-Path $fixtureRoot 'v1-upgrade-[literal]')
 Invoke-RunnerFixture (Join-Path $PSScriptRoot 'CIContracts.ps1') (Join-Path $fixtureRoot 'ci-[literal]')
 Invoke-RunnerFixture (Join-Path $PSScriptRoot 'PackagedAppProcessContracts.ps1') (Join-Path $fixtureRoot 'packaged-processes')
 Invoke-RunnerFixture (Join-Path $PSScriptRoot 'PackagedAppInputContracts.ps1') (Join-Path $fixtureRoot 'packaged-input')

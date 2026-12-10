@@ -22,24 +22,39 @@
   </a>
 </p>
 
-## What is Notepads and why do I care?
+## Notepads 2.0
 
-I have been waiting long enough for a modern Windows 10 notepad app to come before I decided to create one myself. Don’t get me wrong, Notepad++, VS Code, and Sublime are great text editors. I have used them all and I will continue to use them in the future. However, they are either too heavy or look less appealing. There are times that I just wanted to use Windows notepad for things like writing notes or editing config files. So I decided to create a win32 notepad replacement here and try to give it a modern look and feel. Most importantly, it has to be blazingly fast and appeals to everyone.
+**2.0.0 is in preparation.** See the [2.0 release notes and current status](docs/release-2.0.md),
+including [how to upgrade from V1](docs/release-2.0.md#upgrade-from-v1) and
+[known limits](docs/release-2.0.md#known-limits).
 
-So here comes the “Notepads” 🎉 (s stands for Sets).
+## Features
 
-* Fluent design with a built-in tab system.
-* Blazingly fast and lightweight.
-* Launch from the command line or PowerShell by typing: `notepads` or `notepads %FilePath%`.
-* Native Scintilla editing with Unicode and bidirectional text support.
-* Built-in Markdown live preview.
-* Built-in diff viewer (preview your changes).
-* Session snapshot and multi-instances.
+* Fluent tabs, multiple windows, and session snapshots.
+* Native Scintilla editing with syntax highlighting, automatic indentation,
+  Unicode, and bidirectional text support.
+* Find All, regular expression search and replace, and side-by-side diff for
+  unsaved changes.
+* Live Markdown preview with split view and rendered printing.
+* Command-line launch with `notepads` or `notepads "path to file"`.
 
-![Screenshot Dark](ScreenShots/1.png?raw=true "Dark")
-![Screenshot Markdown](ScreenShots/2.png?raw=true "Markdown")
-![Screenshot DiffViewer](ScreenShots/3.png?raw=true "DiffViewer")
-![Screenshot Light](ScreenShots/4.png?raw=true "Light")
+## Notepads 2.0 screenshots
+
+Syntax highlighting and Find All, shown on Notepads' own search template validator.
+
+![Notepads search template validator source with line numbers, syntax highlighting, and Find All results](ScreenShots/v2/editor.png)
+
+Side-by-side review of a real encoding fix.
+
+![EncodingCatalog.cs changes with line and inline diff highlights](ScreenShots/v2/diff.png)
+
+Live Markdown preview, introducing Notepads with code, tables, tasks, and a workflow diagram.
+
+![Inside Notepads Markdown source and live preview with a C# excerpt, table, task list, and diagram](ScreenShots/v2/markdown.png)
+
+Light mode, custom colors, and English, Chinese, and Arabic text.
+
+![Light editor with a multilingual introduction to Notepads next to personalization settings](ScreenShots/v2/personalization.png)
 
 ## Shortcuts:
 
@@ -54,8 +69,7 @@ So here comes the “Notepads” 🎉 (s stands for Sets).
 ## System requirements for V2
 
 Notepads V2 requires **Windows 11 version 21H2 (build 22000) or later**.
-Packages are available for x86, x64 and ARM64. The offline installer selects a
-compatible architecture and includes the required framework dependencies.
+V2 package targets are x86, x64 and ARM64.
 
 ## Platform limitations (UWP):
 
@@ -75,7 +89,10 @@ is defined independently of those features.
 
 ## Downloads:
 
-Notepads is available in the Microsoft Store. You can get the latest version of Notepads here for free: [Microsoft Store Link](https://www.microsoft.com/store/apps/9nhl4nsc67wm).
+The [Microsoft Store listing](https://www.microsoft.com/store/apps/9nhl4nsc67wm)
+and [GitHub Releases](https://github.com/0x7c13/Notepads/releases) offer published
+versions. See the [2.0 release status](docs/release-2.0.md#release-status) for
+availability of this branch's version.
 
 You can also use the Windows Package Manager to install notepads:
 ```cmd

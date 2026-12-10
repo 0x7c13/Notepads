@@ -3,6 +3,10 @@ use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use std::error::Error;
 
+#[cfg(all(feature = "regex-fancy", not(feature = "regex-onig")))]
+#[path = "regex_shared.rs"]
+mod shared;
+
 // Modifications Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
 #[cfg(feature = "parsing")]
 use super::execution::{ExecutionControl, ExecutionError, RegexPhase, Stage};
@@ -16,6 +20,8 @@ use super::execution::{ExecutionControl, ExecutionError, RegexPhase, Stage};
 pub struct Regex {
     regex_str: String,
     regex: OnceCell<regex_impl::Regex>,
+    // Runtime provenance only; the serialized representation remains a string.
+    shareable: bool,
 }
 
 /// A region contains text positions for capture groups in a match result.
@@ -33,12 +39,13 @@ impl Regex {
         Self {
             regex_str,
             regex: OnceCell::new(),
+            shareable: false,
         }
     }
 
     /// Check whether the pattern compiles as a valid regex or not.
     pub fn try_compile(regex_str: &str) -> Option<Box<dyn Error + Send + Sync + 'static>> {
-        regex_impl::Regex::new(regex_str).err()
+        regex_impl::Regex::new(regex_str, false).err()
     }
 
     /// Return the regex pattern.
@@ -86,7 +93,7 @@ impl Regex {
         }
         let compiled = self.regex.get_or_try_init(|| {
             control.checkpoint(Stage::RegexCompile, 1)?;
-            regex_impl::Regex::new(&self.regex_str)
+            regex_impl::Regex::new(&self.regex_str, self.shareable)
                 .map_err(|source| control.regex_error(RegexPhase::Compile, source))
         })?;
         control.checkpoint(Stage::RegexCompile, 0)?;
@@ -99,7 +106,8 @@ impl Regex {
 
     fn regex(&self) -> &regex_impl::Regex {
         self.regex.get_or_init(|| {
-            regex_impl::Regex::new(&self.regex_str).expect("regex string should be pre-tested")
+            regex_impl::Regex::new(&self.regex_str, self.shareable)
+                .expect("regex string should be pre-tested")
         })
     }
 }
@@ -109,6 +117,7 @@ impl Clone for Regex {
         Regex {
             regex_str: self.regex_str.clone(),
             regex: OnceCell::new(),
+            shareable: self.shareable,
         }
     }
 }
@@ -136,7 +145,9 @@ impl<'de> Deserialize<'de> for Regex {
         D: Deserializer<'de>,
     {
         let regex_str = String::deserialize(deserializer)?;
-        Ok(Regex::new(regex_str))
+        let mut regex = Regex::new(regex_str);
+        regex.shareable = true;
+        Ok(regex)
     }
 }
 
@@ -178,7 +189,10 @@ mod regex_impl {
     }
 
     impl Regex {
-        pub fn new(regex_str: &str) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
+        pub fn new(
+            regex_str: &str,
+            _shareable: bool,
+        ) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
             let result = onig::Regex::with_options(
                 regex_str,
                 RegexOptions::REGEX_OPTION_CAPTURE_GROUP,
@@ -246,10 +260,11 @@ mod regex_impl {
 #[cfg(all(feature = "regex-fancy", not(feature = "regex-onig")))]
 mod regex_impl {
     use std::error::Error;
+    use std::sync::Arc;
 
     #[derive(Debug)]
     pub struct Regex {
-        regex: fancy_regex::Regex,
+        regex: Arc<fancy_regex::Regex>,
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,14 +279,30 @@ mod regex_impl {
     }
 
     impl Regex {
-        pub fn new(regex_str: &str) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
-            let result = fancy_regex::RegexBuilder::new(regex_str)
-                .oniguruma_mode(true)
-                .build();
-            match result {
-                Ok(regex) => Ok(Regex { regex }),
-                Err(error) => Err(Box::new(error)),
-            }
+        pub fn new(
+            regex_str: &str,
+            shareable: bool,
+        ) -> Result<Regex, Box<dyn Error + Send + Sync + 'static>> {
+            // This is the only factory used by the weak index: one backend,
+            // Oniguruma mode, upstream syntax/backtracking defaults and one
+            // compile-time profile. There are no runtime option parameters.
+            let build = || -> Result<_, Box<dyn Error + Send + Sync + 'static>> {
+                fancy_regex::RegexBuilder::new(regex_str)
+                    .oniguruma_mode(true)
+                    .build()
+                    .map_err(|error| Box::new(error) as _)
+            };
+            let regex = if shareable {
+                super::shared::compile(regex_str, build)?
+            } else {
+                Arc::new(build()?)
+            };
+            Ok(Regex { regex })
+        }
+
+        #[cfg(test)]
+        pub(super) fn shares_with(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.regex, &other.regex)
         }
 
         pub fn is_match(&self, text: &str) -> bool {
@@ -365,5 +396,102 @@ mod tests {
         assert_eq!(pattern.regex_str(), "just a string");
         let back_to_str = serde_json::to_string(&pattern).unwrap();
         assert_eq!(back_to_str, "\"just a string\"");
+    }
+
+    #[cfg(all(feature = "regex-fancy", not(feature = "regex-onig")))]
+    #[test]
+    fn deserialized_patterns_share_but_dynamic_patterns_do_not() {
+        let first: Regex = serde_json::from_str(r#""notepads-shared-[a-z]+""#).unwrap();
+        let second = first.clone();
+        let dynamic = Regex::new(first.regex_str().to_owned());
+        assert!(first.shareable && second.shareable);
+        assert!(!dynamic.shareable);
+        assert_eq!(first, dynamic);
+        assert!(first.is_match("notepads-shared-body"));
+        assert!(second.is_match("notepads-shared-body"));
+        assert!(dynamic.is_match("notepads-shared-body"));
+        assert!(first.regex().shares_with(second.regex()));
+        assert!(!first.regex().shares_with(dynamic.regex()));
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&dynamic).unwrap()
+        );
+    }
+
+    #[cfg(all(feature = "regex-fancy", not(feature = "regex-onig")))]
+    #[test]
+    fn concurrent_deserialized_compilation_publishes_one_shared_owner() {
+        use std::sync::{Arc, Barrier};
+        let barrier = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let regex: Regex =
+                        serde_json::from_str(r#""notepads-concurrent-(owner|value)+""#).unwrap();
+                    barrier.wait();
+                    assert!(regex.is_match("notepads-concurrent-owner"));
+                    regex
+                })
+            })
+            .collect();
+        let values: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        for other in &values[1..] {
+            assert!(values[0].regex().shares_with(other.regex()));
+        }
+    }
+
+    #[cfg(all(
+        feature = "parsing",
+        feature = "regex-fancy",
+        not(feature = "regex-onig")
+    ))]
+    #[test]
+    fn shared_hit_keeps_post_compile_cancellation_and_independent_controls() {
+        use super::super::execution::{ExecutionMonitor, StopReason};
+        struct Monitor {
+            zero_compiles: usize,
+            cancel: bool,
+        }
+        impl ExecutionMonitor for Monitor {
+            fn checkpoint(&mut self, stage: Stage, units: u32) -> Result<(), StopReason> {
+                if stage == Stage::RegexCompile && units == 0 {
+                    self.zero_compiles += 1;
+                    if self.cancel && self.zero_compiles == 2 {
+                        return Err(StopReason::Cancelled);
+                    }
+                }
+                Ok(())
+            }
+        }
+        let first: Regex = serde_json::from_str(r#""notepads-cancel-(shared)""#).unwrap();
+        let text = "notepads-cancel-shared";
+        assert!(first.is_match(text));
+        let hit = first.clone();
+        let mut monitor = Monitor {
+            zero_compiles: 0,
+            cancel: true,
+        };
+        let mut control = ExecutionControl::new(&mut monitor);
+        assert!(matches!(
+            hit.try_search_with_control(text, 0, text.len(), None, &mut control),
+            Err(ExecutionError::Stopped(StopReason::Cancelled))
+        ));
+        assert!(first.regex().shares_with(hit.regex()));
+        assert!(matches!(
+            hit.try_search_with_control(text, 0, text.len(), None, &mut control),
+            Err(ExecutionError::AlreadyTerminated(_))
+        ));
+        let mut monitor = Monitor {
+            zero_compiles: 0,
+            cancel: false,
+        };
+        let mut other = ExecutionControl::new(&mut monitor);
+        assert!(hit
+            .try_search_with_control(text, 0, text.len(), None, &mut other)
+            .unwrap());
     }
 }

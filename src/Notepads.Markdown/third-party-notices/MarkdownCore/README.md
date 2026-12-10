@@ -17,6 +17,10 @@ snapshot with [NativeSvg/dependency-notices.json](../NativeSvg/dependency-notice
 [emoji shortcode notices](../EmojiShortcodes/README.md),
 [additional code-fence grammar notices](code-syntaxes/README.md), and
 [registry notices for the TOML front-matter parser](front-matter-toml/dependency-notices.json).
+The current fancy-regex source fork and syntect dependency wiring are additionally
+recorded in [current-forks.json](current-forks.json). This supplement identifies
+current local sources and modification notices; it does not rewrite the historical
+snapshot's registry identity, captured feature set, or original notice hashes.
 The TOML inventory covers the production normal/build dependency graph. Inventory
 membership records notice coverage for the captured packages.
 
@@ -63,6 +67,18 @@ In particular:
 
 This is a source and notice inventory, not a legal certification or a substitute
 for the original terms.
+
+## Current regex source fork
+
+The product's syntect dependency selects the local fancy-regex 0.16.2 source fork.
+Its original MIT [LICENSE](fancy-regex-0.16.2/LICENSE) is unchanged. The current
+[modification notice](fancy-regex-0.16.2/NOTEPADS-PATCH.md) describes the explicit,
+default-disabled memory profile; the active syntect manifest enables it. The
+profile disables eager one-pass capture tables, while retaining upstream hybrid,
+full DFA and cache-pool capacity/sharding defaults. Syntect separately shares
+compiled deserialized grammar expressions through a bounded Weak index; dynamic
+capture/backreference expressions bypass sharing. Source file hashes and upstream identity are bound in
+`../../vendor/forks.json`. Original fancy-regex 0.14.0 notices remain separate.
 
 ## Bundled syntax assets
 

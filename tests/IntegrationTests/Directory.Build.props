@@ -5,5 +5,9 @@
     <BaseIntermediateOutputPath>obj\$(IntegrationHost)\</BaseIntermediateOutputPath>
     <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
     <BaseOutputPath>bin\$(IntegrationHost)\</BaseOutputPath>
+    <!-- A uniquely named upgrade package must not replace ordinary test outputs. -->
+    <BaseIntermediateOutputPath Condition="'$(NotepadsUpgradeBuildRoot)' != ''">$(NotepadsUpgradeBuildRoot)\obj\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath Condition="'$(NotepadsUpgradeBuildRoot)' != ''">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <BaseOutputPath Condition="'$(NotepadsUpgradeBuildRoot)' != ''">$(NotepadsUpgradeBuildRoot)\bin\</BaseOutputPath>
   </PropertyGroup>
 </Project>

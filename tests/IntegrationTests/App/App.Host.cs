@@ -114,7 +114,8 @@ public sealed partial class App : Application
     private static void InitializePreferences(string phase)
     {
         // Explicit restart phases retain values written by the seed process.
-        if (phase is not ("--preferences-seed" or "--preferences-restart"))
+        if (phase is not ("--preferences-seed" or "--preferences-restart" or
+            "--v1-upgrade-import" or "--v1-upgrade-restart" or "--v1-upgrade-save"))
         {
             ApplicationSettingsStore.Write(SettingsKey.RequestedThemeStr, "Dark");
             ApplicationSettingsStore.Write(SettingsKey.UseWindowsThemeBool, false);
@@ -135,6 +136,7 @@ public sealed partial class App : Application
 
     private static Task RunFeatureAsync(string phase, StringBuilder log) => phase switch
     {
+        "--v1-upgrade-import" or "--v1-upgrade-restart" or "--v1-upgrade-save" => V1UpgradeTests.RunAsync(phase, log),
         "--documents" => DocumentWorkflowsTests.RunAsync(log),
         "--activation" => ShellWorkflowTests.RunActivationAsync(log),
         "--open-picker" => ShellWorkflowTests.RunOpenPickerAsync(log),
@@ -146,6 +148,7 @@ public sealed partial class App : Application
         "--workspace-commands" => WorkspaceCommandFeatureTests.RunAsync(log),
         "--controls-migration" => ControlsMigrationTests.RunAsync(log),
         "--markdown" => MarkdownFeatureTests.RunAsync(log),
+        "--markdown-disclosures" => MarkdownFeatureTests.RunDisclosuresAsync(log),
         "--markdown-mermaid" => MarkdownMermaidTests.RunAsync(log),
         "--markdown-math-cases" => MarkdownMathCasesTests.RunAsync(log),
         "--markdown-quickwins" => MarkdownFeatureTests.RunQuickWinsAsync(log),

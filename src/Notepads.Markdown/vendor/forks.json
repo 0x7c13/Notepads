@@ -4826,6 +4826,67 @@
       }
     },
     {
+      "name": "fancy-regex",
+      "version": "0.16.2",
+      "path": "vendor/fancy-regex-0.16.2",
+      "usage": "product",
+      "upstream": {
+        "archive_url": "https://static.crates.io/crates/fancy-regex/fancy-regex-0.16.2.crate",
+        "archive_sha256": "998B056554FBE42E03AE0E152895CD1A7E1002AEC800FDC6635D20270260C46F",
+        "vcs": {
+          "git": {
+            "sha1": "68d300b2853cfb390a99020719114c22254878e5"
+          },
+          "path_in_vcs": ""
+        }
+      },
+      "changes": "Add a default-disabled notepads-low-memory feature at the shared delegated-regex compiler to disable eager one-pass capture tables. Upstream default features, full/hybrid DFA matching acceleration, cache-pool capacity/sharding, parsing syntax, Unicode, Oniguruma compatibility, backtracking limits, typed failures and existing builder-option propagation are preserved. This crate adds no interner; syntect separately shares compiled deserialized grammar expressions. Remove the local Cargo.lock ignore rule so ordinary staging retains the byte-identical upstream development-lock provenance.",
+      "consumers": [
+        "vendor/syntect/Cargo.toml",
+        "crates/markdown-core/src/highlight/engine.rs"
+      ],
+      "regression_sources": [
+        "vendor/fancy-regex-0.16.2/tests/captures.rs",
+        "vendor/fancy-regex-0.16.2/tests/finding.rs",
+        "vendor/fancy-regex-0.16.2/tests/matching.rs",
+        "vendor/fancy-regex-0.16.2/tests/regex_options.rs",
+        "tests/regex-source/lib.rs",
+        "crates/markdown-core/src/highlight/tests.rs"
+      ],
+      "files": {
+        "modified": [
+          {
+            "path": ".gitignore",
+            "upstream_sha256": "D02CAED6E54B39FB898BC32F9B8D72F87B5D7A7E44F8271503984617450C1DCC",
+            "local_sha256": "B4FB2E4B3D6B7D494006F1105AE042F4F53BE90925797899A0A6FE2EF93E92C2"
+          },
+          {
+            "path": "Cargo.toml",
+            "upstream_sha256": "2A32E5C09D91263CD8AE399CB6E080F323456CC0E2405D734D7C0D7AF3043A04",
+            "local_sha256": "CACA1CCA60DC737DA84150378C9E62CE99180498ECD9A3C04A5D9EB7D416C64F"
+          },
+          {
+            "path": "src/compile.rs",
+            "upstream_sha256": "6924BB8FAE13290A291D8BE8BBA9AFE3C6368144F3F494B38BF3807CD0FE1FEC",
+            "local_sha256": "23A8E2699F948EB4AE9F3D80D00B2EABB1BAE6B0263FEF64EE9EC0769D2A0E2B"
+          }
+        ],
+        "added": [
+          {
+            "path": "NOTEPADS-PATCH.md",
+            "bytes": 3220,
+            "sha256": "7EF51BCB09DFD215C7AA79CAE3F62CD03C37792D7D6EBF74D4B3505A2E7F8B0A"
+          },
+          {
+            "path": "NOTEPADS-UPSTREAM.json",
+            "bytes": 5647,
+            "sha256": "5EF7B4729CD27721F44CE6FBA3E43E6B60461DD9CC506F57870A41208F264680"
+          }
+        ],
+        "omitted": []
+      }
+    },
+    {
       "name": "syntect",
       "version": "5.3.0",
       "path": "vendor/syntect",
@@ -4840,7 +4901,7 @@
           "path_in_vcs": ""
         }
       },
-      "changes": "Add borrowed per-block ExecutionControl/ExecutionMonitor with cooperative parser/include/cache/capture/scope checkpoints. Add parse_line_with_control, typed cancellation/deadline/work/resource/backend regex failures and terminal-control poisoning/reuse rejection. Use fallible once-cell compilation and propagate real regex compile/search failures without treating failure as no match.",
+      "changes": "Add borrowed per-block ExecutionControl/ExecutionMonitor with cooperative parser/include/cache/capture/scope checkpoints. Add parse_line_with_control, typed cancellation/deadline/work/resource/backend regex failures and terminal-control poisoning/reuse rejection. Use fallible once-cell compilation and propagate real regex compile/search failures without treating failure as no match. Select the local fancy-regex 0.16.2 fork in the active Cargo manifest and enable its default-disabled one-pass memory profile, retaining upstream hybrid/full DFA and cache-pool defaults. Share successful compiled deserialized grammar expressions through a Weak index bounded by slots and retained key capacity, while Regex::new and dynamic capture/backreference substitutions bypass the index. Keep compilation, matching and strong-Arc destruction outside the index mutex; allocation failure or mutex poisoning bypasses optional reuse. Preserve string-only serialization and clone eligibility.",
       "consumers": [
         "crates/markdown-core/src/highlight/engine.rs:107-111",
         "crates/markdown-core/src/highlight/work.rs:72"
@@ -4849,10 +4910,22 @@
         "crates/markdown-core/src/highlight/tests.rs",
         "vendor/syntect/src/parsing/execution.rs",
         "vendor/syntect/src/parsing/parser.rs",
-        "vendor/syntect/src/parsing/regex.rs"
+        "vendor/syntect/src/parsing/regex.rs",
+        "vendor/syntect/src/parsing/regex_shared.rs",
+        "tests/regex-source/lib.rs"
       ],
       "files": {
         "modified": [
+          {
+            "path": "Cargo.lock",
+            "upstream_sha256": "CC63F342A34D83C29B90A72644558C69B30E6BDD1EA2ECFD3AD6092D66085E48",
+            "local_sha256": "12F233086B05A8CBBE056BEDD78DFC667705497801617C22A39AEB579F9475AC"
+          },
+          {
+            "path": "Cargo.toml",
+            "upstream_sha256": "5E684BEF35F74140214F024F4D781BB9A6ABD896F73B8525FF59CF0A74417D73",
+            "local_sha256": "73B4E609F66968D7A8CDC5511DCFC1EF63FC4437E0493CF44F7D1591646FBB1C"
+          },
           {
             "path": "src/parsing/mod.rs",
             "upstream_sha256": "C5BC4D5078D0079302F63B789D4F0A2A7DF741E785B2209A0DDD29BB706B83D3",
@@ -4866,7 +4939,7 @@
           {
             "path": "src/parsing/regex.rs",
             "upstream_sha256": "C2AD54AD4BE88EFDBFCF06CDD6AD047AD74F3510597A74DAC94C1B58DAADE221",
-            "local_sha256": "08E29868C13C47217D3E2AB05AFB298861CF3F42BFA0CC6676732C831B9576A4"
+            "local_sha256": "D92262BD55D76D48FEF8A44F3C3EC55D76E7974473BDFB084E476BC5A44AE4CE"
           },
           {
             "path": "src/parsing/syntax_definition.rs",
@@ -4877,8 +4950,8 @@
         "added": [
           {
             "path": "NOTEPADS-PATCH.md",
-            "bytes": 3671,
-            "sha256": "B106C5805416311EB8B3D72458169C424C7FCE66C92020B801911675CC5333A6"
+            "bytes": 5748,
+            "sha256": "45C10FFDD07379FA203BB0CA93ED6A9F54A37A3205B2CCC52C5B79D18EB24AF1"
           },
           {
             "path": "NOTEPADS-SYNTAX-NOTICES.txt",
@@ -4897,8 +4970,13 @@
           },
           {
             "path": "src/parsing/execution.rs",
-            "bytes": 4439,
-            "sha256": "9815765E9C1770B0955D2E6F810825F680EA9F98E47FA47FFDB3DC6D58A57E3E"
+            "bytes": 4451,
+            "sha256": "16D160291D1DBD77DC486A1EFEA218B3D00C2CC69C03A041016D94874FDE53FD"
+          },
+          {
+            "path": "src/parsing/regex_shared.rs",
+            "bytes": 8506,
+            "sha256": "99CEDD7A1779EDB682C1AD92086EB1E907F15FB81710EB776B5A5B58B9DBF8A2"
           }
         ],
         "omitted": []

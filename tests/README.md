@@ -14,6 +14,7 @@ configuration, runner setup, Production package checks and hosted reproduction.
 ## Run the relevant checks
 
 ```powershell
+./scripts/Test-CIReleaseEvidence.ps1            # Synthetic package/symbol/run binding; Windows and Linux
 ./scripts/Test.ps1                              # Fast default: Unit
 ./scripts/Test.ps1 -Filter 'FullyQualifiedName~DocumentOperation'
 ./scripts/Test.ps1 -Suite Integration -List |
@@ -44,6 +45,8 @@ configuration, platform and binary identity rather than accepting stale outputs.
 Results/durations live in `artifacts/test-runs`; App phase, exit and preservation
 receipts live in `artifacts/isolated-uwp`. Free-form PASS counts are not coverage.
 Use `-List` for defaults: desktop, package and performance groups are explicit.
+Hosted E2E CI additionally runs the explicit `Search`, `Diff`, `NativeStorage`
+and `SessionResilience` App groups.
 The list also shows supported platforms. App/isolated phases support x86, x64
 and ARM64. Lifecycle and physical desktop drivers currently support x64/ARM64;
 the hosted installed-app driver requires x64. Unsupported group/platform pairs
@@ -75,6 +78,7 @@ measurements on an idle desktop, with no concurrent builds during A/B.
 | International keyboard shortcuts (Polish AltGr and left Ctrl+Alt emulation) | Explicit `scripts/Test-InternationalKeyboard.ps1`; requires an idle desktop, isolated Release AOT host and physical input ownership |
 | DPI geometry / actual Windows scale transitions | `DpiLayout` / opt-in `DisplayDpi` |
 | Installed Production launch, file association, windows, suspension and V1 data import | Hosted-only `PackagedApp` |
+| Released V1 writer to V2 native recovery, same-family development-registration update and source preservation | Explicit `scripts/Test-V1Upgrade.ps1`; [scope and reproduction](../docs/v2-upgrade-compatibility.md) |
 | Localization, notices, package content and dependency boundaries | `Localization`, `Headers`, `Package`, `Architecture` |
 | Runner ownership, toolchain/offline integrity, native package architecture/framework validation, AOT restore after SDK updates, CI export and registration boundaries | `Runner` (inert OS/install fixtures; real SDK restore) |
 
@@ -157,7 +161,12 @@ clipboard formats, refuses unsupported existing formats before writing, and
 requires an idle desktop for physical keys and selection.
 
 Focused host groups include `MarkdownBrokerNotes`, `MarkdownHostIo`,
-`MarkdownSourceFind` and `MarkdownScrollSyncMenu`. Use `MarkdownRendering`
+`MarkdownSourceFind`, `MarkdownScrollSyncMenu` and `MarkdownDisclosures`.
+`MarkdownDisclosures` runs the same nested callout/HTML disclosure, UIA reveal
+and scroll supersession regression as the default `Markdown` group. Its viewport
+assertion waits for the expanded XAML extent and a frame at the actual offset;
+it does not wait for the expected scroll position or weaken the final assertion.
+Use `MarkdownRendering`
 for Mermaid, math and YAML, and `MarkdownHtmlControls` and `MarkdownHtmlTables`
 for projected HTML. Other opt-in groups include `MarkdownSelectionStability`,
 `MarkdownViewportGeometry`, `MarkdownResourceDeferral`, `MarkdownThemeWidth`,

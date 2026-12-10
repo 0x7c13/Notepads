@@ -611,6 +611,11 @@ foreach ($target in @('x86', 'x64', 'ARM64')) {
         Check ((!$expectedError -and !$failure) -or
             ($expectedError -and $failure -and $failure.Exception.Message -like $expectedError)) "Native package validation: $target/$case ($failure)"
         if ($case -eq 'valid') {
+            & (Join-Path $repo 'scripts/Test-AppPackage.ps1') -Path ('FileSystem::' + $package) -ExpectedArchitectures $target -ExpectedVersion '2.0' | Out-Null
+            $versionFailure = $null
+            try { & (Join-Path $repo 'scripts/Test-AppPackage.ps1') -Path ('FileSystem::' + $package) -ExpectedVersion '2.0.1' | Out-Null }
+            catch { $versionFailure = $_ }
+            Check ($versionFailure -and $versionFailure.Exception.Message -like '*does not match expected version*') "Explicit expected package version rejects a mismatched main application: $target"
             Push-Location -LiteralPath ('FileSystem::' + (Split-Path -Parent $package))
             try {
                 $leaf = [IO.Path]::GetFileName($package)

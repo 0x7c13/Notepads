@@ -90,6 +90,11 @@ try
         if ($LASTEXITCODE -ne 0) { throw "Markdown math tests failed with exit code $LASTEXITCODE; workspace exit code: $layerExitCode." }
     }
     if ($layerExitCode -ne 0) { throw "Markdown $Layer tests failed with exit code $layerExitCode." }
+    if ($Layer -in @('Core', 'All'))
+    {
+        & $cargoPath @common --manifest-path tests/regex-source/Cargo.toml --lib
+        if ($LASTEXITCODE -ne 0) { throw "Markdown regex adapter tests failed with exit code $LASTEXITCODE." }
+    }
 }
 finally
 {

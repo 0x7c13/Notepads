@@ -1,6 +1,6 @@
 {
   "FormatVersion": 1,
-  "ReviewedDate": "2026-12-03",
+  "ReviewedDate": "2026-12-09",
   "Scope": "Direct Notepads.App NuGet packages and locally copied .NET Foundation Toolkit controls/helpers; not a complete transitive/runtime SBOM",
   "Packages": [
     {
@@ -237,18 +237,23 @@
       "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/win2d.uwp/1.28.3/win2d.uwp.1.28.3.nupkg",
       "ArchiveSha256": "2C522CC1258359DABDE5E6826A11081D33A17DB28CFCFDF5D44E887C4DAE0950",
       "ArchiveSha512Base64": "pCIcHjjDBEr1e7DmKvOeJIbDwS6KMZshclvi1FG8c6DD3VeiaJGXkMC28ZHyVBSew1sjwhXW/Bubg06NJAV7Hw==",
-      "DeclaredLicenseType": "",
-      "DeclaredLicense": "",
+      "DeclaredLicenseType": "licenseUrl",
+      "DeclaredLicense": "Microsoft Software License Terms (Win2D)",
       "DeclaredLicenseUrl": "http://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm",
       "ProjectUrl": "http://go.microsoft.com/fwlink/?LinkID=519078",
       "RepositoryUrl": "",
       "RepositoryCommit": "",
-      "Status": "PENDING: original binary EULA unavailable at declared URL; no MIT substitution",
+      "Status": "Original Microsoft Win2D EULA recovered from the archived response at the exact declared URL; raw HTML retained byte-for-byte; archival provenance documented",
       "Files": [
         {
+          "Path": "Win2D.uwp/Microsoft-Win2D-EULA-2014.html",
+          "Source": "Internet Archive capture 2025-01-13 of the exact Microsoft URL declared in the Win2D.uwp 1.28.3 nuspec: https://web.archive.org/web/20250113180923id_/https://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm; response downloaded byte-for-byte",
+          "Sha256": "7B10B2C7D15A3062037D3820BFD5528235F8A287DED3D131E22C2F5286E61633"
+        },
+        {
           "Path": "Win2D.uwp/BINARY-LICENSE-STATUS.txt",
-          "Source": "Notepads release verification note, authored 2026-12-03; not an upstream license",
-          "Sha256": "D48088A737A62C309FB42110BD3CCE9658E7CC08C9DDD0F2A5127D6819E5DF31"
+          "Source": "Notepads provenance note; not an upstream license",
+          "Sha256": "B9C724873E9E992D718DF028B9F031B72F94A769815B59F91C9180798CA436BC"
         },
         {
           "Path": "Win2D.uwp/Win2d.githash.txt",

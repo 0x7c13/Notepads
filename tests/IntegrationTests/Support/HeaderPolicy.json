@@ -35,6 +35,10 @@
       "sha256": "27293E2353CE5D83E07331FFC423051908B062787D148193B8927D50D9873BD5"
     },
     {
+      "path": "src/Notepads.Markdown/vendor/fancy-regex-0.16.2/LICENSE",
+      "sha256": "3BC70E239E91272782006C638FC0452A714D384224F11F0923036B7BE07CF9B5"
+    },
+    {
       "path": "src/Notepads.Markdown/vendor/syntect/LICENSE.txt",
       "sha256": "C695A20D7FEB2463ECC9F0A966C88ED1581E364E1E22796E0DED020B571FA43B"
     },
@@ -1830,6 +1834,11 @@
       "path": "src/Notepads.Markdown/vendor/comrak-0.56.0",
       "reason": "Preserve this imported source origin and its original notice formats; local modifications keep upstream attribution.",
       "license": "src/Notepads.Markdown/vendor/comrak-0.56.0/COPYING"
+    },
+    {
+      "path": "src/Notepads.Markdown/vendor/fancy-regex-0.16.2",
+      "reason": "Preserve this imported source origin and its original notice formats; local modifications keep upstream attribution.",
+      "license": "src/Notepads.Markdown/vendor/fancy-regex-0.16.2/LICENSE"
     },
     {
       "path": "src/Notepads.Markdown/vendor/syntect",
