@@ -5,7 +5,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using System.Threading.Tasks;
 using Notepads.Presentation.Controls.TextEditor;
@@ -15,6 +17,7 @@ using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Controls.Primitives;
 using Windows.UI.Xaml.Media;
+using Windows.UI.Xaml.Media.Imaging;
 using WinUIEditor;
 using static NotepadsEditorTests.EditorTestLayout;
 
@@ -22,6 +25,150 @@ namespace NotepadsEditorTests;
 
 internal static partial class LongLineScrollPerformanceTests
 {
+    private const int WhitespaceBackgroundColour = 0xd23f9a;
+    private const uint WhitespaceBackgroundPixel = 0xff9a3fd2;
+
+    private static async Task CheckBackgroundParagraphAsync(StringBuilder log, string prefix)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        editor.SetWhitespaceBack(true, WhitespaceBackgroundColour);
+        // Use the production loader to attach a document with optional style
+        // storage. An ordinary SetText editor may carry generic style bytes.
+        const string mixedText = "abc 中文 שלום עולם العربية 123 🙂 ";
+        var body = string.Concat(Enumerable.Repeat(mixedText, 2000));
+        var source = (prefix + body + "\n" + prefix).Replace('\n', '\r');
+        var bytes = Encoding.UTF8.GetBytes(source);
+        using (var stream = new MemoryStream(bytes, writable: false))
+        using (var input = stream.AsInputStream())
+            await editor.LoadUtf8Async(input, (ulong)bytes.Length, false);
+
+        var previousContent = Window.Current.Content;
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            using var painted = new CorrectPaintLatch(editor, 64, 1);
+            var trace = EditorUiTrace.Start();
+            try
+            {
+                await AfterPaintAsync(editor, () => view.RestoreViewport(0, 64, 0, 0, false),
+                    actionBeginning: painted.Begin);
+                await WaitForCorrectPreviewsAsync(log, "mixed-paragraph", editor, 64, painted.RequestQpc, 1, painted);
+                var result = trace.Drain();
+                Check(HasPhase(result, 35) && HasPhase(result, 18) && !HasPhase(result, 36),
+                    "The mixed paragraph must be built on a worker and adopted without a foreground build.");
+                Check(!HasPhase(result, 38), "Hidden whitespace must not paint the configured background.");
+                var showTiming = new PaintTiming();
+                await AfterPaintAsync(editor, () => editor.ViewWS = WhiteSpace.VisibleAlways, timing: showTiming);
+                result = trace.Drain();
+                Check(HasPhase(result, 38) && !HasPhase(result, 36),
+                    "Showing whitespace must paint visible backgrounds without rebuilding the worker paragraph.");
+                await CheckParagraphWhitespacePixelsAsync(log, view, visible: true);
+                var deepSample = Encoding.UTF8.GetByteCount(mixedText) * 1000;
+                var pan = editor.PointXFromPosition(editor.PositionFromLine(64) + deepSample) - 40;
+                Check(pan > 10_000, "The whitespace fixture needs an offscreen sample far into the paragraph.");
+                await AfterPaintAsync(editor, () => editor.XOffset = pan);
+                Check(editor.XOffset == pan, "The whitespace fixture must reach the deep horizontal viewport.");
+                await CheckParagraphWhitespacePixelsAsync(log, view, visible: true, sampleOffset: deepSample);
+                await AfterPaintAsync(editor, () => editor.XOffset = 0);
+                result = trace.Drain();
+                Check(HasPhase(result, 38) && !HasPhase(result, 36),
+                    "Horizontal panning must paint the new whitespace backgrounds using the same paragraph.");
+                var hideTiming = new PaintTiming();
+                await AfterPaintAsync(editor, () => editor.ViewWS = WhiteSpace.Invisible, timing: hideTiming);
+                Check(!HasPhase(trace.Drain(), 38), "Hiding whitespace must stop painting the configured background.");
+                await CheckParagraphWhitespacePixelsAsync(log, view, visible: false);
+                log.AppendLine(FormattableString.Invariant(
+                    $"OBS: mixed paragraph bytes={Encoding.UTF8.GetByteCount(body)} toggle-to-paint visible={PaintMilliseconds(showTiming):F2}ms hidden={PaintMilliseconds(hideTiming):F2}ms."));
+
+                Check(NativeMethods.CompareGeometry(editor.DirectPointer, 64) == 0 && core.GetText() == source,
+                    "Worker paragraphs must match synchronous caret geometry and preserve the document.");
+            }
+            finally { trace.Stop(); }
+        }
+        finally { Window.Current.Content = previousContent; }
+    }
+
+    private static async Task CheckTabWhitespaceBackgroundAsync(StringBuilder log)
+    {
+        using var core = new TextEditorCore { Width = 600, Height = 160, TextWrapping = TextWrapping.NoWrap, DisplayLineHighlighter = false };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        editor.Bidirectional = Bidirectional.L2r;
+        editor.ViewWS = WhiteSpace.VisibleAlways;
+        editor.TabDrawMode = TabDrawMode.LongArrow;
+        editor.SetWhitespaceBack(true, WhitespaceBackgroundColour);
+        editor.SetRepresentation("\t", "TAB");
+        core.SetText("abc\tdef\nabc\tdef שלום");
+
+        var previousContent = Window.Current.Content;
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            var firstTab = editor.PositionFromLine(0) + 3;
+            var mixedTab = editor.PositionFromLine(1) + 3;
+            var represented = await ReadWhitespaceCellPixelsAsync(view, firstTab, mixedTab);
+            var trace = EditorUiTrace.Start();
+            try
+            {
+                await AfterPaintAsync(editor, () => editor.ClearRepresentation("\t"));
+                Check(HasPhase(trace.Drain(), 37), "The mixed row must still paint as a paragraph after clearing the Tab representation.");
+            }
+            finally { trace.Stop(); }
+            var cleared = await ReadWhitespaceCellPixelsAsync(view, firstTab, mixedTab);
+            Check(represented.All(pixel => pixel == WhitespaceBackgroundPixel) &&
+                cleared.All(pixel => pixel != WhitespaceBackgroundPixel),
+                $"Tab background must match across ordinary and paragraph rows: represented={represented[0]:X8}/{represented[1]:X8}, cleared={cleared[0]:X8}/{cleared[1]:X8}.");
+            log.AppendLine($"PASS: Tab whitespace background matches in ordinary and paragraph rows (represented={represented[0]:X8}/{represented[1]:X8}, cleared={cleared[0]:X8}/{cleared[1]:X8}).");
+        }
+        finally { Window.Current.Content = previousContent; }
+    }
+
+    private static double PaintMilliseconds(PaintTiming timing) =>
+        System.Diagnostics.Stopwatch.GetElapsedTime(timing.BeforeActionQpc, timing.PaintedQpc).TotalMilliseconds;
+
+    private static async Task CheckParagraphWhitespacePixelsAsync(StringBuilder log, EditorBaseControl view, bool visible,
+        int sampleOffset = 0)
+    {
+        var editor = view.Editor;
+        var sampleStart = editor.PositionFromLine(64) + sampleOffset;
+        var sample = await ReadWhitespaceCellPixelsAsync(view, sampleStart + 3,
+            sampleStart + Encoding.UTF8.GetByteCount("abc 中文 שלום"), sampleStart + 2);
+        // The Hebrew space lies between words in the same RTL run.
+        var evidence = $"visible={visible} xOffset={editor.XOffset} LTR space={sample[0]:X8} RTL space={sample[1]:X8} adjacent letter={sample[2]:X8}";
+        Check((sample[0] == WhitespaceBackgroundPixel) == visible && (sample[1] == WhitespaceBackgroundPixel) == visible &&
+            sample[2] != WhitespaceBackgroundPixel, $"Paragraph whitespace background sample: {evidence}.");
+        log.AppendLine($"PASS: Paragraph whitespace background pixels ({evidence}).");
+    }
+
+    private static async Task<uint[]> ReadWhitespaceCellPixelsAsync(EditorBaseControl view, params long[] positions)
+    {
+        var editor = view.Editor;
+        var bitmap = new RenderTargetBitmap();
+        await bitmap.RenderAsync(view);
+        var pixels = (await bitmap.GetPixelsAsync()).ToArray();
+        var scale = DisplayInformation.GetForCurrentView().RawPixelsPerViewPixel;
+        uint CellPixel(long position)
+        {
+            // Sample above the whitespace mark and away from the cell edges.
+            var line = editor.LineFromPosition(position);
+            var rowY = editor.PointYFromPosition(position) + editor.TextHeight(line) / 4.0;
+            var y = checked((int)(rowY * bitmap.PixelHeight / (view.ActualHeight * scale)));
+            var centre = (editor.PointXFromPosition(position) + editor.PointXFromPosition(position + 1)) / 2.0;
+            var x = checked((int)(centre * bitmap.PixelWidth / (view.ActualWidth * scale)));
+            Check(x >= 0 && x < bitmap.PixelWidth && y >= 0 && y < bitmap.PixelHeight,
+                $"Whitespace sample ({x},{y}) must belong to the rendered editor at byte {position}.");
+            return BitConverter.ToUInt32(pixels, checked((y * bitmap.PixelWidth + x) * 4));
+        }
+        return positions.Select(CellPixel).ToArray();
+    }
+
     private static async Task CheckImplicitRestoreRepairsAsync(StringBuilder log, string prefix)
     {
         var failures = new List<Exception>();
@@ -152,6 +299,7 @@ internal static partial class LongLineScrollPerformanceTests
     private static async Task CheckImplicitCaretZeroRtlRestoreAsync(StringBuilder log, string prefix)
     {
         foreach (var phases in new[] { PhasesDraw.One, PhasesDraw.Multiple })
+        foreach (var workerEligible in new[] { false, true })
         {
             await WaitForWorkersAsync();
             using var core = new TextEditorCore { Width = 900, Height = 180, FontSize = 10, TextWrapping = TextWrapping.NoWrap };
@@ -160,12 +308,22 @@ internal static partial class LongLineScrollPerformanceTests
             editor.CaretPeriod = 0;
             editor.PhasesDraw = phases;
             editor.BufferedDraw = false;
-            core.SetText(new string('\u05d0', 40 * 1024) + "\n" + prefix);
+            var text = new string('\u05d0', 40 * 1024) + "\n" + prefix;
+            if (workerEligible)
+            {
+                var bytes = Encoding.UTF8.GetBytes(text.Replace('\n', '\r'));
+                using var stream = new MemoryStream(bytes, writable: false);
+                using var input = stream.AsInputStream();
+                await editor.LoadUtf8Async(input, (ulong)bytes.Length, false);
+            }
+            else core.SetText(text);
             var expected = core.GetText();
             Check(editor.Bidirectional == Bidirectional.L2r && editor.CurrentPos == 0,
                 "The implicit-restore fixture requires default LTR paragraph direction and caret zero.");
+            var previousContent = Window.Current.Content;
             view.RestoreViewport(0, -1, 0, 0, false);
-            NativeMethods.PauseWorkers(1);
+            if (!workerEligible) NativeMethods.PauseWorkers(1);
+            var trace = EditorUiTrace.Start();
             try
             {
                 await AfterPaintAsync(editor, () => Window.Current.Content = core, TimeSpan.FromSeconds(30));
@@ -182,7 +340,12 @@ internal static partial class LongLineScrollPerformanceTests
                     (NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) == 0 &&
                     (NativeMethods.ActivityState(editor.DirectPointer) & 512) == 0 &&
                     NativeMethods.LeadingPaintState(editor.DirectPointer, 0) == 0,
-                    "An ineligible RTL first row must complete exact layout and its implicit restore.");
+                    "The RTL first row must complete exact layout and its implicit restore.");
+                var result = trace.Drain();
+                Check(workerEligible ?
+                    HasPhase(result, 35) && HasPhase(result, 18) && !HasPhase(result, 36) :
+                    HasPhase(result, 36) && !HasPhase(result, 35) && !HasPhase(result, 18),
+                    $"The implicit restore must use the expected paragraph build path (worker={workerEligible}).");
                 var scale = DisplayInformation.GetForCurrentView().RawPixelsPerViewPixel;
                 var right = (view.ActualWidth - (FindFollowupScrollBar(view, "VerticalScrollBar")?.ActualWidth ?? 0)) * scale;
                 var caretX = editor.PointXFromPosition(0);
@@ -194,10 +357,11 @@ internal static partial class LongLineScrollPerformanceTests
             }
             finally
             {
+                trace.Stop();
                 NativeMethods.PauseWorkers(0);
-                Window.Current.Content = null;
+                Window.Current.Content = previousContent;
             }
-            log.AppendLine($"PASS: implicit caret-zero restore reveals a long RTL first row after background rejection ({phases}).");
+            log.AppendLine($"PASS: implicit caret-zero restore reveals a long RTL first row ({phases}, worker={workerEligible}).");
         }
     }
 

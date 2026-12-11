@@ -179,7 +179,7 @@ public:
 	void CancelPendingLeadingLayouts() noexcept;
 	void FailPendingLeadingLayouts() noexcept;
 	void CancelLeadingLayouts() noexcept;
-	bool AdoptBackgroundLayout(const EditModel &model, LineLayout &layout);
+	bool AdoptBackgroundLayout(const EditModel &model, const ViewStyle &vs, LineLayout &layout);
 
 	static void UpdateBidiData(const EditModel &model, const ViewStyle &vstyle, const LineLayout *ll);
 

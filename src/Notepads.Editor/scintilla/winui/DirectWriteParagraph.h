@@ -68,6 +68,9 @@ public:
 
 	[[nodiscard]] int32_t Status() const noexcept;
 	[[nodiscard]] bool IsValid() const noexcept;
+	// Derive the editor's width storage from the same shaped clusters. These
+	// logical advances do not replace the paragraph's visual caret geometry.
+	[[nodiscard]] int32_t WriteLogicalPositions(std::span<float> positions, double &mean) const;
 	// Rendering uses either the native layout or prepared glyph runs. A valid
 	// analyzed paragraph has no IDWriteTextLayout; both views remain immutable.
 	[[nodiscard]] IDWriteTextLayout *Layout() const noexcept;

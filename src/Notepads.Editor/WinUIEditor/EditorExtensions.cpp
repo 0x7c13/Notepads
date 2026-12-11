@@ -9,6 +9,8 @@
 #include "EditorUtf8Reader.h"
 #include "EditorJournalCheckpoint.h"
 #include "NativeRegex.h"
+#include "UniConversion.h"
+#include <cstring>
 #include <exception>
 
 namespace winrt::WinUIEditor::implementation
@@ -245,7 +247,7 @@ namespace winrt::WinUIEditor::implementation
 				if (count == 0 || count > request)
 					throw_hresult(HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
 				const auto data = received.data();
-				for (uint32_t i = 0; i < count; ++i)
+				for (uint32_t i = 0; i < count;)
 				{
 					const uint8_t value = data[i];
 					if (continuationBytes)
@@ -258,8 +260,12 @@ namespace winrt::WinUIEditor::implementation
 					}
 					else if (value < 0x80)
 					{
-						if (value == '\n')
+						const auto ascii = Scintilla::Internal::ASCIIPrefixLength(
+							{reinterpret_cast<const char *>(data + i), count - i});
+						if (std::memchr(data + i, '\n', ascii))
 							throw hresult_invalid_argument();
+						i += static_cast<uint32_t>(ascii);
+						continue;
 					}
 					else if (value >= 0xc2 && value <= 0xdf)
 						continuationBytes = 1;
@@ -277,6 +283,7 @@ namespace winrt::WinUIEditor::implementation
 					}
 					else
 						throw hresult_invalid_argument();
+					++i;
 				}
 				const auto status = loader->AddData(reinterpret_cast<const char *>(data), count);
 				if (status == static_cast<int>(Scintilla::Status::BadAlloc))

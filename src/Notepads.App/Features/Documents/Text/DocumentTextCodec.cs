@@ -8,6 +8,7 @@ using System.Buffers;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents.Contracts;
@@ -69,15 +70,17 @@ internal static class DocumentTextCodec
             throw new ArgumentOutOfRangeException(nameof(maximumCanonicalBytes));
 
         sourceEncoding = (Encoding)sourceEncoding.Clone();
+        // A custom decoder can change valid text as well as malformed input.
+        var directUtf8 = sourceEncoding.GetType() == typeof(UTF8Encoding) &&
+            sourceEncoding.DecoderFallback is DecoderExceptionFallback or DecoderReplacementFallback { DefaultString: "\uFFFD" };
         var decoder = sourceEncoding.GetDecoder();
-        var characterCapacity = sourceEncoding.GetMaxCharCount(BufferSize);
-        using var byteBuffer = MemoryPool<byte>.Shared.Rent(BufferSize);
+        var inputCapacity = directUtf8 ? BufferSize + 3 : BufferSize;
+        var characterCapacity = sourceEncoding.GetMaxCharCount(inputCapacity);
+        using var byteBuffer = MemoryPool<byte>.Shared.Rent(inputCapacity);
         using var characterBuffer = MemoryPool<char>.Shared.Rent(characterCapacity);
-        using var canonicalBuffer = MemoryPool<char>.Shared.Rent(characterCapacity);
         using var encodedBuffer = MemoryPool<byte>.Shared.Rent(CanonicalEncoding.GetMaxByteCount(characterCapacity));
-        var bytes = byteBuffer.Memory[..BufferSize];
+        var bytes = byteBuffer.Memory[..inputCapacity];
         var characters = characterBuffer.Memory[..characterCapacity];
-        var canonicalCharacters = canonicalBuffer.Memory[..characterCapacity];
         var writer = new EncodedWriter(canonicalOutput, CanonicalEncoding, encodedBuffer.Memory, maximumCanonicalBytes);
         var endings = new InputLineEndings();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -86,7 +89,7 @@ internal static class DocumentTextCodec
         while (preambleLength > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var count = await input.ReadAsync(bytes[..Math.Min(preambleLength, bytes.Length)], CancellationToken.None).ConfigureAwait(false);
+            var count = await input.ReadAsync(bytes[..Math.Min(preambleLength, BufferSize)], CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (count == 0) throw new EndOfStreamException("The file changed before its encoding preamble could be read.");
             hash.AppendData(bytes.Span[..count]);
@@ -94,40 +97,55 @@ internal static class DocumentTextCodec
             preambleLength -= count;
         }
 
+        var carry = 0;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             // WinRT stream adapters may cancel their Task before native I/O releases
             // the pooled memory. Drain each bounded chunk before honoring cancellation.
-            var count = await input.ReadAsync(bytes, CancellationToken.None).ConfigureAwait(false);
+            var count = await input.ReadAsync(bytes.Slice(carry, BufferSize), CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            hash.AppendData(bytes.Span[..count]);
+            hash.AppendData(bytes.Span.Slice(carry, count));
             inputBytes = checked(inputBytes + count);
             var final = count == 0;
-            var offset = 0;
-            bool complete;
-            do
+            var available = carry + count;
+            carry = directUtf8 && !final ? IncompleteUtf8Suffix(bytes.Span[..available]) : 0;
+            var complete = bytes[..(available - carry)];
+            if (directUtf8 && Utf8.IsValid(complete.Span))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                decoder.Convert(bytes.Span.Slice(offset, count - offset), characters.Span, final,
-                    out var bytesUsed, out var charactersUsed, out complete);
-                offset += bytesUsed;
-                var canonicalCount = endings.Normalize(characters.Span[..charactersUsed], canonicalCharacters.Span);
-                try
-                {
-                    await writer.WriteAsync(canonicalCharacters[..canonicalCount], final && complete, cancellationToken).ConfigureAwait(false);
-                }
-                catch (EncoderFallbackException error)
-                {
-                    // UTF-7 can emit an unpaired surrogate without invoking
-                    // its decoder fallback. This is invalid source text too.
-                    throw new DecoderFallbackException("The source encoding produced invalid Unicode text.", error);
-                }
-                if (!complete && bytesUsed == 0 && charactersUsed == 0)
-                    throw new InvalidDataException("The document decoder could not make progress.");
+                var canonicalCount = endings.Normalize(complete.Span, (byte)'\r', (byte)'\n');
+                await writer.WriteBytesAsync(complete[..canonicalCount], cancellationToken).ConfigureAwait(false);
             }
-            while (!complete);
-
+            else
+            {
+                // A known UTF-8 chunk ends before any pending scalar. Use the
+                // original decoder for malformed bytes and its exact fallback.
+                var flush = final || directUtf8;
+                var offset = 0;
+                bool converted;
+                do
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    decoder.Convert(complete.Span[offset..], characters.Span, flush,
+                        out var bytesUsed, out var charactersUsed, out converted);
+                    offset += bytesUsed;
+                    var canonicalCount = endings.Normalize(characters.Span[..charactersUsed], '\r', '\n');
+                    try
+                    {
+                        await writer.WriteAsync(characters[..canonicalCount], flush && converted, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (EncoderFallbackException error)
+                    {
+                        // UTF-7 can emit an unpaired surrogate without invoking
+                        // its decoder fallback. This is invalid source text too.
+                        throw new DecoderFallbackException("The source encoding produced invalid Unicode text.", error);
+                    }
+                    if (!converted && bytesUsed == 0 && charactersUsed == 0)
+                        throw new InvalidDataException("The document decoder could not make progress.");
+                }
+                while (!converted);
+            }
+            if (carry > 0) bytes.Span.Slice(available - carry, carry).CopyTo(bytes.Span);
             progress?.Report(new DocumentTextProgress(inputBytes, writer.BytesWritten));
             if (final) break;
         }
@@ -135,6 +153,14 @@ internal static class DocumentTextCodec
         endings.Complete();
         cancellationToken.ThrowIfCancellationRequested();
         return new DocumentDecodeResult(sourceEncoding, endings.DetectedEnding, inputBytes, writer.BytesWritten, Convert.ToHexString(hash.GetHashAndReset()));
+    }
+
+    private static int IncompleteUtf8Suffix(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty || bytes[^1] < 0x80) return 0;
+        var start = bytes.Length - 1;
+        while (start > 0 && bytes.Length - start < 4 && (bytes[start] & 0xc0) == 0x80) start--;
+        return Rune.DecodeFromUtf8(bytes[start..], out _, out _) == OperationStatus.NeedMoreData ? bytes.Length - start : 0;
     }
 
     internal static async Task<long> EncodeAsync(Stream canonicalUtf8Reader, Stream encodedDestination,
@@ -307,8 +333,7 @@ internal static class DocumentTextCodec
                 _encoder.Convert(characters.Span[offset..], _bytes.Span, final,
                     out var charactersUsed, out var bytesUsed, out complete);
                 offset += charactersUsed;
-                if (bytesUsed > _maximumBytes - BytesWritten)
-                    throw new NotSupportedException("The document exceeds the supported encoded size.");
+                CheckWriteSize(bytesUsed);
                 if (bytesUsed > 0)
                 {
                     await _output.WriteAsync(_bytes[..bytesUsed], CancellationToken.None).ConfigureAwait(false);
@@ -319,6 +344,22 @@ internal static class DocumentTextCodec
                     throw new InvalidDataException("The document encoder could not make progress.");
             }
             while (!complete);
+        }
+
+        public async ValueTask WriteBytesAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CheckWriteSize(bytes.Length);
+            if (bytes.IsEmpty) return;
+            await _output.WriteAsync(bytes, CancellationToken.None).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            BytesWritten += bytes.Length;
+        }
+
+        private void CheckWriteSize(int count)
+        {
+            if (count > _maximumBytes - BytesWritten)
+                throw new NotSupportedException("The document exceeds the supported encoded size.");
         }
     }
 
@@ -331,25 +372,101 @@ internal static class DocumentTextCodec
 
         public LineEnding DetectedEnding => _hasCrlf ? LineEnding.Crlf : _hasCr ? LineEnding.Cr : _hasLf ? LineEnding.Lf : LineEnding.Crlf;
 
-        public int Normalize(ReadOnlySpan<char> input, Span<char> output)
+        public int Normalize<T>(Span<T> input, T cr, T lf) where T : unmanaged, IEquatable<T>
+        {
+            if (input.IsEmpty) return 0;
+            var remaining = input;
+            if (_afterCr)
+            {
+                if (remaining[0].Equals(lf))
+                {
+                    _hasCrlf = true;
+                    remaining = remaining[1..];
+                }
+                else _hasCr = true;
+            }
+            _afterCr = !remaining.IsEmpty && remaining[^1].Equals(cr);
+            var firstCr = remaining.IndexOf(cr);
+            if (firstCr < 0)
+            {
+                if (remaining.Length != input.Length) remaining.CopyTo(input);
+                ReplaceBareLfs(input[..remaining.Length], cr, lf);
+                return remaining.Length;
+            }
+            if (!remaining.Contains(lf))
+            {
+                _hasCr |= firstCr < remaining.Length - (_afterCr ? 1 : 0);
+                if (remaining.Length != input.Length) remaining.CopyTo(input);
+                return remaining.Length;
+            }
+
+            // Bulk copies skip long runs of text. Very short rows are cheaper
+            // to normalize directly in a single pass.
+            if (remaining[firstCr..].Count(cr) > remaining.Length / 8)
+                return CompactDenseEndings(remaining, input, cr, lf);
+            var written = CompactSparseEndings(remaining, input, firstCr, cr, lf);
+            ReplaceBareLfs(input[..written], cr, lf);
+            return written;
+        }
+
+        private void ReplaceBareLfs<T>(Span<T> normalized, T cr, T lf) where T : unmanaged, IEquatable<T>
+        {
+            var firstLf = normalized.IndexOf(lf);
+            if (firstLf >= 0)
+            {
+                _hasLf = true;
+                normalized[firstLf..].Replace(lf, cr);
+            }
+        }
+
+        private int CompactSparseEndings<T>(Span<T> remaining, Span<T> output, int firstCr, T cr, T lf)
+            where T : unmanaged, IEquatable<T>
+        {
+            var written = 0;
+            var shifted = remaining.Length != output.Length;
+            for (var index = firstCr; index >= 0; index = remaining.IndexOf(cr))
+            {
+                var next = index + 1;
+                if (shifted) remaining[..next].CopyTo(output[written..]);
+                written += next;
+                if (next < remaining.Length)
+                {
+                    if (remaining[next].Equals(lf))
+                    {
+                        _hasCrlf = true;
+                        shifted = true;
+                        next++;
+                    }
+                    else _hasCr = true;
+                }
+                remaining = remaining[next..];
+            }
+            if (shifted) remaining.CopyTo(output[written..]);
+            return written + remaining.Length;
+        }
+
+        private int CompactDenseEndings<T>(Span<T> input, Span<T> output, T cr, T lf)
+            where T : unmanaged, IEquatable<T>
         {
             var written = 0;
             for (var index = 0; index < input.Length; index++)
             {
-                var character = input[index];
-                if (_afterCr)
+                var value = input[index];
+                if (value.Equals(cr) && index + 1 < input.Length)
                 {
-                    _afterCr = false;
-                    if (character == '\n')
+                    if (input[index + 1].Equals(lf))
                     {
                         _hasCrlf = true;
-                        continue;
+                        index++;
                     }
-                    _hasCr = true;
+                    else _hasCr = true;
                 }
-                if (character == '\r') _afterCr = true;
-                else if (character == '\n') _hasLf = true;
-                output[written++] = character == '\n' ? '\r' : character;
+                else if (value.Equals(lf))
+                {
+                    _hasLf = true;
+                    value = cr;
+                }
+                output[written++] = value;
             }
             return written;
         }

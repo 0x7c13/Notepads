@@ -956,12 +956,16 @@ namespace {
 
 CountWidths CountCharacterWidthsUTF8(std::string_view sv) noexcept {
 	CountWidths cw;
-	size_t remaining = sv.length();
-	while (remaining > 0) {
+	while (!sv.empty()) {
+		if (UTF8IsAscii(sv.front())) {
+			const auto ascii = ASCIIPrefixLength(sv);
+			cw.countBasePlane += static_cast<Sci::Position>(ascii);
+			sv.remove_prefix(ascii);
+			if (sv.empty()) break;
+		}
 		const int lenChar = UTF8DrawBytes(sv.data(), sv.size());
 		cw.CountChar(lenChar);
 		sv.remove_prefix(lenChar);
-		remaining -= lenChar;
 	}
 	return cw;
 }
@@ -974,15 +978,25 @@ bool CellBuffer::MaintainingLineCharacterIndex() const noexcept {
 
 void CellBuffer::RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineLast) {
 	std::string text;
+	const auto source = AllView();
 	Sci::Position posLineEnd = LineStart(lineFirst);
 	for (Sci::Line line = lineFirst; line <= lineLast; line++) {
 		// Find line start and end, retrieve text of line, count characters and update line width
 		const Sci::Position posLineStart = posLineEnd;
 		posLineEnd = LineStart(line+1);
 		const Sci::Position width = posLineEnd - posLineStart;
-		text.resize(width);
-		GetCharRange(text.data(), posLineStart, width);
-		const CountWidths cw = CountCharacterWidthsUTF8(text);
+		std::string_view characters;
+		if (width) {
+			if (const char *data = source.ContiguousData(posLineStart, width)) {
+				characters = { data, static_cast<size_t>(width) };
+			} else {
+				// A scalar can straddle the gap. Preserve its UTF-8 boundaries.
+				text.resize(width);
+				GetCharRange(text.data(), posLineStart, width);
+				characters = text;
+			}
+		}
+		const CountWidths cw = CountCharacterWidthsUTF8(characters);
 		plv->SetLineCharactersWidth(line, cw);
 	}
 }

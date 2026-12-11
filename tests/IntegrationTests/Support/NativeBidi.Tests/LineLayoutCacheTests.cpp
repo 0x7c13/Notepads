@@ -208,6 +208,31 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
     }
 
     {
+        LineLayoutCache cache;
+        cache.SetLevel(LineCache::Page);
+        const auto retrieve = [&](Sci::Line line) { return cache.Retrieve(line, 0, quarter, 0, 10, 80); };
+        const std::array<Sci::Line, 1> first{5};
+        const std::array<Sci::Line, 1> second{24}; // A 20-slot allocation has 19 non-caret slots.
+        cache.SetVisibleLines(first);
+        const auto firstLayout = retrieve(first.front());
+        firstLayout->uniformParagraph = true;
+        firstLayout->validity = LineLayout::ValidLevel::lines;
+        cache.SetVisibleLines(second);
+        const auto secondLayout = retrieve(second.front());
+        require(secondLayout != firstLayout, "Colliding visible paragraphs use separate layouts");
+        secondLayout->uniformParagraph = true;
+        secondLayout->validity = LineLayout::ValidLevel::lines;
+        cache.SetVisibleLines(first);
+        const auto returnedFirst = retrieve(first.front());
+        require(returnedFirst == firstLayout && returnedFirst->validity == LineLayout::ValidLevel::lines,
+            "Returning to a visible paragraph restores its valid layout before the departing paragraph can overwrite it");
+        cache.SetVisibleLines(second);
+        const auto returnedSecond = retrieve(second.front());
+        require(returnedSecond == secondLayout && returnedSecond->validity == LineLayout::ValidLevel::lines,
+            "Both paragraphs remain reusable when scrolling back and forth");
+    }
+
+    {
         Document document(DocumentOption::Default);
         auto lexerInterface = std::make_unique<LexInterface>(&document);
         auto lexer = new PrefetchRecordingLexer;
@@ -826,6 +851,42 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         paragraph = attachParagraph();
         row->Invalidate(LineLayout::ValidLevel::invalid);
         require(paragraph.expired(), "A document or font invalidation releases the shaped paragraph immediately");
+    }
+    {
+        class CachedParagraph final : public IScreenLineLayout {
+            std::shared_ptr<IParagraphLayout> paragraph;
+        public:
+            explicit CachedParagraph(const std::shared_ptr<IParagraphLayout> &value) : paragraph(value) {}
+            bool IsCacheable() const noexcept override { return true; }
+            size_t PositionFromX(XYPOSITION, bool) override { return 0; }
+            XYPOSITION XFromPosition(size_t) override { return 0; }
+            std::vector<Interval> FindRangeIntervals(size_t, size_t) override { return {}; }
+        };
+        class ImmediateRetirement final : public IBackgroundLineService {
+        public:
+            bool soleOwner = false;
+            std::unique_ptr<IBackgroundLineJob> Create(const Font *, BackgroundLineRequest,
+                const FontMeasurements &) override { return {}; }
+            void Retire(BackgroundLineGeometry geometry) noexcept override {
+                soleOwner = geometry.paragraph.use_count() == 1;
+            }
+            void ClearCache() noexcept override {}
+        };
+        const auto retirement = std::make_shared<ImmediateRetirement>();
+        {
+            LineLayout row(0, 32);
+            row.storageRetirement = retirement;
+            ParagraphOptions options;
+            options.width = 620;
+            options.lineHeight = 34;
+            options.baseline = 26;
+            options.tabWidth = 48;
+            row.paragraph = std::make_shared<DirectWriteParagraph>(factory, "abc", format,
+                std::span<const ParagraphFontRun>{}, std::span<const ParagraphRepresentation>{}, options);
+            const ScreenLineLayoutKey key{factory, format, 0, 16, 500, 20, 15, 40, 2, row.paragraph.get(), 0};
+            row.CacheScreenLayout(key, std::make_shared<CachedParagraph>(row.paragraph));
+        }
+        require(retirement->soleOwner, "Screen geometry releases its paragraph reference before worker retirement");
     }
     return checks;
 }

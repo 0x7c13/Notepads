@@ -6,6 +6,8 @@
 // The License.txt file describes the conditions under which this software may be distributed.
 
 #include <cstdlib>
+#include <cstdint>
+#include <cstring>
 
 #include <stdexcept>
 #include <string>
@@ -14,6 +16,19 @@
 #include "UniConversion.h"
 
 namespace Scintilla::Internal {
+
+size_t ASCIIPrefixLength(std::string_view text) noexcept {
+	size_t length = 0;
+	constexpr uint64_t highBits = 0x8080808080808080ULL;
+	while (text.size() - length >= sizeof(uint64_t)) {
+		uint64_t word;
+		std::memcpy(&word, text.data() + length, sizeof(word));
+		if (word & highBits) break;
+		length += sizeof(word);
+	}
+	while (length < text.size() && UTF8IsAscii(text[length])) ++length;
+	return length;
+}
 
 namespace {
 

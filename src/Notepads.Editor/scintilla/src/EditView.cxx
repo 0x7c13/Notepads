@@ -624,7 +624,7 @@ bool EditView::StartLeadingLayout(const EditModel &model, Surface *surface, cons
 		return false;
 
 	layout.ClearPositions();
-	layout.paragraph.reset();
+	layout.ClearParagraph();
 	layout.widthLine = LineLayout::wrapWidthInfinite;
 	layout.numCharsInLine = layout.numCharsBeforeEOL = bytes;
 	layout.chars[bytes] = 0;
@@ -686,6 +686,39 @@ void EditView::FailPendingLeadingLayouts() noexcept {
 	}
 }
 
+namespace {
+
+constexpr Sci::Position minimumBackgroundLineBytes = 64 * 1024;
+
+BackgroundParagraphMetrics ParagraphMetrics(const ViewStyle &vs) noexcept {
+	return {static_cast<float>(vs.lineHeight), static_cast<float>(vs.maxAscent),
+		static_cast<float>(vs.tabWidth), static_cast<float>(vs.aveCharWidth)};
+}
+
+bool NeedsExactLineDecorations(const EditModel &model, Sci::Position start, Sci::Position end) noexcept {
+	if (FlagSet(model.changeHistoryOption, ChangeHistoryOption::Indicators) ||
+		ForwardRange(start, end).ContainsCharacter(model.braces[0]) ||
+		ForwardRange(start, end).ContainsCharacter(model.braces[1]))
+		return true;
+	for (const auto *decoration : model.pdoc->decorations->View())
+		if (!decoration->Empty() && (decoration->ValueAt(start) || decoration->EndRun(start) < end))
+			return true;
+	return false;
+}
+
+bool CanPreparePlainParagraph(const EditModel &model, const ViewStyle &vs, Sci::Line line, Sci::Position length) noexcept {
+	// Bound an individual complete paragraph even when it uses the general
+	// DirectWrite layout. The paths below read separate logical advances for
+	// annotations, indentation or visible EOL cells and keep their original layout.
+	return model.BidirectionalEnabled() && !model.BidirectionalR2L() && !model.pdoc->HasStyleStorage() &&
+		!vs.viewEOL && vs.viewIndentationGuides == IndentView::None && vs.edgeState != EdgeVisualStyle::Background &&
+		!model.GetFoldDisplayText(line) && (vs.eolAnnotationVisible == EOLAnnotationVisible::Hidden ||
+			!model.pdoc->EOLAnnotationStyledText(line).text) && length >= 8 * 1024 && length <= 1024 * 1024 &&
+		!NeedsExactLineDecorations(model, model.pdoc->LineStart(line), model.pdoc->LineEnd(line));
+}
+
+}
+
 std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &model, Surface *surface, const ViewStyle &vs,
 	LineLayout &layout, XYPOSITION viewportWidth, bool allowBackgroundAdoption) {
 	if (!retainVisibleLayouts ||
@@ -710,22 +743,11 @@ std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &mod
 	}
 	if (model.sel.IsRectangular())
 		return {}; // CanDeferLeadingLayout requires exact rectangular geometry.
-	if (FlagSet(model.changeHistoryOption, ChangeHistoryOption::Indicators)) {
-		DiscardLeadingLayout(layout);
-		return {};
-	}
 	const auto start = model.pdoc->LineStart(layout.LineNumber());
 	const auto end = model.pdoc->LineEnd(layout.LineNumber());
 	// Decorations on other physical lines do not affect this prefix. Keep
 	// decorated/brace rows exact, including point indicators and guide extents.
-	for (const auto *decoration : model.pdoc->decorations->View()) {
-		if (!decoration->Empty() && (decoration->ValueAt(start) || decoration->EndRun(start) < end)) {
-			DiscardLeadingLayout(layout);
-			return {};
-		}
-	}
-	if (ForwardRange(start, end).ContainsCharacter(model.braces[0]) ||
-		ForwardRange(start, end).ContainsCharacter(model.braces[1])) {
+	if (NeedsExactLineDecorations(model, start, end)) {
 		DiscardLeadingLayout(layout);
 		return {};
 	}
@@ -749,7 +771,19 @@ std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &mod
 		if (layout.leadingLayout && layout.leadingLayout->backgroundFailed) return {};
 		if (!layout.leadingLayout) {
 			const auto bytes = end - start;
-			if (bytes < 64 * 1024 || bytes > layout.maxLineLength) return {};
+			if (bytes > layout.maxLineLength) return {};
+			if (bytes < minimumBackgroundLineBytes) {
+				if (!CanPreparePlainParagraph(model, vs, layout.LineNumber(), bytes)) return {};
+				// Shorter LTR rows already paint quickly. Test only the bounded
+				// middle range so they do not have to wait for a worker.
+				if (const auto *data = model.pdoc->AllView().ContiguousData(start, bytes)) {
+					if (!surface->NeedsParagraphLayout({data, static_cast<size_t>(bytes)})) return {};
+				} else {
+					std::string text(static_cast<size_t>(bytes), '\0');
+					model.pdoc->GetCharRange(text.data(), start, bytes);
+					if (!surface->NeedsParagraphLayout(text)) return {};
+				}
+			}
 			const auto style = static_cast<unsigned char>(model.pdoc->StyleIndexAt(start));
 			if (!vs.styles[style].visible || vs.styles[style].italic) return {};
 			auto pending = std::make_unique<LineLayout::LeadingLayout>();
@@ -763,7 +797,7 @@ std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &mod
 			layout.lines = 1;
 			layout.leadingLayout = std::move(pending);
 		}
-		if (allowBackgroundAdoption && AdoptBackgroundLayout(model, layout)) return {};
+		if (allowBackgroundAdoption && AdoptBackgroundLayout(model, vs, layout)) return {};
 		if (layout.leadingLayout && layout.leadingLayout->backgroundFailed) return {};
 		return layout.leadingLayout && covers(layout.leadingLayout->preview) ? layout.leadingLayout->preview : nullptr;
 	}
@@ -925,7 +959,7 @@ bool EditView::FinishLeadingLayoutsInIdle(const EditModel &model, Surface *surfa
 				completedLeadingLines.push_back(line);
 				continue;
 			}
-			if (fullAdoptions < 2 && AdoptBackgroundLayout(model, *layout)) {
+			if (fullAdoptions < 2 && AdoptBackgroundLayout(model, vs, *layout)) {
 				++fullAdoptions;
 				idleVisits = 0;
 				continue;
@@ -943,11 +977,16 @@ bool EditView::FinishLeadingLayoutsInIdle(const EditModel &model, Surface *surfa
 #endif
 				BackgroundLineRequest request;
 				request.length = static_cast<size_t>(pending.sourceLength);
-				request.capacity = static_cast<size_t>(layout->maxLineLength) + 2;
+				// An edited line can retain a much larger allocation. Size the
+				// worker snapshot to the current physical line, including EOL.
+				request.capacity = static_cast<size_t>(model.pdoc->LineStart(line + 1) - pending.sourceStart) + 2;
 				request.style = pending.style;
 				request.endStyle = pending.endStyle;
 				request.hasStyles = model.pdoc->HasStyleStorage();
 				request.bidirectional = model.BidirectionalEnabled();
+				if (CanPreparePlainParagraph(model, vs, line, pending.sourceLength)) {
+					request.paragraphMetrics = ParagraphMetrics(vs);
+				}
 				// The descriptor may precede a viewport restore or horizontal pan.
 				// Freeze its preview range only when submitting the immutable job.
 				const XYPOSITION right = viewportWidth + previewOriginX;
@@ -959,6 +998,7 @@ bool EditView::FinishLeadingLayoutsInIdle(const EditModel &model, Surface *surfa
 				if (pending.job) idleVisits = 0;
 			}
 			if (!pending.job) continue;
+			pending.job->TryScheduleParagraph();
 			if (pending.job->PreviewReady()) {
 				NOTEPADS_EDITOR_TRACE(previewTrace, LeadingLayoutPreview);
 				auto geometry = pending.job->TakePreview();
@@ -1001,7 +1041,7 @@ bool EditView::FinishLeadingLayoutsInIdle(const EditModel &model, Surface *surfa
 	}
 	return HasPendingLeadingLayouts();
 }
-bool EditView::AdoptBackgroundLayout(const EditModel &model, LineLayout &layout) {
+bool EditView::AdoptBackgroundLayout(const EditModel &model, const ViewStyle &vs, LineLayout &layout) {
 	auto *pending = layout.leadingLayout.get();
 	if (!pending || !pending->job || !pending->job->Ready() ||
 		pending->generation != backgroundLayoutGeneration || pending->styleClock != model.pdoc->GetStyleClock() ||
@@ -1012,8 +1052,16 @@ bool EditView::AdoptBackgroundLayout(const EditModel &model, LineLayout &layout)
 	const auto width = geometry.width;
 	NOTEPADS_EDITOR_TRACE(adoptTrace, BackgroundAdopt);
 	const bool repaint = pending->deferredPaint;
+	if (geometry.paragraph && (geometry.paragraphMetrics != ParagraphMetrics(vs) ||
+		!CanPreparePlainParagraph(model, vs, layout.LineNumber(), geometry.length))) {
+		pending->job->Retire(std::move(geometry));
+		pending->job.reset();
+		pending->backgroundFailed = true;
+		return false;
+	}
 	try {
-		if (!geometry.positions || geometry.capacity < static_cast<size_t>(layout.maxLineLength) + 2)
+		const auto capacity = static_cast<size_t>(model.pdoc->LineStart(layout.LineNumber() + 1) - pending->sourceStart) + 2;
+		if (!geometry.positions || geometry.capacity < capacity)
 			throw std::bad_alloc();
 		layout.InstallStorage(geometry);
 		layout.storageRetirement = backgroundLineService;
@@ -1023,7 +1071,18 @@ bool EditView::AdoptBackgroundLayout(const EditModel &model, LineLayout &layout)
 			throw std::bad_alloc();
 		}
 #endif
-		layout.PrimePlainPaintSegments(std::move(geometry.segments));
+		if (geometry.paragraph) {
+			layout.SetParagraphLines(*geometry.paragraph);
+			layout.paragraphWidth = LineLayout::wrapWidthInfinite;
+			layout.paragraphRightToLeft = false;
+			layout.paragraphLeadingPadding = 0;
+			layout.paragraphTrailingPadding = vs.aveCharWidth;
+			layout.requiresParagraph = true;
+			layout.uniformParagraph = true;
+			layout.paragraph = std::move(geometry.paragraph);
+		} else {
+			layout.PrimePlainPaintSegments(std::move(geometry.segments));
+		}
 	} catch (...) {
 		pending->job->Retire(std::move(geometry));
 		pending->job.reset();
@@ -1049,8 +1108,11 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 	// Hard to cope when too narrow, so just assume there is space
 	constexpr int minimumWidth = 20;
 	width = std::max(width, minimumWidth);
+	if (ll->uniformParagraph && (width != LineLayout::wrapWidthInfinite ||
+		!CanPreparePlainParagraph(model, vstyle, line, ll->numCharsBeforeEOL)))
+		ll->Invalidate(LineLayout::ValidLevel::invalid);
 	if (!callerMultiThreaded && width == LineLayout::wrapWidthInfinite &&
-		AdoptBackgroundLayout(model, *ll)) return;
+		AdoptBackgroundLayout(model, vstyle, *ll)) return;
 	const bool promoted = !callerMultiThreaded && ll->leadingLayout;
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 	std::optional<::Notepads::Editor::Diagnostics::UiTrace::Scope> exactCompletionTrace;
@@ -1082,7 +1144,7 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 		::Notepads::Editor::Diagnostics::UiTrace::Scope trace{
 			::Notepads::Editor::Diagnostics::UiTrace::Phase::LayoutLineRebuild};
 #endif
-		ll->paragraph.reset();
+		ll->ClearParagraph();
 		ll->widthLine = LineLayout::wrapWidthInfinite;
 		ll->lines = 1;
 		if (vstyle.edgeState == EdgeVisualStyle::Background) {
@@ -1183,6 +1245,7 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 			ll->paragraphLeadingPadding != leadingPadding || ll->paragraphTrailingPadding != trailingPadding) {
 			UpdateBidiData(model, vstyle, ll);
 			const ScreenLine wholeLine(ll, -1, vstyle, layoutWidth, tabWidthMinimumPixels);
+			NOTEPADS_EDITOR_TRACE(paragraphTrace, ForegroundParagraph);
 			auto candidate = surface->LayoutParagraph(&wholeLine, model.BidirectionalR2L(),
 				width == LineLayout::wrapWidthInfinite ? Wrap::None : vstyle.wrap.state, leadingPadding, trailingPadding);
 			auto candidateWidth = layoutWidth;
@@ -1196,6 +1259,7 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 			// A failed expansion or row-map allocation leaves the previous cache
 			// coherent. Commit only after every potentially throwing step succeeds.
 			ll->SetParagraphLines(*candidate);
+			ll->ClearParagraph();
 			ll->paragraph = std::move(candidate);
 			ll->paragraphWidth = candidateWidth;
 			ll->paragraphRightToLeft = model.BidirectionalR2L();
@@ -1208,7 +1272,7 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 			UpdateMaxWidth(ll->paragraph->WidthIncludingPadding());
 		return;
 	}
-	ll->paragraph.reset();
+	ll->ClearParagraph();
 	if ((ll->validity == LineLayout::ValidLevel::positions) || (ll->widthLine != width)) {
 		ll->widthLine = width;
 		if (width == LineLayout::wrapWidthInfinite) {
@@ -2436,12 +2500,69 @@ InSelection CharacterInCursesSelection(Sci::Position iDoc, const EditModel &mode
 	return (caretAtStart || caretAtEnd) ? InSelection::inNone : InSelection::inMain;
 }
 
+bool UniformParagraphColours(const EditModel &model, const ViewStyle &vs, const LineLayout &layout,
+	ForwardRange row) noexcept {
+	if (!layout.uniformParagraph || row.ContainsCharacter(model.braces[0]) ||
+		row.ContainsCharacter(model.braces[1]) ||
+		(!model.hotspot.Empty() && model.hotspot.First() < row.Last() && model.hotspot.Last() > row.First()))
+		return false;
+	if (vs.selection.visible && !model.sel.Empty()) {
+		const auto limits = model.sel.Limits();
+		if (limits.start.Position() < row.Last() && limits.end.Position() > row.First())
+			return false;
+	}
+	return true;
+}
+
+bool ParagraphSpaceMayIntersectClip(const LineLayout &layout, TextSegment segment, Interval clip,
+	std::optional<bool> &intersects) {
+	// Skip the aggregate geometry query for short or represented runs.
+	constexpr int minClipSegmentBytes = 32;
+	if (layout.widthLine != LineLayout::wrapWidthInfinite || layout.lines != 1 ||
+		segment.representation || segment.length < minClipSegmentBytes) return true;
+	if (!intersects) {
+		const auto rectangles = layout.paragraph->RangeRectangles(segment.start, segment.end());
+		intersects = std::ranges::any_of(rectangles, [clip](const ParagraphRect &rect) {
+			return rect.left <= clip.right && rect.left + rect.width >= clip.left;
+		});
+		// A run can end inside a space's shaping cluster, including within its
+		// combining marks. Keep the dot if the cluster boundary is visible.
+		if (!*intersects) {
+			const auto x = layout.paragraph->CaretPoint({static_cast<size_t>(segment.end()), false}).x;
+			intersects = x >= clip.left && x <= clip.right;
+		}
+	}
+	return *intersects;
+}
+
 void DrawBackground(Surface *surface, const EditModel &model, const ViewStyle &vsDraw, const LineLayout *ll,
 	int xStart, PRectangle rcLine, int subLine, ForwardRange lineRange, Sci::Position posLineStart,
 	ColourOptional background) {
+	const bool drawWhitespaceBackground = vsDraw.WhitespaceBackgroundDrawn() && !background;
 	if (ll->paragraph) {
 		const auto base = background.value_or(vsDraw.styles[StyleDefault].back);
 		surface->FillRectangleAligned(rcLine, base);
+		const bool idempotentBase = base.GetAlpha() == 0 || base.GetAlpha() == 255;
+		if (!drawWhitespaceBackground && idempotentBase &&
+			UniformParagraphColours(model, vsDraw, *ll, ForwardRange(posLineStart + lineRange.First(), posLineStart + lineRange.Last())) &&
+			base == TextBackground(model, vsDraw, ll, background, InSelection::inNone, false, ll->styles[0], 0))
+			return;
+		auto fillRange = [&](int start, int end, ColourRGBA colour) {
+			bool painted = false;
+			for (const auto &rect : ll->paragraph->RangeRectangles(start, end)) {
+				if (std::abs(rect.top - subLine * vsDraw.lineHeight) >= 0.5f) continue;
+				const auto visible = Intersection(rcLine, Interval(xStart + rect.left, xStart + rect.left + rect.width));
+				if (!visible.Empty()) {
+					surface->FillRectangleAligned(visible, colour);
+					painted = true;
+				}
+			}
+			return painted;
+		};
+		const auto whitespaceBack = drawWhitespaceBackground ?
+			vsDraw.ElementColourForced(Element::WhiteSpaceBack).Opaque() : base;
+		bool indentation = subLine == 0;
+		bool whitespacePainted = false;
 		BreakFinder segments(ll, &model.sel, lineRange, posLineStart, 0,
 			BreakFinder::BreakFor::ForegroundAndSelection, model.pdoc, model.reprs.get(), &vsDraw);
 		while (segments.More()) {
@@ -2452,12 +2573,27 @@ void DrawBackground(Surface *surface, const EditModel &model, const ViewStyle &v
 			const auto colour = TextBackground(model, vsDraw, ll, background, selected, hotspot, ll->styles[segment.start], segment.start);
 			// Clearing or replacing the same base is idempotent. Translucent
 			// fills still need their second blend, as on the ordinary text path.
-			if (colour == base && (base.GetAlpha() == 0 || base.GetAlpha() == 255)) continue;
-			for (const auto &rect : ll->paragraph->RangeRectangles(segment.start, segment.end())) {
-				if (std::abs(rect.top - subLine * vsDraw.lineHeight) >= 0.5f) continue;
-				const auto visible = Intersection(rcLine, Interval(xStart + rect.left, xStart + rect.left + rect.width));
-				if (!visible.Empty()) surface->FillRectangleAligned(visible, colour);
+			if (colour != base || !idempotentBase)
+				fillRange(segment.start, segment.end(), colour);
+			if (!drawWhitespaceBackground) continue;
+			const Interval clip(rcLine.left - xStart, rcLine.right - xStart);
+			std::optional<bool> spacesIntersectClip;
+			for (int i = segment.start; i < segment.end();) {
+				const int start = i++;
+				if (ll->chars[start] == ' ' && !segment.representation) {
+					while (i < segment.end() && ll->chars[i] == ' ') ++i;
+				} else if (ll->chars[start] != '\t' || !segment.representation || vsDraw.tabDrawMode == TabDrawMode::ControlChar) {
+					indentation = false;
+					continue;
+				}
+				if (vsDraw.WhiteSpaceVisible(indentation) &&
+					(ll->chars[start] == '\t' || ParagraphSpaceMayIntersectClip(*ll, segment, clip, spacesIntersectClip)) &&
+					fillRange(start, i, whitespaceBack))
+					whitespacePainted = true;
 			}
+		}
+		if (whitespacePainted) {
+			NOTEPADS_EDITOR_TRACE(whitespaceTrace, ParagraphWhitespaceBackground);
 		}
 		return;
 	}
@@ -2472,8 +2608,6 @@ void DrawBackground(Surface *surface, const EditModel &model, const ViewStyle &v
 	const BreakFinder::BreakFor breakFor = selBackDrawn ? BreakFinder::BreakFor::Selection : BreakFinder::BreakFor::Text;
 	BreakFinder bfBack(ll, &model.sel, lineRange, posLineStart, xStartVisible, breakFor, model.pdoc, model.reprs.get(), &vsDraw,
 		Interval(rcLine.left - horizontalOffset, rcLine.right - horizontalOffset));
-
-	const bool drawWhitespaceBackground = vsDraw.WhitespaceBackgroundDrawn() && !background;
 
 	// Background drawing loop
 	while (bfBack.More()) {
@@ -2600,7 +2734,7 @@ void DrawTranslucentSelection(Surface *surface, const EditModel &model, const Vi
 				if (model.BidirectionalEnabled()) {
 					const SelectionSegment portionInSubLine = portionInLine.Subtract(lineRange.First());
 
-					EditView::UpdateBidiData(model, vsDraw, ll);
+					if (!ll->paragraph) EditView::UpdateBidiData(model, vsDraw, ll);
 					const ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right, tabWidthMinimumPixels);
 					const auto slLayout = screenLine.Layout(surface);
 
@@ -2761,7 +2895,7 @@ void DrawIndicator(int indicNum, Sci::Position startPos, Sci::Position endPos, S
 
 	if (model.BidirectionalEnabled()) {
 		if (!indicatorLayout) {
-			EditView::UpdateBidiData(model, vsDraw, ll);
+			if (!ll->paragraph) EditView::UpdateBidiData(model, vsDraw, ll);
 			ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right - xStart, tabWidthMinimumPixels);
 			indicatorLayout = screenLine.Layout(surface);
 		}
@@ -2943,8 +3077,22 @@ void EditView::DrawIndentGuide(Surface *surface, XYPOSITION start, PRectangle rc
 void EditView::DrawParagraphForeground(Surface *surface, const EditModel &model, const ViewStyle &vsDraw, const LineLayout *ll,
 	int xStart, PRectangle rcLine, int subLine, ForwardRange lineRange, Sci::Position posLineStart,
 	ColourOptional background) {
+	NOTEPADS_EDITOR_TRACE(paragraphTrace, ParagraphPaint);
 	if (phasesDraw == PhasesDraw::One)
 		DrawBackground(surface, model, vsDraw, ll, xStart, rcLine, subLine, lineRange, posLineStart, background);
+	if (!lineRange.Empty() && !vsDraw.indicatorsSetFore && vsDraw.viewWhitespace == WhiteSpace::Invisible &&
+		UniformParagraphColours(model, vsDraw, *ll, ForwardRange(posLineStart + lineRange.First(), posLineStart + lineRange.Last()))) {
+		const auto &style = vsDraw.styles[ll->styles[0]];
+		if (!style.underline) {
+			surface->SetClip(rcLine);
+			surface->DrawParagraph(*ll->paragraph, static_cast<size_t>(subLine), style.font.get(),
+				Point(xStart, rcLine.top - subLine * vsDraw.lineHeight), rcLine,
+				{{static_cast<size_t>(lineRange.First()), static_cast<size_t>(lineRange.Last() - lineRange.First()),
+					style.visible ? style.fore : ColourRGBA(0)}});
+			surface->PopClip();
+			return;
+		}
+	}
 	std::vector<ParagraphColourRun> colours;
 	BreakFinder segments(ll, &model.sel, lineRange, posLineStart, 0,
 		BreakFinder::BreakFor::ForegroundAndSelection, model.pdoc, model.reprs.get(), &vsDraw);
@@ -2984,6 +3132,8 @@ void EditView::DrawParagraphForeground(Surface *surface, const EditModel &model,
 	BreakFinder overlays(ll, &model.sel, lineRange, posLineStart, 0,
 		BreakFinder::BreakFor::ForegroundAndSelection, model.pdoc, model.reprs.get(), &vsDraw);
 	bool indentation = subLine == 0;
+	const XYPOSITION whitespacePad = std::max<XYPOSITION>(0, vsDraw.whitespaceSize) + 1;
+	const Interval whitespaceClip(rcLine.left - xStart - whitespacePad, rcLine.right - xStart + whitespacePad);
 	while (overlays.More()) {
 		const auto segment = overlays.Next();
 		const auto colour = foreground(segment);
@@ -3011,9 +3161,11 @@ void EditView::DrawParagraphForeground(Surface *surface, const EditModel &model,
 			}
 		}
 		if (vsDraw.viewWhitespace == WhiteSpace::Invisible) continue;
+		std::optional<bool> spacesIntersectClip;
 		for (int i = segment.start; i < segment.end(); ++i) {
 			if (!IsSpaceOrTab(ll->chars[i])) { indentation = false; continue; }
 			if (!vsDraw.WhiteSpaceVisible(indentation)) continue;
+			if (ll->chars[i] == ' ' && !ParagraphSpaceMayIntersectClip(*ll, segment, whitespaceClip, spacesIntersectClip)) continue;
 			const auto whitespace = vsDraw.ElementColour(Element::WhiteSpace).value_or(colour);
 			for (const auto &rect : ll->paragraph->RangeRectangles(i, i + 1)) {
 				const XYPOSITION middle = rcLine.top + vsDraw.lineHeight / 2;

@@ -24,7 +24,7 @@
 namespace Scintilla::Internal {
 
 // Workers own immutable snapshots, never windows, surfaces or live documents.
-// Copying and Ready jobs hold no execution permit. The same two pumps retire
+// Copying and Ready jobs hold no execution permit. The same pumps retire
 // cancelled and adopted storage, including the final UI reference to a job.
 class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	using Format = Microsoft::WRL::ComPtr<IDWriteTextFormat>;
@@ -33,7 +33,10 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	using FormatOf = IDWriteTextFormat *(*)(const Font *);
 	using Measure = HRESULT (*)(IDWriteFactory *, IDWriteTextFormat *, IDWriteTypography *,
 		std::string_view, XYPOSITION *);
-	static constexpr unsigned MaximumWorkers = 2;
+	static constexpr unsigned MaximumWorkers = 3;
+	// Paragraph analysis cannot yield within DirectWrite. Leave one permit
+	// for snapshot copies, previews and retirement while two are analyzing.
+	static constexpr unsigned MaximumParagraphJobs = MaximumWorkers - 1;
 	static constexpr size_t MaximumCacheBytes = 32 * 1024 * 1024;
 	static constexpr size_t MaximumPendingBytes = 256 * 1024 * 1024;
 	static constexpr size_t ChunkBytes = 64 * 1024;
@@ -41,6 +44,9 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	static constexpr unsigned FullSegmentLimit = 64;
 	static inline std::atomic<unsigned> activeWorkers{};
 	static inline std::atomic<size_t> pendingBytes{};
+	// DirectWrite retains and temporarily allocates more than the line arrays.
+	// Bound complete paragraphs awaiting publication separately from snapshots.
+	static inline std::atomic<unsigned> pendingParagraphs{};
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 	static inline std::atomic<bool> pausedWorkers{};
 	static inline std::atomic<unsigned> failedFullJobs{};
@@ -253,7 +259,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		void Fail() noexcept override {}
 	};
 	static void RetireStorage(BackgroundLineGeometry geometry) noexcept {
-		if (!geometry.chars && !geometry.styles && !geometry.positions && geometry.segments.empty()) return;
+		if (!geometry.chars && !geometry.styles && !geometry.positions && !geometry.paragraph && geometry.segments.empty()) return;
 		try {
 			Queue().Initialize();
 			auto *task = new RetiredGeometry(std::move(geometry));
@@ -329,7 +335,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	};
 	static void RetireCache(Cache *cache) noexcept { Enqueue(cache, Priority::High, true); }
 
-	enum class State { Preparing, Copying, Validating, Previewing, Measuring, Ready, Consumed, Ineligible, Failed };
+	enum class State { Preparing, Copying, Validating, Previewing, Measuring, AwaitingParagraph, Paragraph, Ready, Consumed, Ineligible, Failed };
 	struct Payload final : Task {
 		std::atomic<State> state{State::Preparing};
 		std::atomic<bool> cancelled{};
@@ -349,6 +355,8 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		size_t positionsPrepared{}, converted{};
 		XYPOSITION convertedPosition = 0;
 		std::array<bool, 256> representationLead{};
+		bool needsParagraph = false;
+		bool paragraphSlot = false;
 		std::vector<float> prefixWidths;
 		std::vector<TextSegment> prefixSegments;
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
@@ -356,12 +364,17 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		uint64_t traceGeneration =
 			::Notepads::Editor::Diagnostics::UiTrace::activeGeneration.load(std::memory_order_acquire);
 #endif
-		~Payload() noexcept override { pendingBytes.fetch_sub(charge, std::memory_order_release); }
+		~Payload() noexcept override {
+			geometry.paragraph.reset();
+			if (paragraphSlot) pendingParagraphs.fetch_sub(1, std::memory_order_release);
+			pendingBytes.fetch_sub(charge, std::memory_order_release);
+		}
 		Priority Pending() const noexcept override {
 			if (cancelled.load(std::memory_order_acquire)) return Priority::None;
 			switch (state.load(std::memory_order_acquire)) {
 			case State::Preparing:
 			case State::Validating:
+			case State::Paragraph:
 			case State::Previewing: return Priority::High;
 			case State::Measuring: return Priority::Low;
 			default: return Priority::None;
@@ -444,13 +457,39 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			}
 			// NeedsLayout ORs per-scalar properties. Chunks end at a validated
 			// UTF-8 boundary, preserving the full-line eligibility decision.
-			if (nonASCII && request.bidirectional &&
+			if (!needsParagraph && nonASCII && request.bidirectional &&
 				DirectWriteParagraph::NeedsLayout(text.substr(start, validated - start))) {
-				state.store(State::Ineligible, std::memory_order_release);
-				return;
+				if (request.paragraphMetrics.lineHeight <= 0) {
+					state.store(State::Ineligible, std::memory_order_release);
+					return;
+				}
+				needsParagraph = true;
 			}
 			if (validated == text.size())
-				state.store(State::Previewing, std::memory_order_release);
+				state.store(needsParagraph ? State::AwaitingParagraph : State::Previewing, std::memory_order_release);
+		}
+		void BuildParagraph() {
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			::Notepads::Editor::Diagnostics::UiTrace::BackgroundScope trace{
+				traceGeneration, ::Notepads::Editor::Diagnostics::UiTrace::Phase::WorkerParagraph};
+#endif
+			const auto text = std::string_view(geometry.chars.get(), request.length);
+			const std::array fonts{ParagraphFontRun{0, text.size(), format.Get()}};
+			const auto metrics = request.paragraphMetrics;
+			const ParagraphOptions options{static_cast<float>(LineLayout::wrapWidthInfinite),
+				metrics.lineHeight, metrics.baseline, metrics.tabWidth,
+				false, ParagraphWrap::None, 0, metrics.trailingPadding};
+			auto paragraph = std::make_shared<DirectWriteParagraph>(factory.Get(), text, format.Get(), fonts,
+				std::span<const ParagraphRepresentation>{}, options);
+			winrt::check_hresult(paragraph->Status());
+			if (cancelled.load(std::memory_order_acquire)) return;
+			geometry.positions = std::make_unique<float[]>(request.capacity);
+			winrt::check_hresult(paragraph->WriteLogicalPositions(
+				{geometry.positions.get(), request.length + 1}, geometry.mean));
+			geometry.width = paragraph->WidthIncludingPadding();
+			geometry.paragraph = std::move(paragraph);
+			geometry.paragraphMetrics = metrics;
+			state.store(State::Ready, std::memory_order_release);
 		}
 		bool MeasureSegment(std::string_view text, float *widths) {
 			if (text == " ") {
@@ -633,6 +672,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			case State::Preparing: Prepare(); break;
 			case State::Validating: Validate(); break;
 			case State::Previewing: Preview(); break;
+			case State::Paragraph: BuildParagraph(); break;
 			case State::Measuring: Full(); break;
 			default: break;
 			}
@@ -675,9 +715,23 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				return true;
 			case State::Measuring:
 			case State::Ready:
-				return payload->previewReady.load(std::memory_order_acquire);
+				return payload->needsParagraph || payload->previewReady.load(std::memory_order_acquire);
 			default:
 				return false;
+			}
+		}
+		void TryScheduleParagraph() noexcept override {
+			// Only the UI calls this on its own job, after snapshot validation.
+			if (payload->state.load(std::memory_order_acquire) != State::AwaitingParagraph) return;
+			auto count = pendingParagraphs.load(std::memory_order_relaxed);
+			while (count < MaximumParagraphJobs) {
+				if (pendingParagraphs.compare_exchange_weak(count, count + 1,
+					std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					payload->paragraphSlot = true;
+					payload->state.store(State::Paragraph, std::memory_order_release);
+					Enqueue(payload, Priority::High);
+					return;
+				}
 			}
 		}
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)

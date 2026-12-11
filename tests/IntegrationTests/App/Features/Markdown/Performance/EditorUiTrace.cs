@@ -114,6 +114,10 @@ internal sealed partial class EditorUiTrace
                     32 => "editor-automation-range-rectangles",
                     33 => "editor-snapshot-chunk-copy",
                     34 => "editor-worker-validate-preview",
+                    35 => "editor-worker-paragraph",
+                    36 => "editor-foreground-paragraph",
+                    37 => "editor-paragraph-paint",
+                    38 => "editor-paragraph-whitespace-background",
                     _ => throw new InvalidOperationException("Unknown editor trace phase.")
                 };
                 json.WriteStartObject(); json.WriteString("phase", name);

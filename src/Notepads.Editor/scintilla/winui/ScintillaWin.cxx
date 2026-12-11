@@ -304,6 +304,23 @@ namespace Scintilla::Internal {
 		LineLayout reference(line, static_cast<int>(pdoc->LineStart(line + 1) - pdoc->LineStart(line)));
 		view.LayoutLine(*this, surface, vs, &reference, wrapWidth);
 		if (current->numCharsInLine != reference.numCharsInLine) return false;
+		if (current->paragraph) {
+			if (!reference.paragraph ||
+				current->paragraph->WidthIncludingPadding() != reference.paragraph->WidthIncludingPadding()) return false;
+			// For a paragraph, caret and hit testing use the shaped geometry,
+			// not the companion array of logical, unreordered positions.
+			const size_t length = reference.paragraph->Length();
+			for (const auto offset : {size_t{0}, std::min<size_t>(1, length), length / 4, length / 2, length - (length != 0), length}) {
+				for (const bool trailing : {false, true}) {
+					const auto a = current->paragraph->CaretPoint({offset, trailing});
+					const auto b = reference.paragraph->CaretPoint({offset, trailing});
+					if (a.x != b.x || a.y != b.y || a.height != b.height ||
+						current->paragraph->HitTest(a.x, a.y) != reference.paragraph->HitTest(b.x, b.y)) return false;
+				}
+			}
+			return true;
+		}
+		if (reference.paragraph) return false;
 		for (int byte = 0; byte <= reference.numCharsInLine; ++byte)
 			if (current->GetPosition(byte) != reference.GetPosition(byte)) return false;
 		return true;
@@ -7112,7 +7129,7 @@ namespace Scintilla::Internal {
 					const auto *job = pending->job.get();
 					// A descriptor precedes whole-row validation. In L2R mode,
 					// byte zero of an RTL paragraph can be far to the visual right.
-					confirmedLeadingCaret = pending->preview || (job && (job->PreviewReady() || job->Ready()));
+					confirmedLeadingCaret = pending->preview || (job && job->PreviewReady());
 					if (!confirmedLeadingCaret && !pending->backgroundFailed &&
 						(!job || (!job->Ineligible() && !job->Failed()))) {
 						// Full can bypass prefix publication. Its adoption must repair

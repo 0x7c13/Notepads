@@ -164,10 +164,20 @@ struct TextSegment {
 	[[nodiscard]] int end() const noexcept { return start + length; }
 };
 
+struct BackgroundParagraphMetrics {
+	float lineHeight = 0;
+	float baseline = 0;
+	float tabWidth = 0;
+	float trailingPadding = 0;
+	bool operator==(const BackgroundParagraphMetrics &) const noexcept = default;
+};
+
 struct BackgroundLineGeometry {
 	std::unique_ptr<char[]> chars;
 	std::unique_ptr<unsigned char[]> styles;
 	std::unique_ptr<float[]> positions;
+	std::shared_ptr<IParagraphLayout> paragraph;
+	BackgroundParagraphMetrics paragraphMetrics;
 	size_t capacity = 0;
 	int length = 0;
 	XYPOSITION mean = 0;
@@ -185,6 +195,7 @@ struct BackgroundLineRequest {
 	unsigned char endStyle = 0;
 	bool hasStyles = false;
 	bool bidirectional = false;
+	BackgroundParagraphMetrics paragraphMetrics;
 	XYPOSITION previewRight = 0;
 	XYPOSITION previewTarget = 0;
 	std::shared_ptr<const std::vector<unsigned int>> representationKeys;
@@ -203,6 +214,7 @@ public:
 	virtual bool Ineligible() const noexcept = 0;
 	virtual bool PreviewReady() const noexcept = 0;
 	virtual bool PendingPreview() const noexcept = 0;
+	virtual void TryScheduleParagraph() noexcept = 0;
 	virtual BackgroundLineGeometry TakePreview() = 0;
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 	virtual uint64_t FullStartedQpc() const noexcept = 0;

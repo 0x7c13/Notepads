@@ -94,6 +94,22 @@ public sealed class SessionRecoverySchemaTests
     }
 
     [Fact]
+    public void ExperimentalViewFieldPreservesExistingRecoveryDescriptorHash()
+    {
+        var editor = ValidSession().TextEditors[0];
+        var current = JsonSerializer.Serialize(editor, SessionJsonContext.Default.TextEditorSessionDataV2);
+        Assert.DoesNotContain("\"IsPerformanceView\"", current);
+        Assert.Contains("\"IsInDiffPreviewMode\":false}", current);
+
+        var legacy = current.Replace("\"IsInDiffPreviewMode\":false}", "\"IsInDiffPreviewMode\":false,\"IsPerformanceView\":true}",
+            StringComparison.Ordinal);
+        var restored = JsonSerializer.Deserialize(legacy, SessionJsonContext.Default.TextEditorSessionDataV2);
+        Assert.True(restored.StateMetaData.LegacyPerformanceView);
+        var expectedHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(legacy)));
+        Assert.Equal(expectedHash, restored.ComputeSha256());
+    }
+
+    [Fact]
     public void RoundtripKeepsSavedRecoveryDirtinessAndPendingSettingsIndependent()
     {
         var session = ValidSession();

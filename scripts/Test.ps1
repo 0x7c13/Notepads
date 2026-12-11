@@ -39,6 +39,7 @@ $groups = [ordered]@{
     LongLinePerformance = @{ Profile = 'App'; Arguments = @('--long-line-scroll'); Default = $false; Performance = $true }
     Bidi = @{ Profile = 'App'; Arguments = @('--bidi'); Default = $true }
     BidiPerformance = @{ Profile = 'App'; Arguments = @('--bidi-performance'); Default = $false; Performance = $true }
+    BidiDirectionComparison = @{ Profile = 'App'; Arguments = @('--bidi-direction-comparison'); Default = $false; Performance = $true }
     ReadingOrder = @{ Profile = 'App'; Arguments = @('--reading-order'); Default = $true }
     Documents = @{ Profile = 'App'; Arguments = @('--documents'); Default = $true }
     Activation = @{ Profile = 'App'; Arguments = @('--activation'); Default = $true }

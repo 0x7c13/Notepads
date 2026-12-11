@@ -32,7 +32,8 @@ namespace Notepads::Editor::Diagnostics::UiTrace
         TextSnapshotCopy = 25, LeadingCharacterScan = 26, ParagraphEligibility = 27,
         PositionStorageClear = 28, LayoutRevalidate = 29, ScreenLineLayoutCreate = 30,
         TsfLayoutRequested = 31, AutomationRangeRectangles = 32,
-        SnapshotChunkCopy = 33, WorkerValidatePreview = 34
+        SnapshotChunkCopy = 33, WorkerValidatePreview = 34,
+        WorkerParagraph = 35, ForegroundParagraph = 36, ParagraphPaint = 37, ParagraphWhitespaceBackground = 38
     };
 
     // One completed interval per record, in completion order:

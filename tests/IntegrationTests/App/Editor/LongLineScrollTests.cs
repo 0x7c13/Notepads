@@ -34,6 +34,8 @@ internal static partial class LongLineScrollPerformanceTests
             log.AppendLine("Long-line correctness uses generated data only; no external input or performance threshold is required.");
             await CheckImplicitRestoreRepairsAsync(log, prefix);
             await CheckImplicitCaretZeroRtlRestoreAsync(log, prefix);
+            await CheckBackgroundParagraphAsync(log, prefix);
+            await CheckTabWhitespaceBackgroundAsync(log);
             await CheckImplicitCaretZeroWithoutPreviewAsync(log, prefix);
             // Reuse the real viewport/cache assertions with two warm steps.
             // Full 24-step sampling and DirectWrite trials remain opt-in.

@@ -146,10 +146,14 @@ LineLayout::LineLayout(Sci::Line lineNumber_, int maxLineLength_, bool deferStor
 }
 
 LineLayout::~LineLayout() noexcept {
-	if (storageRetirement && !storageDeferred && maxLineLength >= 64 * 1024) {
+	if (storageRetirement && !storageDeferred && (paragraph || maxLineLength >= 64 * 1024)) {
+		// Cached screen layouts can share the paragraph. Drop their references
+		// before a worker can consume the retirement payload.
+		ClearScreenLayouts();
 		BackgroundLineGeometry retired;
 		retired.chars = std::move(chars);
 		retired.styles = std::move(styles);
+		retired.paragraph = std::move(paragraph);
 		ExchangeComputedPositions(retired);
 		if (paintSegments[0]) retired.segments = std::move(paintSegments[0]->segments);
 		storageRetirement->Retire(std::move(retired));
@@ -171,7 +175,7 @@ void LineLayout::Resize(int maxLineLength_) {
 		SetSize(lineAllocation + 1);
 		lineStarts.reset();
 		bidiData.reset();
-		paragraph.reset();
+		ClearParagraph();
 		lenLineStarts = 0;
 		maxLineLength = maxLineLength_;
 		storageDeferred = false;
@@ -191,7 +195,7 @@ void LineLayout::InstallStorage(BackgroundLineGeometry &geometry) {
 	ClearScreenLayouts();
 	paintSegments = {};
 	bidiData.reset();
-	paragraph.reset();
+	ClearParagraph();
 	chars.swap(geometry.chars);
 	styles.swap(geometry.styles);
 	ExchangeComputedPositions(geometry);
@@ -204,6 +208,7 @@ void LineLayout::InstallStorage(BackgroundLineGeometry &geometry) {
 	edgeColumn = -1;
 	xHighlightGuide = 0;
 	requiresParagraph = false;
+	uniformParagraph = false;
 }
 
 void LineLayout::ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_) {
@@ -230,6 +235,17 @@ void LineLayout::ClearPositions() {
 	if (!storageDeferred) Clear(maxLineLength + 2);
 }
 
+void LineLayout::ClearParagraph() noexcept {
+	if (paragraph && storageRetirement && uniformParagraph) {
+		BackgroundLineGeometry retired;
+		retired.paragraph = std::move(paragraph);
+		storageRetirement->Retire(std::move(retired));
+	} else {
+		paragraph.reset();
+	}
+	uniformParagraph = false;
+}
+
 void LineLayout::Invalidate(ValidLevel validity_) noexcept {
 	if (validity_ < ValidLevel::lines)
 		leadingLayout.reset();
@@ -243,7 +259,7 @@ void LineLayout::Invalidate(ValidLevel validity_) noexcept {
 	if (validity_ < ValidLevel::lines && !checkParagraph) {
 		ClearScreenLayouts();
 		paintSegments = {};
-		paragraph.reset();
+		ClearParagraph();
 	}
 }
 
@@ -771,11 +787,8 @@ void LineLayoutCache::SetVisibleLines(std::span<const Sci::Line> lines) {
 			[](const auto &entry, Sci::Line line) { return entry.first == line; }))
 		return;
 
-	std::erase_if(visible, [lines](const auto &entry) {
-		const bool removed = !std::binary_search(lines.begin(), lines.end(), entry.first);
-		if (removed && entry.second) entry.second->leadingLayout.reset();
-		return removed;
-	});
+	// Claim incoming layouts before retaining outgoing ones. Their page slots
+	// can collide, and the outgoing entries also compete for the page budget.
 	for (Sci::Line line : lines) {
 		auto [entry, inserted] = visible.try_emplace(line);
 		if (!inserted || cache.empty())
@@ -784,6 +797,24 @@ void LineLayoutCache::SetVisibleLines(std::span<const Sci::Line> lines) {
 		if (cache[slot] && cache[slot]->LineNumber() == line)
 			entry->second = std::move(cache[slot]);
 	}
+	std::erase_if(visible, [this, lines](const auto &entry) {
+		const bool removed = !std::binary_search(lines.begin(), lines.end(), entry.first);
+		if (removed && entry.second) {
+			const auto &layout = entry.second;
+			layout->leadingLayout.reset();
+			const auto capacity = static_cast<uint64_t>(layout->maxLineLength) + 1;
+			// Retain recent exact paragraphs in the existing page budget so
+			// reversing a scroll need not reconstruct modest-sized rows.
+			if (cache.size() > 1 && layout->uniformParagraph && layout->validity == LineLayout::ValidLevel::lines &&
+				capacity <= pageSourceCapacityBudget) {
+				const auto slot = EntryForLine(entry.first);
+				const auto caretLine = cache[0] ? cache[0]->LineNumber() : -1;
+				MakeRoomForPageLayout(slot, capacity, entry.first, caretLine);
+				cache[slot] = layout;
+			}
+		}
+		return removed;
+	});
 }
 
 void LineLayoutCache::ClearVisibleLines() noexcept {

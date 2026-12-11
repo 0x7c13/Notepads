@@ -77,6 +77,11 @@ struct SplitView {
 		}
 		return 0;
 	}
+	[[nodiscard]] const char *ContiguousData(size_t start, size_t count) const noexcept {
+		if (!count || start > length || count > length - start) return nullptr;
+		if (start >= length1) return segment2 + start;
+		return count <= length1 - start ? segment1 + start : nullptr;
+	}
 };
 
 struct ChangedRange {

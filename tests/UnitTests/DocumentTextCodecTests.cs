@@ -208,7 +208,12 @@ public sealed class DocumentTextCodecTests
         await Task.WhenAll(Enumerable.Range(0, 8).Select(async index =>
         {
             var text = new string((char)('a' + index), DocumentTextCodec.BufferSize + index) + "😀中\r\n\0tail";
-            var sourceEncoding = new UTF32Encoding(index % 2 == 0, false, true);
+            Encoding sourceEncoding = (index % 3) switch
+            {
+                0 => new UTF8Encoding(false, true),
+                1 => new UTF32Encoding(true, false, true),
+                _ => new UTF32Encoding(false, false, true)
+            };
             using var input = new ShortReadStream(sourceEncoding.GetBytes(text), 8191);
             using var canonical = new DelayedWriteStream(WaitForAllWritersAsync);
             await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, canonical, sourceEncoding,
@@ -306,6 +311,72 @@ public sealed class DocumentTextCodecTests
         if (candidateStreams[0].BytesBeforeDispose == 0)
             throw new Exception("Late failure fixture did not exercise a partially written candidate.");
 
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(DocumentTextCodec.BufferSize)]
+    public async Task Utf8ReplacementMatchesDecoderAcrossMalformedAndValidChunks(int readSize)
+    {
+        var encoding = new UTF8Encoding(true);
+        var prefix = new string('a', DocumentTextCodec.BufferSize - 1);
+        // Includes overlong, surrogate, out-of-range and truncated sequences.
+        var suffix = Convert.FromHexString("0D0AF080F09F98800DEDA080E282C3A9F49080800AF09F98");
+        var original = encoding.GetPreamble().Concat(encoding.GetBytes(prefix)).Concat(suffix).ToArray();
+        using var input = new ShortReadStream(original, readSize);
+        using var output = new MemoryStream();
+        var result = await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, encoding,
+            encoding.Preamble.Length, cancellationToken: TestContext.Current.CancellationToken);
+        var expected = Canonicalize(encoding.GetString(original.AsSpan(encoding.Preamble.Length)));
+        Assert.Equal(Encoding.UTF8.GetBytes(expected), output.ToArray());
+        Assert.Equal(LineEnding.Crlf, result.LineEnding);
+        Assert.Equal(original.Length, result.InputBytes);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original)), result.SourceSha256);
+    }
+
+    [Theory]
+    [InlineData("C3")]
+    [InlineData("E282")]
+    [InlineData("F09F98")]
+    public async Task StrictUtf8RejectsIncompleteFinalScalar(string suffix)
+    {
+        using var input = new ShortReadStream(Convert.FromHexString("61" + suffix), 1);
+        using var output = new MemoryStream();
+        await Assert.ThrowsAsync<DecoderFallbackException>(() =>
+            DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, new UTF8Encoding(false, true),
+                cancellationToken: TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Utf8CustomReplacementRetainsItsTextAndEndings()
+    {
+        var encoding = (Encoding)new UTF8Encoding(false).Clone();
+        encoding.DecoderFallback = new DecoderReplacementFallback("!\r\n?");
+        using var input = new ShortReadStream([0x61, 0xff, 0x62], 1);
+        using var output = new MemoryStream();
+        var result = await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, encoding,
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal("a!\r?b", Encoding.UTF8.GetString(output.ToArray()));
+        Assert.Equal(LineEnding.Crlf, result.LineEnding);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DenseAndSparseChunksPreserveBareAndPairedLineEndings(bool wide)
+    {
+        Encoding encoding = wide ? new UnicodeEncoding(false, false, true) : new UTF8Encoding(false, true);
+        var chunkCharacters = DocumentTextCodec.BufferSize / (wide ? 2 : 1);
+        var text = new string('a', chunkCharacters - 1) + "\r\n" +
+            string.Concat(Enumerable.Repeat("x\n\r\ny\rz\r\n", chunkCharacters / 3)) +
+            new string('b', chunkCharacters) + "\n\r";
+        using var input = new ShortReadStream(encoding.GetBytes(text), DocumentTextCodec.BufferSize);
+        using var output = new MemoryStream();
+        var result = await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, encoding,
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(Encoding.UTF8.GetBytes(Canonicalize(text)), output.ToArray());
+        Assert.Equal(LineEnding.Crlf, result.LineEnding);
     }
 
     [Theory]

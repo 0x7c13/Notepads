@@ -82,6 +82,12 @@ public sealed class DocumentMetadata
 
     public bool IsInDiffPreviewMode { get; set; }
 
+    // Transfer and recovery records hash the serialized descriptor. Keep the
+    // wire field for snapshots written by the experimental development build.
+    [System.Text.Json.Serialization.JsonPropertyName("IsPerformanceView")]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool LegacyPerformanceView { get; set; }
+
     // Metadata is a sealed value-only contract (scalars and immutable strings).
     // Copy the complete contract so new fields cannot be lost during capture.
     public DocumentMetadata Clone() => (DocumentMetadata)MemberwiseClone();

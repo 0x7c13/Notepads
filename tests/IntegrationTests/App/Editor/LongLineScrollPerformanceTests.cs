@@ -112,28 +112,34 @@ internal static partial class LongLineScrollPerformanceTests
         await SettleAsync();
         if (editor.LinesOnScreen != VisibleRows)
             await AfterPaintAsync(editor, () => core.Height += (VisibleRows - editor.LinesOnScreen) * lineHeight);
-        Check(editor.LinesOnScreen == VisibleRows, $"Fixture {name} arranged {editor.LinesOnScreen} rows.");
+        var visibleRows = checked((int)editor.LinesOnScreen);
+        var correctnessRun = frames == 2;
+        // Correctness still covers every visible row on a smaller desktop.
+        // Keep the 48-row contract for comparable performance runs.
+        Check(visibleRows == VisibleRows || (correctnessRun && visibleRows >= 24 && visibleRows < VisibleRows),
+            $"Fixture {name} arranged {visibleRows} rows.");
         log.AppendLine(string.Create(CultureInfo.InvariantCulture,
-            $"LONG-LINE {name} rows={editor.LinesOnScreen} bytes={editor.Length} zoom={editor.Zoom} scale={scale} size={core.ActualWidth}x{core.ActualHeight}"));
+            $"LONG-LINE {name} rows={visibleRows} bytes={editor.Length} zoom={editor.Zoom} scale={scale} size={core.ActualWidth}x{core.ActualHeight} mode={(correctnessRun ? "correctness" : "performance")}"));
         RecordMemory(log, process, name, "loaded-before-target");
 
         var coldTrace = EditorUiTrace.Start();
-        using var coldPaint = new CorrectPaintLatch(editor, top, VisibleRows);
+        using var coldPaint = new CorrectPaintLatch(editor, top, visibleRows);
         try
         {
             var cold = await MeasureAsync(log, name, "cold-restore", editor, 1, _ =>
                 view.RestoreViewport(0, top, 0, 0, false), coldTrace,
                 _ => editor.FirstVisibleLine == top && editor.XOffset == 0, correctPaint: coldPaint);
-            Check(editor.FirstVisibleLine == top, $"Fixture {name} did not reach its target row.");
-            Check(cold.Rebuilds + cold.Previews <= VisibleRows + 1,
+            Check(editor.FirstVisibleLine == top && editor.LinesOnScreen == visibleRows,
+                $"Fixture {name} expected top={top}, rows={visibleRows}; got top={editor.FirstVisibleLine}, rows={editor.LinesOnScreen}.");
+            Check(cold.Rebuilds + cold.Previews <= visibleRows + 1,
                 $"Fixture {name}: viewport-width preflight and paint repeated work.");
             Check(name == "short" || cold.Previews > 0 || cold.Adoptions > 0 ||
                 (NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) != 0,
                 $"Fixture {name}: the long text must enter the verified preview/background path.");
-            await WaitForCorrectPreviewsAsync(log, name, editor, top, cold.RequestQpc, latch: coldPaint);
+            await WaitForCorrectPreviewsAsync(log, name, editor, top, cold.RequestQpc, visibleRows, coldPaint);
             RecordMemory(log, process, name, "cold-visible");
             if (name != "short")
-                await WaitForFullWidthAsync(log, name, editor, coldTrace, cold.Adoptions, name == "atlas" ? 1 : VisibleRows);
+                await WaitForFullWidthAsync(log, name, editor, coldTrace, cold.Adoptions, name == "atlas" ? 1 : visibleRows);
         }
         finally { coldTrace.Stop(); }
         RecordMemory(log, process, name, "width-ready");
@@ -179,7 +185,7 @@ internal static partial class LongLineScrollPerformanceTests
         }
         try
         {
-            using var shownPaint = new CorrectPaintLatch(editor, top + ShownAdvance, VisibleRows);
+            using var shownPaint = new CorrectPaintLatch(editor, top + ShownAdvance, visibleRows);
             var shown = await MeasureAsync(log, name, "shown-again", editor, 1, _ =>
             {
                 core.Visibility = Visibility.Visible;
@@ -218,7 +224,7 @@ internal static partial class LongLineScrollPerformanceTests
 
     private readonly record struct LayoutCounts(int Rebuilds, int Previews, int Adoptions, long RequestQpc = 0);
 
-    private sealed partial class CorrectPaintLatch : IDisposable
+    internal sealed partial class CorrectPaintLatch : IDisposable
     {
         private readonly Editor _editor;
         private readonly ulong _pointer;
@@ -276,6 +282,18 @@ internal static partial class LongLineScrollPerformanceTests
                 AllReadyQpc = all;
                 GcPauseMs = (GC.GetTotalPauseDuration() - _pauseAtRequest).TotalMilliseconds;
             }
+        }
+
+        internal bool AllVisibleRowsHavePainted()
+        {
+            var rows = Math.Min(_editor.LinesOnScreen, _editor.LineCount - _viewportTop);
+            if (RequestQpc == 0 || rows <= 0 || _editor.FirstVisibleLine != _viewportTop) return false;
+            for (var row = 0L; row < rows; row++)
+            {
+                if (NativeMethods.LastCorrectLinePaint(_pointer, _viewportTop + row) < (ulong)RequestQpc)
+                    return false;
+            }
+            return true;
         }
 
         public void Dispose()
@@ -547,7 +565,7 @@ internal static partial class LongLineScrollPerformanceTests
         log.AppendLine("PASS: dropping the final pending row before paint reconciles metrics width and stops layout work.");
     }
 
-    private static async Task WaitForWorkersAsync()
+    internal static async Task WaitForWorkersAsync()
     {
         var watch = Stopwatch.StartNew();
         while ((NativeMethods.LayoutStatus(0) >> 32) != 0 && watch.Elapsed < TimeSpan.FromSeconds(5))
@@ -1132,12 +1150,13 @@ internal static partial class LongLineScrollPerformanceTests
     private static async Task CheckBusyWorkerTraceAsync(StringBuilder log, string name, Editor editor, long top, long requestQpc,
         CorrectPaintLatch painted)
     {
-        await WaitForCorrectPreviewsAsync(log, name + "/paused-full", editor, top, requestQpc, latch: painted);
-        for (var row = 0; row < VisibleRows; row++)
+        var visibleRows = painted.Rows;
+        await WaitForCorrectPreviewsAsync(log, name + "/paused-full", editor, top, requestQpc, visibleRows, painted);
+        for (var row = 0; row < visibleRows; row++)
             Check(NativeMethods.LeadingPaintState(editor.DirectPointer, top + row) == 3,
                 "Pausing full geometry must still let every visible row validate and paint a correct prefix.");
         var watch = Stopwatch.StartNew();
-        Check((NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) >= VisibleRows,
+        Check((NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) >= (ulong)visibleRows,
             "The priority regression requires all verified prefixes to remain pending full geometry.");
         var trace = EditorUiTrace.Start();
         var ticks = 0;
@@ -1159,9 +1178,9 @@ internal static partial class LongLineScrollPerformanceTests
                 }
             }
             Check(ticks >= 3 && submissions == 0 && adoptions == 0 &&
-                (NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) >= VisibleRows,
+                (NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) >= (ulong)visibleRows,
                 $"Paused full work must not be repeatedly submitted or adopted: ticks={ticks}, admitted={submissions}, adopted={adoptions}, activity={NativeMethods.ActivityState(editor.DirectPointer)}.");
-            log.AppendLine($"PREVIEW-PRIORITY {name} rows={VisibleRows} ticks={ticks} admittedSubmissions={submissions} fullAdoptions={adoptions} active={NativeMethods.LayoutStatus(0) >> 32}");
+            log.AppendLine($"PREVIEW-PRIORITY {name} rows={visibleRows} ticks={ticks} admittedSubmissions={submissions} fullAdoptions={adoptions} active={NativeMethods.LayoutStatus(0) >> 32}");
         }
         finally { trace.Stop(); }
     }
@@ -2020,7 +2039,7 @@ internal static partial class LongLineScrollPerformanceTests
             for (var i = 0; i < times.Length; i++)
             {
                 var index = i;
-                using var samplePaint = correctTop == null ? null : new CorrectPaintLatch(editor, correctTop(index), VisibleRows);
+                using var samplePaint = correctTop == null ? null : new CorrectPaintLatch(editor, correctTop(index), checked((int)editor.LinesOnScreen));
                 var paintLatch = correctPaint ?? samplePaint;
                 Action<long> actionBeginning = paintLatch == null ? null : paintLatch.Begin;
                 var timing = new PaintTiming();

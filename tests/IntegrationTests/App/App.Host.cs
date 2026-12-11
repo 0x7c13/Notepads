@@ -192,6 +192,7 @@ public sealed partial class App : Application
         "--editor" => EditorSuite.RunAsync("", log),
         "--bidi" => BidiTests.RunAsync(log),
         "--bidi-performance" => BidiPerformanceTests.RunAsync(log),
+        "--bidi-direction-comparison" => BidiPerformanceTests.CompareDirectionsAsync(log),
         "--reading-order" => ReadingOrderFeatureTests.RunAsync(log),
         "--scroll-restoration" => ScrollRestorationTests.RunAsync(log),
         "--smooth-scroll-performance" => ScrollPerformanceTests.RunAsync(log),

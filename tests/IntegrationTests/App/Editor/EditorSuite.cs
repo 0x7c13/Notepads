@@ -965,7 +965,8 @@ internal static partial class EditorSuite
         using (var readOnlyReader = editor.AcquireUtf8Reader()) { }
         Check(editor.ReadOnly, "reader restores a prior read-only document");
         editor.ReadOnly = false;
-        foreach (var invalid in new[] { Encoding.UTF8.GetBytes("not\ncanonical"), [0xf0, 0x9f], [0xed, 0xa0, 0x80] })
+        foreach (var invalid in new[] { Encoding.UTF8.GetBytes("not\ncanonical"),
+            Encoding.UTF8.GetBytes(new string('a', 65536) + "\ninvalid"), [0xf0, 0x9f], [0xed, 0xa0, 0x80] })
         {
             var rejected = false;
             using (var stream = await CreateUtf8StreamAsync(invalid))

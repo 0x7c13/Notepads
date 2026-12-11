@@ -155,6 +155,8 @@ public:
 	XYPOSITION paragraphTrailingPadding = 0;
 	bool paragraphRightToLeft = false;
 	bool requiresParagraph = false;
+	bool uniformParagraph = false;
+	void ClearParagraph() noexcept;
 
 	// Pending measurements stay off the exact geometry path until all
 	// positions are ready. Only the text paint path can use their preview.

@@ -377,7 +377,11 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private void UpdateLineNumberMargin()
     {
         _lineNumberDigits = LineNumberDigits();
-        var width = _displayLineNumbers ? Native.TextWidth((int)StylesCommon.LineNumber, new string('9', _lineNumberDigits)) + (int)Math.Round(12 * _dpiScale) : 0;
+        var gutterPadding = _diffPreview || RightToLeftReadingOrder ? 12 : 8;
+        var width = _displayLineNumbers
+            ? Native.TextWidth((int)StylesCommon.LineNumber, new string('9', _lineNumberDigits)) +
+                (int)Math.Round(gutterPadding * _dpiScale)
+            : 0;
         Native.SetMarginWidthN(0, width);
         var gap = (int)Math.Round(6 * _dpiScale);
         // Keep text away from both viewport edges, including when the vertical

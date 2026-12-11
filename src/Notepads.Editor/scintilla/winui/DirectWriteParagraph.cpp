@@ -551,6 +551,46 @@ bool DirectWriteParagraph::NeedsLayout(std::string_view text) {
 	return containsBidi();
 }
 
+int32_t DirectWriteParagraph::WriteLogicalPositions(std::span<float> positions, double &mean) const {
+	if (!IsValid() || positions.size() != impl->text.size() + 1) return E_INVALIDARG;
+	mean = static_cast<double>(impl->textWidth) / std::max<size_t>(1, impl->text.size());
+	positions.front() = 0;
+	size_t byte = 0;
+	size_t boundary = 0;
+	double advance = 0;
+	const auto writeCluster = [&](UINT32 end, float width) {
+		advance += width;
+		while (boundary < impl->boundaries.size() && impl->boundaries[boundary].wide < end) ++boundary;
+		if (boundary == impl->boundaries.size() || impl->boundaries[boundary].wide != end) return false;
+		const auto last = impl->boundaries[boundary].byte;
+		if (last < byte) return false;
+		if (last == byte && byte != 0)
+			positions[byte] = static_cast<float>(advance - mean * byte);
+		while (byte < last) {
+			++byte;
+			positions[byte] = static_cast<float>(advance - mean * byte);
+		}
+		return true;
+	};
+	if (impl->analyzed) {
+		for (const auto &cluster : impl->analyzed->GlyphClusters())
+			if (!writeCluster(cluster.start + cluster.length, cluster.width)) return E_FAIL;
+	} else {
+		UINT32 count = 0;
+		const auto sizing = impl->layout->GetClusterMetrics(nullptr, 0, &count);
+		if (FAILED(sizing) && sizing != E_NOT_SUFFICIENT_BUFFER) return sizing;
+		std::vector<DWRITE_CLUSTER_METRICS> clusters(count);
+		const auto status = impl->layout->GetClusterMetrics(clusters.data(), count, &count);
+		if (FAILED(status)) return status;
+		UINT32 end = 0;
+		for (UINT32 index = 0; index < count; ++index) {
+			end += clusters[index].length;
+			if (!writeCluster(end, clusters[index].width)) return E_FAIL;
+		}
+	}
+	return byte == impl->text.size() ? S_OK : E_FAIL;
+}
+
 int32_t DirectWriteParagraph::Status() const noexcept { return impl->status; }
 bool DirectWriteParagraph::IsValid() const noexcept { return SUCCEEDED(impl->status); }
 IDWriteTextLayout *DirectWriteParagraph::Layout() const noexcept { return impl->layout.Get(); }

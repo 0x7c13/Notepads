@@ -27,6 +27,90 @@ namespace NotepadsEditorTests;
 // the new feature's cost separately; old R2l behavior is not a correctness oracle.
 internal static class BidiPerformanceTests
 {
+    internal static async Task CompareDirectionsAsync(StringBuilder log)
+    {
+        await PerformanceTestWindow.WaitForForegroundAsync("--bidi-direction-comparison");
+        var previousContent = Window.Current.Content;
+        var host = new Grid();
+        Window.Current.Content = host;
+        Window.Current.Activate();
+        try
+        {
+            const int fixtureLines = 36;
+            // Every fixture begins with a numeric label and then "timestamp".
+            // Pick a position inside the word, away from the BiDi run boundary.
+            const int interiorPosition = 5;
+            foreach (var (name, sample) in new[]
+            {
+                ("ascii", "timestamp event id=00001 job=summary "),
+                ("ltr-unicode", "timestamp event 中文 😀 id=00001 "),
+                ("mixed", "timestamp event עברית مرحبا id=00001 ")
+            })
+            {
+                var text = new StringBuilder();
+                for (var line = 0; line < fixtureLines; line++)
+                    text.Append(line).Append(' ').Append(Repeat(sample, 32768)).Append('\r');
+                var source = text.ToString();
+                var byteCount = Encoding.UTF8.GetByteCount(source);
+                using var baseline = await DocumentBaseline.FromTextAsync(source, Guid.NewGuid());
+                Bidirectional[] modes = [Bidirectional.Disabled, Bidirectional.L2r, Bidirectional.R2l];
+                for (var cycle = 0; cycle < modes.Length; cycle++)
+                {
+                    for (var index = 0; index < modes.Length; index++)
+                    {
+                        await LongLineScrollPerformanceTests.WaitForWorkersAsync();
+                        var mode = modes[(index + cycle) % modes.Length];
+                        var label = $"{name}-{mode}";
+                        using var core = new TextEditorCore { Width = 620, Height = 400, TextWrapping = TextWrapping.NoWrap };
+                        var native = ((EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+                        native.Bidirectional = mode;
+                        native.EndAtLastLine = false;
+                        var watch = Stopwatch.StartNew();
+                        await core.LoadBaselineAsync(baseline, preserveUndo: false);
+                        Record(log, label, cycle, "nativeLoad", watch.Elapsed.TotalMilliseconds);
+                        if (native.Bidirectional != mode || native.Length != byteCount || native.LineCount != fixtureLines + 1)
+                            throw new InvalidOperationException($"Direction comparison loaded unexpected text or direction ({label}, cycle {cycle}).");
+                        try
+                        {
+                            await RecordDirectionPaintAsync(log, label, cycle, "first", native, 0, () => host.Children.Add(core));
+                            watch.Restart();
+                            native.SetSel(interiorPosition, interiorPosition);
+                            _ = native.PointXFromPosition(interiorPosition);
+                            if (mode == Bidirectional.R2l) native.CharLeft(); else native.CharRight();
+                            Record(log, label, cycle, "firstInteriorCaret", watch.Elapsed.TotalMilliseconds);
+                            if (Math.Abs(native.CurrentPos - interiorPosition) != 1 || native.Anchor != native.CurrentPos)
+                                throw new InvalidOperationException(
+                                    $"Direction comparison expected an adjacent ASCII caret at {interiorPosition - 1} or {interiorPosition + 1}; got {native.CurrentPos} with anchor {native.Anchor} ({label}, cycle {cycle}).");
+                            foreach (var target in new[] { 24L, 12L, 0L })
+                                await RecordDirectionPaintAsync(log, label, cycle, "scroll", native, target,
+                                    () => native.FirstVisibleLine = target);
+                        }
+                        finally { host.Children.Remove(core); }
+                    }
+                }
+            }
+        }
+        finally { Window.Current.Content = previousContent; }
+        await LongLineScrollPerformanceTests.WaitForWorkersAsync();
+        log.AppendLine("PASS: Compared Disabled, L2r and R2l in the same build and fixtures.");
+    }
+
+    private static async Task RecordDirectionPaintAsync(StringBuilder log, string label, int cycle, string phase,
+        Editor editor, long top, Action action)
+    {
+        using var paint = new LongLineScrollPerformanceTests.CorrectPaintLatch(editor, top, 1);
+        long firstNotification = 0;
+        await EditorTestLayout.AfterPaintAsync(editor, action, TimeSpan.FromSeconds(60), acceptsPaint: () =>
+        {
+            if (firstNotification == 0) firstNotification = Stopwatch.GetTimestamp();
+            return paint.FirstTextQpc != 0 && paint.AllVisibleRowsHavePainted();
+        }, actionBeginning: paint.Begin);
+        Record(log, label, cycle, phase + "PaintNotification",
+            Stopwatch.GetElapsedTime(paint.RequestQpc, firstNotification).TotalMilliseconds);
+        Record(log, label, cycle, phase + "TopRowTextPaint",
+            Stopwatch.GetElapsedTime(paint.RequestQpc, (long)paint.FirstTextQpc).TotalMilliseconds);
+    }
+
     internal static async Task RunAsync(StringBuilder log)
     {
         await PerformanceTestWindow.WaitForForegroundAsync("--bidi-performance");
