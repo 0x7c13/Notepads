@@ -55,6 +55,11 @@ function Invoke-Case([string] $Name, [hashtable] $Options = @{}, [string] $Expec
             $null = New-Item -ItemType Directory -Path ('FileSystem::' + (Join-Path $artifactRoot $artifact)) -Force
         }
     }
+    if ($Options.FixtureUpload) {
+        $fixtureDirectory = Join-Path $artifactRoot 'test-results/runner/offline-package'
+        $null = New-Item -ItemType Directory -Path ('FileSystem::' + $fixtureDirectory) -Force
+        [IO.File]::WriteAllBytes((Join-Path $fixtureDirectory 'fixture.msixupload'), [byte[]]@(1,2,3))
+    }
     $expected = @{}
     $platforms = if ($Options.Platforms) { $Options.Platforms } else { @('x86','x64','ARM64') }
     $number = 0
@@ -81,7 +86,9 @@ function Invoke-Case([string] $Name, [hashtable] $Options = @{}, [string] $Expec
         }
         $uploadBytes = New-ZipBytes $uploadEntries
         $path = Join-Path $directory "Notepads_$platform-$number.msixupload"
-        [IO.File]::WriteAllBytes($path, $uploadBytes)
+        if (!($Options.MissingUpload -and $platform -eq 'ARM64')) {
+            [IO.File]::WriteAllBytes($path, $uploadBytes)
+        }
         $expected[$platform] = @{Path=$path;SymbolName=$symbolName;SymbolBytes=$symbolBytes;Pdbs=$pdbEntries}
         $number++
     }
@@ -137,15 +144,16 @@ function Invoke-Case([string] $Name, [hashtable] $Options = @{}, [string] $Expec
 
 try {
     Invoke-Case 'valid-three-architectures'
+    Invoke-Case 'ignore-test-fixture-upload' @{FixtureUpload=$true}
     Invoke-Case 'nested-pdb-paths' @{NestedPdbs=$true}
     Invoke-Case 'nested-output-directory' @{NestedOutput=$true}
     Invoke-Case 'bare-output-file' @{BareOutput=$true}
     Invoke-Case 'failed-job' @{FailedJob=$true} 'did not succeed'
     Invoke-Case 'missing-run-metadata' @{MissingMetadata=$true} 'metadata is missing'
-    Invoke-Case 'missing-architecture' @{Platforms=@('x86','x64')} 'found 2'
-    Invoke-Case 'duplicate-architecture' @{Platforms=@('x86','x64','x64')} 'Expected unique'
-    Invoke-Case 'fourth-upload' @{Platforms=@('x86','x64','ARM64','ARM64')} 'found 4'
-    Invoke-Case 'unexpected-artifact' @{ForeignArtifact=$true} 'unexpected artifact'
+    Invoke-Case 'missing-architecture' @{Platforms=@('x86','x64');FixtureUpload=$true} 'production package artifact is missing: native-aot-ARM64'
+    Invoke-Case 'missing-upload' @{MissingUpload=$true;FixtureUpload=$true} 'native-aot-ARM64, found 0'
+    Invoke-Case 'duplicate-production-upload' @{Platforms=@('x86','x64','ARM64','ARM64')} 'native-aot-ARM64, found 2'
+    Invoke-Case 'unexpected-artifact' @{ForeignArtifact=$true} 'production package artifact is missing: native-aot-ARM64'
     Invoke-Case 'missing-pdb' @{MissingPdb=$true} 'missing or duplicates Notepads.Markdown.pdb'
     Invoke-Case 'duplicate-pdb' @{DuplicatePdb=$true} 'missing or duplicates Notepads.Markdown.pdb'
     Invoke-Case 'empty-pdb' @{EmptyPdb=$true} 'empty PDB'

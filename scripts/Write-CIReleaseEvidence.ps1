@@ -37,17 +37,19 @@ foreach ($name in $testEvidenceArtifacts) {
         throw "Required test evidence artifact is missing: $name"
     }
 }
-$uploadPackages = @(Get-ChildItem -LiteralPath ('FileSystem::' + $artifactRoot) -Recurse -File -Filter '*.msixupload' | Sort-Object FullName)
-if ($uploadPackages.Count -ne 3) {
-    throw "Expected one x86, x64 and ARM64 upload package from this run; found $($uploadPackages.Count)."
-}
-
-$packages = foreach ($path in $uploadPackages) {
-    $artifactName = [IO.Path]::GetRelativePath($artifactRoot, $path.FullName).Split([IO.Path]::DirectorySeparatorChar)[0]
-    if ($artifactName -notmatch '^native-aot-(x86|x64|ARM64)$') {
-        throw "Upload package $($path.FullName) came from unexpected artifact $artifactName."
+# Test evidence can contain synthetic upload packages. Only the production
+# matrix artifacts can supply packages for the release manifest.
+$packages = foreach ($platform in @('ARM64', 'x64', 'x86')) {
+    $artifactName = "native-aot-$platform"
+    $packageRoot = 'FileSystem::' + (Join-Path $artifactRoot $artifactName)
+    if (!(Test-Path -LiteralPath $packageRoot -PathType Container)) {
+        throw "Required production package artifact is missing: $artifactName"
     }
-    $platform = $Matches[1]
+    $uploads = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Filter '*.msixupload')
+    if ($uploads.Count -ne 1) {
+        throw "Expected one upload package in $artifactName, found $($uploads.Count)."
+    }
+    $path = $uploads[0]
     $symbols = [Collections.Generic.List[object]]::new()
     $uploadStream = [IO.File]::OpenRead($path.FullName)
     try {
@@ -97,11 +99,6 @@ $packages = foreach ($path in $uploadPackages) {
         Symbols = @($symbols)
     }
 }
-$platforms = @($packages | ForEach-Object Platform | Sort-Object -Unique)
-if (@($platforms) -join ',' -cne 'ARM64,x64,x86') {
-    throw "Expected unique x86, x64 and ARM64 package artifacts; found $($platforms -join ', ')."
-}
-
 $runId = $env:GITHUB_RUN_ID
 $manifest = [ordered]@{
     FormatVersion = 1
@@ -117,4 +114,4 @@ $manifest = [ordered]@{
 $outputDirectory = Split-Path -Parent $OutputPath
 if ($outputDirectory) { $null = New-Item -ItemType Directory -Path ('FileSystem::' + $outputDirectory) -Force }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath ('FileSystem::' + $OutputPath) -Encoding utf8NoBOM
-Write-Output "PASS: release evidence binds $($uploadPackages.Count) architecture packages, symbols and CI results to $($env:GITHUB_SHA)."
+Write-Output "PASS: release evidence binds $($packages.Count) architecture packages, symbols and CI results to $($env:GITHUB_SHA)."
