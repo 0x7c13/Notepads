@@ -1,0 +1,27 @@
+# ---------------------------------------------------------------------------------------------
+#  Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
+#  See LICENSE file in the project root for license information.
+# ---------------------------------------------------------------------------------------------
+
+[package]
+name = "notepads-regex-source-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "lib.rs"
+
+[features]
+default = ["parsing", "regex-fancy"]
+parsing = []
+regex-fancy = []
+regex-onig = []
+
+[dependencies]
+fancy-regex = { path = "../../vendor/fancy-regex-0.16.2", features = ["notepads-low-memory"] }
+once_cell = "=1.21.4"
+serde = "=1.0.229"
+serde_json = "=1.0.154"

@@ -1,0 +1,24 @@
+Win2D.uwp 1.28.3 -- original Microsoft Win2D EULA retained
+
+Copyright: Microsoft Corporation. All rights reserved.
+Exact package: https://www.nuget.org/packages/Win2D.uwp/1.28.3
+
+The original package nuspec declares requireLicenseAcceptance=true and points to:
+http://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm
+
+The Microsoft URL now redirects to an unrelated Microsoft Learn page. The
+Internet Archive preserves the original Microsoft-hosted response at that
+exact URL. The 2025-01-13 archived response is retained byte-for-byte as
+Microsoft-Win2D-EULA-2014.html. It identifies itself as "MICROSOFT WIN2D"
+and contains the Microsoft Software License Terms. The capture is also
+corroborated by an independent 2025-03-13 capture of the same URL.
+
+The package's original Win2d.githash.txt and nuspec are retained here, and
+Inventory.json records the package and retained-file hashes and archival
+source. An MIT license in microsoft/Win2D's source repository is not used as a
+substitute for these NuGet binary terms.
+
+The retained EULA is a historical copy of the Microsoft page named by the
+package metadata, served by the Internet Archive. The archive is not Microsoft;
+the original Microsoft URL and exact archival capture are recorded in
+Inventory.json. This status note is provenance documentation, not a license.

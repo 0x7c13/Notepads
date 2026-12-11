@@ -353,3 +353,19 @@ healthchecksdb
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Local tooling and native editor build outputs
+.tools/
+_buildUwp/
+_buildWinUI3/
+**/_buildUwp/
+**/_buildWinUI3/
+
+# Local development plans and working notes
+/docs/*
+!/docs/release-2.0.md
+!/docs/v2-long-line-layout.md
+!/docs/v2-upgrade-compatibility.md
+
+# iCode project folder
+/.chrys/

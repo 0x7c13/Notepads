@@ -1,0 +1,13 @@
+<Project>
+  <!-- Set before SDK imports: NuGet and generated sources must never cross hosts. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'IntegrationTests'">
+    <IntegrationHost Condition="'$(IntegrationHost)' == ''">Headless</IntegrationHost>
+    <BaseIntermediateOutputPath>obj\$(IntegrationHost)\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <BaseOutputPath>bin\$(IntegrationHost)\</BaseOutputPath>
+    <!-- A uniquely named upgrade package must not replace ordinary test outputs. -->
+    <BaseIntermediateOutputPath Condition="'$(NotepadsUpgradeBuildRoot)' != ''">$(NotepadsUpgradeBuildRoot)\obj\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath Condition="'$(NotepadsUpgradeBuildRoot)' != ''">$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+    <BaseOutputPath Condition="'$(NotepadsUpgradeBuildRoot)' != ''">$(NotepadsUpgradeBuildRoot)\bin\</BaseOutputPath>
+  </PropertyGroup>
+</Project>
