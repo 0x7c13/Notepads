@@ -41,11 +41,11 @@ foreach ($name in $testEvidenceArtifacts) {
 # matrix artifacts can supply packages for the release manifest.
 $packages = foreach ($platform in @('ARM64', 'x64', 'x86')) {
     $artifactName = "native-aot-$platform"
-    $packageRoot = 'FileSystem::' + (Join-Path $artifactRoot $artifactName)
-    if (!(Test-Path -LiteralPath $packageRoot -PathType Container)) {
+    $packageRoot = [IO.Path]::Combine($artifactRoot, $artifactName)
+    if (!(Test-Path -LiteralPath ('FileSystem::' + $packageRoot) -PathType Container)) {
         throw "Required production package artifact is missing: $artifactName"
     }
-    $uploads = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Filter '*.msixupload')
+    $uploads = @(Get-ChildItem -LiteralPath ('FileSystem::' + $packageRoot) -Recurse -File -Filter '*.msixupload')
     if ($uploads.Count -ne 1) {
         throw "Expected one upload package in $artifactName, found $($uploads.Count)."
     }
