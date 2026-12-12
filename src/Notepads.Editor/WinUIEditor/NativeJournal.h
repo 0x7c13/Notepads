@@ -76,6 +76,9 @@ namespace WinUIEditor
 		BCRYPT_ALG_HANDLE _algorithm{};
 		BCRYPT_HASH_HANDLE _hash{};
 		std::vector<uint8_t> _hashObject;
+		// Serialize flushes and handle retirement separately from queue admission.
+		// When both are needed, take _flushMutex first.
+		std::mutex _flushMutex;
 		std::mutex _mutex;
 		std::condition_variable _changed;
 		std::deque<Work> _queue;

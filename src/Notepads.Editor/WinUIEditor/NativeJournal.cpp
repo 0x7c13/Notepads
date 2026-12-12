@@ -467,14 +467,18 @@ namespace WinUIEditor
 					_changed.notify_all();
 				}
 			}
+			std::lock_guard flush(_flushMutex);
 			if (!FlushFileBuffers(_file))
 				winrt::throw_last_error();
+			std::lock_guard guard(_mutex);
+			_flushedBytes = _writtenBytes;
 		}
 		catch (...)
 		{
 			RecordFailure(winrt::to_hresult());
 		}
 		{
+			std::lock_guard flush(_flushMutex);
 			std::lock_guard guard(_mutex);
 			if (_file != INVALID_HANDLE_VALUE)
 			{
@@ -511,6 +515,9 @@ namespace WinUIEditor
 	{
 		std::unique_lock guard(_mutex);
 		_changed.wait(guard, [&]() { return FAILED(_failure) || _writtenBytes >= prefix.byteLength || _stopped; });
+		guard.unlock();
+		std::lock_guard flush(_flushMutex);
+		guard.lock();
 		if (FAILED(_failure))
 			winrt::throw_hresult(_failure);
 		if (_writtenBytes < prefix.byteLength)
@@ -519,9 +526,16 @@ namespace WinUIEditor
 		// before it, so a prefix inside the flushed range is already durable.
 		if (_file != INVALID_HANDLE_VALUE && _flushedBytes < prefix.byteLength)
 		{
+			// Writes may finish while the OS flushes. Only promise the prefix
+			// known to be written before this call. Failure remains retryable.
+			const auto through = _writtenBytes;
+			guard.unlock();
 			if (!FlushFileBuffers(_file))
 				winrt::throw_last_error();
-			_flushedBytes = _writtenBytes;
+			guard.lock();
+			if (FAILED(_failure))
+				winrt::throw_hresult(_failure);
+			_flushedBytes = through;
 		}
 		prefix.sha256 = prefix.digest ? prefix.digest->value : prefix.sha256;
 		if (prefix.sha256.empty())

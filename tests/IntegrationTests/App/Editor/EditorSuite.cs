@@ -1497,7 +1497,7 @@ internal static partial class EditorSuite
                 await editor.LoadUtf8Async(input, (ulong)replacement.Length, true);
             Check(editor.DocumentSequence == 5, "an identical whole-document replacement still commits one journal sequence");
             latest = editor.AcquireJournalCheckpoint();
-            await latest.FlushAsync();
+            await Task.WhenAll(first.FlushAsync().AsTask(), latest.FlushAsync().AsTask());
             await first.FlushAsync();
             Check(first.CommittedSequence == 1 && first.CommittedDocumentByteLength == (ulong)Encoding.UTF8.GetByteCount(edited),
                 "checkpoint captures the exact committed revision and UTF-8 document length");
