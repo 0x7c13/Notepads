@@ -206,7 +206,9 @@ public sealed partial class TextEditor
         if (request is not ConfirmSave) ArgumentNullException.ThrowIfNull(request.File);
         var originalBinding = EditingFile;
         StorageFile committedFile = null;
-        await RunDocumentOperationAsync(async token =>
+        // A save supersedes navigation but queues behind a pending edit.
+        if (!TextEditorCore.HasPendingReplacement) CancelSearch();
+        await _documentOperations.RunAsync(async token =>
         {
             IsFileSaveActive = true;
             try

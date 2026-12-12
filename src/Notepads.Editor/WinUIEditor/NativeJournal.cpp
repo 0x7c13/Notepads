@@ -699,21 +699,30 @@ namespace WinUIEditor
 		}
 		_file->WaitForQueueDrain(check);
 	}
-	void NativeDocumentJournal::StageReplacement(Scintilla::Internal::SplitView text, std::function<void()> const &check)
+	void NativeDocumentJournal::StageReplacement(Scintilla::Internal::SplitView text, std::function<void()> const &check,
+		const Scintilla::Internal::ReplacementBounds *bounds)
 	{
 		_replacementNewLength = text.length;
 		_file->AppendCancellable(JournalFrameKind::Begin, _replacementSequence, 0, 0, 0, {}, check);
 		_replacementStaged = true;
-		if (_replacementOldLength)
-			_file->AppendCancellable(JournalFrameKind::Delete, _replacementSequence, 0, _replacementOldLength, 0, {}, check);
-		for (size_t offset = 0; offset < text.length;)
-		{
+		auto stage = [&](size_t start, uint64_t removed, size_t end) {
 			check();
-			const auto segmentEnd = offset < text.length1 ? text.length1 : text.length;
-			const auto count = std::min(size_t{ChunkLength}, segmentEnd - offset);
-			const char *bytes = offset < text.length1 ? text.segment1 + offset : text.segment2 + offset;
-			_file->AppendCancellable(JournalFrameKind::Insert, _replacementSequence, offset, count, 0, {bytes, count}, check);
-			offset += count;
+			if (removed)
+				_file->AppendCancellable(JournalFrameKind::Delete, _replacementSequence, start, removed, 0, {}, check);
+			for (size_t offset = start; offset < end;)
+			{
+				const auto segmentEnd = offset < text.length1 ? std::min(end, text.length1) : end;
+				const auto count = std::min(size_t{ChunkLength}, segmentEnd - offset);
+				const char *bytes = offset < text.length1 ? text.segment1 + offset : text.segment2 + offset;
+				_file->AppendCancellable(JournalFrameKind::Insert, _replacementSequence, offset, count, 0, {bytes, count}, check);
+				offset += count;
+			}
+		};
+		if (bounds) {
+			for (const auto &span : bounds->spans)
+				stage(span.newStart, span.oldEnd - span.oldStart, span.newEnd);
+		} else {
+			stage(0, _replacementOldLength, text.length);
 		}
 		_file->WaitForQueueDrain(check);
 	}

@@ -62,7 +62,9 @@ public sealed partial class TextEditorCore
                     // into short UI turns rather than delaying once per pattern-sized span.
                     if (watch.ElapsedMilliseconds - lastYield >= 8)
                     {
-                        await Task.Delay(1, cancellation);
+                        // Let queued input and cancellation run at normal priority
+                        // before resuming. A timer can win that race on a busy UI.
+                        await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { }).AsTask(cancellation);
                         lastYield = watch.ElapsedMilliseconds;
                     }
                     continue;

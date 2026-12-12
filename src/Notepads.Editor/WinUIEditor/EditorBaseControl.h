@@ -82,7 +82,7 @@ namespace winrt::WinUIEditor::implementation
 		void PublishInlineEdits(Scintilla::Internal::InlineEdits &edits) { RequireLiveControl(); _scintilla->PublishInlineEdits(edits); }
 		void PublishPreparedReplacement(Scintilla::Internal::Document &replacement, const char *previousText,
 			std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased = false,
-			Scintilla::Internal::Selection *mappedSelection = nullptr, Scintilla::Internal::ReplacementBounds bounds = {});
+			Scintilla::Internal::Selection *mappedSelection = nullptr, Scintilla::Internal::ReplacementBounds const &bounds = {});
 		Scintilla::Internal::Selection CopySelectionState() const { return _scintilla->CopySelectionState(); }
 		const Scintilla::Internal::Document &LeasedDocument() const;
 		Scintilla::Internal::Document &DocumentForSaveSnapshot() const { return _scintilla->DocumentForSaveSnapshot(); }
@@ -103,8 +103,8 @@ namespace winrt::WinUIEditor::implementation
 		std::wstring DecodeDocumentText(std::string_view text) { return _scintilla->DecodeDocumentText(text); }
 		Scintilla::Internal::Range AutomationFindText(int64_t start, int64_t end, std::wstring_view text, bool backward, bool ignoreCase)
 		{ return _scintilla->AutomationFindText(static_cast<Sci::Position>(start), static_cast<Sci::Position>(end), text, backward, ignoreCase); }
-		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, const Scintilla::Internal::LiteralPattern &pattern, int64_t reverseOrigin)
-		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), pattern, static_cast<Sci::Position>(reverseOrigin)); }
+		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, const Scintilla::Internal::LiteralPattern &pattern, int64_t reverseOrigin, bool singleSlice)
+		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), pattern, static_cast<Sci::Position>(reverseOrigin), singleSlice); }
 		com_array<WinUIEditor::EditorCopyRange> GetSelectionCopyRanges()
 		{
 			std::vector<WinUIEditor::EditorCopyRange> ranges;

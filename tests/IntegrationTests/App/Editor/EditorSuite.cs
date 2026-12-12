@@ -2225,16 +2225,22 @@ internal static partial class EditorSuite
         {
             core.SetText("cat\r" + middle + "cat tail");
             native.StartJournal(journalFile.Path, 0);
+            using var before = native.AcquireJournalCheckpoint();
+            await before.FlushAsync();
+            // Drain layout from the wrap-mode switch and transient input
+            // disable before taking the pre-edit anchor. No I/O between
+            // measuring the viewport and starting the operation.
+            await core.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => core.UpdateLayout());
             native.SetSel(128004, 128004);
             native.FirstVisibleLine = 800;
             var top = native.FirstVisibleLine;
-            using var before = native.AcquireJournalCheckpoint();
-            await before.FlushAsync();
             var sparse = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "kitten");
             Check(sparse.MatchCount == 2 && top > 0 && native.FirstVisibleLine == top && native.CurrentPos == 128007,
-                "Sparse edits keep the viewport and map selections across the first edit.");
+                $"Sparse edit status={sparse.Status}, hits={sparse.MatchCount}, top={top}->{native.FirstVisibleLine}, caret={native.CurrentPos}.");
             using var after = native.AcquireJournalCheckpoint();
             await after.FlushAsync();
+            Check(native.FirstVisibleLine == top && native.CurrentPos == 128007,
+                $"Sparse viewport changed after flush, top={top}->{native.FirstVisibleLine}, caret={native.CurrentPos}.");
             Check(after.CommittedSequence == before.CommittedSequence + 1 &&
                 after.CommittedByteLength - before.CommittedByteLength < 1024,
                 "Sparse replacements journal one group without untouched bytes.");
@@ -2299,6 +2305,45 @@ internal static partial class EditorSuite
             native.UndoActions - countBefore == 258, "Sparse shadow publication retains individual changes for undo.");
         core.Undo();
         Equal(scattered, core.GetText(), "Sparse shadow undo restores distant matches.");
+        // Two dense clusters must not pull a distant, unchanged gap into
+        // either undo or recovery. Exercise case-insensitive growth and pure deletion.
+        var cluster = string.Concat(System.Linq.Enumerable.Repeat("cat x\r", 2500));
+        var clusters = cluster + middle + cluster;
+        foreach (var replacement in new[] { "猫\r猫", "" })
+        {
+            core.SetText(clusters);
+            var file = await ApplicationData.Current.LocalFolder.CreateFileAsync("clusters-" + Guid.NewGuid().ToString("N") + ".npj");
+            native.StartJournal(file.Path, 0);
+            try
+            {
+                using var before = native.AcquireJournalCheckpoint();
+                await before.FlushAsync();
+                var changed = await core.ReplaceAllAsync(new SearchContext("CAT"), replacement);
+                var expected = clusters.Replace("cat", replacement);
+                using var after = native.AcquireJournalCheckpoint();
+                await after.FlushAsync();
+                Check(changed.MatchCount == 5000 && native.UndoActions <= 8 &&
+                    after.CommittedByteLength - before.CommittedByteLength < 65536,
+                    "Clustered changes leave the untouched region out of the journal.");
+                Equal(expected, core.GetText(), "Clustered changes apply to both ends.");
+                var baseline = Encoding.UTF8.GetBytes(clusters);
+                var recovered = new WinUIEditor.EditorBaseControl();
+                using (var stream = await CreateUtf8StreamAsync(baseline))
+                using (var input = stream.GetInputStreamAt(0))
+                    await recovered.Editor.RestoreUtf8Async(input, (ulong)baseline.Length, after);
+                Equal(expected, recovered.Editor.GetText(recovered.Editor.Length + 1), "Cluster deltas replay in candidate coordinates.");
+                GC.KeepAlive(recovered);
+                core.Undo();
+                Equal(clusters, core.GetText(), "Undo restores clustered changes and their gaps.");
+                core.Redo();
+                Equal(expected, core.GetText(), "Redo preserves untouched gaps.");
+            }
+            finally
+            {
+                await native.StopJournalAsync();
+                await file.DeleteAsync();
+            }
+        }
         core.TextWrapping = oldWrap;
 
         core.SetText("ﬀ ff");

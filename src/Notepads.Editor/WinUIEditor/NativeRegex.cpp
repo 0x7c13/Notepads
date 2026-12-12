@@ -240,6 +240,7 @@ namespace WinUIEditor
 			(request.wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
 		Scintilla::Internal::CaseFolderUnicode folder;
 		const Scintilla::Internal::LiteralPattern pattern(winrt::to_string(request.pattern), flags, folder);
+		bounds.sameLength = request.matchCase && replacement.size() == pattern.bytes.size();
 		Scintilla::Internal::SelectionPosition top(bounds.originalTop);
 		Sci::Position cursor = 0, length = 0;
 		int64_t delta = 0, emitted = 0;
@@ -247,8 +248,10 @@ namespace WinUIEditor
 		size_t changed = 0;
 		// Bound synchronous notifications and the amount of text which must
 		// be reversible without allocation during publication.
-		const size_t maxEdits = source.Length() < 1024 * 1024 ? 32 : 128;
-		constexpr size_t maxJournalEdits = 4096;
+		// Allow a few more callbacks when rebuilding the whole file
+		// would cost more. Keep an independent hard limit on UI work.
+		const auto bytes = static_cast<size_t>(source.Length());
+		const size_t callbacks = 32 + std::min<size_t>(96, bytes / 8192) + std::min<size_t>(128, bytes / 65536);
 		constexpr size_t byteBudget = 128 * 1024;
 		auto stream = [&](int64_t start, int64_t end) {
 			EmitRange(source, emitted, start, job, emit);
@@ -277,28 +280,12 @@ namespace WinUIEditor
 			delta += static_cast<int64_t>(replacement.size()) - length;
 			if (source.Length() + delta > INT32_MAX) throw RegexFailure{Status::ResourceLimit};
 			const auto inserted = static_cast<Sci::Position>(replacement.size());
-			if (!result.MatchCount) {
-				bounds.start = found;
-				bounds.oldFirstEnd = found + length;
-				bounds.newFirstEnd = position + inserted;
-				bounds.oldMiddle = bounds.oldFirstEnd;
-				bounds.newMiddle = bounds.newFirstEnd;
-			} else if (!inserted && bounds.oldMiddle == bounds.oldFirstEnd) {
-				// Undo coalesces consecutive deletes at the same position. Keep
-				// the first untouched gap outside the compressed middle.
-				if (found == bounds.oldFirstEnd) bounds.oldFirstEnd = found + length;
-				bounds.oldMiddle = found == bounds.oldEnd ? bounds.oldFirstEnd : found;
-				bounds.newMiddle = position;
-			}
-			bounds.oldLastStart = found;
-			bounds.newLastStart = position;
-			bounds.oldEnd = found + length;
-			bounds.newEnd = position + inserted;
+			bounds.Add({static_cast<uint32_t>(found), static_cast<uint32_t>(found + length),
+				static_cast<uint32_t>(position), static_cast<uint32_t>(position + inserted)});
 			if (!streaming) {
 				changed += static_cast<size_t>(length) + replacement.size();
-				if (plan.edits.size() == maxJournalEdits || changed > byteBudget ||
-					(plan.edits.size() >= maxEdits && changed * 8 > static_cast<size_t>(source.Length())))
-					beginStream();
+				if (changed > byteBudget || plan.edits.size() >= callbacks ||
+					(plan.edits.size() >= 32 && changed > bytes / 8)) beginStream();
 			}
 			if (streaming) stream(found, found + length);
 			else {
@@ -319,17 +306,12 @@ namespace WinUIEditor
 		if (!result.MatchCount) return result;
 		bounds.mappedTop = top.Position();
 		if (!streaming) {
-			// Even if line structure or notification count requires a shadow
-			// document, a complete bounded list still permits a delta journal.
-			plan.finalLength = static_cast<Sci::Position>(source.Length() + delta);
-			if (plan.edits.size() <= maxEdits) {
-				const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage() : 0;
-				if (!HasMemoryHeadroom(branch + changed + 1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
-				if (document.PrepareInlineEdits(plan, [&]() {
-					job.Check();
-					if (!HasMemoryHeadroom(1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
-				})) return result;
-			}
+			const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage() : 0;
+			if (!HasMemoryHeadroom(branch + changed + 1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
+			if (document.PrepareInlineEdits(plan, [&]() {
+				job.Check();
+				if (!HasMemoryHeadroom(1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
+			})) return result;
 			beginStream();
 		}
 		EmitRange(source, emitted, source.Length(), job, emit);

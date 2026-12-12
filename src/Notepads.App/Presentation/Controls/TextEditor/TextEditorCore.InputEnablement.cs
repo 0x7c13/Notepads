@@ -53,7 +53,7 @@ public sealed partial class TextEditorCore
         if (sender is Control control && !control.IsEnabled)
         {
             _inputDisableGeneration++;
-            _literalReplacement?.Cancel();
+            _replacement?.Cancellation.Cancel();
         }
     }
 

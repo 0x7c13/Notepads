@@ -108,6 +108,7 @@ public:
     void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
     void NotifyErrorOccurred(Document *, void *, Status) override { Require(false, "Document reported an unexpected error"); }
     void NotifyGroupCompleted(Document *, void *) noexcept override {}
+    void NotifyTransactionAborted(Document *, void *) noexcept override {}
     void NotifyModified(Document *, DocModification modification, void *) override {
         if (!FlagSet(modification.modificationType, ModificationFlags::Undo | ModificationFlags::Redo)) return;
         if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) ++textSteps;

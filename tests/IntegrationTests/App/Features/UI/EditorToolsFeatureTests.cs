@@ -112,15 +112,15 @@ internal static class EditorToolsFeatureTests
             Check(editor.GetText() == before && native.UndoCurrent == undoPosition,
                 "The canceled sort never publishes or leaves an undo action.");
 
-            Check(!core.TryHandleLineTransformationAlias(VirtualKey.Back, VirtualKeyModifiers.Menu) &&
-                !core.TryHandleLineTransformationAlias(VirtualKey.Y, VirtualKeyModifiers.Control),
+            Check(!core.TryHandlePendingHistoryAlias(VirtualKey.Back, VirtualKeyModifiers.Menu) &&
+                !core.TryHandlePendingHistoryAlias(VirtualKey.Y, VirtualKeyModifiers.Control),
                 "Regular undo and redo aliases continue through the native keyboard path.");
             native.SetSel(native.PositionFromLine(1), native.PositionFromLine(4));
             await RunQueuedLineTransformationAsync(editor, SelectedLineOperation.SortDescending, () =>
             {
-                Check(core.TryHandleLineTransformationAlias(VirtualKey.Y, VirtualKeyModifiers.Control),
+                Check(core.TryHandlePendingHistoryAlias(VirtualKey.Y, VirtualKeyModifiers.Control),
                     "Ctrl+Y does not redo earlier history during a pending sort.");
-                Check(core.TryHandleLineTransformationAlias(VirtualKey.Back, VirtualKeyModifiers.Menu),
+                Check(core.TryHandlePendingHistoryAlias(VirtualKey.Back, VirtualKeyModifiers.Menu),
                     "Alt+Backspace cancels a pending sort.");
             });
             Check(editor.GetText() == before && native.UndoCurrent == undoPosition,
@@ -198,6 +198,7 @@ internal static class EditorToolsFeatureTests
             using (var cancel = new CancellationTokenSource())
             {
                 var searching = core.FindAllAsync(new SearchContext("not present", true), cancel.Token);
+                Check(!searching.IsCompleted, "Find All yields after the first 32 KiB even on a fast literal miss.");
                 cancel.Cancel();
                 try { await searching; throw new InvalidOperationException("Find all did not observe cancellation between slices."); }
                 catch (OperationCanceledException) { }

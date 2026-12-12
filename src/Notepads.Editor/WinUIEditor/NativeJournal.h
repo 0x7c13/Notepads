@@ -119,7 +119,8 @@ namespace WinUIEditor
 		void Detach() noexcept;
 		void BeginReplacement();
 		void StageInline(const Scintilla::Internal::InlineEdits &plan, std::function<void()> const &check);
-		void StageReplacement(Scintilla::Internal::SplitView text, std::function<void()> const &check);
+		void StageReplacement(Scintilla::Internal::SplitView text, std::function<void()> const &check,
+			const Scintilla::Internal::ReplacementBounds *bounds = nullptr);
 		void AbortReplacementOnWorker() noexcept;
 		void CommitReplacement() noexcept;
 		void FinishReplacement() noexcept;

@@ -89,8 +89,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public bool IsDocumentEmpty => Native.Length == 0;
     public long DocumentLength => Native.Length;
     public bool IsDocumentModified => Native.Modify;
-    public bool CanUndo => HasCurrentLineTransformation || Native.CanUndo();
-    public bool CanRedo => !HasCurrentLineTransformation && Native.CanRedo();
+    public bool CanUndo => HasPendingReplacement || HasCurrentLineTransformation || Native.CanUndo();
+    public bool CanRedo => !HasPendingReplacement && !HasCurrentLineTransformation && Native.CanRedo();
     public long ContentVersion { get; private set; }
     internal long LeadingTextVersion { get; private set; }
     internal ulong DocumentSequence => Native.DocumentSequence;
@@ -161,7 +161,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private readonly ControlDisableState _inputDisableState;
     internal IDisposable AcquireInputDisable()
     {
-        _literalReplacement?.Cancel();
+        _replacement?.Cancellation.Cancel();
         return _inputDisableState.Acquire();
     }
     internal void RetireInputDisable() => _inputDisableState.Retire();
@@ -651,12 +651,33 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public void SelectAll() { if (CanSelect) Native.SelectAll(); }
     public void Undo()
     {
+        // A replacement owns a native read lease until it commits or cancels.
+        // Its cancellation must be admitted before the read-only check.
+        if (CanSelect && HasPendingReplacement)
+        {
+            _replacement.Cancellation.Cancel();
+            return;
+        }
         if (!CanEdit) return;
         // Undoing a command that hasn't published yet cancels that command.
         if (!TryCancelLineTransformation() && Native.CanUndo()) Native.Undo();
     }
 
     public void Redo() { if (CanEdit && CanRedo) Native.Redo(); }
+
+    internal bool TryHandlePendingHistoryAlias(VirtualKey key, VirtualKeyModifiers modifiers)
+    {
+        if (!HasPendingReplacement && !HasCurrentLineTransformation) return false;
+        if (key == VirtualKey.Back && modifiers == VirtualKeyModifiers.Menu)
+        {
+            if (!HasPendingReplacement) return TryCancelLineTransformation();
+            Undo();
+            return true;
+        }
+        // Leave the regular redo history alone until the pending command ends.
+        return key == VirtualKey.Y && modifiers == VirtualKeyModifiers.Control;
+    }
+
     public void ClearUndoQueue()
     {
         var modified = Native.Modify;
@@ -867,7 +888,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private void OnCoreUnloaded(object sender, RoutedEventArgs e)
     {
         _loadGeneration++;
-        _literalReplacement?.Cancel();
+        _replacement?.Cancellation.Cancel();
     }
 
     private async Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args, Func<bool> canExecute)
@@ -915,10 +936,10 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         // can otherwise cancel that key's pending text update.
         if (_typedIndentationQueued) FlushTypedIndentation();
         if (args.Handled) return;
-        // Handle only pending line work here. Outside that case these aliases
+        // Handle only pending edits here. Outside that case these aliases
         // retain Scintilla's native key routing, including its text-store queue.
-        if ((args.Key is VirtualKey.Back or VirtualKey.Y) && _lineTransformation != null &&
-            TryHandleLineTransformationAlias(args.Key, KeyboardCommandHandler.GetCurrentModifiers()))
+        if ((args.Key is VirtualKey.Back or VirtualKey.Y) && (_lineTransformation != null || _replacement != null) &&
+            TryHandlePendingHistoryAlias(args.Key, KeyboardCommandHandler.GetCurrentModifiers()))
         {
             args.Handled = true;
             return;
@@ -950,7 +971,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _literalReplacement?.Cancel();
+        _replacement?.Cancellation.Cancel();
         DiffOwnerCommandAdmission = null;
         CaptureOwnerCommandAdmission = null;
         ClearMarkdownSearchMatch();

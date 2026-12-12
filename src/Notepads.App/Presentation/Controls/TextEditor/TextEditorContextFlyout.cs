@@ -104,7 +104,7 @@ public sealed partial class TextEditorContextFlyout : MenuFlyout
             PrepareForSelectionMode();
         }
 
-        Undo.IsEnabled = admitted && _textEditorCore.CanEdit && _textEditorCore.CanUndo;
+        Undo.IsEnabled = admitted && (_textEditorCore.HasPendingReplacement || (_textEditorCore.CanEdit && _textEditorCore.CanUndo));
         Redo.IsEnabled = admitted && _textEditorCore.CanEdit && _textEditorCore.CanRedo;
         Cut.IsEnabled = admitted && _textEditorCore.CanEdit && _textEditorCore.HasSelection;
         Copy.IsEnabled = admitted && _textEditorCore.CanSelect && _textEditorCore.HasSelection;

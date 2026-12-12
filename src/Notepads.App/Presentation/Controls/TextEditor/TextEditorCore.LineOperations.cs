@@ -7,7 +7,6 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents.Text;
-using Windows.System;
 
 namespace Notepads.Presentation.Controls.TextEditor;
 
@@ -42,14 +41,6 @@ public sealed partial class TextEditorCore
         if (!HasCurrentLineTransformation) return false;
         _lineTransformation.Cancellation.Cancel();
         return true;
-    }
-
-    internal bool TryHandleLineTransformationAlias(VirtualKey key, VirtualKeyModifiers modifiers)
-    {
-        if (key == VirtualKey.Back && modifiers == VirtualKeyModifiers.Menu)
-            return TryCancelLineTransformation();
-        // Leave the regular redo history alone until the pending command ends.
-        return key == VirtualKey.Y && modifiers == VirtualKeyModifiers.Control && HasCurrentLineTransformation;
     }
 
     private (long First, long Last) SelectedLineRange()

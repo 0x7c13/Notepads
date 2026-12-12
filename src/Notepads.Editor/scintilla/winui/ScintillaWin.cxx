@@ -1150,9 +1150,9 @@ namespace Scintilla::Internal {
 				context.NotifyTextChanged({change.acpStart, change.acpOldEnd}, change.acpNewEnd - change.acpStart, {first, last});
 			}
 			else if (!context && owner._lock == NONE && sink && sink == owner._tfTextStoreACPSink &&
-				sinkGeneration == owner._textStoreSinkGeneration && (owner._textStoreSinkMask & TS_AS_TEXT_CHANGE))
+				sinkGeneration == owner._textStoreSinkGeneration)
 			{
-				sink->OnTextChange(0, &change);
+				if (owner._textStoreSinkMask & TS_AS_TEXT_CHANGE) sink->OnTextChange(0, &change);
 				// OnTextChange can synchronously detach the document or sink.
 				if (selectionPending && !owner._idleFinalized && owner._lock == NONE &&
 					document == owner.pdoc && attachment == owner._documentAttachmentGeneration &&
@@ -1274,6 +1274,7 @@ namespace Scintilla::Internal {
 		if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText))
 		{
 			CancelSmoothScroll();
+			if (_viewportRestore && _viewportRestore->fromReplacement) _viewportRestore.reset();
 			++_documentRevision;
 			if (_syntaxState)
 			{
@@ -2738,7 +2739,7 @@ namespace Scintilla::Internal {
 			auto start{ pSelection->acpStart };
 			auto end{ pSelection->acpEnd };
 
-			if (_multiCorrect != 0 && start == _multiInsert)
+			if (_multiCorrect != 0 && start == _multiInsert && end == start)
 			{
 				if (!TextStoreConversions::TryAcpAdd(start, _multiCorrect, start) ||
 					!TextStoreConversions::TryAcpAdd(end, _multiCorrect, end)) return TS_E_INVALIDPOS;
@@ -3517,6 +3518,7 @@ namespace Scintilla::Internal {
 		for (const bool atSelection : {false, true})
 			for (const auto &fixture : std::array{
 				MutationCase{"ab", 1, 1, L"x\r\ny\n", L"ax\ry\rb", {1, 1, 5}, 1, 5},
+				MutationCase{"a", 1, 1, L"x\r\ny\n", L"ax\ry\r", {1, 1, 5}, 1, 5},
 				MutationCase{"", 0, 0, L"\u4f60\u597d", L"\u4f60\u597d", {0, 0, 2}, 0, 2},
 				MutationCase{"", 0, 0, L"\u00e9a", L"\u00e9a", {0, 0, 2}, 0, 2},
 				MutationCase{"", 0, 0, L"\U0001f600a", L"\U0001f600a", {0, 0, 3}, 0, 3},
@@ -3547,11 +3549,58 @@ namespace Scintilla::Internal {
 					selection.acpStart == fixture.insertionEnd && selection.acpEnd == fixture.insertionEnd &&
 					(!atSelection || (start == fixture.insertionStart && end == fixture.insertionEnd)),
 					"A TSF mutator confused its aggregate text-change interval with the actual main insertion range.");
+				if (fixture.text == L"x\r\ny\n")
+				{
+					LONG last = -1;
+					require(GetEndACP(&last) == S_OK && last == static_cast<LONG>(fixture.expected.size()),
+						"Classic TSF returned the unnormalized document length.");
+					// With a trailing 'b', the raw endpoint is a valid request to
+					// move past that character. At EOF only SetText can echo it.
+					TS_SELECTION_ACP echo{6, 6, {TS_AE_END, FALSE}};
+					if (last == 5 && atSelection) {
+						require(SetSelection(1, &echo) == TS_E_INVALIDPOS,
+							"InsertTextAtSelection incorrectly accepted a raw out-of-bounds ACP.");
+						echo.acpStart = echo.acpEnd = end;
+					}
+					require(SetSelection(1, &echo) == S_OK && DocPositionToAcp(sel.MainCaret()) == last,
+						"CRLF normalization misdirected an explicit ACP or lost an unambiguous SetText echo.");
+				}
 				session.Finish();
 				require(settled() && !_textInputNotification && _shouldNotifyTsf,
 					"A raw TSF mutator retained its suppressed notification collector or session state.");
 				++scenarios;
 			}
+		for (const bool atSelection : {false, true})
+		{
+			inOverstrike = false;
+			resetDocument(true);
+			TextStoreLockSession session(*this, READWRITE);
+			TS_TEXTCHANGE change{};
+			LONG start = -1, end = -1;
+			const auto status = atSelection ? InsertTextAtSelection(0, L"x\r\ny", 4, &start, &end, &change) :
+				SetText(0, 3, 3, L"x\r\ny", 4, &change);
+			const LONG endpoint = atSelection ? end : 7;
+			TS_SELECTION_ACP echo{endpoint, endpoint, {TS_AE_END, FALSE}};
+			require(status == S_OK && (!atSelection || (start == 6 && end == 9)) &&
+				AutomationText(0, pdoc->Length()) == L"x\ryaa\rx\rybb" &&
+				SetSelection(1, &echo) == S_OK && DocPositionToAcp(sel.MainCaret()) == 9,
+				"Classic TSF lost or double-applied a secondary insertion shift after CRLF normalization.");
+			session.Finish();
+			require(settled(), "A normalized multi-caret write retained transient text-store state.");
+			++scenarios;
+		}
+		{
+			resetDocument(true);
+			TextStoreLockSession session(*this, READWRITE);
+			TS_TEXTCHANGE change{};
+			TS_SELECTION_ACP range{7, 10, {TS_AE_END, FALSE}};
+			require(SetText(0, 3, 3, L"x\r\ny", 4, &change) == S_OK &&
+				SetSelection(1, &range) == S_OK && DocPositionToAcp(sel.MainAnchor()) == 7 &&
+				DocPositionToAcp(sel.MainCaret()) == 10,
+				"Classic TSF interpreted an explicit selection range as a caret echo.");
+			session.Finish();
+			++scenarios;
+		}
 		// CP0 retains single-byte geometry even when its font charset encodes
 		// a BMP character as two bytes. The main insertion is the last two ACPs.
 		for (const bool atSelection : {false, true})
@@ -5453,6 +5502,7 @@ namespace Scintilla::Internal {
 		const auto utf16Len{ pdoc->CountUTF16(startPos, endPos) + replacement.overwritten };
 		TextInputNotification mutation(*this, false);
 		Sci::Position actualEnd{ replacement.end };
+		LONG canonicalEnd = replacement.end;
 		std::int64_t insertedUnits = cch;
 		if (cch == 0)
 		{
@@ -5467,6 +5517,8 @@ namespace Scintilla::Internal {
 				canonical = TextStoreConversions::CanonicalInput(input, acpStart);
 				input = canonical;
 				insertedUnits = static_cast<std::int64_t>(input.size());
+				// TryTextStoreReplacement already checked the longer raw endpoint.
+				canonicalEnd = acpStart + static_cast<LONG>(input.size());
 			}
 			const auto text{ EncodeWString(input) };
 			// Legacy font encoding can differ from document geometry (CP0
@@ -5509,7 +5561,11 @@ namespace Scintilla::Internal {
 		mutation.Finish();
 		// InsertTextAtSelection publishes shifted endpoints itself. Only the
 		// SetText protocol needs a later unadjusted selection echo corrected.
-		if (trackMultiEcho && cch != 0)
+		// When CRLF folding alone shortened the insertion, its raw endpoint
+		// may be a valid ACP in the trailing text. Honor that position. Keep
+		// the raw echo fallback beyond EOF and for actual secondary shifts.
+		if (trackMultiEcho && cch != 0 && (canonicalEnd == replacement.end ||
+			actualEnd != canonicalEnd || replacement.end > DocPositionToAcp(pdoc->Length())))
 		{
 			_multiInsert = replacement.end;
 			_multiCorrect = actualEnd - _multiInsert;
@@ -8543,7 +8599,7 @@ namespace Scintilla::Internal {
 	}
 
 	std::pair<Range, Sci::Position> ScintillaWinUI::FindLiteralSlice(Sci::Position start,
-		const LiteralPattern &pattern, Sci::Position reverseOrigin) {
+		const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice) {
 		CaseFolderUnicode folder;
 		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
 		const bool previous = reverseOrigin >= 0;
@@ -8554,7 +8610,7 @@ namespace Scintilla::Internal {
 			const auto [found, next] = pdoc->FindLiteralSlice(cursor, reverseOrigin, pattern, length, folder, previous);
 			if (found >= 0) return {Range(found, found + length), next};
 			cursor = next;
-		} while (cursor != end && std::abs(cursor - start) < 512 * 1024 && std::chrono::steady_clock::now() < until);
+		} while (!singleSlice && cursor != end && std::abs(cursor - start) < 512 * 1024 && std::chrono::steady_clock::now() < until);
 		return {Range(-1, -1), cursor};
 	}
 
@@ -8745,7 +8801,12 @@ namespace Scintilla::Internal {
 		// multiline syntax on screen. Never invalidate the committed edit
 		// if scheduling presentation work fails.
 		posTopLine = TopDocumentPosition();
-		if (!(previous.RangeMain() == sel.RangeMain())) {
+		bool moved = previous.Count() != sel.Count() || previous.Main() != sel.Main() ||
+			!(previous.RectangularCopy() == sel.RectangularCopy());
+		for (size_t i = 0; !moved && i < sel.Count(); ++i)
+			moved = !(previous.Range(i) == sel.Range(i));
+		if (moved) {
+			notification.selectionPending = true;
 			SelectionWritten(SelectionOrigin::Ordinary);
 			ContainerNeedsUpdate(Update::Selection);
 		}
@@ -8758,7 +8819,7 @@ namespace Scintilla::Internal {
 	}
 
 	void ScintillaWinUI::PublishPreparedReplacement(Document &replacement, const char *previousText,
-		std::unique_ptr<IContractionState> preparedContraction, bool leased, Selection *mappedSelection, ReplacementBounds bounds)
+		std::unique_ptr<IContractionState> preparedContraction, bool leased, Selection *mappedSelection, ReplacementBounds const &bounds)
 	{
 		CancelSmoothScroll();
 		if (leased ? _readLeases != 1 || pdoc->ReadLeaseCount() != 1 || pdoc->ConfiguredReadOnly() : _readLeases || pdoc->IsReadOnly())
@@ -8828,15 +8889,18 @@ namespace Scintilla::Internal {
 				if (pdoc->StyleStorageFailed()) PauseSyntaxForMemory();
 				else if (wantStyles) ResetSyntaxStyles();
 			}
-			view.llc.Deallocate();
-			view.ClearAllTabstops();
+		}
+		catch (...) { errorStatus = Status::Failure; }
+		view.llc.Deallocate();
+		view.ClearAllTabstops();
+		try {
 			if (mappedSelection) {
 				sel = std::move(*mappedSelection);
 				SelectionWritten(SelectionOrigin::Ordinary);
 				ContainerNeedsUpdate(Update::Selection);
+				// Deliver text and selection together after the viewport is installed.
+				notification->selectionPending = true;
 				QueueIdleWork(WorkItems::updateUI);
-				notification.reset();
-				ClaimSelection();
 			} else {
 				SetEmptySelection(0);
 			}
@@ -8851,6 +8915,7 @@ namespace Scintilla::Internal {
 				SetTopLine(std::min(pcs->DisplayFromDoc(line), MaxScrollPos()), previousVerticalOffset);
 				SetVerticalScrollPos();
 				RestoreViewport(previousLeading, line, previousSubLine, previousVerticalOffset, true);
+				if (_viewportRestore) _viewportRestore->fromReplacement = true;
 			}
 			Redraw();
 		}

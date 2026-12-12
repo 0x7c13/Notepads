@@ -37,16 +37,20 @@ public:
 class UndoHistory;
 class ChangeHistory;
 
-// A bounded group of single-line UTF-8 edits. Positions refer to the state
-// immediately before each edit, not to a growth-dependent live gap pointer.
-struct InlineEdits;
+// Coordinates in the leased source and the candidate. Both buffers are
+// available when preparing undo and recovery, so ranges need no text copies.
 struct ReplacementBounds {
-	const InlineEdits *deltas{};
-	Sci::Position start{}, oldFirstEnd{}, newFirstEnd{}, oldLastStart{}, newLastStart{}, oldEnd{}, newEnd{};
-	Sci::Position oldMiddle{}, newMiddle{};
+	struct Span {
+		uint32_t oldStart, oldEnd, newStart, newEnd;
+	};
+	std::vector<Span> spans;
+	bool sameLength{};
 	Sci::Position originalTop{}, mappedTop{};
+	void Add(Span span);
+	size_t Payload() const noexcept;
 };
 
+// A bounded group of single-line UTF-8 edits in successive document coordinates.
 struct InlineEdits {
 	struct Edit {
 		Sci::Position position;

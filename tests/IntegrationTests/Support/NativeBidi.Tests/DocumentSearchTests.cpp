@@ -316,6 +316,7 @@ size_t CheckTextStoreAdjacentBoundaries() {
         void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
         void NotifyErrorOccurred(Document *, void *, Status) override {}
         void NotifyGroupCompleted(Document *, void *) noexcept override {}
+        void NotifyTransactionAborted(Document *, void *) noexcept override {}
     };
     struct Fixture { int codePage; std::string source; Sci::Position position, removed; std::string inserted; TS_TEXTCHANGE expected; LONG editEnd; };
     for (const auto &fixture : std::array{
@@ -579,16 +580,41 @@ size_t CheckDocumentSearchBounds() {
             require(hit.first == 48 && length == 18, "ASCII fast rejection skipped a Unicode match.");
         }
     }
+    for (const uint32_t count : {4096U, 4097U, 16384U, 16385U}) {
+        ReplacementBounds bounds;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t offset = i * 32768;
+            bounds.Add({offset, offset + 3, offset, offset + 3});
+        }
+        require(bounds.spans.size() == count && bounds.Payload() == count * 6,
+            "Sparse history must not include untouched gaps at a match count boundary.");
+    }
+    {
+        ReplacementBounds bounds;
+        constexpr uint32_t count = 300 * 1024;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t offset = i * 1024;
+            bounds.Add({offset, offset + 3, offset, offset + 3});
+        }
+        require(bounds.Payload() == count * 6 && bounds.spans.size() == count,
+            "A large sparse edit must not turn its tail into a whole-document undo record.");
+    }
     // Simulate failure both at the history tip and while replacing a redo branch.
     for (bool branch : {false, true}) {
         struct Fault final : DocWatcher {
             int remaining = 3;
             bool aborted = false;
-            void NotifyModified(Document *, DocModification change, void *) override {
-                if (FlagSet(change.modificationType, ModificationFlags::DeleteText | ModificationFlags::InsertText) &&
-                    --remaining == 0) throw std::bad_alloc();
+            char observed[8]{};
+            void NotifyModified(Document *document, DocModification change, void *) override {
+                if (FlagSet(change.modificationType, ModificationFlags::DeleteText | ModificationFlags::InsertText)) {
+                    document->GetCharRange(observed, 0, std::min<Sci::Position>(8, document->Length()));
+                    if (--remaining == 0) throw std::bad_alloc();
+                }
             }
-            void NotifyTransactionAborted(Document *, void *) noexcept override { aborted = true; }
+            void NotifyTransactionAborted(Document *document, void *) noexcept override {
+                aborted = true;
+                document->GetCharRange(observed, 0, 8);
+            }
             void NotifyModifyAttempt(Document *, void *) override {}
             void NotifySavePoint(Document *, void *, bool) override {}
             void NotifyDeleted(Document *, void *) noexcept override {}
@@ -626,7 +652,7 @@ size_t CheckDocumentSearchBounds() {
         document.SetReadOnly(false);
         std::string restored(document.Length(), '\0');
         document.GetCharRange(restored.data(), 0, document.Length());
-        require(failed && watcher.aborted && restored == "cat\rcat!" && document.LineStart(1) == 4 &&
+        require(failed && watcher.aborted && std::string_view(watcher.observed, 8) == restored && restored == "cat\rcat!" && document.LineStart(1) == 4 &&
             document.UndoCurrent() == originalUndo && document.IsSavePoint() && document.CanRedo() == branch &&
             document.decorations->ValueAt(8, 0) == 5 && document.decorations->End(8, 0) == 3,
             "Failed sparse publication changed text, decoration, line, save point or history.");
@@ -807,6 +833,7 @@ size_t CheckNativeArgumentState() {
         void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
         void NotifyErrorOccurred(Document *, void *, Status) override {}
         void NotifyGroupCompleted(Document *, void *) noexcept override {}
+        void NotifyTransactionAborted(Document *, void *) noexcept override {}
     };
     for (int kind = 0; kind != 4; ++kind) {
         Insertion insertion(kind); // Outlives the document even if an assertion throws.

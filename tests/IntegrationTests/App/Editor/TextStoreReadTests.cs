@@ -1215,7 +1215,7 @@ internal static class TextStoreReadTests
             var sample = core.TestRawOccurrenceRange();
             Check(sample.Item1 >= 0 && sample.Item2 >= sample.Item1 && sample.Item2 <= native.Length,
                 "A raw continuation run cannot retreat outside its bounded occurrence sample");
-            Check(native.PrivateLexerCall(BoundaryProbeOpcode, 0) == 108 && !view.HasTextStoreLock,
+            Check(native.PrivateLexerCall(BoundaryProbeOpcode, 0) == 113 && !view.HasTextStoreLock,
                 "Actual classic TSF ABI/drain faults, asynchronous upgrade and CoreText update failures release their session state");
             log.AppendLine("PASS: actual CoreText lock ownership, body/drain failures, exactly-once failed queue items and remaining-queue recovery.");
             foreach (var source in new[] { "", "😀", "A😀B", "😀😀", "中😀\r\n\0z", new string('x', 127) + "😀z",

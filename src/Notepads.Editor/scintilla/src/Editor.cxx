@@ -2993,6 +2993,16 @@ void Editor::NotifyErrorOccurred(Document *, void *, Status status) {
 	errorStatus = status;
 }
 
+void Editor::NotifyTransactionAborted(Document *document, void *) noexcept {
+	if (document != pdoc) return;
+	ContainerNeedsUpdate(Update::Content | Update::Selection);
+	try {
+		NotifySavePoint(document->IsSavePoint());
+	} catch (...) {
+		// Preserve the original failure when notifying a failing observer.
+	}
+}
+
 void Editor::NotifyGroupCompleted(Document *, void *) noexcept {
 	// RememberCurrentSelectionForRedoOntoStack may throw (for memory exhaustion)
 	// but this method may not as it is called in UndoGroup destructor so ignore
@@ -6950,6 +6960,13 @@ void Editor::SetSelectionNMessage(Message iMessage, uptr_t wParam, sptr_t lParam
 
 namespace {
 
+// An exact-size large load otherwise needs a full second document for
+// even a one-byte growing replacement. Keep a small gap for editing.
+constexpr Sci::Position EditingCapacity(Sci::Position bytes) noexcept {
+	constexpr Sci::Position gap = 4096;
+	return bytes >= 256 * 1024 && bytes <= INT32_MAX - gap ? bytes + gap : bytes;
+}
+
 constexpr Selection::SelTypes SelTypeFromMode(SelectionMode mode) {
 	switch (mode) {
 	case SelectionMode::Rectangle:
@@ -7620,7 +7637,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return pdoc->Length();
 
 	case Message::Allocate:
-		pdoc->Allocate(PositionFromUPtr(wParam));
+		pdoc->Allocate(EditingCapacity(PositionFromUPtr(wParam)));
 		break;
 
 	case Message::GetCharAt:
@@ -9252,7 +9269,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 	case Message::CreateLoader: {
 			auto doc = std::make_unique<Document>(static_cast<DocumentOption>(lParam));
 			doc->AddRef();
-			doc->Allocate(PositionFromUPtr(wParam));
+			doc->Allocate(EditingCapacity(PositionFromUPtr(wParam)));
 			doc->SetUndoCollection(false);
 		// An unattached loader must not reset the current view's line state.
 		// SetDocPointer creates the new contraction state when attaching it.

@@ -390,6 +390,42 @@ CellBuffer::~CellBuffer() noexcept = default;
 
 size_t CellBuffer::UndoMemoryUsage() const noexcept { return uh->MemoryUsage(); }
 
+void ReplacementBounds::Add(Span span) {
+	// Adjacent deletions at the same offset form one run for Undo.
+	if (!spans.empty() && span.newStart == span.newEnd && spans.back().newStart == span.newStart) {
+		spans.back().oldEnd = span.oldEnd;
+		return;
+	}
+	// Leave first and last matches distinct for Undo/Redo caret placement.
+	// An extra delete/insert pair costs two 56-byte journal headers.
+	if (spans.size() >= 3) {
+		auto &previous = spans[spans.size() - 2];
+		auto &last = spans.back();
+		// Keep sparse ranges while the index fits in 6 MiB. Beyond that
+		// raise the gap cost for new ranges only. Two extra ranges pay
+		// one more byte each, so even a 2 GiB source cannot reach 500k
+		// ranges (a million remove/insert actions in live transfer).
+		constexpr size_t budget = 6 * 1024 * 1024 / sizeof(Span);
+		const size_t extra = spans.size() > budget ? (spans.size() - budget) / 2 : 0;
+		if (last.oldStart - previous.oldEnd < 112 + extra) {
+			previous.oldEnd = last.oldEnd;
+			previous.newEnd = last.newEnd;
+			last = span;
+			return;
+		}
+	}
+	spans.push_back(span);
+}
+
+size_t ReplacementBounds::Payload() const noexcept {
+	size_t payload = 0;
+	for (const auto &span : spans) {
+		payload += span.oldEnd - span.oldStart;
+		payload += span.newEnd - span.newStart;
+	}
+	return payload;
+}
+
 void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check, Sci::Position undoToken, const ReplacementBounds *bounds) {
 	for (const auto index : { LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32 }) {
 		// A worker only needs to build each active index once. Attached
@@ -400,13 +436,13 @@ void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std:
 	const auto previousLength = static_cast<size_t>(previous.Length());
 	const auto finalLength = static_cast<size_t>(Length());
 	if (finalLength > SIZE_MAX - previousLength) throw std::bad_alloc();
-	auto payload = bounds ? static_cast<size_t>(bounds->oldEnd - bounds->start) +
-		static_cast<size_t>(bounds->newEnd - bounds->start) : previousLength + finalLength;
-	if (bounds && bounds->deltas) {
-		payload = 0;
-		for (const auto &edit : bounds->deltas->edits)
-			payload += edit.removed.size() + bounds->deltas->replacement.size();
+	if (bounds && !previous.collectingUndo) {
+		uh = previous.uh->Clone(check, 0);
+		collectingUndo = false;
+		readOnly = previous.readOnly;
+		return;
 	}
+	const auto payload = bounds ? bounds->Payload() : previousLength + finalLength;
 	auto prepared = previous.uh->Clone(check, payload);
 	prepared->BeginUndoAction();
 	bool startSequence = false;
@@ -429,25 +465,10 @@ void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std:
 			offset += count;
 		}
 	};
-	if (bounds && bounds->deltas) {
-		for (const auto &edit : bounds->deltas->edits) {
-			if (check) check();
-			prepared->AppendAction(ActionType::remove, edit.position, edit.removed.data(), edit.removed.size(), startSequence);
-			const auto &replacement = bounds->deltas->replacement;
-			if (!replacement.empty())
-				prepared->AppendAction(ActionType::insert, edit.position, replacement.data(), replacement.size(), startSequence);
-		}
-	} else if (bounds) {
-		// Keep the two outer matches as independent edits so Scintilla
-		// places Undo/Redo at their true endpoints. Compress the interior.
-		const auto &b = *bounds;
-		append(oldText, ActionType::remove, b.start, b.oldFirstEnd, b.start);
-		append(newText, ActionType::insert, b.start, b.newFirstEnd, b.start);
-		if (b.oldFirstEnd < b.oldEnd) {
-			append(oldText, ActionType::remove, b.oldMiddle, b.oldLastStart, b.newMiddle);
-			append(newText, ActionType::insert, b.newMiddle, b.newLastStart, b.newMiddle);
-			append(oldText, ActionType::remove, b.oldLastStart, b.oldEnd, b.newLastStart);
-			append(newText, ActionType::insert, b.newLastStart, b.newEnd, b.newLastStart);
+	if (bounds) {
+		for (const auto &span : bounds->spans) {
+			append(oldText, ActionType::remove, span.oldStart, span.oldEnd, span.newStart);
+			append(newText, ActionType::insert, span.newStart, span.newEnd, span.newStart);
 		}
 	} else {
 		append(oldText, ActionType::remove, 0, oldText.length, 0);

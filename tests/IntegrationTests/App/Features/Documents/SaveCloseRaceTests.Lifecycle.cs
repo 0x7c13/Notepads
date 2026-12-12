@@ -10,9 +10,11 @@ using System.Text;
 using System.Threading.Tasks;
 using Notepads.Features.Preferences;
 using Notepads.Presentation.Controls.Dialog;
+using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
 using NotepadsIntegrationTests;
 using Windows.Storage;
+using Windows.System;
 using Windows.UI.Xaml.Controls;
 using static NotepadsWorkspaceTests.DocumentFeatureAssertions;
 using static NotepadsWorkspaceTests.WorkspaceTestUI;
@@ -21,6 +23,110 @@ namespace NotepadsWorkspaceTests;
 
 internal static partial class SaveCloseRaceTests
 {
+    private static async Task PendingReplacementAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var editor = await OpenAsync(host, "queued-replace.txt", "cat"u8.ToArray());
+        var core = editor.TestNativeCore;
+        var native = core.TestFeatureNative;
+        var deadline = TimeSpan.FromSeconds(15);
+
+        foreach (var dirty in new[] { false, true })
+        {
+            if (dirty)
+            {
+                native.SetSel(3, 3);
+                editor.TypeText("!");
+            }
+            Check(editor.IsModified == dirty, "Save starts with the expected modification state.");
+            var release = Signal();
+            var entered = Signal();
+            var held = editor.TestHoldDocumentOperationAsync(() => { entered.SetResult(); return release.Task; });
+            Task<bool> replacing = null;
+            Task<bool> saving = null;
+            async Task<bool> SaveDirtyAsync() =>
+                await editor.SaveContentToFileAndUpdateEditorStateAsync(editor.EditingFile) != null;
+            try
+            {
+                await entered.Task.WaitAsync(deadline);
+                replacing = editor.TestSourceFindAsync(new SearchContext(dirty ? "dog" : "cat"),
+                    mode: FindAndReplaceMode.ReplaceAll, replacement: dirty ? "fox" : "dog");
+                saving = dirty ? SaveDirtyAsync() : host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
+                Check(!saving.IsCompleted && !replacing.IsCompleted && core.HasPendingReplacement,
+                    "A clean Ctrl+S and a dirty save both wait for the queued edit.");
+            }
+            finally
+            {
+                release.TrySetResult();
+                await Task.WhenAll(new Task[] { held, replacing, saving }.Where(task => task != null)).WaitAsync(deadline);
+            }
+            Check(await replacing && await saving && !editor.IsModified && !core.HasPendingReplacement,
+                "Save commits the replacement and advances the save point.");
+            await BytesAsync(editor.EditingFile, dirty ? "fox!"u8.ToArray() : "dog"u8.ToArray(),
+                "The physical file contains the queued replacement");
+        }
+
+        var middle = string.Concat(Enumerable.Repeat(new string('x', 127) + "\r", 9000));
+        core.SelectAll();
+        editor.TypeText("!cat" + middle + "tail");
+        var history = native.UndoCurrent;
+        var unblock = Signal();
+        var gate = editor.TestHoldDocumentOperationAsync(() => unblock.Task);
+        Task<bool> queued = null;
+        try
+        {
+            queued = editor.TestSourceFindAsync(new SearchContext("cat"), mode: FindAndReplaceMode.ReplaceAll, replacement: "fox");
+            Check(core.TryHandlePendingHistoryAlias(VirtualKey.Y, VirtualKeyModifiers.Control) && core.HasPendingReplacement &&
+                core.TryHandlePendingHistoryAlias(VirtualKey.Back, VirtualKeyModifiers.Menu),
+                "Ctrl+Y preserves a queued command and Alt+Backspace cancels it.");
+        }
+        finally
+        {
+            unblock.TrySetResult();
+            await gate.WaitAsync(deadline);
+        }
+        Check(!await queued.WaitAsync(deadline) && native.UndoCurrent == history && !core.HasPendingReplacement,
+            "Canceling a queued replacement preserves prior history.");
+        native.SetSel(0, 0);
+        unblock = Signal();
+        gate = editor.TestHoldDocumentOperationAsync(() => unblock.Task);
+        try
+        {
+            queued = editor.TestSourceFindAsync(new SearchContext("cat"), mode: FindAndReplaceMode.Replace, replacement: "fox");
+            native.SetSel(5, 5);
+        }
+        finally
+        {
+            unblock.TrySetResult();
+            await gate.WaitAsync(deadline);
+        }
+        Check(!await queued.WaitAsync(deadline) && native.UndoCurrent == history && native.CurrentPos == 5,
+            "A queued single replacement cannot retarget a later selection.");
+        foreach (var mode in new[] { FindAndReplaceMode.Replace, FindAndReplaceMode.ReplaceAll })
+        {
+            native.SetSel(0, 0);
+            var pending = editor.TestSourceFindAsync(new SearchContext("tail", matchCase: true), mode: mode, replacement: "end");
+            Check(!pending.IsCompleted && core.HasPendingReplacement && core.CanUndo &&
+                (mode != FindAndReplaceMode.ReplaceAll || native.ReadOnly), "Undo starts during a suspended scan or native read lease.");
+            Check(core.TestHandleCoreCommand(VirtualKey.Z, VirtualKeyModifiers.Control), "Ctrl+Z reaches the real Undo command.");
+            Check(!await pending.WaitAsync(deadline) && !core.HasPendingReplacement && !native.ReadOnly &&
+                native.UndoCurrent == history && editor.GetText() == "!cat" + middle + "tail",
+                "Undo cancels an unpublished replacement and preserves the preceding action.");
+        }
+
+        var followUp = editor.TestSourceFindAsync(new SearchContext("cat", matchCase: true),
+            mode: FindAndReplaceMode.Replace, replacement: "dog");
+        var version = editor.TestCommandSearchVersion;
+        Check(!followUp.IsCompleted && !core.HasPendingReplacement && native.UndoCurrent > history,
+            "A committed edit no longer owns Undo while its next-match search yields.");
+        native.SetSel(0, 1);
+        Check(await followUp.WaitAsync(deadline) && editor.TestCommandSearchVersion != version && core.GetSelectedText() == "!",
+            "A stale follow-up preserves both the committed result and the user's newer selection and revokes refocus.");
+        core.Undo();
+        Check(editor.GetText() == "!cat" + middle + "tail", "Undo after publication reverses just the replacement.");
+        log.AppendLine("PASS: Save waits for queued replacements, Undo cancels before publication, stale continuation cannot refocus.");
+    }
+
     private static async Task ActivePlaceholderSaveAsync(StringBuilder log)
     {
         await using var host = await FeatureTestHost.CreateAsync();

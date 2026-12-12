@@ -47,6 +47,12 @@ public sealed partial class TextEditor
         return _documentOperations.RunAsync(operation, cancellationToken);
     }
 
+    // Ctrl+S normally skips a clean document before it even enters the queue.
+    // Let an earlier write settle first, without canceling picker observations.
+    internal Task WaitForPendingReplacementAsync(CancellationToken cancellation) =>
+        TextEditorCore.HasPendingReplacement ? _documentOperations.RunAsync(_ => Task.CompletedTask, cancellation) :
+            Task.CompletedTask;
+
     private async Task<bool> InitiateFindAndReplaceAsync(FindAndReplaceEventArgs request)
     {
         if (!CanExecuteSourceCommand || request?.SearchContext == null || string.IsNullOrEmpty(request.SearchContext.SearchText))
@@ -65,6 +71,8 @@ public sealed partial class TextEditor
 
         var result = new EditorSearchResult { Status = EditorSearchStatus.Canceled };
         DocumentSearchResults allResults = null;
+        var replacement = request.FindAndReplaceMode is FindAndReplaceMode.Replace or FindAndReplaceMode.ReplaceAll
+            ? TextEditorCore.BeginReplacement(cancellation) : null;
         try
         {
             if (request.FindAndReplaceMode == FindAndReplaceMode.FindAll) BeginFindAll(request.SearchContext);
@@ -82,10 +90,9 @@ public sealed partial class TextEditor
                         result = await TextEditorCore.FindAsync(request.SearchContext, previous, false, token);
                         break;
                     case FindAndReplaceMode.Replace:
-                        result = await TextEditorCore.ReplaceAsync(request.SearchContext, request.ReplaceText, previous, token);
-                        break;
                     case FindAndReplaceMode.ReplaceAll:
-                        result = await TextEditorCore.ReplaceAllAsync(request.SearchContext, request.ReplaceText, token);
+                        result = await TextEditorCore.ApplyReplacementAsync(replacement, request.SearchContext, request.ReplaceText,
+                            previous, request.FindAndReplaceMode == FindAndReplaceMode.ReplaceAll, token);
                         break;
                 }
             }, cancellation.Token);
@@ -99,6 +106,11 @@ public sealed partial class TextEditor
         }
         finally
         {
+            if (replacement != null)
+            {
+                TextEditorCore.EndReplacement(replacement);
+                if (cancellation.IsCancellationRequested && version == _searchRequestVersion) _searchRequestVersion++;
+            }
             if (_searchCancellation == cancellation) _searchCancellation = null;
             if (_findAllRunning && version == _searchRequestVersion &&
                 (allResults == null || result.Status is not (EditorSearchStatus.Found or EditorSearchStatus.NotFound))) InvalidateFindAll();
@@ -122,7 +134,10 @@ public sealed partial class TextEditor
         string resourceKey;
         switch (result.Status)
         {
-            case EditorSearchStatus.Found: return true;
+            case EditorSearchStatus.Found:
+                // The edit succeeded, but a newer selection owns the focus.
+                if (replacement?.LostFocus == true) _searchRequestVersion++;
+                return true;
             case EditorSearchStatus.NotFound: resourceKey = "FindAndReplace_NotificationMsg_NotFound"; break;
             case EditorSearchStatus.InvalidPattern: resourceKey = "FindAndReplace_NotificationMsg_InvalidRegex"; break;
             case EditorSearchStatus.InvalidReplacement: resourceKey = "FindAndReplace_NotificationMsg_InvalidReplacement"; break;

@@ -116,6 +116,49 @@ internal static partial class EditorSuite
                 finally { await native.StopJournalAsync(); }
                 await journal.DeleteAsync();
             }
+            // Keep document size fixed across the inline and history boundaries.
+            foreach (var hits in new[] { 128, 129, 256, 257, 4096, 4097 })
+            {
+                var rows = 16 * 8192;
+                var text = new StringBuilder(string.Concat(Enumerable.Repeat(new string('x', 127) + "\r", rows)));
+                for (var i = 0; i < hits; ++i)
+                {
+                    var pos = (rows - 1) * i / (hits - 1) * 128;
+                    text[pos] = 'c';
+                    text[pos + 1] = 'a';
+                    text[pos + 2] = 't';
+                }
+                var original = text.ToString();
+                core.SetText(original);
+                native.SetSel(0, 0);
+                await Task.Delay(50);
+                var journal = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".npj");
+                native.StartJournal(journal.Path, 0);
+                try
+                {
+                    using var before = native.AcquireJournalCheckpoint();
+                    await before.FlushAsync();
+                    var elapsed = Stopwatch.StartNew();
+                    var result = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "dog");
+                    var total = elapsed.Elapsed.TotalMilliseconds;
+                    using var after = native.AcquireJournalCheckpoint();
+                    await after.FlushAsync();
+                    var bytes = after.CommittedByteLength - before.CommittedByteLength;
+                    Check(result.MatchCount == (ulong)hits && bytes < (ulong)hits * 128 && native.UndoActions == hits * 2,
+                        "Sparse edits retain compact history and journal even across the old cutoffs.");
+                    elapsed.Restart();
+                    core.Undo();
+                    var undo = elapsed.Elapsed.TotalMilliseconds;
+                    Equal(original, core.GetText(), "Distributed undo restores the original.");
+                    elapsed.Restart();
+                    core.Redo();
+                    var redo = elapsed.Elapsed.TotalMilliseconds;
+                    Equal(original.Replace("cat", "dog"), core.GetText(), "Distributed redo reapplies the changes.");
+                    log.AppendLine($"Distributed hits={hits} total={total:F2} undo={undo:F2} redo={redo:F2} journal={bytes}");
+                }
+                finally { await native.StopJournalAsync(); }
+                await journal.DeleteAsync();
+            }
             var prefix = new string('x', 4 * 1024 * 1024);
             foreach (var hits in new[] { 1, 128 })
             {

@@ -298,7 +298,7 @@ namespace winrt::WinUIEditor::implementation
 	}
 	void EditorBaseControl::PublishPreparedReplacement(Scintilla::Internal::Document &replacement, const char *previousText,
 		std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased,
-		Scintilla::Internal::Selection *mappedSelection, Scintilla::Internal::ReplacementBounds bounds)
+		Scintilla::Internal::Selection *mappedSelection, Scintilla::Internal::ReplacementBounds const &bounds)
 	{
 		RequireLiveControl();
 		_scintilla->PublishPreparedReplacement(replacement, previousText, std::move(contraction), leased, mappedSelection, bounds);

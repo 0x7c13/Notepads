@@ -212,17 +212,18 @@ public sealed partial class NotepadsMainPage
     {
         if (!CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
 
-        if (ignoreUnmodifiedDocument && !textEditor.IsModified)
-        {
-            return true;
-        }
-
         StorageFile file = null;
         var cancellation = NotepadsCore.GetTab(textEditor).SaveToken;
 
         try
         {
             var binding = textEditor.EditingFile;
+            if (ignoreUnmodifiedDocument && !textEditor.IsModified)
+            {
+                if (textEditor is TextEditor editor) await editor.WaitForPendingReplacementAsync(cancellation);
+                if (cancellation.IsCancellationRequested || !CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
+                if (!textEditor.IsModified) return true;
+            }
             file = binding;
             var pickTarget = saveAs || file == null;
             DocumentFileVersion? pickedFileVersion = null;

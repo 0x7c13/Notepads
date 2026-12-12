@@ -162,7 +162,7 @@ namespace Scintilla::Internal {
 		Sci::Position TopDocumentPosition() const noexcept;
 		void PublishInlineEdits(InlineEdits &edits);
 		void PublishPreparedReplacement(Document &replacement, const char *previousText, std::unique_ptr<IContractionState> contraction,
-			bool leased = false, Selection *mappedSelection = nullptr, ReplacementBounds bounds = {});
+			bool leased = false, Selection *mappedSelection = nullptr, ReplacementBounds const &bounds = {});
 		Selection CopySelectionState() const { return sel; }
 		const Document &LeasedDocument() const;
 		Document &DocumentForSaveSnapshot() const;
@@ -180,7 +180,7 @@ namespace Scintilla::Internal {
 		Sci::Position AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept;
 		std::wstring AutomationText(Sci::Position start, Sci::Position end) const;
 		std::wstring DecodeDocumentText(std::string_view text) const;
-		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, const LiteralPattern &pattern, Sci::Position reverseOrigin);
+		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice);
 		std::pair<Sci::Line, Sci::Line> AutomationVisibleDisplayRows();
 		std::vector<Range> AutomationVisibleLineRanges();
 		std::vector<PRectangle> AutomationRangeRectangles(Sci::Position start, Sci::Position end, bool *clipped = nullptr);
@@ -471,6 +471,7 @@ namespace Scintilla::Internal {
 			int64_t documentLine;
 			int64_t subLine;
 			double verticalOffset;
+			bool fromReplacement{};
 		};
 		std::optional<ViewportRestore> _viewportRestore;
 		// Ordinary RTL views retain their actual leading-edge distance across

@@ -54,14 +54,23 @@ namespace winrt::WinUIEditor::implementation
 			std::string previousText;
 			std::string pending;
 			uint64_t baselineBytes{};
+			uint64_t notificationBytes{};
 			uint64_t undoBytes{};
+			bool literal{};
 
-			Candidate(Scintilla::Internal::Document const &source, Scintilla::DocumentOption options)
-				: baselineBytes(source.LengthNoExcept()), undoBytes(source.UndoMemoryUsage())
+			Candidate(Scintilla::Internal::Document const &source, Scintilla::DocumentOption options, bool isLiteral, bool reserveSourceLength)
+				: baselineBytes(source.LengthNoExcept()), undoBytes(source.UndoMemoryUsage()), literal(isLiteral)
 			{
-				CheckMemory(undoBytes + baselineBytes * 3 + uint64_t{8 * 1024 * 1024});
+				// A contiguous source is already owned by the two documents
+				// throughout the swap. Only a split buffer needs flattening.
+				notificationBytes = source.AllView().length1 == baselineBytes ? 0 : baselineBytes;
+				const bool styles = !Scintilla::FlagSet(options, Scintilla::DocumentOption::StylesNone);
+				const auto reserveBytes = (baselineBytes + 1) * (literal && !styles ? 1 : 2);
+				CheckMemory(undoBytes + notificationBytes + reserveBytes + uint64_t{8 * 1024 * 1024});
 				document = std::make_unique<Scintilla::Internal::Document>(options);
 				document->SetUndoCollection(false);
+				if (reserveSourceLength && baselineBytes < INT32_MAX)
+					document->Allocate(static_cast<Sci::Position>(baselineBytes + 1));
 				document->eolMode = Scintilla::EndOfLine::Cr;
 				document->AllocateLineCharacterIndex(Scintilla::LineCharacterIndexType::Utf16);
 				pending.reserve(BlockBytes + Scintilla::Internal::UTF8MaxBytes);
@@ -87,9 +96,12 @@ namespace winrt::WinUIEditor::implementation
 				if (!count) return;
 				if (static_cast<uint64_t>(document->LengthNoExcept()) + count > INT32_MAX)
 					throw ::WinUIEditor::RegexFailure{Status::ResourceLimit};
-				// Candidate capacity/styles/index growth plus the remaining undo
-				// clone, old notification bytes and new undo payload are admitted.
-				CheckMemory(undoBytes + baselineBytes * 2 + (static_cast<uint64_t>(document->LengthNoExcept()) + count) * 6 + 8 * 1024 * 1024);
+				// Already committed candidate bytes count towards AppMemoryUsage.
+				// Allow for gap growth and the largest line-index reallocation.
+				// The exact sparse payload becomes known at the end of the scan.
+				const auto length = static_cast<uint64_t>(document->LengthNoExcept()) + count;
+				const auto growth = std::max(2 * length, (static_cast<uint64_t>(document->LinesTotal()) + count) * 16);
+				CheckMemory(undoBytes + (literal ? notificationBytes + growth : baselineBytes * 2 + length * 6) + 8 * 1024 * 1024);
 				auto status = document->AddData(pending.data(), static_cast<Sci_Position>(count));
 				if (status != static_cast<int>(Scintilla::Status::Ok))
 					throw ::WinUIEditor::RegexFailure{Status::ResourceLimit};
@@ -110,10 +122,15 @@ namespace winrt::WinUIEditor::implementation
 				const Scintilla::Internal::ReplacementBounds *bounds)
 			{
 				Flush(true, job);
+				if (bounds)
+					CheckMemory(undoBytes + notificationBytes + bounds->Payload() +
+						static_cast<uint64_t>(bounds->spans.size()) * 64 + 8 * 1024 * 1024);
 				auto check = [&]() { job.Check(); CheckMemory(1024 * 1024); };
 				source.PrepareLeasedReplacement(*document, check, bounds);
+				if (bounds) CheckMemory(notificationBytes + 8 * 1024 * 1024);
 				contraction = Scintilla::Internal::ContractionStateCreate(source.IsLarge());
 				contraction->InsertLines(0, source.LinesTotal() - 1);
+				if (!notificationBytes) return;
 				auto view = Split(source.AllView());
 				previousText.reserve(static_cast<size_t>(baselineBytes));
 				for (auto segment : {view.first, view.second})
@@ -186,7 +203,9 @@ namespace winrt::WinUIEditor::implementation
 		// Literal scans are cancellable at each bounded slice, without ICU's timeout.
 		job->deadline = std::chrono::steady_clock::time_point::max();
 		auto operation = make_self<RegexOperation>(job);
-		if (pattern.size() > ::WinUIEditor::MaximumLiteralInput)
+		if (pattern.size() > ::WinUIEditor::MaximumLiteralInput ||
+			(replacement.size() > ::WinUIEditor::MaximumLiteralInput &&
+			 !::WinUIEditor::HasMemoryHeadroom(8ULL * replacement.size())))
 		{
 			operation->Finish(::WinUIEditor::StatusResult(Status::ResourceLimit));
 			return operation.as<SearchOperation>();
@@ -270,6 +289,10 @@ namespace winrt::WinUIEditor::implementation
 		try
 		{
 			ComScope com;
+			auto ensureCandidate = [&]() {
+				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions, request.literal,
+					request.literal && bounds.sameLength);
+			};
 			const auto emit = [&](std::string_view bytes)
 			{
 				if (!request.replaceAll)
@@ -277,7 +300,7 @@ namespace winrt::WinUIEditor::implementation
 					replacementText.append(bytes);
 					return;
 				}
-				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
+				ensureCandidate();
 				candidate->Emit(bytes, *job);
 			};
 			result = request.literal ? ::WinUIEditor::ReplaceAllLiteral(document, source, *mappedSelection, edits, bounds, request, *job, emit) :
@@ -285,15 +308,14 @@ namespace winrt::WinUIEditor::implementation
 			if (request.replaceAll && result.Status == Status::Found)
 			{
 				if (!edits.prepared) {
-					if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
-					if (request.literal && edits.edits.size() == result.MatchCount) bounds.deltas = &edits;
+					ensureCandidate();
 					candidate->Prepare(document, *job, request.literal ? &bounds : nullptr);
 				}
 				if (journal) {
 					const auto check = [&]() { job->Check(); };
-					if (request.literal && edits.edits.size() == result.MatchCount)
+					if (edits.prepared)
 						journal->StageInline(edits, check);
-					else journal->StageReplacement(candidate->document->AllView(), check);
+					else journal->StageReplacement(candidate->document->AllView(), check, request.literal ? &bounds : nullptr);
 				}
 			}
 		}
@@ -314,7 +336,8 @@ namespace winrt::WinUIEditor::implementation
 			if (request.replaceAll && result.Status == Status::Found)
 			{
 				if (edits.prepared) view->PublishInlineEdits(edits);
-				else view->PublishPreparedReplacement(*candidate->document, candidate->previousText.data(), std::move(candidate->contraction), true,
+				else view->PublishPreparedReplacement(*candidate->document,
+					candidate->previousText.empty() ? nullptr : candidate->previousText.data(), std::move(candidate->contraction), true,
 					mappedSelection ? &*mappedSelection : nullptr, bounds);
 				committed = true;
 				if (journal) journal->CommitReplacement();

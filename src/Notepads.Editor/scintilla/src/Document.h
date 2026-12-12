@@ -821,7 +821,9 @@ public:
 	virtual void NotifyStyleNeeded(Document *doc, void *userData, Sci::Position endPos) = 0;
 	virtual void NotifyErrorOccurred(Document *doc, void *userData, Scintilla::Status status) = 0;
 	virtual void NotifyGroupCompleted(Document *doc, void *userData) noexcept = 0;
-	virtual void NotifyTransactionAborted(Document *, void *) noexcept {}
+	// Earlier notifications may describe a prefix which has been rolled
+	// back. Observers caching document state must invalidate or reread it.
+	virtual void NotifyTransactionAborted(Document *, void *) noexcept = 0;
 	virtual void NotifyStylingCompleted(Document *, void *) {}
 };
 

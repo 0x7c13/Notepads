@@ -158,12 +158,77 @@ public sealed partial class TextEditorCore
         return result;
     }
 
-    public async Task<EditorSearchResult> ReplaceAsync(SearchContext context, string replacement, bool previous = false,
-        CancellationToken cancellationToken = default)
+    // The owner registers the command before it queues behind document I/O.
+    // Version changes retire Undo's cancellation right as soon as text is
+    // published, even while the follow-up Find is still running.
+    internal sealed record Replacement(long Version, ulong Attachment, ulong Selection, CancellationTokenSource Cancellation)
+    {
+        internal bool LostFocus { get; set; }
+    }
+
+    private Replacement _replacement;
+    internal bool HasPendingReplacement => _replacement is { Cancellation.IsCancellationRequested: false } pending &&
+        pending.Version == ContentVersion;
+
+    internal Replacement BeginReplacement(CancellationTokenSource cancellation) =>
+        _replacement = new(ContentVersion, _view.DocumentAttachmentGeneration, Native.SelectionRevision, cancellation);
+
+    internal void EndReplacement(Replacement command)
+    {
+        if (ReferenceEquals(_replacement, command)) _replacement = null;
+    }
+
+    public Task<EditorSearchResult> ReplaceAsync(SearchContext context, string replacement, bool previous = false,
+        CancellationToken cancellationToken = default) =>
+        ReplaceDirectAsync(context, replacement, previous, false, cancellationToken);
+
+    public Task<EditorSearchResult> ReplaceAllAsync(SearchContext context, string replacement,
+        CancellationToken cancellationToken = default) =>
+        ReplaceDirectAsync(context, replacement, false, true, cancellationToken);
+
+    private async Task<EditorSearchResult> ReplaceDirectAsync(SearchContext context, string replacement, bool previous,
+        bool all, CancellationToken cancellationToken)
+    {
+        if (!CanEdit) return SearchResult(EditorSearchStatus.ReadOnly);
+        if (_replacement != null) return SearchResult(EditorSearchStatus.Stale);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var command = BeginReplacement(cancellation);
+        try { return await ApplyReplacementAsync(command, context, replacement, previous, all, cancellation.Token); }
+        finally { EndReplacement(command); }
+    }
+
+    internal async Task<EditorSearchResult> ApplyReplacementAsync(Replacement command, SearchContext context,
+        string replacement, bool previous, bool all, CancellationToken cancellationToken)
     {
         if (!CanEdit) return SearchResult(EditorSearchStatus.ReadOnly);
         if (context == null || string.IsNullOrEmpty(context.SearchText)) return SearchResult(EditorSearchStatus.NotFound);
         cancellationToken.ThrowIfCancellationRequested();
+        if (!ReferenceEquals(_replacement, command) || !HasPendingReplacement ||
+            command.Attachment != _view.DocumentAttachmentGeneration || (!all && command.Selection != Native.SelectionRevision))
+            return SearchResult(EditorSearchStatus.Stale);
+        if (all)
+        {
+            var outcome = await RunNativeRegexAsync(() => context.UseRegex
+                ? Native.ReplaceRegexAsync(context.SearchText, context.MatchCase, replacement ?? string.Empty, 0, false, true)
+                : Native.ReplaceAllLiteralAsync(context.SearchText, context.MatchCase, context.MatchWholeWord, replacement ?? string.Empty),
+                cancellationToken);
+            // Native rollback restores bytes and save point without publishing
+            // inverse edits. Discard any derived state built from a prefix.
+            if (!_disposed && command.Version != ContentVersion &&
+                outcome.Status is EditorSearchStatus.Failed or EditorSearchStatus.ResourceLimit)
+            {
+                ContentVersion++;
+                LeadingTextVersion++;
+                _lastInsertionStart = -1;
+                NotifyMarkdownReset();
+                UpdateSyntaxStatus();
+                QueueIndentationStatus();
+                QueueLanguageDetection();
+                UpdateLineNumberMargin();
+                TextChanged?.Invoke(this, new Windows.UI.Xaml.RoutedEventArgs());
+            }
+            return outcome;
+        }
         var origin = previous ? Native.SelectionEnd : Native.SelectionStart;
         var attachment = _view.DocumentAttachmentGeneration;
         EditorSearchResult result;
@@ -232,7 +297,11 @@ public sealed partial class TextEditorCore
 
         if (!_disposed && !cancellationToken.IsCancellationRequested)
         {
-            try { await FindAsync(context, previous, true, cancellationToken); }
+            try
+            {
+                var next = await FindAsync(context, previous, true, cancellationToken);
+                command.LostFocus = next.Status is EditorSearchStatus.Stale or EditorSearchStatus.Canceled;
+            }
             catch (OperationCanceledException) { /* Replacement already committed. */ }
             catch (Exception error)
             {
@@ -240,32 +309,5 @@ public sealed partial class TextEditorCore
             }
         }
         return result;
-    }
-
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
-        Justification = "The pending operation owns this source and disposes it after native completion.")]
-    private CancellationTokenSource _literalReplacement;
-
-    public async Task<EditorSearchResult> ReplaceAllAsync(SearchContext context, string replacement,
-        CancellationToken cancellationToken = default)
-    {
-        if (!CanEdit) return SearchResult(EditorSearchStatus.ReadOnly);
-        if (context == null || string.IsNullOrEmpty(context.SearchText)) return SearchResult(EditorSearchStatus.NotFound);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (context.UseRegex)
-        {
-            return await RunNativeRegexAsync(() => Native.ReplaceRegexAsync(context.SearchText, context.MatchCase, replacement ?? string.Empty,
-                0, false, true), cancellationToken);
-        }
-
-        if (_literalReplacement != null) return SearchResult(EditorSearchStatus.Stale);
-        using var pending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _literalReplacement = pending;
-        try
-        {
-            return await RunNativeRegexAsync(() => Native.ReplaceAllLiteralAsync(context.SearchText, context.MatchCase,
-                context.MatchWholeWord, replacement ?? string.Empty), pending.Token);
-        }
-        finally { _literalReplacement = null; }
     }
 }
