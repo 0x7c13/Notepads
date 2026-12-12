@@ -256,51 +256,57 @@ UndoHistory::~UndoHistory() noexcept = default;
 
 namespace {
 template <typename Container>
-void CopyChecked(Container &target, const Container &source, const std::function<void()> &check) {
-	target.reserve(source.size());
-	for (size_t offset = 0; offset < source.size();) {
+void CopyChecked(Container &target, const Container &source, size_t length, const std::function<void()> &check) {
+	assert(length <= source.size());
+	target.reserve(length);
+	for (size_t offset = 0; offset < length;) {
 		if (check) check();
-		const auto count = std::min(size_t{65536}, source.size() - offset);
+		const auto count = std::min(size_t{65536}, length - offset);
 		target.insert(target.end(), source.begin() + offset, source.begin() + offset + count);
 		offset += count;
 	}
 }
 }
 
-void ScaledVector::CopyFrom(const ScaledVector &other, const std::function<void()> &check) {
+void ScaledVector::CopyFrom(const ScaledVector &other, size_t count, const std::function<void()> &check) {
 	element = other.element;
-	CopyChecked(bytes, other.bytes, check);
+	CopyChecked(bytes, other.bytes, PrefixBytes(count), check);
 }
 
 void ScrapStack::CopyFrom(const ScrapStack &other, const std::function<void()> &check, size_t extraBytes) {
 	if (check) check();
-	if (extraBytes > stack.max_size() - other.stack.size()) throw std::bad_alloc();
-	stack.reserve(other.stack.size() + extraBytes);
-	for (size_t offset = 0; offset < other.stack.size();) {
+	const auto length = extraBytes ? other.current : other.stack.size();
+	if (extraBytes > stack.max_size() - length) throw std::bad_alloc();
+	stack.reserve(length + extraBytes);
+	for (size_t offset = 0; offset < length;) {
 		if (check) check();
-		const auto count = std::min(size_t{65536}, other.stack.size() - offset);
+		const auto count = std::min(size_t{65536}, length - offset);
 		stack.append(other.stack.data() + offset, count);
 		offset += count;
 	}
 	current = other.current;
 }
 
-size_t UndoHistory::MemoryUsage() const noexcept {
-	return actions.types.size() * sizeof(UndoActionType) + actions.positions.SizeInBytes() +
-		actions.lengths.SizeInBytes() + scraps->MemoryUsage();
+size_t UndoHistory::MemoryUsage(bool forAppend) const noexcept {
+	const size_t count = forAppend ? currentAction : actions.types.size();
+	return count * sizeof(UndoActionType) + actions.positions.PrefixBytes(count) +
+		actions.lengths.PrefixBytes(count) + (forAppend ? scraps->CurrentOffset() : scraps->MemoryUsage());
 }
 
-std::unique_ptr<UndoHistory> UndoHistory::Clone(const std::function<void()> &check, size_t extraScrapBytes) const {
+std::unique_ptr<UndoHistory> UndoHistory::Clone(const std::function<void()> &check, size_t appendBytes) const {
+	// A nonempty replacement will branch at currentAction. Keep redo in
+	// the original for rollback, but don't copy it just to discard it.
+	const size_t count = appendBytes ? currentAction : actions.types.size();
 	auto copy = std::make_unique<UndoHistory>();
-	CopyChecked(copy->actions.types, actions.types, check);
-	copy->actions.positions.CopyFrom(actions.positions, check);
-	copy->actions.lengths.CopyFrom(actions.lengths, check);
+	CopyChecked(copy->actions.types, actions.types, count, check);
+	copy->actions.positions.CopyFrom(actions.positions, count, check);
+	copy->actions.lengths.CopyFrom(actions.lengths, count, check);
 	copy->currentAction = currentAction;
 	copy->undoSequenceDepth = undoSequenceDepth;
 	copy->savePoint = savePoint;
 	copy->tentativePoint = tentativePoint;
 	copy->detach = detach;
-	copy->scraps->CopyFrom(*scraps, check, extraScrapBytes);
+	copy->scraps->CopyFrom(*scraps, check, appendBytes);
 	// Text() may update this acceleration cache during a read-only UI query.
 	// It is not part of undo state and is rebuilt lazily by the independent clone.
 	copy->memory.reset();

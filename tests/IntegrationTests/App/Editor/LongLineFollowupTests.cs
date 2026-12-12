@@ -67,8 +67,10 @@ internal static partial class LongLineScrollPerformanceTests
         // before it appears could clip the final requested row on wider themes.
         await AfterPaintAsync(editor, () => editor.ScrollWidth = 2_000_000);
         await SettleAsync();
-        if (editor.LinesOnScreen != VisibleRows)
-            await AfterPaintAsync(editor, () => core.Height += (VisibleRows - editor.LinesOnScreen) * lineHeight);
+        // Attaching the view can change the font metrics at the window's DPI.
+        lineHeight = editor.TextHeight(0) / scale;
+        if (editor.LinesOnScreen != VisibleRows && core.Height != VisibleRows * lineHeight)
+            await AfterPaintAsync(editor, () => core.Height = VisibleRows * lineHeight);
         for (var step = 0; step < 2 * editor.TextHeight(0) + 8; step++)
         {
             if (editor.LinesOnScreen == VisibleRows && NativeMethods.LastCorrectLinePaint(editor.DirectPointer, VisibleRows) == 0)

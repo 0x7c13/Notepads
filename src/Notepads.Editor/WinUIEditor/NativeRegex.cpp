@@ -310,7 +310,7 @@ namespace WinUIEditor
 		mapped.Finish();
 		bounds.mappedTop = top.Position();
 		if (!streaming) {
-			const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage() : 0;
+			const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage(true) : 0;
 			if (!HasMemoryHeadroom(branch + changed + 1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
 			if (document.PrepareInlineEdits(plan, [&]() {
 				job.Check();

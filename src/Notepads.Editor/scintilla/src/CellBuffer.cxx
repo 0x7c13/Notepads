@@ -388,7 +388,9 @@ CellBuffer::CellBuffer(bool hasStyles_, bool largeDocument_) :
 
 CellBuffer::~CellBuffer() noexcept = default;
 
-size_t CellBuffer::UndoMemoryUsage() const noexcept { return uh->MemoryUsage(); }
+size_t CellBuffer::UndoMemoryUsage(bool forAppend) const noexcept {
+	return uh->MemoryUsage(forAppend && collectingUndo);
+}
 
 void ReplacementBounds::Add(Span span) {
 	// Adjacent deletions at the same offset form one run for Undo.

@@ -6,6 +6,7 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
+using NotepadsIntegrationTests;
 using System.Text;
 using System.Threading.Tasks;
 using Notepads.Presentation.Controls.FindAndReplace;
@@ -160,6 +161,15 @@ internal static partial class EditorSuite
                 finally { await native.StopJournalAsync(); }
                 await journal.DeleteAsync();
             }
+            void LogLayout(string command, EditorUiTrace.Result trace)
+            {
+                var words = trace.Words;
+                var phases = Enumerable.Range(0, words.Length / EditorUiTrace.RecordWords)
+                    .Select(i => i * EditorUiTrace.RecordWords).GroupBy(i => words[i])
+                    .Select(group => $"{group.Key}x{group.Count()}={group.Sum(i => (double)(words[i + 5] - words[i + 4])) * 1000 / Stopwatch.Frequency:F2}");
+                log.AppendLine($"LongLine {command} timings (phase x count = ms) {string.Join(" ", phases)} dropped={trace.Dropped}");
+            }
+
             var prefix = new string('x', 4 * 1024 * 1024);
             foreach (var hits in new[] { 1, 128 })
             {
@@ -171,13 +181,17 @@ internal static partial class EditorSuite
                 var replaced = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "dog");
                 var replaceMs = elapsed.Elapsed.TotalMilliseconds;
                 Check(replaced.MatchCount == (ulong)hits, "Long line replacement count.");
+                var undoTrace = EditorUiTrace.Start();
                 elapsed.Restart();
                 core.Undo();
                 var undoMs = elapsed.Elapsed.TotalMilliseconds;
+                LogLayout("Undo", undoTrace.Stop());
                 Equal(longLine, core.GetText(), "Long line undo restores all matches.");
+                var redoTrace = EditorUiTrace.Start();
                 elapsed.Restart();
                 core.Redo();
                 var redoMs = elapsed.Elapsed.TotalMilliseconds;
+                LogLayout("Redo", redoTrace.Stop());
                 Equal(longLine.Replace("cat", "dog"), core.GetText(), "Long line redo reapplies all matches.");
                 log.AppendLine($"LongLine mib=4 hits={hits} replace={replaceMs:F2} undo={undoMs:F2} redo={redoMs:F2}");
             }

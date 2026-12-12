@@ -347,6 +347,24 @@ internal static class EditingUiTests
             find.TestWholeWord.IsChecked = true;
             find.TestOptionsChanged();
             find.TestFindInput.Text = "cat";
+            var resumeFindAll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            editor.TestBeforeFindControlContinuation = () => resumeFindAll.Task;
+            try
+            {
+                var pending = HandleFindButtonAsync(editor, find,
+                    new FindAndReplaceEventArgs(new SearchContext("cat"), null, FindAndReplaceMode.FindAll));
+                await UntilAsync(() => editor.TestFindAllVisible && !pending.IsCompleted, "Find All results are ready before focus transfer.");
+                Check(find.TestFindInput.Focus(FocusState.Pointer), "Return focus to the search input.");
+                resumeFindAll.TrySetResult();
+                await pending.WaitAsync(TimeSpan.FromSeconds(15));
+                Check(ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                    "Delayed Find All must not take focus back from the search input.");
+            }
+            finally
+            {
+                resumeFindAll.TrySetResult();
+                editor.TestBeforeFindControlContinuation = null;
+            }
             NotepadsIntegrationTests.FeatureUI.Invoke(NotepadsIntegrationTests.FeatureUI.Named<MenuFlyoutItem>(find, "FindAllButton"));
             await UntilAsync(() => editor.TestFindAllVisible && editor.TestFindAllList.Items.Count == 2 &&
                 editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem item && item.FocusState == FocusState.Pointer,

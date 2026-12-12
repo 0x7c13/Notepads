@@ -518,6 +518,12 @@ void LayoutSegments(IPositionCache *pCache,
 	const bool multiThreaded) {
 
 	std::array<XYPOSITION, lengthStartSubdivision> positionsMeasured {};
+	// Long subdivisions bypass the short-string position cache. Reuse the
+	// last identical measurement by this worker until CalculatePositions
+	// converts the disjoint width buffers to absolute positions.
+	std::string_view previousText;
+	const XWidth *previousWidths = nullptr;
+	unsigned int previousStyle = 0;
 
 	while (true) {
 		const uint32_t i = nextIndex.fetch_add(1, std::memory_order_acq_rel);
@@ -553,8 +559,18 @@ void LayoutSegments(IPositionCache *pCache,
 				std::fill(positions + 1, positions + ts.length, 0.0f);
 			} else {
 				assert(ts.length <= lengthStartSubdivision);
-				MeasureTextSegment(pCache, surface, vstyle, styleSegment, textUnicode,
-					std::string_view(&ll->chars[ts.start], ts.length), positions, positionsMeasured.data(), multiThreaded);
+				const std::string_view text(&ll->chars[ts.start], ts.length);
+				if (previousWidths && previousStyle == styleSegment && previousText == text) {
+					std::copy_n(previousWidths, text.size(), positions);
+				} else {
+					MeasureTextSegment(pCache, surface, vstyle, styleSegment, textUnicode,
+						text, positions, positionsMeasured.data(), multiThreaded);
+					if (text.size() >= 32) {
+						previousText = text;
+						previousWidths = positions;
+						previousStyle = styleSegment;
+					}
+				}
 			}
 		} else if (vstyle.styles[styleSegment].invisibleRepresentation[0]) {
 			const std::string_view text = vstyle.styles[styleSegment].invisibleRepresentation;

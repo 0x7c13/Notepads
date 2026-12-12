@@ -2405,6 +2405,15 @@ internal static partial class EditorSuite
         var acrossDisable = core.FindAsync(missing, false, true);
         using (core.AcquireInputDisable()) { }
         Check((await acrossDisable).Status == WinUIEditor.EditorSearchStatus.Stale, "A re-enabled editor cannot publish a pre-disable search.");
+        core.SetText("a needle");
+        native.SetSel(0, 1);
+        foreach (var pattern in new[] { "nee.le", "missing.*" })
+        {
+            var regexAcrossDisable = core.FindAsync(new SearchContext(pattern, useRegex: true));
+            using (core.AcquireInputDisable()) { }
+            Check((await regexAcrossDisable).Status == WinUIEditor.EditorSearchStatus.Stale &&
+                native.SelectionStart == 0 && native.SelectionEnd == 1, "A revoked regex search cannot publish a result or move the selection.");
+        }
         core.SetText("cat\rdog");
         native.SetSel(4, 7);
         native.AddSelection(3, 0);

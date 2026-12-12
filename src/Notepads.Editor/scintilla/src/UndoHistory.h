@@ -40,7 +40,8 @@ public:
 
 	// For testing
 	[[nodiscard]] size_t SizeInBytes() const noexcept;
-	void CopyFrom(const ScaledVector &other, const std::function<void()> &check);
+	void CopyFrom(const ScaledVector &other, size_t count, const std::function<void()> &check);
+	[[nodiscard]] size_t PrefixBytes(size_t count) const noexcept { return count * element.size; }
 };
 
 class UndoActionType {
@@ -117,8 +118,8 @@ public:
 
 	UndoHistory();
 	~UndoHistory() noexcept;
-	std::unique_ptr<UndoHistory> Clone(const std::function<void()> &check = {}, size_t extraScrapBytes = 0) const;
-	[[nodiscard]] size_t MemoryUsage() const noexcept;
+	std::unique_ptr<UndoHistory> Clone(const std::function<void()> &check = {}, size_t appendBytes = 0) const;
+	[[nodiscard]] size_t MemoryUsage(bool forAppend = false) const noexcept;
 
 	const char *AppendAction(ActionType at, Sci::Position position, const char *data, Sci::Position lengthData, bool &startSequence, bool mayCoalesce=true);
 

@@ -1078,13 +1078,13 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         var search = InitiateFindAndReplaceAsync(e);
         var version = _searchRequestVersion;
         bool StillCurrent() => admitted() && IsLoaded && version == _searchRequestVersion &&
-            FindAndReplacePlaceholder?.IsOpen == true && ReferenceEquals(FindAndReplacePlaceholder.Content, control);
+            FindAndReplacePlaceholder?.IsOpen == true && ReferenceEquals(FindAndReplacePlaceholder.Content, control) &&
+            FocusManager.GetFocusedElement() is not TextBox;
         var found = await search;
         Task continuationWait = null;
         BeforeFindControlContinuation(ref continuationWait);
         if (continuationWait != null) await continuationWait;
-        if (!StillCurrent()) return;
-        if (e.FindAndReplaceMode == FindAndReplaceMode.FindAll)
+        if (e.FindAndReplaceMode == FindAndReplaceMode.FindAll && StillCurrent())
         {
             // Let the flyout finish its own focus restoration, including when a
             // short literal search completes synchronously inside Click.

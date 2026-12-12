@@ -186,7 +186,7 @@ public:
 	CellBuffer &operator=(CellBuffer &&) = delete;
 	~CellBuffer() noexcept;
 	void PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check = {}, Sci::Position undoToken = 0, const ReplacementBounds *bounds = nullptr);
-	size_t UndoMemoryUsage() const noexcept;
+	size_t UndoMemoryUsage(bool forAppend) const noexcept;
 	void SwapContents(CellBuffer &other) noexcept;
 
 	/// Retrieving positions outside the range of the buffer works and returns 0

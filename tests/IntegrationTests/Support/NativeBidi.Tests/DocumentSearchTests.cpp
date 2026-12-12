@@ -571,6 +571,12 @@ size_t CheckDocumentSearchBounds() {
         Document document(DocumentOption::Default);
         document.SetDBCSCodePage(CpUtf8);
         document.InsertString(0, std::string(262144, 'a'));
+        for (const int tail : {8, 9, 128}) {
+            const LiteralPattern repeated("aaaaaaaab" + std::string(tail, 'a'), FindOption::MatchCase, folder);
+            Sci::Position missLength = 0;
+            const auto [hit, next] = document.FindLiteralSlice(0, 0, repeated, missLength, folder, false);
+            require(hit < 0 && next == 32768, "A short repeat must not hide the first different byte as a filter.");
+        }
         for (const auto prefix : {65535, 65536}) {
             for (const auto flags : {FindOption::None, FindOption::WholeWord, FindOption::WholeWord | FindOption::MatchCase}) {
                 const LiteralPattern pattern(std::string(prefix, 'a') + (flags == FindOption::None ? "B" : "a"), flags, folder);
@@ -666,6 +672,76 @@ size_t CheckDocumentSearchBounds() {
         }
         require(bounds.Payload() == count * 6 && bounds.spans.size() == count,
             "A large sparse edit must not turn its tail into a whole-document undo record.");
+    }
+    {
+        CaseFolderUnicode folder;
+        std::string prefix;
+        for (int i = 0; i < 32768; ++i) prefix += "ab";
+        for (const auto suffix : {"cb", "bb"}) {
+            Document document(DocumentOption::Default);
+            document.SetDBCSCodePage(CpUtf8);
+            const auto query = prefix + suffix;
+            document.InsertString(0, prefix + prefix + prefix + query);
+            const auto expected = document.Length() - static_cast<Sci::Position>(query.size());
+            document.InsertString(expected + 17, "!"sv);
+            document.DeleteChars(expected + 17, 1);
+            for (const auto flags : {FindOption::None, FindOption::MatchCase}) {
+                const LiteralPattern pattern(query, flags, folder);
+                for (const bool previous : {false, true}) {
+                    const Sci::Position start = previous ? 131072 : 0;
+                    Sci::Position length = 0;
+                    const auto [miss, next] = document.FindLiteralSlice(start, previous ? document.Length() : 0, pattern, length, folder, previous);
+                    require(miss < 0 && (previous ? start - next : next - start) == 32768,
+                        "Periodic near misses must not exhaust each slice at one candidate.");
+                    const auto cursor = previous ? expected + 1 : expected - 1;
+                    const auto result = document.FindLiteralSlice(cursor, previous ? document.Length() : 0, pattern, length, folder, previous);
+                    require(result.first == expected && length == static_cast<Sci::Position>(query.size()),
+                        "A periodic literal must still match across a physical gap.");
+                }
+            }
+        }
+    }
+    {
+        Document document(DocumentOption::Default);
+        document.InsertString(0, std::string(65536, 'q'));
+        document.Undo();
+        Document empty(DocumentOption::Default);
+        document.PrepareWholeDocumentReplacement(empty);
+        require(document.UndoMemoryUsage() >= 65536 && document.UndoMemoryUsage(true) == 0 && empty.CanRedo(),
+            "An empty replacement on an empty document must budget and retain the redo history.");
+        empty.Redo();
+        require(empty.Length() == 65536 && empty.CharAt(65535) == 'q', "Empty replacement lost the retained payload.");
+    }
+    for (const bool saveOnBranch : {false, true}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "cat!"sv);
+        document.SetSavePoint();
+        document.InsertString(4, std::string(4 * 1024 * 1024, 'q'));
+        if (saveOnBranch) document.SetSavePoint();
+        document.Undo();
+        require(document.CanRedo() && document.UndoMemoryUsage(true) < 128,
+            "The replacement memory estimate must exclude the discarded redo branch.");
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.replacement = "dog";
+        plan.edits = {{0, "cat"}};
+        require(document.PrepareInlineEdits(plan, [] {}) && plan.history && plan.history->MemoryUsage() < 128,
+            "A branch edit must not clone the large redo payload.");
+        document.PublishInlineEdits(plan);
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        require(!document.CanRedo() && !document.IsSavePoint() && document.CharAt(0) == 'd',
+            "A successful branch edit must detach a save point on the abandoned branch.");
+        document.Undo();
+        require(document.IsSavePoint() == !saveOnBranch && document.Length() == 4 && document.CharAt(0) == 'c',
+            "Undo must restore only a retained save point.");
+        document.Undo();
+        require(document.Length() == 0, "Branch preparation lost the preceding history.");
+        document.Redo();
+        document.Redo();
+        require(document.Length() == 4 && document.CharAt(0) == 'd', "Redo must replay just the new branch.");
     }
     // Simulate failure both at the history tip and while replacing a redo branch.
     for (bool branch : {false, true}) {

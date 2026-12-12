@@ -110,8 +110,20 @@ internal static partial class LongLineScrollPerformanceTests
         await AfterPaintAsync(editor, () => Window.Current.Content = panel, TimeSpan.FromSeconds(30));
         await EnsureWindowVisibleAsync(view);
         await SettleAsync();
-        if (editor.LinesOnScreen != VisibleRows)
-            await AfterPaintAsync(editor, () => core.Height += (VisibleRows - editor.LinesOnScreen) * lineHeight);
+        // Attaching the view can change the font metrics at the window's DPI.
+        lineHeight = editor.TextHeight(0) / scale;
+        if (editor.LinesOnScreen != VisibleRows && core.Height != VisibleRows * lineHeight)
+            await AfterPaintAsync(editor, () => core.Height = VisibleRows * lineHeight);
+        for (var pass = 0; pass < 4 && editor.LinesOnScreen != VisibleRows; pass++)
+        {
+            var delta = VisibleRows - editor.LinesOnScreen;
+            await AfterPaintAsync(editor, () =>
+            {
+                core.Height += delta * (editor.TextHeight(0) / scale);
+                core.UpdateLayout();
+            });
+            await SettleAsync();
+        }
         var visibleRows = checked((int)editor.LinesOnScreen);
         var correctnessRun = frames == 2;
         // Correctness still covers every visible row on a smaller desktop.

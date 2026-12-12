@@ -2549,12 +2549,22 @@ LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder 
 		folded.resize(count);
 		if (count > 4096) folded.shrink_to_fit();
 	}
-	// A long repeated prefix is a poor filter. A different byte can
-	// reject the same candidates without comparing the entire prefix.
-	const auto &key = folded.empty() ? bytes : folded;
-	if (key.size() >= 8 && key[0] == key[1]) {
+	const std::string_view key = folded.empty() ? bytes : folded;
+	// Probe where a long repeated prefix breaks, even if the mismatch
+	// uses the same alphabet (e.g. "abab...abbb"). Ignore short repeats
+	// that could hide a better filter near the beginning of the key.
+	constexpr size_t prefixLength = 64;
+	if (key.size() > prefixLength) {
+		const auto period = key.substr(0, prefixLength).find(key.substr(0, 8), 1);
+		if (period != std::string_view::npos && period > 1) {
+			size_t i = period + 8;
+			while (i < key.size() && key[i] == key[i - period]) ++i;
+			if (i >= prefixLength && i < key.size()) probe = i;
+		}
+	}
+	if (!probe && key.size() >= 8 && key[0] == key[1]) {
 		const auto different = key.find_first_not_of(key.front());
-		if (different != std::string::npos) probe = different;
+		if (different != std::string_view::npos) probe = different;
 	}
 }
 
@@ -2618,7 +2628,7 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 			// so becomes the equivalent of a memchr+memcmp loop.
 			// UTF-8 search will not be self-synchronizing when starts with trail byte
 			const std::string_view suffix(search + 1, lengthFind - 1);
-			const auto probe = prepared ? prepared->probe : 0;
+			auto probe = prepared ? prepared->probe : 0;
 			while (pos < endSearch) {
 				// Every candidate must leave room for the entire match. Scanning
 				// to limitPos could match beyond the range, including zero past EOF.
@@ -2629,6 +2639,10 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 					(!checkStart || IsWordStartAt(pos)) && SplitMatch(cbView, pos + 1, suffix, compared) && MatchesWordOptions(word, wordStart, pos, lengthFind)) {
 					return pos;
 				}
+				// Repeated first bytes can turn memchr into a call per byte.
+				// Switch once when the nearby candidates all fail.
+				if (prepared && !probe && lengthFind > 1 && lengthFind < 8 && compared >= 8 && pos - startPos < 16)
+					probe = static_cast<size_t>(lengthFind - 1);
 				pos++;
 				if (resume && compared >= comparisonBudget) {
 					*resume = pos;

@@ -633,7 +633,7 @@ public:
 	void PublishInlineEdits(InlineEdits &plan);
 	void PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check, const ReplacementBounds *bounds = nullptr) const;
 	SplitView AllView() const noexcept { return cb.AllView(); }
-	size_t UndoMemoryUsage() const noexcept { return cb.UndoMemoryUsage(); }
+	size_t UndoMemoryUsage(bool forAppend = false) const noexcept { return cb.UndoMemoryUsage(forAppend); }
 	void SwapPreparedContents(Document &replacement) noexcept;
 	void ReplaceWithPreparedDocument(Document &replacement, const char *preparedPreviousText = nullptr);
 	bool InAtomicReplacement() const noexcept { return atomicReplacement; }

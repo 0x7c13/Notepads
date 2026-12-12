@@ -59,7 +59,7 @@ namespace winrt::WinUIEditor::implementation
 			bool literal{};
 
 			Candidate(Scintilla::Internal::Document const &source, Scintilla::DocumentOption options, bool isLiteral, bool reserveSourceLength)
-				: baselineBytes(source.LengthNoExcept()), undoBytes(source.UndoMemoryUsage()), literal(isLiteral)
+				: baselineBytes(source.LengthNoExcept()), undoBytes(source.UndoMemoryUsage(true)), literal(isLiteral)
 			{
 				// A contiguous source is already owned by the two documents
 				// throughout the swap. Only a split buffer needs flattening.
@@ -122,6 +122,10 @@ namespace winrt::WinUIEditor::implementation
 				const Scintilla::Internal::ReplacementBounds *bounds)
 			{
 				Flush(true, job);
+				// An empty regex match replaced by nothing on an empty document
+				// appends no action, so the clone retains the entire redo branch.
+				if (!baselineBytes && !document->LengthNoExcept())
+					CheckMemory(source.UndoMemoryUsage() + 8 * 1024 * 1024);
 				if (bounds)
 					CheckMemory(undoBytes + notificationBytes + bounds->Payload() +
 						static_cast<uint64_t>(bounds->spans.size()) * 64 + 8 * 1024 * 1024);

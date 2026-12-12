@@ -123,12 +123,13 @@ public sealed partial class TextEditorCore
         long excludedEmpty = -1;
         if (context.UseRegex)
         {
+            var admitted = CaptureSearchAdmission();
             excludedEmpty = Native.SelectionStart == Native.SelectionEnd && IsCurrentEmptyBoundary(context, origin) ? origin : -1;
             result = await RunNativeRegexAsync(() => Native.FindRegexAsync(context.SearchText, context.MatchCase, origin, previous,
                 !stopAtBoundary, excludedEmpty), cancellationToken);
             if (_disposed || cancellationToken.IsCancellationRequested) return SearchResult(EditorSearchStatus.Canceled);
-            if (result.Status == EditorSearchStatus.Found && (!CanSelect || result.Revision != Native.DocumentRevision ||
-                selectionRevision != Native.SelectionRevision))
+            if (!admitted() || (result.Status == EditorSearchStatus.Found &&
+                (result.Revision != Native.DocumentRevision || selectionRevision != Native.SelectionRevision)))
             {
                 return SearchResult(EditorSearchStatus.Stale);
             }
