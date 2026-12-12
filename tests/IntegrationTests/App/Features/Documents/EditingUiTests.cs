@@ -299,6 +299,7 @@ internal static class EditingUiTests
         var findPanel = editor.TestFindNotification;
         var findDuration = findPanel.AnimationDuration;
         Task searchWork = null;
+        var resumeSearch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             await UntilAsync(() => findPanel.IsOpen && find.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
@@ -307,16 +308,19 @@ internal static class EditingUiTests
             find.TestFindInput.Text = "cat";
             await editor.WaitForDocumentOperationsAsync();
             editor.TestNativeCore.SetTextSelectionPosition(0, 3);
+            editor.TestBeforeFindControlContinuation = () => resumeSearch.Task;
             searchWork = HandleFindButtonAsync(editor, find.TestFindInput,
                 new FindAndReplaceEventArgs(new SearchContext("cat", matchCase: true, matchWholeWord: true),
                     string.Empty, FindAndReplaceMode.FindOnly));
-            Check(Selected(editor, 16, 19) && !searchWork.IsCompleted,
-                "The production input handler reaches its real 10ms refocus delay after synchronous literal search.");
+            Check(Selected(editor, 16, 19) && !searchWork.IsCompleted &&
+                ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "An in-flight Find submitted from the input must leave the next keystroke in that input.");
             editor.ShowGoToControl();
             var goTo = editor.TestGoToControl;
             Check(!findPanel.IsOpen && findPanel.Visibility == Visibility.Visible && editor.TestGoToNotification.IsOpen &&
                 ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
                 "Switching to Go To transfers focus while Find remains visually present only for its closing animation.");
+            resumeSearch.TrySetResult();
             await searchWork.WaitAsync(TimeSpan.FromSeconds(15));
             Check(editor.TestGoToNotification.IsOpen && !findPanel.IsOpen && ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
                 "Completion of the actual delayed Find handler cannot steal focus back into its logically closing bar.");
@@ -326,6 +330,8 @@ internal static class EditingUiTests
         }
         finally
         {
+            editor.TestBeforeFindControlContinuation = null;
+            resumeSearch.TrySetResult();
             findPanel.Retire();
             editor.TestGoToNotification?.Retire();
             findPanel.AnimationDuration = findDuration;

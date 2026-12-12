@@ -243,6 +243,30 @@ public:
 	[[nodiscard]] std::string ToString() const;
 };
 
+// Maps a stable selection through disjoint replacements in source order.
+// The selection and its ranges must outlive the mapper and stay in place.
+class ReplacementSelection {
+	struct Endpoint {
+		SelectionPosition *point;
+		SelectionPosition *other;
+		Sci::Position original;
+		Sci::Position opposite;
+	};
+	Selection &selection;
+	std::vector<Endpoint> endpoints;
+	size_t next = 0;
+	size_t runFirst = 0;
+	Sci::Position runStart = -1;
+	Sci::Position oldEnd = -1;
+	Sci::Position newEnd = -1;
+	void FinishRun() noexcept;
+	void ShiftBefore(Sci::Position limit) noexcept;
+public:
+	explicit ReplacementSelection(Selection &selection_);
+	void Replace(Sci::Position start, Sci::Position length, Sci::Position inserted) noexcept;
+	void Finish() noexcept;
+};
+
 }
 
 #endif

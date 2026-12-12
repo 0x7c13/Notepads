@@ -192,7 +192,7 @@ public sealed partial class TextEditorCore
             {
                 if (watch.ElapsedMilliseconds >= 8 || (!yielded && start != range.Start))
                 {
-                    await Task.Delay(1);
+                    await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
                     if (!admitted() || attachment != _view.DocumentAttachmentGeneration ||
                         revision != Native.DocumentRevision || selection != Native.SelectionRevision) return null;
                     yielded = true;

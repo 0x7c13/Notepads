@@ -567,6 +567,38 @@ size_t CheckDocumentSearchBounds() {
         }
     }
     {
+        CaseFolderUnicode folder;
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, std::string(262144, 'a'));
+        for (const auto prefix : {65535, 65536}) {
+            for (const auto flags : {FindOption::None, FindOption::WholeWord, FindOption::WholeWord | FindOption::MatchCase}) {
+                const LiteralPattern pattern(std::string(prefix, 'a') + (flags == FindOption::None ? "B" : "a"), flags, folder);
+                for (const bool previous : {false, true}) {
+                    const Sci::Position start = previous ? 131072 : 1;
+                    Sci::Position length = 0;
+                    const auto [hit, next] = document.FindLiteralSlice(start, previous ? document.Length() : 0, pattern, length, folder, previous);
+                    require(hit < 0 && (previous ? start - next : next - start) == 32768,
+                        "A long repeated prefix or non-word-start must not exhaust each slice at one candidate.");
+                }
+            }
+        }
+    }
+    {
+        CaseFolderUnicode folder;
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "\xc3\xa9" + std::string(32766, 'a'));
+        LiteralPattern pattern(std::string(10000, 'a') + "b", FindOption::None, folder);
+        for (const bool previous : {false, true}) {
+            const auto origin = previous ? document.Length() : 0;
+            Sci::Position length = 0;
+            const auto [hit, next] = document.FindLiteralSlice(origin, origin, pattern, length, folder, previous);
+            require(hit < 0 && next == (previous ? 0 : document.Length()),
+                "An initial Unicode character must not disable filtering on the following ASCII run.");
+        }
+    }
+    {
         // ASCII tail rejection must stop at a variable-width Unicode fold.
         CaseFolderUnicode folder;
         Document document(DocumentOption::Default);
@@ -579,6 +611,42 @@ size_t CheckDocumentSearchBounds() {
             const auto hit = document.FindLiteralSlice(origin, origin, pattern, length, folder, previous);
             require(hit.first == 48 && length == 18, "ASCII fast rejection skipped a Unicode match.");
         }
+    }
+    // Exhaust all forward, reversed and collapsed endpoints around
+    // adjacent hits. Compare with individual Scintilla notifications.
+    for (const auto inserted : {0, 1, 4}) {
+        Selection expected;
+        for (int a = 0; a <= 20; ++a) {
+            for (int b = 0; b <= 20; ++b) {
+                SelectionRange range(SelectionPosition(a, a % 3), SelectionPosition(b, b % 4));
+                range.caret.SetTrailingEdge(true);
+                range.anchor.SetTrailingEdge(true);
+                expected.AddSelectionWithoutTrim(range);
+            }
+        }
+        expected.selType = Selection::SelTypes::rectangle;
+        expected.Rectangular() = SelectionRange(20, 3);
+        auto actual = expected;
+        // Replace All maps thin corners like ordinary rectangle corners.
+        // Normal typing retains these corners and only moves row carets.
+        actual.selType = Selection::SelTypes::thin;
+        ReplacementSelection mapping(actual);
+        Sci::Position shift = 0;
+        for (const auto start : {0, 2, 4, 8, 12, 14, 16}) {
+            mapping.Replace(start, 2, inserted);
+            expected.MovePositions(false, start + shift, 2);
+            if (inserted) expected.MovePositions(true, start + shift, inserted);
+            shift += inserted - 2;
+        }
+        mapping.Finish();
+        for (size_t i = 0; i < actual.Count(); ++i) {
+            const auto &a = actual.Range(i);
+            const auto &b = expected.Range(i);
+            require(a == b && a.caret.TrailingEdge() == b.caret.TrailingEdge() &&
+                a.anchor.TrailingEdge() == b.anchor.TrailingEdge(), "Ordered selection projection changed a range or visual affinity.");
+        }
+        require(actual.Rectangular() == expected.Rectangular() && actual.Rectangular().caret.Position() == 20 + shift,
+            "A thin rectangle must move with its rows.");
     }
     for (const uint32_t count : {4096U, 4097U, 16384U, 16385U}) {
         ReplacementBounds bounds;
@@ -665,6 +733,25 @@ size_t CheckDocumentSearchBounds() {
             require(document.Length() == 8 && document.CharAt(0) == 'c' && document.CharAt(7) == '!',
                 "Rollback must restore the active scrap cursor after abandoned tentative input.");
         }
+    }
+    for (const auto replacement : {"foxes"sv, "x"sv}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "cat!"sv);
+        document.DecorationSetCurrentIndicator(8);
+        document.DecorationFillRange(3, 5, 1);
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.replacement = replacement;
+        plan.edits = {{0, "cat"}};
+        require(document.PrepareInlineEdits(plan, [] {}), "Simple indicator fixture should use inline edits.");
+        document.PublishInlineEdits(plan);
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        const auto last = document.Length() - 1;
+        require(document.CharAt(last) == '!' && document.decorations->ValueAt(8, last) == 5 &&
+            document.decorations->End(8, last) == document.Length(), "A committed edit must shift the trailing indicator exactly once.");
     }
 #ifdef _DEBUG
     {

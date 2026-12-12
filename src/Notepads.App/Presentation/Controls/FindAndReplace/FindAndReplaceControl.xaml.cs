@@ -37,10 +37,6 @@ public sealed partial class FindAndReplaceControl : UserControl
     public event EventHandler<bool> OnToggleReplaceModeButtonClicked;
     public event EventHandler<KeyRoutedEventArgs> OnFindReplaceControlKeyDown;
 
-    //When enter key is pressed focus is returned to control
-    //This variable is used to remove flicker in text selection
-    private bool _enterPressed = false;
-
     private bool _shouldUpdateSearchString = true;
     private bool _acceptedMatchCase;
     private bool _acceptedMatchWholeWord;
@@ -222,7 +218,7 @@ public sealed partial class FindAndReplaceControl : UserControl
         if (e.Key == VirtualKey.Enter && !ctrlDown && !altDown && !string.IsNullOrEmpty(FindBar.Text))
         {
             if (!CanSubmitSearch(shiftDown ? SearchBackwardButton : SearchForwardButton)) return;
-            _enterPressed = true;
+            e.Handled = true;
             if (shiftDown)
             {
                 SearchBackwardButton_OnClick(sender, e);
@@ -241,7 +237,6 @@ public sealed partial class FindAndReplaceControl : UserControl
 
     private void FindBar_GotFocus(object sender, RoutedEventArgs e)
     {
-        _enterPressed = false;
         _shouldUpdateSearchString = false;
         FindBar.SelectionStart = 0;
         FindBar.SelectionLength = FindBar.Text.Length;
@@ -250,7 +245,6 @@ public sealed partial class FindAndReplaceControl : UserControl
     private void FindBar_LostFocus(object sender, RoutedEventArgs e)
     {
         _shouldUpdateSearchString = true;
-        if (_enterPressed) return;
         FindBar.SelectionStart = FindBar.Text.Length;
     }
 
@@ -264,7 +258,7 @@ public sealed partial class FindAndReplaceControl : UserControl
         if (e.Key == VirtualKey.Enter && !ctrlDown && !altDown && !string.IsNullOrEmpty(FindBar.Text))
         {
             if (!CanSubmitSearch(ReplaceButton)) return;
-            _enterPressed = true;
+            e.Handled = true;
             if (shiftDown)
             {
                 OnFindAndReplaceButtonClicked?.Invoke(sender,
@@ -284,7 +278,6 @@ public sealed partial class FindAndReplaceControl : UserControl
 
     private void ReplaceBar_GotFocus(object sender, RoutedEventArgs e)
     {
-        _enterPressed = false;
         _shouldUpdateSearchString = false;
         ReplaceBar.SelectionStart = 0;
         ReplaceBar.SelectionLength = ReplaceBar.Text.Length;
@@ -293,7 +286,6 @@ public sealed partial class FindAndReplaceControl : UserControl
     private void ReplaceBar_LostFocus(object sender, RoutedEventArgs e)
     {
         _shouldUpdateSearchString = true;
-        if (_enterPressed) return;
         ReplaceBar.SelectionStart = ReplaceBar.Text.Length;
     }
 

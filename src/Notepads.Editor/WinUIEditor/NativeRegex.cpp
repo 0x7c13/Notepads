@@ -242,6 +242,7 @@ namespace WinUIEditor
 		const Scintilla::Internal::LiteralPattern pattern(winrt::to_string(request.pattern), flags, folder);
 		bounds.sameLength = request.matchCase && replacement.size() == pattern.bytes.size();
 		Scintilla::Internal::SelectionPosition top(bounds.originalTop);
+		Scintilla::Internal::ReplacementSelection mapped(selection);
 		Sci::Position cursor = 0, length = 0;
 		int64_t delta = 0, emitted = 0;
 		bool streaming = false;
@@ -251,7 +252,10 @@ namespace WinUIEditor
 		// Allow a few more callbacks when rebuilding the whole file
 		// would cost more. Keep an independent hard limit on UI work.
 		const auto bytes = static_cast<size_t>(source.Length());
-		const size_t callbacks = 32 + std::min<size_t>(96, bytes / 8192) + std::min<size_t>(128, bytes / 65536);
+		// Both notifications move every selection. Cap the product, not
+		// just the edit count, for large rectangles and multi-caret edits.
+		const size_t callbacks = std::min<size_t>(32 + std::min<size_t>(96, bytes / 8192) + std::min<size_t>(128, bytes / 65536),
+			Scintilla::Internal::InlineEdits::selectionBudget / std::max<size_t>(1, selection.Count()));
 		constexpr size_t byteBudget = 128 * 1024;
 		auto stream = [&](int64_t start, int64_t end) {
 			EmitRange(source, emitted, start, job, emit);
@@ -293,17 +297,17 @@ namespace WinUIEditor
 				document.GetCharRange(removed.data(), found, length);
 				plan.edits.push_back({position, std::move(removed)});
 			}
-			selection.MovePositions(false, position, length);
+			mapped.Replace(found, length, inserted);
 			const bool afterMatch = top.Position() >= position + length;
 			top.MoveForInsertDelete(false, position, length, false);
 			if (inserted) {
-				selection.MovePositions(true, position, inserted);
 				top.MoveForInsertDelete(true, position, inserted, afterMatch);
 			}
 			cursor = found + length;
 			result = {Status::Found, found, cursor, result.MatchCount + 1, 0, -1};
 		}
 		if (!result.MatchCount) return result;
+		mapped.Finish();
 		bounds.mappedTop = top.Position();
 		if (!streaming) {
 			const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage() : 0;

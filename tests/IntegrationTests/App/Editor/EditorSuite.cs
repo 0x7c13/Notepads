@@ -2202,6 +2202,20 @@ internal static partial class EditorSuite
         core.Redo();
         Check(native.CurrentPos == 6 && core.GetText() == "kitten foo", "Redo ends at the last replacement.");
 
+        foreach (var count in new[] { 1, 64 })
+        {
+            var prefix = string.Concat(System.Linq.Enumerable.Repeat("cat", count));
+            core.SetText(prefix + "\rzzz");
+            native.RectangularSelectionAnchor = prefix.Length;
+            native.RectangularSelectionCaret = prefix.Length + 4;
+            native.SelectionMode = WinUIEditor.SelectionMode.Thin;
+            var removed = await core.ReplaceAllAsync(new SearchContext("cat"), "");
+            Check(removed.MatchCount == (ulong)count && core.GetText() == "\rzzz" &&
+                native.RectangularSelectionAnchor == 0 && native.RectangularSelectionCaret == 4,
+                "Inline and prepared deletions must keep thin rectangle endpoints inside the document.");
+            native.SelectionMode = WinUIEditor.SelectionMode.Stream;
+        }
+
         var longPattern = new string('x', 32769);
         core.SetText(longPattern + " tail");
         native.SetSel(0, 0);

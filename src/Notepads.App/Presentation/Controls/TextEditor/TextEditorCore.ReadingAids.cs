@@ -97,7 +97,11 @@ public sealed partial class TextEditorCore
         try
         {
             var aids = ApplicationPreferences.EditorReadingAids;
-            var caret = Native.CurrentPos;
+            // The native view may retire while a lock wait drains, before
+            // XAML unloads its owner. A queued refresh has no target then.
+            long caret;
+            try { caret = Native.CurrentPos; }
+            catch (ObjectDisposedException) { return; }
             var anchor = Native.Anchor;
             var start = Math.Min(caret, anchor);
             var end = Math.Max(caret, anchor);

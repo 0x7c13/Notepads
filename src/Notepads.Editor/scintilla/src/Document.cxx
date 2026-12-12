@@ -2598,6 +2598,9 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 
 	// Compute actual search ranges needed
 	const Sci::Position lengthFind = *length;
+	// For long repetitive patterns inside a single word the comparison
+	// budget can expire on every candidate before boundary rejection.
+	const bool checkStart = prepared && (word || wordStart) && lengthFind >= 64;
 
 	//Platform::DebugPrintf("Find %d %d %s %d\n", startPos, endPos, ft->lpstrText, lengthFind);
 	const Sci::Position limitPos = reverseLimit >= 0 ? reverseLimit : std::max(startPos, endPos);
@@ -2623,7 +2626,7 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 				if (hit < 0) break;
 				pos = hit - static_cast<Sci::Position>(probe);
 				if ((!probe || cbView.CharAt(pos) == search[0]) && (lengthFind < 8 || cbView.CharAt(pos + lengthFind - 1) == search[lengthFind - 1]) &&
-					SplitMatch(cbView, pos + 1, suffix, compared) && MatchesWordOptions(word, wordStart, pos, lengthFind)) {
+					(!checkStart || IsWordStartAt(pos)) && SplitMatch(cbView, pos + 1, suffix, compared) && MatchesWordOptions(word, wordStart, pos, lengthFind)) {
 					return pos;
 				}
 				pos++;
@@ -2636,7 +2639,7 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 			while (forward ? (pos < endSearch) : (pos >= endSearch)) {
 				const unsigned char leadByte = cbView.CharAt(pos);
 				if (leadByte == charStartSearch) {
-					bool found = lengthFind <= limitPos - pos &&
+					bool found = lengthFind <= limitPos - pos && (!checkStart || IsWordStartAt(pos)) &&
 						(!prepared || !prepared->probe || cbView.CharAt(pos + prepared->probe) == search[prepared->probe]) &&
 						(lengthFind < 8 || cbView.CharAt(pos + lengthFind - 1) == search[lengthFind - 1]);
 					// SplitMatch could be called here but it is slower with g++ -O2
@@ -2676,9 +2679,16 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 		while (forward ? (pos < candidateLimit) : (pos >= endPos)) {
 			// On repetitive input, reject mismatches by the final byte only
 			// inside a verified ASCII run. Other UTF-8 folds can change width.
-			if (prepared && compared >= 32 && lenSearch >= 16 && asciiEnd < 0) {
-				const auto base = forward ? startPos : endPos;
-				const auto span = (forward ? candidateLimit : startPos) - base;
+			// If a single comparison can exhaust the slice, set up the
+			// filter immediately instead of restarting at every byte.
+			// Reverse candidates extend the known run one ASCII byte
+			// at a time. Crossing a Unicode character ends it in either
+			// direction, without disabling the filter for the next run.
+			if (asciiEnd >= 0 && !UTF8IsAscii(cbView.CharAt(pos))) asciiEnd = -1;
+			if (prepared && lenSearch >= 16 && asciiEnd < 0 && (compared >= 32 || lenSearch >= comparisonBudget)
+				&& UTF8IsAscii(cbView.CharAt(pos))) {
+				const auto base = pos;
+				const auto span = forward ? candidateLimit - pos : 0;
 				const auto bytes = std::min(static_cast<size_t>(limitPos - base), static_cast<size_t>(span) + lenSearch);
 				const auto start = static_cast<size_t>(base);
 				const auto left = start < cbView.length1 ? std::min(bytes, cbView.length1 - start) : 0;
@@ -2687,11 +2697,12 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 					run += ASCIIPrefixLength({cbView.segment2 + start + left, bytes - left});
 				asciiEnd = base + static_cast<Sci::Position>(run);
 			}
-			if (asciiEnd > pos && (lenSearch <= static_cast<size_t>(asciiEnd - pos) ?
+			if ((asciiEnd > pos && (lenSearch <= static_cast<size_t>(asciiEnd - pos) ?
 				(searchThing.back() != MakeLowerCase(cbView.CharAt(pos + lenSearch - 1)) ||
 				 (prepared->probe && searchThing[prepared->probe] != MakeLowerCase(cbView.CharAt(pos + prepared->probe)))) :
-				asciiEnd == limitPos)) {
-				if (forward) ++pos;
+				asciiEnd == limitPos)) || (checkStart && !IsWordStartAt(pos))) {
+				if (forward && UTF8IsAscii(cbView.CharAt(pos))) ++pos;
+				else if (forward) pos = NextPosition(pos, 1);
 				else if (!NextCharacter(pos, -1)) break;
 				continue;
 			}

@@ -79,7 +79,11 @@ namespace winrt::WinUIEditor::implementation
 		void SetDisplayColours(unsigned int line, unsigned int gap, unsigned int hatch);
 		void SetDisplayHighlight(int64_t row, int64_t count, unsigned int colour);
 		Sci::Position TopDocumentPosition() const { return _scintilla->TopDocumentPosition(); }
-		void PublishInlineEdits(Scintilla::Internal::InlineEdits &edits) { RequireLiveControl(); _scintilla->PublishInlineEdits(edits); }
+		void PublishInlineEdits(Scintilla::Internal::InlineEdits &edits, const Scintilla::Internal::Selection &mappedSelection)
+		{
+			RequireLiveControl();
+			_scintilla->PublishInlineEdits(edits, mappedSelection);
+		}
 		void PublishPreparedReplacement(Scintilla::Internal::Document &replacement, const char *previousText,
 			std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased = false,
 			Scintilla::Internal::Selection *mappedSelection = nullptr, Scintilla::Internal::ReplacementBounds const &bounds = {});

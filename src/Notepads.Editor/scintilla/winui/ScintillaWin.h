@@ -17,6 +17,7 @@
 #include "SmoothScrollAnimation.h"
 #include "NativeEditorState.h"
 #include "TextStoreConversions.h"
+#include <array>
 #include <atomic>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/WinUIEditor.h>
@@ -160,7 +161,7 @@ namespace Scintilla::Internal {
 		void PublishEditorState(WinUIEditor::EditorState state);
 		void ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken);
 		Sci::Position TopDocumentPosition() const noexcept;
-		void PublishInlineEdits(InlineEdits &edits);
+		void PublishInlineEdits(InlineEdits &edits, const Selection &mappedSelection);
 		void PublishPreparedReplacement(Document &replacement, const char *previousText, std::unique_ptr<IContractionState> contraction,
 			bool leased = false, Selection *mappedSelection = nullptr, ReplacementBounds const &bounds = {});
 		Selection CopySelectionState() const { return sel; }
@@ -385,7 +386,7 @@ namespace Scintilla::Internal {
 		bool TryTextStoreReplacement(Sci::Position documentLength, LONG start, LONG end, ULONG length,
 			TextStoreConversions::Replacement &result);
 		HRESULT SetTextWithResult(LONG acpStart, LONG acpEnd, const WCHAR *text, ULONG length,
-			TextStoreConversions::TextChangeResult &result, bool trackMultiEcho);
+			TextStoreConversions::TextChangeResult &result, bool trackMultiEcho, std::array<LONG, 2> *outside = nullptr);
 		bool FinishCoreTextComposition();
 
 		winrt::com_ptr<ITfThreadMgr2> _tfThreadManager{ nullptr };
@@ -511,6 +512,7 @@ namespace Scintilla::Internal {
 		bool _syntaxMemoryPaused{};
 		void PauseSyntaxForMemory();
 		void ResetSyntaxStyles();
+		void RestoreSyntaxAfterRollback() noexcept;
 		void NotifyStylingCompleted(Document *document, void *userData) override;
 		bool SetIdle(bool enabled) override;
 		void QueueLeadingLayoutWork() override;

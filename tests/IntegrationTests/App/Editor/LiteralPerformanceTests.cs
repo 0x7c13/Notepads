@@ -54,7 +54,8 @@ internal static partial class EditorSuite
                     native.SetSel(0, native.Length);
                     var allocated = GC.GetTotalAllocatedBytes(true);
                     var web = Stopwatch.StartNew();
-                    await core.SearchInWebAsync();
+                    var webQuery = await core.ReadWebSearchTextAsync();
+                    Check(webQuery?.Length == 2000, "The bounded web query must contain the complete prefix.");
                     log.AppendLine($"Web ms={web.Elapsed.TotalMilliseconds:F2} allocated={GC.GetTotalAllocatedBytes(true) - allocated}");
                 }
 

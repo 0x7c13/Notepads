@@ -92,7 +92,7 @@ namespace winrt::WinUIEditor::implementation
 	{
 		// Find All must yield after its first bounded scan so that a
 		// pending query can be edited or canceled before enumeration continues.
-		return FindPreparedLiteralSlice(pattern, matchCase, wholeWord, start, -1, start == 0);
+		return FindPreparedLiteralSlice(pattern, matchCase, wholeWord, start, -1, true);
 	}
 
 	WinUIEditor::EditorSearchResult Editor::FindDirectionalSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin)
@@ -100,7 +100,7 @@ namespace winrt::WinUIEditor::implementation
 		return FindPreparedLiteralSlice(pattern, matchCase, wholeWord, start, reverseOrigin, false);
 	}
 
-	WinUIEditor::EditorSearchResult Editor::FindPreparedLiteralSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin, bool singleSlice)
+	WinUIEditor::EditorSearchResult Editor::FindPreparedLiteralSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin, bool enumerate)
 	{
 		auto view = _editor.get();
 		if (!view || view->IsFinalized()) throw_hresult(RO_E_CLOSED);
@@ -123,8 +123,10 @@ namespace winrt::WinUIEditor::implementation
 				return ::WinUIEditor::StatusResult(WinUIEditor::EditorSearchStatus::ResourceLimit);
 			}
 		}
-		const auto [range, next] = view->FindLiteralSlice(start, *_literalPattern, reverseOrigin, singleSlice);
-		if (range.start >= 0 || next == (reverseOrigin >= 0 ? 0 : Length()))
+		const auto [range, next] = view->FindLiteralSlice(start, *_literalPattern, reverseOrigin, enumerate && start == 0);
+		// A hit completes Find Next, but Find All resumes at its end.
+		// Keep the prepared query across hits, including in the last slice.
+		if (range.start >= 0 ? (!enumerate || range.end == Length()) : next == (reverseOrigin >= 0 ? 0 : Length()))
 		{
 			_literalPattern.reset();
 			_literalText.clear();

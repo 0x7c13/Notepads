@@ -52,6 +52,7 @@ struct ReplacementBounds {
 
 // A bounded group of single-line UTF-8 edits in successive document coordinates.
 struct InlineEdits {
+	static constexpr size_t selectionBudget = 524288;
 	struct Edit {
 		Sci::Position position;
 		std::string removed;

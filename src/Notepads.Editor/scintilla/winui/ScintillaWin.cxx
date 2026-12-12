@@ -1103,6 +1103,7 @@ namespace Scintilla::Internal {
 		// Replace-all already owns an exclusive transaction. Publish one
 		// text-store change after success, never a prefix which can roll back.
 		// The maintained UTF-16 sentinel bounds this even on a giant line.
+		std::array<LONG, 2> *outside{};
 		bool batch{}, selectionPending{};
 		void BeginBatch()
 		{
@@ -1121,6 +1122,20 @@ namespace Scintilla::Internal {
 		{
 			if (batch) return;
 			valid &= next.valid;
+			if (outside && valid) {
+				// Follow the original text through the actual sequence of
+				// row deletions and insertions, regardless of caret order.
+				// Keep a nonempty selection's far edge on the left of
+				// an insertion exactly at that edge. Never split a caret.
+				const bool nonempty = (*outside)[0] != (*outside)[1];
+				for (auto &point : *outside) {
+					if (point < next.change.acpStart) continue;
+					if (nonempty && &point == &outside->back() && point == next.change.acpStart &&
+						point == next.change.acpOldEnd) continue;
+					if (!TextStoreConversions::TryAcpAdd(next.change.acpNewEnd,
+						std::max<LONG>(0, point - next.change.acpOldEnd), point)) point = -2;
+				}
+			}
 			if (valid)
 			{
 				if (changed) valid = TextStoreConversions::TryComposeTextChanges(change, next.change, change);
@@ -1276,7 +1291,10 @@ namespace Scintilla::Internal {
 			CancelSmoothScroll();
 			if (_viewportRestore && _viewportRestore->fromReplacement) _viewportRestore.reset();
 			++_documentRevision;
-			if (_syntaxState)
+			// Both synthetic events see the same final document. Scan on
+			// insert, or on delete alone when the replacement is empty.
+			if (_syntaxState && !(document->InAtomicReplacement() && document->Length() &&
+				FlagSet(modification.modificationType, ModificationFlags::DeleteText)))
 			{
 				const auto previous = _syntaxState->PauseReason();
 				try
@@ -1993,8 +2011,23 @@ namespace Scintilla::Internal {
 			canonical = TextStoreConversions::CanonicalInput(input, range.StartCaretPosition, &start, &end);
 			input = canonical;
 		}
-		TS_TEXTCHANGE chg{};
-		const auto hr{ SetText(0, range.StartCaretPosition, range.EndCaretPosition, input.data(), static_cast<ULONG>(input.size()), &chg) };
+		// Inside the primary insertion an endpoint is relative to the
+		// resulting main caret. Outside it, recover the original ACP and
+		// follow all edits, including secondary carets after the main one.
+		const auto primaryEnd = range.StartCaretPosition + static_cast<LONG>(input.size());
+		const auto original = [&](LONG point) -> LONG {
+			if (point < range.StartCaretPosition) return point;
+			if (point <= primaryEnd) return -1;
+			return range.EndCaretPosition + replacement.overwritten + (point - primaryEnd);
+		};
+		std::array<LONG, 2> outside{original(start), original(end)};
+		const bool track = sel.Count() > 1 && (outside[0] >= 0 || outside[1] >= 0);
+		TextStoreConversions::TextChangeResult result{};
+		const auto hr = TextStoreBoundary([&]() -> HRESULT {
+			return SetTextWithResult(range.StartCaretPosition, range.EndCaretPosition, input.data(),
+				static_cast<ULONG>(input.size()), result, false, track ? &outside : nullptr);
+		});
+		const auto &chg = result.change;
 		if (FAILED(hr)) {
 			session.Finish();
 			return;
@@ -2002,26 +2035,20 @@ namespace Scintilla::Internal {
 
 		LONG documentEnd = 0;
 		const bool validDocument = TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), documentEnd);
-		bool validSelection = validDocument;
-
-		// A service may select part of its insertion, not just echo its end.
-		// Secondary carets before the main insertion shift the whole range.
-		if (_multiCorrect != 0)
-		{
-			// Endpoints in the trailing text move with the primary insertion
-			// too, independently of whether that insertion contained a LF.
-			if (start >= range.StartCaretPosition)
-				validSelection = validSelection && TextStoreConversions::TryAcpAdd(start, _multiCorrect, start);
-			if (end >= range.StartCaretPosition)
-				validSelection = validSelection && TextStoreConversions::TryAcpAdd(end, _multiCorrect, end);
-		}
+		const auto map = [&](LONG &point, LONG tracked) {
+			if (track && tracked != -1) {
+				point = tracked;
+				return tracked >= 0;
+			}
+			return point < range.StartCaretPosition ||
+				TextStoreConversions::TryAcpAdd(point, result.insertionEnd - primaryEnd, point);
+		};
+		bool validSelection = validDocument && map(start, outside[0]) && map(end, outside[1]);
 		// CoreText has already applied its requested single range. Reconcile
 		// any different actual interval, including a later secondary caret that
 		// changes no coordinates of the main caret.
 		const bool resynchronize = normalized || chg.acpStart != range.StartCaretPosition || chg.acpOldEnd != range.EndCaretPosition ||
 			chg.acpNewEnd != replacement.end;
-		_multiInsert = 0;
-		_multiCorrect = 0;
 		validSelection = validSelection && TextStoreConversions::ValidRange(start, end, documentEnd);
 		if (validSelection) SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
 		else {
@@ -4200,11 +4227,13 @@ namespace Scintilla::Internal {
 			require(AutomationText(0, pdoc->Length()) == L"ab", "Multiline CoreText input must undo in one step.");
 			++scenarios;
 		}
-		struct MultiInput { std::wstring_view text; LONG start, end, anchor, caret; };
+		struct MultiInput { std::wstring_view text; LONG start, end, anchor, caret; bool mainFirst = false; };
 		for (const auto &fixture : std::array{
 			MultiInput{L"x\r\ny", 3, 7, 6, 9}, MultiInput{L"x\ry", 3, 6, 6, 9},
 			MultiInput{L"x\ny", 3, 6, 6, 9}, MultiInput{L"x\r\ny", 3, 8, 6, 10},
-			MultiInput{L"x\r\ny", 8, 8, 10, 10}})
+			MultiInput{L"x\r\ny", 8, 8, 10, 10}, MultiInput{L"x\r\ny", 1, 7, 4, 9},
+			MultiInput{L"x\r\ny", 1, 8, 1, 10, true}, MultiInput{L"x\ry", 4, 7, 4, 10, true},
+			MultiInput{L"x\ry", 4, 6, 4, 6, true}, MultiInput{L"x\ry", 6, 7, 9, 10, true}})
 		{
 			_tsfCore = false;
 			resetDocument(true);
@@ -4212,7 +4241,9 @@ namespace Scintilla::Internal {
 			_editContext = context.as<CoreTextEditContext>();
 			_tsfCore = true;
 			auto args = winrt::make_self<TextUpdate>();
-			args->range = {3, 3}; args->selection = {fixture.start, fixture.end}; args->text = winrt::hstring{fixture.text};
+			if (fixture.mainFirst) WndProc(Message::SetMainSelection, 1, 0);
+			const LONG at = fixture.mainFirst ? 0 : 3;
+			args->range = {at, at}; args->selection = {fixture.start, fixture.end}; args->text = winrt::hstring{fixture.text};
 			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
 			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
 				AutomationText(0, pdoc->Length()) == L"x\ryaa\rx\rybb" && sel.MainAnchor() == fixture.anchor && sel.MainCaret() == fixture.caret,
@@ -5470,7 +5501,7 @@ namespace Scintilla::Internal {
 	}
 
 	HRESULT ScintillaWinUI::SetTextWithResult(LONG acpStart, LONG acpEnd, const WCHAR *pchText, ULONG cch,
-		TextStoreConversions::TextChangeResult &result, bool trackMultiEcho)
+		TextStoreConversions::TextChangeResult &result, bool trackMultiEcho, std::array<LONG, 2> *outside)
 	{
 		// Todo: Problem with inserting characters like Right Single Quotation Mark
 		// Todo: Problems with Cyrillic Small Letter Short I (cursor in wrong spot + same problem as above)
@@ -5501,6 +5532,7 @@ namespace Scintilla::Internal {
 
 		const auto utf16Len{ pdoc->CountUTF16(startPos, endPos) + replacement.overwritten };
 		TextInputNotification mutation(*this, false);
+		mutation.outside = outside;
 		Sci::Position actualEnd{ replacement.end };
 		LONG canonicalEnd = replacement.end;
 		std::int64_t insertedUnits = cch;
@@ -8765,7 +8797,22 @@ namespace Scintilla::Internal {
 		return pdoc->LineStart(pcs->DocFromDisplay(topLine));
 	}
 
-	void ScintillaWinUI::PublishInlineEdits(InlineEdits &edits)
+	void ScintillaWinUI::RestoreSyntaxAfterRollback() noexcept
+	{
+		// A transient long line can pause the lexer. Recompute its
+		// admission from the restored document, not the failed prefix.
+		if (_syntaxState) {
+			try {
+				_syntaxState->Reset(*pdoc);
+				pdoc->SetStyleStorage(_syntaxState->PauseReason() == EditorSyntaxPauseReason::None);
+				if (pdoc->StyleStorageFailed()) PauseSyntaxForMemory();
+			} catch (...) {
+				try { PauseSyntaxForMemory(); } catch (...) {}
+			}
+		}
+	}
+
+	void ScintillaWinUI::PublishInlineEdits(InlineEdits &edits, const Selection &mappedSelection)
 	{
 		if (_readLeases != 1 || pdoc->ReadLeaseCount() != 1 || pdoc->ConfiguredReadOnly()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		auto previous = sel;
@@ -8775,22 +8822,16 @@ namespace Scintilla::Internal {
 		notification.BeginBatch();
 		try {
 			pdoc->PublishInlineEdits(edits);
+			// The ordinary edit notifications moved the row carets but
+			// deliberately retained the original thin rectangle corners.
+			if (sel.selType == Selection::SelTypes::thin)
+				sel.Rectangular() = mappedSelection.RectangularCopy();
 			notification.CommitBatch();
 		} catch (...) {
 			sel = std::move(previous);
 			SetTopLine(top, offset);
 			view.llc.Deallocate();
-			// A transient long line can pause the lexer. Recompute its
-			// admission from the restored document, not the failed prefix.
-			if (_syntaxState) {
-				try {
-					_syntaxState->Reset(*pdoc);
-					pdoc->SetStyleStorage(_syntaxState->PauseReason() == EditorSyntaxPauseReason::None);
-					if (pdoc->StyleStorageFailed()) PauseSyntaxForMemory();
-				} catch (...) {
-					try { PauseSyntaxForMemory(); } catch (...) {}
-				}
-			}
+			RestoreSyntaxAfterRollback();
 			try { ResetSyntaxStyles(); NeedWrapping(); Redraw(); } catch (...) {}
 			throw;
 		}
@@ -8863,9 +8904,16 @@ namespace Scintilla::Internal {
 			wrapPending = previousWrapPending;
 			scrollToAfterWrap = previousScrollAfterWrap;
 			view.llc.Deallocate();
+			RestoreSyntaxAfterRollback();
 			// Refresh restored layout without replacing the publication failure
 			// with a secondary dispatcher/allocation error during cleanup.
-			try { InvalidateTrackedScrollWidth(); NeedWrapping(); SetScrollBars(); Redraw(); } catch (...) {}
+			try {
+				if (_syntaxState) ResetSyntaxStyles();
+				InvalidateTrackedScrollWidth();
+				NeedWrapping();
+				SetScrollBars();
+				Redraw();
+			} catch (...) {}
 			throw;
 		}
 		// Logical publication has completed. Presentation failures cannot turn

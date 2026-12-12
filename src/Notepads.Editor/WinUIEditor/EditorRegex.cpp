@@ -335,7 +335,7 @@ namespace winrt::WinUIEditor::implementation
 			else if (request.replace && !view->IsEnabled()) result.Status = Status::ReadOnly;
 			if (request.replaceAll && result.Status == Status::Found)
 			{
-				if (edits.prepared) view->PublishInlineEdits(edits);
+				if (edits.prepared) view->PublishInlineEdits(edits, mappedSelection.value());
 				else view->PublishPreparedReplacement(*candidate->document,
 					candidate->previousText.empty() ? nullptr : candidate->previousText.data(), std::move(candidate->contraction), true,
 					mappedSelection ? &*mappedSelection : nullptr, bounds);

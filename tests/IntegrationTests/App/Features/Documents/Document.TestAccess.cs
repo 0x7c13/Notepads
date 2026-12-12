@@ -200,7 +200,7 @@ namespace Notepads.Presentation.Controls.FindAndReplace
         internal ToggleMenuFlyoutItem TestRegex => UseRegexToggle;
         internal string TestInputState => $"loaded={IsLoaded}, text=[{FindBar.Text}], " +
             $"selection=[{FindBar.SelectionStart},{FindBar.SelectionLength}], " +
-            $"canUpdateQuery={_shouldUpdateSearchString}, enterPressed={_enterPressed}, focus={FindBar.FocusState}";
+            $"canUpdateQuery={_shouldUpdateSearchString}, focus={FindBar.FocusState}";
         internal void TestOptionsChanged() => OptionButtonFlyoutItem_OnClick(OptionButton, new RoutedEventArgs());
         internal void TestToggleReplace() => ToggleReplaceModeButton_OnClick(ToggleReplaceModeButton, new RoutedEventArgs());
         internal void TestSubmitFindFromInput() => SearchForwardButton_OnClick(FindBar, new RoutedEventArgs());

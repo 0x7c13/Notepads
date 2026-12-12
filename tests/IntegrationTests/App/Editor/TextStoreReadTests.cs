@@ -818,6 +818,9 @@ internal static class TextStoreReadTests
             catch (OperationCanceledException) { canceled = true; }
             Check(canceled && operation.Status == Windows.Foundation.AsyncStatus.Canceled && !view.HasTextStoreLock,
                 "Explicit IAsyncInfo.Cancel during the pending lock wait takes precedence over live-UI RO_E_CLOSED retirement");
+            Check(core.IsLoaded, "The managed editor must still be loaded after native retirement.");
+            core.TestReadingTick();
+            Check(!core.TestReadingTimerEnabled, "A late reading-aids tick must stop without accessing a retired view again.");
             await native.StopJournalAsync();
         }
         finally
@@ -1215,7 +1218,7 @@ internal static class TextStoreReadTests
             var sample = core.TestRawOccurrenceRange();
             Check(sample.Item1 >= 0 && sample.Item2 >= sample.Item1 && sample.Item2 <= native.Length,
                 "A raw continuation run cannot retreat outside its bounded occurrence sample");
-            Check(native.PrivateLexerCall(BoundaryProbeOpcode, 0) == 113 && !view.HasTextStoreLock,
+            Check(native.PrivateLexerCall(BoundaryProbeOpcode, 0) == 118 && !view.HasTextStoreLock,
                 "Actual classic TSF ABI/drain faults, asynchronous upgrade and CoreText update failures release their session state");
             log.AppendLine("PASS: actual CoreText lock ownership, body/drain failures, exactly-once failed queue items and remaining-queue recovery.");
             foreach (var source in new[] { "", "😀", "A😀B", "😀😀", "中😀\r\n\0z", new string('x', 127) + "😀z",

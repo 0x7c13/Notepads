@@ -1065,7 +1065,15 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (!CanExecuteSourceCommand || FindAndReplacePlaceholder?.IsOpen != true) return;
         var control = FindAndReplacePlaceholder.Content as FindAndReplaceControl;
         if (control == null) return;
-        TextEditorCore.Focus(FocusState.Programmatic);
+        // Enter in either field can start a search that yields many times.
+        // Keep subsequent keystrokes in that field and never take focus back
+        // from a control the user chose while the search was running.
+        if (sender is TextBox input)
+        {
+            if (input.FocusState == FocusState.Unfocused) input.Focus(FocusState.Programmatic);
+            input.SelectAll();
+        }
+        else TextEditorCore.Focus(FocusState.Programmatic);
         var admitted = TextEditorCore.CaptureSearchAdmission();
         var search = InitiateFindAndReplaceAsync(e);
         var version = _searchRequestVersion;
@@ -1097,20 +1105,6 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
                 else if (FindAndReplacePlaceholder?.IsOpen == true)
                     FindAndReplaceControl.Focus(string.Empty, FindAndReplaceMode.FindOnly);
             }
-            return;
-        }
-
-        // In case user hit "enter" key in search box instead of clicking on search button or hit F3
-        // We should re-focus on FindAndReplaceControl to make the next search "flows"
-        if (sender is not Button)
-        {
-            if (found)
-            {
-                // Wait for layout to refresh (ScrollViewer scroll to the found text) before focusing
-                await Task.Delay(10);
-            }
-            if (StillCurrent())
-                FindAndReplaceControl.Focus(string.Empty, e.FindAndReplaceMode);
         }
     }
 

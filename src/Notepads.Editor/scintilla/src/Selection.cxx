@@ -455,6 +455,70 @@ void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Po
 	}
 }
 
+ReplacementSelection::ReplacementSelection(Selection &selection_) : selection(selection_) {
+	// Keep ordinary searches allocation-free. For many ranges, visit
+	// each endpoint once instead of visiting every range at every hit.
+	// Ordinary typing intentionally retains thin rectangle corners.
+	// Replacement must map them too, even with only a few rows.
+	if (selection.Count() <= 8 && selection.selType != Selection::SelTypes::thin) return;
+	endpoints.reserve(2 * (selection.Count() + selection.IsRectangular()));
+	const auto add = [this](SelectionRange &range) {
+		endpoints.push_back({&range.caret, &range.anchor, range.caret.Position(), range.anchor.Position()});
+		endpoints.push_back({&range.anchor, &range.caret, range.anchor.Position(), range.caret.Position()});
+	};
+	for (size_t i = 0; i < selection.Count(); ++i) add(selection.Range(i));
+	if (selection.IsRectangular()) add(selection.Rectangular());
+	std::sort(endpoints.begin(), endpoints.end(), [](const Endpoint &a, const Endpoint &b) {
+		return a.original < b.original;
+	});
+}
+
+void ReplacementSelection::FinishRun() noexcept {
+	// The start of a nonempty selection follows adjacent insertions
+	// until the opposite end is reached or a gap interrupts the run.
+	for (; runFirst < next; ++runFirst) {
+		const auto &edge = endpoints[runFirst];
+		if (edge.opposite > oldEnd) edge.point->SetPosition(newEnd);
+	}
+}
+
+void ReplacementSelection::ShiftBefore(Sci::Position limit) noexcept {
+	while (next < endpoints.size() && (limit < 0 || endpoints[next].original < limit)) {
+		auto &point = *endpoints[next++].point;
+		const bool trailing = point.TrailingEdge();
+		point.Add(newEnd - oldEnd);
+		point.SetTrailingEdge(trailing);
+	}
+	runFirst = next;
+}
+
+void ReplacementSelection::Replace(Sci::Position start, Sci::Position length, Sci::Position inserted) noexcept {
+	const auto position = start + (newEnd - oldEnd);
+	if (endpoints.empty()) {
+		selection.MovePositions(false, position, length);
+		if (inserted) selection.MovePositions(true, position, inserted);
+	} else if (start != oldEnd) {
+		FinishRun();
+		ShiftBefore(start);
+		runStart = start;
+	}
+	oldEnd = start + length;
+	newEnd = position + inserted;
+	while (next < endpoints.size() && endpoints[next].original <= oldEnd) {
+		const auto &edge = endpoints[next++];
+		edge.point->SetPosition(position);
+		// Deletion collapses both ends before insertion when the
+		// entire selection falls within this contiguous run of hits.
+		if (edge.opposite >= runStart && edge.opposite <= oldEnd)
+			edge.other->SetPosition(position);
+	}
+}
+
+void ReplacementSelection::Finish() noexcept {
+	FinishRun();
+	ShiftBefore(-1); // Include even the largest representable EOF.
+}
+
 void Selection::TrimSelection(SelectionRange range) noexcept {
 	for (size_t i=0; i<ranges.size();) {
 		if ((i != mainRange) && (ranges[i].Trim(range))) {
