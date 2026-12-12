@@ -105,6 +105,19 @@ public:
 
 	DecorationList();
 
+	std::unique_ptr<IDecorationList> Clone() const override {
+		auto copy = std::make_unique<DecorationList<POS>>();
+		copy->lengthDocument = lengthDocument;
+		copy->clickNotified = clickNotified;
+		for (const auto &entry : decorationList) {
+			copy->decorationList.push_back(std::make_unique<Decoration<POS>>(*entry));
+		}
+		copy->SetView();
+		copy->SetCurrentIndicator(currentIndicator);
+		copy->currentValue = currentValue;
+		return copy;
+	}
+
 	const std::vector<const IDecoration*> &View() const noexcept override {
 		return decorationView;
 	}

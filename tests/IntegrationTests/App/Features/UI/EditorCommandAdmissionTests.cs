@@ -102,7 +102,8 @@ internal static class EditorCommandAdmissionTests
             }
 
             await MarkdownFeatureTests.CurrentAsync(editor);
-            await PostAwaitFocusAsync(editor, preview);
+            await PostAwaitFocusAsync(editor, preview, resumeInput: false);
+            await PostAwaitFocusAsync(editor, preview, resumeInput: true);
             core.TestFeatureNative.ReadOnly = true;
             try
             {
@@ -270,7 +271,7 @@ internal static class EditorCommandAdmissionTests
         finally { find.IsEnabled = true; find.OnFindAndReplaceButtonClicked -= Submitted; }
     }
 
-    private static async Task PostAwaitFocusAsync(TextEditor editor, Notepads.Presentation.Controls.Markdown.MarkdownExtensionView preview)
+    private static async Task PostAwaitFocusAsync(TextEditor editor, Notepads.Presentation.Controls.Markdown.MarkdownExtensionView preview, bool resumeInput)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -292,9 +293,14 @@ internal static class EditorCommandAdmissionTests
             var focus = FocusManager.GetFocusedElement();
             Check(focus != null && preview.PreviewView.FocusState != FocusState.Unfocused,
                 "The actual preview owns positive focus before the stale Find continuation is released.");
+            if (resumeInput)
+            {
+                held.Dispose();
+                held = null;
+            }
             release.TrySetResult();
             await searching.WaitAsync(TimeSpan.FromSeconds(15));
-            Check(ReferenceEquals(focus, FocusManager.GetFocusedElement()) && !editor.TestNativeCore.IsInputEnabled &&
+            Check(ReferenceEquals(focus, FocusManager.GetFocusedElement()) && editor.TestNativeCore.IsInputEnabled == resumeInput &&
                 editor.TestCommandSearchVersion == version && ReferenceEquals(control, editor.TestFindControl) &&
                 editor.IsLoaded && editor.TestFindNotification.IsOpen,
                 "A real completed Find cannot refocus an enabled sibling panel after a later source owner fences its continuation.");

@@ -159,7 +159,11 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     }
 
     private readonly ControlDisableState _inputDisableState;
-    internal IDisposable AcquireInputDisable() => _inputDisableState.Acquire();
+    internal IDisposable AcquireInputDisable()
+    {
+        _literalReplacement?.Cancel();
+        return _inputDisableState.Acquire();
+    }
     internal void RetireInputDisable() => _inputDisableState.Retire();
 
     public TextEditorCore()
@@ -860,7 +864,11 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     internal Task PastePlainTextFromWindowsClipboardForCommandAsync(Func<bool> canExecute) =>
         PastePlainTextFromWindowsClipboardAsync(null, canExecute);
 
-    private void OnCoreUnloaded(object sender, RoutedEventArgs e) => _loadGeneration++;
+    private void OnCoreUnloaded(object sender, RoutedEventArgs e)
+    {
+        _loadGeneration++;
+        _literalReplacement?.Cancel();
+    }
 
     private async Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args, Func<bool> canExecute)
     {
@@ -942,6 +950,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _literalReplacement?.Cancel();
         DiffOwnerCommandAdmission = null;
         CaptureOwnerCommandAdmission = null;
         ClearMarkdownSearchMatch();

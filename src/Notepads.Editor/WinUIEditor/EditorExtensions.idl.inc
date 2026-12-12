@@ -40,3 +40,7 @@
 		Windows.Foundation.IAsyncActionWithProgress<UInt64> LoadUtf8WithUndoTokenAsync(Windows.Storage.Streams.IInputStream stream, UInt64 byteLength, Int32 undoToken);
 		// Single replacement may skip a previously visited empty boundary; -1 excludes none.
 		Windows.Foundation.IAsyncOperation<EditorSearchResult> ReplaceRegexWithEmptyExclusionAsync(String pattern, Boolean matchCase, String replacement, Int64 origin, Boolean previous, Boolean replaceAll, Int64 excludedEmpty);
+		// -1 searches forward. Backward slices keep their initial match end limit.
+		EditorSearchResult FindDirectionalSlice(String pattern, Boolean matchCase, Boolean wholeWord, Int64 start, Int64 reverseOrigin);
+		Windows.Foundation.IAsyncOperation<EditorSearchResult> ReplaceAllLiteralAsync(String pattern, Boolean matchCase, Boolean wholeWord, String replacement);
+		EditorCopyRange[] GetSelectionCopyRanges();

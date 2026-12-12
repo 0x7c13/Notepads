@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
@@ -148,18 +149,73 @@ public sealed partial class TextEditorCore
         if (CanSelect) TextWrapping = TextWrapping == TextWrapping.NoWrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
     }
 
+    internal async Task<string> ReadWebSearchTextAsync()
+    {
+        if (!CanSelect || !HasSelection) return null;
+        // Direct core calls can target an existing, inactive editor. Keep their
+        // synchronous admission, but never resume a deferred command on a stale surface.
+        var admitted = CaptureSearchAdmission();
+        var attachment = _view.DocumentAttachmentGeneration;
+        var revision = Native.DocumentRevision;
+        var selection = Native.SelectionRevision;
+        var ranges = Native.GetSelectionCopyRanges();
+        var separator = Native.SelectionMode == WinUIEditor.SelectionMode.Rectangle ? "\r" : Native.GetCopySeparator();
+        const int limit = 2000;
+        var prefix = new StringBuilder(limit);
+        var retained = 0;
+
+        // Trim before truncation. Once the buffer is full, a later non-space
+        // decides whether the buffered spaces are internal or trailing.
+        bool Append(string chunk)
+        {
+            foreach (var value in chunk)
+            {
+                var ch = value == '\0' ? ' ' : value;
+                var space = char.IsWhiteSpace(ch);
+                if (prefix.Length == 0 && space) continue;
+                if (prefix.Length < limit) prefix.Append(ch);
+                if (!space)
+                {
+                    retained = prefix.Length;
+                    if (retained == limit) return true;
+                }
+            }
+            return false;
+        }
+
+        var watch = Stopwatch.StartNew();
+        var yielded = false;
+        foreach (var range in ranges)
+        {
+            var start = range.Start;
+            do
+            {
+                if (watch.ElapsedMilliseconds >= 8 || (!yielded && start != range.Start))
+                {
+                    await Task.Delay(1);
+                    if (!admitted() || attachment != _view.DocumentAttachmentGeneration ||
+                        revision != Native.DocumentRevision || selection != Native.SelectionRevision) return null;
+                    yielded = true;
+                    watch.Restart();
+                }
+                if (start == range.End) break;
+                var end = start + Math.Min(16 * 1024, range.End - start);
+                if (end < range.End) end = Native.PositionAfter(Native.PositionBefore(end));
+                if (Append(ReadRange(start, end))) break;
+                start = end;
+            } while (start < range.End);
+            if (retained == limit || (range.AppendSeparator && Append(separator))) break;
+        }
+        if (retained == limit && char.IsHighSurrogate(prefix[limit - 1])) retained--;
+        return prefix.ToString(0, retained);
+    }
+
     public async Task SearchInWebAsync()
     {
         try
         {
-            if (!CanSelect || !HasSelection) return;
-
-            var text = GetSelectedText().Trim();
-            if (text.Length > 2000)
-            {
-                var length = char.IsHighSurrogate(text[1999]) && char.IsLowSurrogate(text[2000]) ? 1999 : 2000;
-                text = text[..length];
-            }
+            var text = await ReadWebSearchTextAsync();
+            if (text == null) return;
 
             if (Uri.TryCreate(text, UriKind.Absolute, out var url) &&
                 (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps))

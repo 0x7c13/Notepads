@@ -54,6 +54,7 @@
 #include "CharClassify.h"
 #include "Decoration.h"
 #include "CaseFolder.h"
+#include "CaseConvert.h"
 #include "Document.h"
 #include "RESearch.h"
 #include "UniConversion.h"
@@ -245,10 +246,99 @@ void Document::PrepareWholeDocumentReplacement(Document &replacement, Sci::Posit
 	replacement.cb.PrepareWholeDocumentUndo(cb, {}, undoToken);
 }
 
-void Document::PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check) const {
+bool Document::PrepareInlineEdits(InlineEdits &plan, const std::function<void()> &check) const {
+	if (enteredModification || cb.UndoSequenceDepth() || !cb.IsReadLeaseActive()) throw Failure(Status::Failure);
+	if (dbcsCodePage != CpUtf8 || cb.utf8LineEnds != LineEndType::Default || cb.changeHistory || !cb.IsCollectingUndo() ||
+		plan.replacement.find_first_of("\r\n") != std::string::npos || !UTF8IsValid(plan.replacement)) return false;
+	// Match offsets were produced from the immutable leased bytes, in ascending order.
+	Sci::Position delta = 0;
+	plan.peakLength = LengthNoExcept();
+	for (const auto &edit : plan.edits) {
+		const auto start = edit.position - delta;
+		const auto end = start + static_cast<Sci::Position>(edit.removed.size());
+		if (edit.removed.find_first_of("\r\n") != std::string::npos || !UTF8IsValid(edit.removed) ||
+			!cb.UTF8IsCharacterBoundary(start) || !cb.UTF8IsCharacterBoundary(end) ||
+			cb.CharAt(end) == '\n') return false;
+		delta += static_cast<Sci::Position>(plan.replacement.size()) - static_cast<Sci::Position>(edit.removed.size());
+		plan.peakLength = std::max(plan.peakLength, LengthNoExcept() + delta);
+	}
+	plan.finalLength = LengthNoExcept() + delta;
+	cb.PrepareInlineHistory(plan, check);
+	return true;
+}
+
+void Document::PublishInlineEdits(InlineEdits &plan) {
+	if (!plan.prepared || cb.ReadLeaseCount() != 1 || enteredModification || cb.UndoSequenceDepth() || cb.TentativeActive())
+		throw Failure(Status::Failure);
+	// All fallible storage growth precedes the first mutation. There is no
+	// cancellation or dispatcher yield inside this bounded commit.
+	const auto extra = plan.peakLength - LengthNoExcept();
+	cb.ReserveInlineCapacity(extra);
+	auto originalDecorations = decorations->Clone();
+	cb.inlineCapacity = plan.peakLength;
+	struct ResetCapacity {
+		Sci::Position &value;
+		~ResetCapacity() { value = 0; }
+	} reset{cb.inlineCapacity};
+	const bool savePoint = IsSavePoint();
+	const auto branch = cb.UndoCurrent();
+	const bool truncate = cb.CanRedo();
+	size_t removed = 0, inserted = 0;
+	plan.prepared = false;
+	std::optional<UndoHistory::AppendMark> mark;
+	if (plan.history) cb.uh.swap(plan.history);
+	else mark = cb.uh->MarkAppend();
+	++enteredModification;
+	try {
+		cb.AppendInlineHistory(plan);
+		for (const auto &edit : plan.edits) {
+			const auto position = edit.position;
+			auto apply = [&](const std::string &text, bool insert) {
+				const auto length = static_cast<Sci::Position>(text.size());
+				NotifyModified(DocModification(ModificationFlags::User |
+					(insert ? ModificationFlags::BeforeInsert : ModificationFlags::BeforeDelete),
+					position, length, 0, text.data()));
+				cb.ApplyInlineBytes(position, text, insert);
+				if (insert) ++inserted;
+				else ++removed;
+				ModifiedAt(position && position == LengthNoExcept() ? NextPosition(position, -1) : position);
+				NotifyModified(DocModification(ModificationFlags::User |
+					(insert ? ModificationFlags::InsertText : ModificationFlags::DeleteText) |
+					(!insert && removed == 1 ? ModificationFlags::StartAction : ModificationFlags::None),
+					position, length, 0, text.data()));
+			};
+			apply(edit.removed, false);
+			if (!plan.replacement.empty()) apply(plan.replacement, true);
+		}
+		if (savePoint != IsSavePoint()) NotifySavePoint(IsSavePoint());
+		if (truncate) TruncateUndoComments(branch);
+	} catch (...) {
+		while (removed) {
+			const auto &edit = plan.edits[--removed];
+			if (inserted > removed) {
+				cb.ApplyInlineBytes(edit.position, plan.replacement, false);
+				--inserted;
+			}
+			cb.ApplyInlineBytes(edit.position, edit.removed, true);
+		}
+		if (mark) cb.uh->RollBackAppend(*mark);
+		else cb.uh.swap(plan.history);
+		decorations.swap(originalDecorations);
+		endStyled = 0;
+		for (const auto &weak : snapshotObservers)
+			if (const auto snapshot = weak.lock()) snapshot->Invalidate();
+		for (const auto &watcher : watchers) watcher.watcher->NotifyTransactionAborted(this, watcher.userData);
+		--enteredModification;
+		throw;
+	}
+	--enteredModification;
+	NotifyGroupCompleted();
+}
+
+void Document::PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check, const ReplacementBounds *bounds) const {
 	// The caller owns an exclusive lease freezing text and undo metadata.
 	if (enteredModification || cb.UndoSequenceDepth()) throw Failure(Status::Failure);
-	replacement.cb.PrepareWholeDocumentUndo(cb, check);
+	replacement.cb.PrepareWholeDocumentUndo(cb, check, 0, bounds);
 	replacement.cb.SetReadOnly(false);
 }
 
@@ -2414,12 +2504,14 @@ ptrdiff_t SplitFindChar(const SplitView &view, size_t start, size_t length, int 
 // Equivalent of memcmp over the split view
 // This does not call memcmp as search texts are commonly too short to overcome the
 // call overhead.
-bool SplitMatch(const SplitView &view, size_t start, std::string_view text) noexcept {
+bool SplitMatch(const SplitView &view, size_t start, std::string_view text, size_t &compared) noexcept {
 	for (size_t i = 0; i < text.length(); i++) {
 		if (view.CharAt(i + start) != text[i]) {
+			compared += i + 1;
 			return false;
 		}
 	}
+	compared += text.size();
 	return true;
 }
 
@@ -2444,12 +2536,61 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 		return regex->FindText(this, minPos, maxPos, search, caseSensitive, word, wordStart, flags, length);
 	}
 
+	return FindLiteral(minPos, maxPos, search, flags, length, candidateEnd, pcf.get());
+}
+
+LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder &folder) :
+	bytes(std::move(text)), flags(options) {
+	if (!FlagSet(flags, FindOption::MatchCase) && !bytes.empty()) {
+		if (bytes.size() > (folded.max_size() - 1) / maxExpansionCaseConversion) throw std::bad_alloc();
+		folded.resize(bytes.size() * maxExpansionCaseConversion + 1);
+		const auto count = folder.Fold(folded.data(), folded.size(), bytes.data(), bytes.size());
+		if (!count) throw Failure(Status::Failure);
+		folded.resize(count);
+		if (count > 4096) folded.shrink_to_fit();
+	}
+	// A long repeated prefix is a poor filter. A different byte can
+	// reject the same candidates without comparing the entire prefix.
+	const auto &key = folded.empty() ? bytes : folded;
+	if (key.size() >= 8 && key[0] == key[1]) {
+		const auto different = key.find_first_not_of(key.front());
+		if (different != std::string::npos) probe = different;
+	}
+}
+
+std::pair<Sci::Position, Sci::Position> Document::FindLiteralSlice(Sci::Position cursor, Sci::Position origin,
+	const LiteralPattern &pattern, Sci::Position &length, CaseFolder &folder, bool previous) const {
+	const Sci::Position end = previous ? 0 : LengthNoExcept();
+	cursor = MovePositionOutsideChar(cursor, previous ? -1 : 1, false);
+	if (cursor == end || pattern.bytes.empty()) return {-1, end};
+	// Bound scanned bytes independently from actual comparison work. A
+	// long pattern with no common prefix should still advance a full slice.
+	constexpr Sci::Position span = 32 * 1024;
+	auto next = previous ? MovePositionOutsideChar(cursor - std::min(span, cursor), 1, false) :
+		MovePositionOutsideChar(cursor + std::min(span, end - cursor), -1, false);
+	length = static_cast<Sci::Position>(pattern.bytes.size());
+	const auto found = FindLiteral(cursor, previous ? next : end, pattern.bytes.data(), pattern.flags, &length, next, &folder,
+		previous ? MovePositionOutsideChar(origin, -1, false) : -1, &next, &pattern);
+	return {found, next};
+}
+
+Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, const char *search, FindOption flags,
+	Sci::Position *length, Sci::Position candidateEnd, CaseFolder *folder, Sci::Position reverseLimit, Sci::Position *resume, const LiteralPattern *prepared) const {
+	// Finish the current comparison before yielding. A reverse continuation
+	// starts just before the failed candidate but keeps its original match limit.
+	constexpr size_t comparisonBudget = 64 * 1024;
+	size_t compared = 0;
+	const bool caseSensitive = FlagSet(flags, FindOption::MatchCase);
+	const bool word = FlagSet(flags, FindOption::WholeWord);
+	const bool wordStart = FlagSet(flags, FindOption::WordStart);
 	const bool forward = minPos <= maxPos;
 	const int increment = forward ? 1 : -1;
 
 	// Range endpoints should not be inside DBCS characters, but just in case, move them.
 	const Sci::Position startPos = MovePositionOutsideChar(minPos, increment, false);
 	const Sci::Position endPos = MovePositionOutsideChar(maxPos, increment, false);
+	// An entire requested interval may lie inside one UTF-8 scalar.
+	if (startPos == endPos) return -1;
 	// A cooperative caller may stop before the last candidate without truncating
 	// matches or Unicode case-fold/whole-word lookahead across that boundary.
 	const Sci::Position candidateLimit = forward && candidateEnd >= 0 ?
@@ -2459,7 +2600,7 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 	const Sci::Position lengthFind = *length;
 
 	//Platform::DebugPrintf("Find %d %d %s %d\n", startPos, endPos, ft->lpstrText, lengthFind);
-	const Sci::Position limitPos = std::max(startPos, endPos);
+	const Sci::Position limitPos = reverseLimit >= 0 ? reverseLimit : std::max(startPos, endPos);
 	Sci::Position pos = startPos;
 	if (!forward) {
 		// Back all of a character
@@ -2467,37 +2608,49 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 	}
 	const SplitView cbView = cb.AllView();
 	if (caseSensitive) {
-		const Sci::Position endSearch = (startPos <= endPos) ? std::min(endPos - lengthFind + 1, candidateLimit) : endPos;
+		const Sci::Position endSearch = forward ? std::min(endPos - lengthFind + 1, candidateLimit) : endPos;
 		const unsigned char charStartSearch =  search[0];
 		if (forward && ((0 == dbcsCodePage) || (CpUtf8 == dbcsCodePage && !UTF8IsTrailByte(charStartSearch)))) {
 			// This is a fast case where there is no need to test byte values to iterate
 			// so becomes the equivalent of a memchr+memcmp loop.
 			// UTF-8 search will not be self-synchronizing when starts with trail byte
 			const std::string_view suffix(search + 1, lengthFind - 1);
+			const auto probe = prepared ? prepared->probe : 0;
 			while (pos < endSearch) {
 				// Every candidate must leave room for the entire match. Scanning
 				// to limitPos could match beyond the range, including zero past EOF.
-				pos = SplitFindChar(cbView, pos, endSearch - pos, charStartSearch);
-				if (pos < 0) {
-					break;
-				}
-				if (SplitMatch(cbView, pos + 1, suffix) && MatchesWordOptions(word, wordStart, pos, lengthFind)) {
+				const auto hit = SplitFindChar(cbView, pos + probe, endSearch - pos, static_cast<unsigned char>(search[probe]));
+				if (hit < 0) break;
+				pos = hit - static_cast<Sci::Position>(probe);
+				if ((!probe || cbView.CharAt(pos) == search[0]) && (lengthFind < 8 || cbView.CharAt(pos + lengthFind - 1) == search[lengthFind - 1]) &&
+					SplitMatch(cbView, pos + 1, suffix, compared) && MatchesWordOptions(word, wordStart, pos, lengthFind)) {
 					return pos;
 				}
 				pos++;
+				if (resume && compared >= comparisonBudget) {
+					*resume = pos;
+					return -1;
+				}
 			}
 		} else {
 			while (forward ? (pos < endSearch) : (pos >= endSearch)) {
 				const unsigned char leadByte = cbView.CharAt(pos);
 				if (leadByte == charStartSearch) {
-					bool found = (pos + lengthFind) <= limitPos;
+					bool found = lengthFind <= limitPos - pos &&
+						(!prepared || !prepared->probe || cbView.CharAt(pos + prepared->probe) == search[prepared->probe]) &&
+						(lengthFind < 8 || cbView.CharAt(pos + lengthFind - 1) == search[lengthFind - 1]);
 					// SplitMatch could be called here but it is slower with g++ -O2
 					for (int indexSearch = 1; (indexSearch < lengthFind) && found; indexSearch++) {
+						++compared;
 						found = cbView.CharAt(pos + indexSearch) == search[indexSearch];
 					}
 					if (found && MatchesWordOptions(word, wordStart, pos, lengthFind)) {
 						return pos;
 					}
+				}
+				if (resume && !forward && compared >= comparisonBudget) {
+					*resume = pos;
+					return -1;
 				}
 				if (forward && UTF8IsAscii(leadByte)) {
 					pos++;
@@ -2514,10 +2667,34 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 		}
 	} else if (CpUtf8 == dbcsCodePage) {
 		constexpr size_t maxFoldingExpansion = 4;
-		std::vector<char> searchThing(((lengthFind+1) * UTF8MaxBytes * maxFoldingExpansion) + 1);
-		const size_t lenSearch =
-			pcf->Fold(searchThing.data(), searchThing.size(), search, lengthFind);
+		std::vector<char> storage;
+		if (!prepared) storage.resize(((lengthFind+1) * UTF8MaxBytes * maxFoldingExpansion) + 1);
+		const size_t lenSearch = prepared ? prepared->folded.size() :
+			folder->Fold(storage.data(), storage.size(), search, lengthFind);
+		const std::string_view searchThing(prepared ? prepared->folded.data() : storage.data(), lenSearch);
+		Sci::Position asciiEnd = -1;
 		while (forward ? (pos < candidateLimit) : (pos >= endPos)) {
+			// On repetitive input, reject mismatches by the final byte only
+			// inside a verified ASCII run. Other UTF-8 folds can change width.
+			if (prepared && compared >= 32 && lenSearch >= 16 && asciiEnd < 0) {
+				const auto base = forward ? startPos : endPos;
+				const auto span = (forward ? candidateLimit : startPos) - base;
+				const auto bytes = std::min(static_cast<size_t>(limitPos - base), static_cast<size_t>(span) + lenSearch);
+				const auto start = static_cast<size_t>(base);
+				const auto left = start < cbView.length1 ? std::min(bytes, cbView.length1 - start) : 0;
+				size_t run = left ? ASCIIPrefixLength({cbView.segment1 + start, left}) : 0;
+				if (run == left && left < bytes)
+					run += ASCIIPrefixLength({cbView.segment2 + start + left, bytes - left});
+				asciiEnd = base + static_cast<Sci::Position>(run);
+			}
+			if (asciiEnd > pos && (lenSearch <= static_cast<size_t>(asciiEnd - pos) ?
+				(searchThing.back() != MakeLowerCase(cbView.CharAt(pos + lenSearch - 1)) ||
+				 (prepared->probe && searchThing[prepared->probe] != MakeLowerCase(cbView.CharAt(pos + prepared->probe)))) :
+				asciiEnd == limitPos)) {
+				if (forward) ++pos;
+				else if (!NextCharacter(pos, -1)) break;
+				continue;
+			}
 			int widthFirstCharacter = 1;
 			Sci::Position posIndexDocument = pos;
 			size_t indexSearch = 0;
@@ -2545,11 +2722,9 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 						break;
 					}
 					char folded[(UTF8MaxBytes * maxFoldingExpansion) + 1];
-					lenFlat = pcf->Fold(folded, sizeof(folded), bytes, widthChar);
-					// memcmp may examine lenFlat bytes in both arguments so assert it doesn't read past end of searchThing
-					assert((indexSearch + lenFlat) <= searchThing.size());
-					// Does folded match the buffer
-					characterMatches = 0 == memcmp(folded, searchThing.data() + indexSearch, lenFlat);
+					lenFlat = folder->Fold(folded, sizeof(folded), bytes, widthChar);
+					characterMatches = lenFlat <= lenSearch - indexSearch &&
+						0 == memcmp(folded, searchThing.data() + indexSearch, lenFlat);
 				}
 				if (!characterMatches) {
 					break;
@@ -2563,6 +2738,11 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 					return pos;
 				}
 			}
+			compared += indexSearch;
+			if (resume && compared >= comparisonBudget) {
+				*resume = forward ? pos + widthFirstCharacter : pos;
+				return -1;
+			}
 			if (forward) {
 				pos += widthFirstCharacter;
 			} else {
@@ -2575,7 +2755,7 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 		constexpr size_t maxBytesCharacter = 2;
 		constexpr size_t maxFoldingExpansion = 4;
 		std::vector<char> searchThing(((lengthFind+1) * maxBytesCharacter * maxFoldingExpansion) + 1);
-		const size_t lenSearch = pcf->Fold(searchThing.data(), searchThing.size(), search, lengthFind);
+		const size_t lenSearch = folder->Fold(searchThing.data(), searchThing.size(), search, lengthFind);
 		while (forward ? (pos < candidateLimit) : (pos >= endPos)) {
 			int widthFirstCharacter = 0;
 			Sci::Position indexDocument = 0;
@@ -2600,7 +2780,7 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 						cbView.CharAt(pos + indexDocument + 1)
 					};
 					char folded[(maxBytesCharacter * maxFoldingExpansion) + 1];
-					lenFlat = pcf->Fold(folded, sizeof(folded), bytes, widthChar);
+					lenFlat = folder->Fold(folded, sizeof(folded), bytes, widthChar);
 					// memcmp may examine lenFlat bytes in both arguments so assert it doesn't read past end of searchThing
 					assert((indexSearch + lenFlat) <= searchThing.size());
 					// Does folded match the buffer
@@ -2627,11 +2807,11 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 			}
 		}
 	} else {
-		const Sci::Position endSearch = (startPos <= endPos) ? std::min(endPos - lengthFind + 1, candidateLimit) : endPos;
+		const Sci::Position endSearch = forward ? std::min(endPos - lengthFind + 1, candidateLimit) : endPos;
 		std::vector<char> searchThing(lengthFind + 1);
-		pcf->Fold(searchThing.data(), searchThing.size(), search, lengthFind);
+		folder->Fold(searchThing.data(), searchThing.size(), search, lengthFind);
 		while (forward ? (pos < endSearch) : (pos >= endSearch)) {
-			bool found = (pos + lengthFind) <= limitPos;
+			bool found = lengthFind <= limitPos - pos;
 			for (int indexSearch = 0; (indexSearch < lengthFind) && found; indexSearch++) {
 				const char ch = cbView.CharAt(pos + indexSearch);
 				const char chTest = searchThing[indexSearch];
@@ -2639,7 +2819,7 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 					found = chTest == MakeLowerCase(ch);
 				} else {
 					char folded[2];
-					pcf->Fold(folded, sizeof(folded), &ch, 1);
+					folder->Fold(folded, sizeof(folded), &ch, 1);
 					found = folded[0] == chTest;
 				}
 			}

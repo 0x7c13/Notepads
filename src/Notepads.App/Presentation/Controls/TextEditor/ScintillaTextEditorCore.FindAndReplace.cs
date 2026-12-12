@@ -4,12 +4,9 @@
 // ---------------------------------------------------------------------------------------------
 
 using System;
-using System.Text;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
-using Notepads.Features.Documents.Contracts;
-using Notepads.Features.Documents.Text;
-using Notepads.Infrastructure.Diagnostics;
 using Notepads.Presentation.Controls.FindAndReplace;
 using WinUIEditor;
 
@@ -46,12 +43,60 @@ public sealed partial class TextEditorCore
         return text.Contains("\r") ? string.Empty : text;
     }
 
-    private long FindLiteral(SearchContext context, long start, long end)
+    // A temporary input fence or unload revokes an outstanding command
+    // even if the editor is enabled and attached again before it resumes.
+    internal Func<bool> CaptureSearchAdmission()
     {
-        Native.SearchFlags = (context.MatchCase ? FindOption.MatchCase : FindOption.None)
-            | (context.MatchWholeWord ? FindOption.WholeWord : FindOption.None);
-        Native.SetTargetRange(start, end);
-        return Native.SearchInTarget(Encoding.UTF8.GetByteCount(context.SearchText), context.SearchText);
+        var owner = CaptureOwnerCommandAdmission?.Invoke();
+        var disable = _inputDisableState.Generation;
+        var input = _inputDisableGeneration;
+        var load = _loadGeneration;
+        var loaded = IsLoaded;
+        return () => CanSelect && _inputDisableState.Generation == disable && _inputDisableGeneration == input &&
+            _loadGeneration == load && (!loaded || IsLoaded) && owner?.Invoke() != false;
+    }
+
+    private async Task<EditorSearchResult> FindLiteralAsync(SearchContext context, long origin, bool previous,
+        bool wrap, bool editing, CancellationToken cancellation)
+    {
+        var attachment = _view.DocumentAttachmentGeneration;
+        var revision = Native.DocumentRevision;
+        var selection = Native.SelectionRevision;
+        var content = ContentVersion;
+        var admitted = CaptureSearchAdmission();
+        var length = Native.Length;
+        var watch = Stopwatch.StartNew();
+        var firstTurn = true;
+        var cursor = origin;
+        while (true)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!admitted() || (editing && !CanEdit) || attachment != _view.DocumentAttachmentGeneration ||
+                revision != Native.DocumentRevision || selection != Native.SelectionRevision || content != ContentVersion)
+                return SearchResult(EditorSearchStatus.Stale);
+            var match = Native.FindDirectionalSlice(context.SearchText, context.MatchCase, context.MatchWholeWord,
+                cursor, previous ? origin : -1);
+            if (match.Status != EditorSearchStatus.NotFound)
+            {
+                if (match.Status == EditorSearchStatus.Found) match.MatchCount = 1;
+                return match;
+            }
+            cursor = match.Start;
+            if (cursor == (previous ? 0 : length))
+            {
+                // Search the full document on wrap, including matches spanning the initial caret.
+                var boundary = previous ? length : 0;
+                if (!wrap || origin == boundary) return SearchResult(EditorSearchStatus.NotFound);
+                wrap = false;
+                cursor = origin = boundary;
+            }
+            if (firstTurn || watch.ElapsedMilliseconds >= 6)
+            {
+                firstTurn = false;
+                await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { }).AsTask(cancellation);
+                watch.Restart();
+            }
+        }
     }
 
     private static EditorSearchResult SearchResult(EditorSearchStatus status) => new EditorSearchResult
@@ -90,17 +135,7 @@ public sealed partial class TextEditorCore
         }
         else
         {
-            var found = FindLiteral(context, origin, previous ? 0 : Native.Length);
-            // Wrap over the whole document, so a sole match around the caret is found.
-            if (found < 0 && !stopAtBoundary)
-                found = FindLiteral(context, previous ? Native.Length : 0, previous ? 0 : Native.Length);
-            result = SearchResult(found >= 0 ? EditorSearchStatus.Found : EditorSearchStatus.NotFound);
-            if (found >= 0)
-            {
-                result.Start = Native.TargetStart;
-                result.End = Native.TargetEnd;
-                result.MatchCount = 1;
-            }
+            result = await FindLiteralAsync(context, origin, previous, !stopAtBoundary, false, cancellationToken);
         }
 
         if (result.Status != EditorSearchStatus.Found) return result;
@@ -178,10 +213,11 @@ public sealed partial class TextEditorCore
         else
         {
             ClearMarkdownSearchMatch();
-            var found = FindLiteral(context, origin, previous ? 0 : Native.Length);
-            if (found < 0) return SearchResult(EditorSearchStatus.NotFound);
-            var start = Native.TargetStart;
-            var end = Native.TargetEnd;
+            result = await FindLiteralAsync(context, origin, previous, false, true, cancellationToken);
+            if (result.Status != EditorSearchStatus.Found) return result;
+            cancellationToken.ThrowIfCancellationRequested();
+            var start = result.Start;
+            var end = result.End;
             Native.SetSel(start, end);
             TypeText(replacement ?? string.Empty);
             result = SearchResult(EditorSearchStatus.Found);
@@ -206,6 +242,10 @@ public sealed partial class TextEditorCore
         return result;
     }
 
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
+        Justification = "The pending operation owns this source and disposes it after native completion.")]
+    private CancellationTokenSource _literalReplacement;
+
     public async Task<EditorSearchResult> ReplaceAllAsync(SearchContext context, string replacement,
         CancellationToken cancellationToken = default)
     {
@@ -218,24 +258,14 @@ public sealed partial class TextEditorCore
                 0, false, true), cancellationToken);
         }
 
-        replacement = Features.Documents.Text.LineEndingUtility.ApplyLineEnding(replacement ?? string.Empty, Features.Documents.Contracts.LineEnding.Cr);
-        var result = SearchResult(EditorSearchStatus.NotFound);
-        Native.BeginUndoAction();
+        if (_literalReplacement != null) return SearchResult(EditorSearchStatus.Stale);
+        using var pending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _literalReplacement = pending;
         try
         {
-            long position = 0;
-            while (CanEdit && FindLiteral(context, position, Native.Length) >= 0)
-            {
-                var start = Native.TargetStart;
-                var contentVersion = ContentVersion;
-                var length = Native.ReplaceTarget(Encoding.UTF8.GetByteCount(replacement), replacement);
-                if (ContentVersion == contentVersion) break;
-                position = start + length;
-                result.Status = EditorSearchStatus.Found;
-                result.MatchCount++;
-            }
+            return await RunNativeRegexAsync(() => Native.ReplaceAllLiteralAsync(context.SearchText, context.MatchCase,
+                context.MatchWholeWord, replacement ?? string.Empty), pending.Token);
         }
-        finally { Native.EndUndoAction(); }
-        return result;
+        finally { _literalReplacement = null; }
     }
 }

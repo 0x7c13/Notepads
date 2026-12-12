@@ -105,6 +105,7 @@ $groups = [ordered]@{
     DisplayDpi = @{ Profile = 'Desktop'; Default = $false }
     DragDrop = @{ Profile = 'Desktop'; Default = $false }
     TabDragging = @{ Profile = 'Desktop'; Default = $false }
+    LiteralPerformance = @{ Profile = 'App'; Arguments = @('--literal-performance'); Default = $false; Performance = $true }
     RegexMemory = @{ Profile = 'App'; Arguments = @('--regex-memory'); Default = $false; Performance = $true }
     Performance = @{ Profile = 'App'; Arguments = @('--performance'); Default = $false; Performance = $true }
     Package = @{ Profile = 'Package'; Default = $false }

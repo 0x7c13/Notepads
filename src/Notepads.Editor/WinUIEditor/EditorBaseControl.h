@@ -69,7 +69,7 @@ namespace winrt::WinUIEditor::implementation
 		void FinalizeAfterApartmentClosed() noexcept;
 		void AcquireReadLease();
 		void ReleaseReadLease() noexcept;
-		void AcquireLexerChangeLease() noexcept { _scintilla->AcquireLexerChangeLease(); }
+		[[nodiscard]] auto AcquireLexerChangeLease() { return _scintilla->AcquireLexerChangeLease(); }
 		void ReleaseLexerChangeLease() noexcept { _scintilla->ReleaseLexerChangeLease(); }
 		std::unique_ptr<::WinUIEditor::EditorStateWriter> CaptureEditorState() { return _scintilla->CaptureEditorState(); }
 		void PublishEditorState(::WinUIEditor::EditorState state) { _scintilla->PublishEditorState(std::move(state)); }
@@ -78,8 +78,12 @@ namespace winrt::WinUIEditor::implementation
 		void SetDisplayLineMap(std::vector<Scintilla::Internal::DisplayGap> gaps, std::vector<Scintilla::Internal::TintedLineRange> tints);
 		void SetDisplayColours(unsigned int line, unsigned int gap, unsigned int hatch);
 		void SetDisplayHighlight(int64_t row, int64_t count, unsigned int colour);
+		Sci::Position TopDocumentPosition() const { return _scintilla->TopDocumentPosition(); }
+		void PublishInlineEdits(Scintilla::Internal::InlineEdits &edits) { RequireLiveControl(); _scintilla->PublishInlineEdits(edits); }
 		void PublishPreparedReplacement(Scintilla::Internal::Document &replacement, const char *previousText,
-			std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased = false);
+			std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased = false,
+			Scintilla::Internal::Selection *mappedSelection = nullptr, Scintilla::Internal::ReplacementBounds bounds = {});
+		Scintilla::Internal::Selection CopySelectionState() const { return _scintilla->CopySelectionState(); }
 		const Scintilla::Internal::Document &LeasedDocument() const;
 		Scintilla::Internal::Document &DocumentForSaveSnapshot() const { return _scintilla->DocumentForSaveSnapshot(); }
 		std::shared_ptr<::WinUIEditor::NativeDocumentJournal> PrepareJournalReplacement();
@@ -99,8 +103,16 @@ namespace winrt::WinUIEditor::implementation
 		std::wstring DecodeDocumentText(std::string_view text) { return _scintilla->DecodeDocumentText(text); }
 		Scintilla::Internal::Range AutomationFindText(int64_t start, int64_t end, std::wstring_view text, bool backward, bool ignoreCase)
 		{ return _scintilla->AutomationFindText(static_cast<Sci::Position>(start), static_cast<Sci::Position>(end), text, backward, ignoreCase); }
-		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, std::string_view text, bool matchCase, bool wholeWord)
-		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), text, matchCase, wholeWord); }
+		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, const Scintilla::Internal::LiteralPattern &pattern, int64_t reverseOrigin)
+		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), pattern, static_cast<Sci::Position>(reverseOrigin)); }
+		com_array<WinUIEditor::EditorCopyRange> GetSelectionCopyRanges()
+		{
+			std::vector<WinUIEditor::EditorCopyRange> ranges;
+			_scintilla->ForEachCopyRange([&](Sci::Position start, Sci::Position end, bool separator) {
+				ranges.push_back({start, end, separator});
+			});
+			return com_array<WinUIEditor::EditorCopyRange>(ranges.begin(), ranges.end());
+		}
 		std::pair<int64_t, int64_t> AutomationVisibleDisplayRows()
 		{
 			if (!IsDrawingVisible()) return {};

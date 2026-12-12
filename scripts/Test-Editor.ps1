@@ -10,7 +10,7 @@ param(
     [switch] $Preview,
     [switch] $BidiPreview,
     [switch] $NoBuild,
-    [ValidateSet('All', 'Search', 'NativeStorage', 'RegexMemory', 'Persistence', 'SessionResilience', 'Performance', 'Syntax', 'Diff')]
+    [ValidateSet('All', 'Search', 'NativeStorage', 'RegexMemory', 'LiteralPerformance', 'Persistence', 'SessionResilience', 'Performance', 'Syntax', 'Diff')]
     [string] $TestGroup = 'All'
 )
 $ErrorActionPreference = 'Stop'

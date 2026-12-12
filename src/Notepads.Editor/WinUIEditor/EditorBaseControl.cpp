@@ -297,10 +297,11 @@ namespace winrt::WinUIEditor::implementation
 		PublicWndProc(Scintilla::Message::SetBackSpaceUnIndents, static_cast<Scintilla::uptr_t>(backspaceUnindents), 0);
 	}
 	void EditorBaseControl::PublishPreparedReplacement(Scintilla::Internal::Document &replacement, const char *previousText,
-		std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased)
+		std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased,
+		Scintilla::Internal::Selection *mappedSelection, Scintilla::Internal::ReplacementBounds bounds)
 	{
 		RequireLiveControl();
-		_scintilla->PublishPreparedReplacement(replacement, previousText, std::move(contraction), leased);
+		_scintilla->PublishPreparedReplacement(replacement, previousText, std::move(contraction), leased, mappedSelection, bounds);
 	}
 	const Scintilla::Internal::Document &EditorBaseControl::LeasedDocument() const { return _scintilla->LeasedDocument(); }
 	void EditorBaseControl::SetDisplayLineMap(std::vector<Scintilla::Internal::DisplayGap> gaps, std::vector<Scintilla::Internal::TintedLineRange> tints)

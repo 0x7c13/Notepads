@@ -11,6 +11,7 @@
 #ifndef EDITOR_H
 #define EDITOR_H
 
+#include <functional>
 #include "VerticalScroll.h"
 
 namespace Scintilla::Internal {
@@ -589,6 +590,9 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	std::string RangeText(Sci::Position start, Sci::Position end) const;
 	bool CopyLineRange(SelectionText *ss, bool allowProtected=true);
 	void CopySelectionRange(SelectionText *ss, bool allowLineCopy=false);
+public:
+	void ForEachCopyRange(const std::function<void(Sci::Position, Sci::Position, bool)> &visit);
+protected:
 	void CopyRangeToClipboard(Sci::Position start, Sci::Position end);
 	void CopyText(size_t length, const char *text);
 	void SetDragPosition(SelectionPosition newPos);

@@ -16,6 +16,9 @@ namespace WinUIEditor
 {
 	// UTF-16 units in a pattern or replacement.
 	constexpr size_t MaximumRegexInput = 32768;
+	// Literal comparisons finish the current candidate before yielding.
+	// Bound worst-case scratch space separately from the ICU input limit.
+	constexpr size_t MaximumLiteralInput = 1024 * 1024;
 	// A result that carries only a status, like the managed SearchResult(status).
 	inline winrt::WinUIEditor::EditorSearchResult StatusResult(winrt::WinUIEditor::EditorSearchStatus status) noexcept
 	{
@@ -44,7 +47,12 @@ namespace WinUIEditor
 		bool replaceAll{};
 		int64_t origin{};
 		int64_t excludedEmpty{-1};
+		bool literal{};
+		bool wholeWord{};
 	};
+	winrt::WinUIEditor::EditorSearchResult ReplaceAllLiteral(Scintilla::Internal::Document const &document, SplitText source,
+		Scintilla::Internal::Selection &selection, Scintilla::Internal::InlineEdits &plan,
+		Scintilla::Internal::ReplacementBounds &bounds, RegexRequest const &request, RegexJob const &job, std::function<void(std::string_view)> const &emit);
 	winrt::WinUIEditor::EditorSearchResult RunRegex(SplitText source, RegexRequest const &request,
 		RegexJob const &job, std::function<void(std::string_view)> const &emit = {});
 }

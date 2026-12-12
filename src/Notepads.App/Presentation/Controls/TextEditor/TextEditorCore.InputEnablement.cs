@@ -50,7 +50,11 @@ public sealed partial class TextEditorCore
         if (_disposed) return;
         // Advance at the effective disable transition before a later re-enable
         // can admit a fresh deferred paste; never run presentation work inline.
-        if (sender is Control control && !control.IsEnabled) _inputDisableGeneration++;
+        if (sender is Control control && !control.IsEnabled)
+        {
+            _inputDisableGeneration++;
+            _literalReplacement?.Cancel();
+        }
     }
 
     private async void InputGateChanged(object sender, DependencyPropertyChangedEventArgs args)

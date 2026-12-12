@@ -153,13 +153,17 @@ namespace Scintilla::Internal {
 		void FinalizeAfterApartmentClosed() noexcept;
 		void AcquireReadLease();
 		void ReleaseReadLease() noexcept;
-		void AcquireLexerChangeLease() noexcept { _lexerChangeLeases.fetch_add(1, std::memory_order_relaxed); }
+		[[nodiscard]] std::shared_ptr<const void> AcquireLexerChangeLease();
 		void ReleaseLexerChangeLease() noexcept { _lexerChangeLeases.fetch_sub(1, std::memory_order_acq_rel); }
 		void RequireLexerChange() const;
 		std::unique_ptr<WinUIEditor::EditorStateWriter> CaptureEditorState();
 		void PublishEditorState(WinUIEditor::EditorState state);
 		void ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken);
-		void PublishPreparedReplacement(Document &replacement, const char *previousText, std::unique_ptr<IContractionState> contraction, bool leased = false);
+		Sci::Position TopDocumentPosition() const noexcept;
+		void PublishInlineEdits(InlineEdits &edits);
+		void PublishPreparedReplacement(Document &replacement, const char *previousText, std::unique_ptr<IContractionState> contraction,
+			bool leased = false, Selection *mappedSelection = nullptr, ReplacementBounds bounds = {});
+		Selection CopySelectionState() const { return sel; }
 		const Document &LeasedDocument() const;
 		Document &DocumentForSaveSnapshot() const;
 		void SetDisplayLineMap(std::vector<DisplayGap> gaps, std::vector<TintedLineRange> tints);
@@ -176,7 +180,7 @@ namespace Scintilla::Internal {
 		Sci::Position AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept;
 		std::wstring AutomationText(Sci::Position start, Sci::Position end) const;
 		std::wstring DecodeDocumentText(std::string_view text) const;
-		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, std::string_view text, bool matchCase, bool wholeWord);
+		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, const LiteralPattern &pattern, Sci::Position reverseOrigin);
 		std::pair<Sci::Line, Sci::Line> AutomationVisibleDisplayRows();
 		std::vector<Range> AutomationVisibleLineRanges();
 		std::vector<PRectangle> AutomationRangeRectangles(Sci::Position start, Sci::Position end, bool *clipped = nullptr);
@@ -251,7 +255,6 @@ namespace Scintilla::Internal {
 		std::optional<ScrollSelectionStamp> _scrollSelection;
 		void MarkSelectionFromScroll() noexcept;
 		void SelectionWritten(SelectionOrigin origin) noexcept override;
-		bool _readOnlyBeforeLease{ false };
 		void UpdateScrollBarLayout();
 		bool _tsfCore;
 
@@ -271,6 +274,9 @@ namespace Scintilla::Internal {
 		void ProcessPointerMovedMessage(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers, winrt::DUI::PointerPoint const &pointerPoint);
 		void ProcessPointerReleasedMessage(winrt::Windows::Foundation::Point const &point, uint64_t timestamp, winrt::Windows::System::VirtualKeyModifiers modifiers);
 		void ProcessNotifyMessage(uptr_t wParam, NotificationData const &notificationData, bool notifyTsf, TextStoreConversions::DocumentTextChange textChange);
+		void ReplayHistory(bool redo);
+		void Undo() override { ReplayHistory(false); }
+		void Redo() override { ReplayHistory(true); }
 		void NotifyModified(Document *document, DocModification modification, void *userData) override;
 		TextStoreConversions::DocumentTextChangeWindow _beforeTextChange;
 		TextStoreConversions::DocumentTextChange _pendingTextChange;

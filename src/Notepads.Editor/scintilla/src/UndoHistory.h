@@ -74,6 +74,8 @@ public:
 	void Clear() noexcept;
 	const char *Push(const char *text, size_t length);
 	void SetCurrent(size_t position) noexcept;
+	[[nodiscard]] size_t CurrentOffset() const noexcept { return current; }
+	void Truncate(size_t size) noexcept { stack.resize(size); current = size; }
 	void MoveForward(size_t length) noexcept;
 	void MoveBack(size_t length) noexcept;
 	[[nodiscard]] const char *CurrentText() const noexcept;
@@ -101,6 +103,18 @@ class UndoHistory {
 	[[nodiscard]] int PreviousAction() const noexcept;
 
 public:
+	// A checkpoint is valid only for appending at the tip. Editing a
+	// branch with Redo entries needs an independent history instead.
+	struct AppendMark {
+		int action;
+		int save;
+		std::optional<int> detached;
+		size_t payload;
+		bool coalesce;
+	};
+	[[nodiscard]] AppendMark MarkAppend() const noexcept;
+	void RollBackAppend(AppendMark mark) noexcept;
+
 	UndoHistory();
 	~UndoHistory() noexcept;
 	std::unique_ptr<UndoHistory> Clone(const std::function<void()> &check = {}, size_t extraScrapBytes = 0) const;

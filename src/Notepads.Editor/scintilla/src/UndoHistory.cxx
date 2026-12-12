@@ -307,6 +307,26 @@ std::unique_ptr<UndoHistory> UndoHistory::Clone(const std::function<void()> &che
 	return copy;
 }
 
+UndoHistory::AppendMark UndoHistory::MarkAppend() const noexcept {
+	assert(!CanRedo() && !UndoSequenceDepth() && !TentativeActive());
+	// TentativeUndo can truncate the action list while leaving unused
+	// tentative text beyond the active cursor in the scrap buffer.
+	return {currentAction, savePoint, detach, scraps->CurrentOffset(),
+		currentAction > 0 && actions.types[PreviousAction()].mayCoalesce};
+}
+
+void UndoHistory::RollBackAppend(AppendMark mark) noexcept {
+	// Each vector may have grown independently before a failed append.
+	actions.Truncate(mark.action);
+	scraps->Truncate(mark.payload);
+	currentAction = mark.action;
+	if (currentAction) actions.types[PreviousAction()].mayCoalesce = mark.coalesce;
+	undoSequenceDepth = 0;
+	savePoint = mark.save;
+	detach = mark.detached;
+	memory.reset();
+}
+
 const char *UndoHistory::AppendAction(ActionType at, Sci::Position position, const char *data, Sci::Position lengthData,
 	bool &startSequence, bool mayCoalesce) {
 	//Platform::DebugPrintf("%% %d action %d %d %d\n", at, position, lengthData, currentAction);

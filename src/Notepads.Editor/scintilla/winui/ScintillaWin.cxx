@@ -1100,8 +1100,26 @@ namespace Scintilla::Internal {
 			try { Finish(); }
 			catch (...) { owner.errorStatus = Status::Failure; }
 		}
+		// Replace-all already owns an exclusive transaction. Publish one
+		// text-store change after success, never a prefix which can roll back.
+		// The maintained UTF-16 sentinel bounds this even on a giant line.
+		bool batch{}, selectionPending{};
+		void BeginBatch()
+		{
+			batch = true;
+			valid = TextStoreConversions::TryAcp(owner.DocPositionToAcp(document->Length()), change.acpOldEnd);
+			lastPosition = -1;
+		}
+		void CommitBatch() noexcept
+		{
+			if (owner._idleFinalized || owner.pdoc != document) return;
+			try {
+				changed = valid && TextStoreConversions::TryAcp(owner.DocPositionToAcp(document->Length()), change.acpNewEnd);
+			} catch (...) { owner.errorStatus = Status::Failure; }
+		}
 		void Record(const TextStoreConversions::DocumentTextChange &next, Sci::Position position) noexcept
 		{
+			if (batch) return;
 			valid &= next.valid;
 			if (valid)
 			{
@@ -1133,9 +1151,43 @@ namespace Scintilla::Internal {
 			}
 			else if (!context && owner._lock == NONE && sink && sink == owner._tfTextStoreACPSink &&
 				sinkGeneration == owner._textStoreSinkGeneration && (owner._textStoreSinkMask & TS_AS_TEXT_CHANGE))
+			{
 				sink->OnTextChange(0, &change);
+				// OnTextChange can synchronously detach the document or sink.
+				if (selectionPending && !owner._idleFinalized && owner._lock == NONE &&
+					document == owner.pdoc && attachment == owner._documentAttachmentGeneration &&
+					!owner._tsfCore && sink == owner._tfTextStoreACPSink &&
+					sinkGeneration == owner._textStoreSinkGeneration && (owner._textStoreSinkMask & TS_AS_SEL_CHANGE))
+					sink->OnSelectionChange();
+			}
 		}
 	};
+
+	// Large undo groups replay one delete/insert per match. Recomputing
+	// every notification's ACP from a long line start is quadratic. Keep
+	// individual Scintilla events, but send the input service one update.
+	void ScintillaWinUI::ReplayHistory(bool redo)
+	{
+		const auto replay = [&] {
+			if (redo) ScintillaBase::Redo();
+			else ScintillaBase::Undo();
+		};
+		if (!_shouldNotifyTsf || _textInputNotification || _lock != NONE ||
+			!(_tsfCore || (_tfTextStoreACPSink && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))) ||
+			!IsUnicodeMode() || pdoc->HistorySteps(redo) <= 8)
+			return replay();
+
+		const auto revision = _documentRevision;
+		TextInputNotification notification(*this);
+		notification.BeginBatch();
+		try { replay(); }
+		catch (...) {
+			// A failed undo may still have changed part of the document.
+			if (_documentRevision != revision) notification.CommitBatch();
+			throw;
+		}
+		if (_documentRevision != revision) notification.CommitBatch();
+	}
 
 	void ScintillaWinUI::ProcessCharacterReceivedMessage(char16_t character)
 	{
@@ -1185,7 +1237,7 @@ namespace Scintilla::Internal {
 	// Todo: wParam might not make sense here
 	void ScintillaWinUI::NotifyModified(Document *document, DocModification modification, void *userData)
 	{
-		const bool captureChange = _textInputNotification ||
+		const bool captureChange = (_textInputNotification && !_textInputNotification->batch) ||
 			(_shouldNotifyTsf && (_tsfCore || (_tfTextStoreACPSink && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))) &&
 				(_lock == NONE || _fromNotifyQueue));
 		if (FlagSet(modification.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete))
@@ -3348,6 +3400,29 @@ namespace Scintilla::Internal {
 		sink->granted = [](DWORD) { return S_OK; };
 		++scenarios;
 
+		{
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("a"));
+			WndProc(Message::BeginUndoAction, 0, 0);
+			for (int i = 0; i < 16; ++i)
+				WndProc(Message::AddText, 4, reinterpret_cast<sptr_t>("\xf0\x9f\x98\x80"));
+			WndProc(Message::EndUndoAction, 0, 0);
+			int updates = 0, selections = 0;
+			bool ordered = true;
+			sink->selected = [&] { ordered &= updates == ++selections; };
+			TS_TEXTCHANGE change{};
+			sink->changed = [&](const TS_TEXTCHANGE &value) { ++updates; change = value; };
+			WndProc(Message::Undo, 0, 0);
+			require(updates == 1 && change.acpStart == 0 && change.acpOldEnd == 33 && change.acpNewEnd == 1,
+				"Grouped undo must send a single text change in UTF-16 units.");
+			WndProc(Message::Redo, 0, 0);
+			require(updates == 2 && change.acpStart == 0 && change.acpOldEnd == 1 && change.acpNewEnd == 33,
+				"Grouped redo must send a single text change in UTF-16 units.");
+			sink->changed = {};
+			sink->selected = {};
+			require(ordered && selections == 2, "TSF must receive each grouped text change before its restored selection.");
+		}
+		++scenarios;
+
 		struct Utf8Change { std::string_view raw; LONG units; };
 		for (const auto fixture : std::array{
 			Utf8Change{std::string_view("\xc3(", 2), 2}, Utf8Change{std::string_view("\xe1\x80", 2), 2},
@@ -4851,7 +4926,7 @@ namespace Scintilla::Internal {
 		}
 		{
 			AcquireReadLease();
-			AcquireLexerChangeLease();
+			const auto policy = AcquireLexerChangeLease();
 			struct Release { ScintillaWinUI &view; ~Release() { view.ReleaseLexerChangeLease(); view.ReleaseReadLease(); } } lease{*this};
 			for (const bool raw : {false, true}) {
 				bool rejected = false;
@@ -6310,6 +6385,13 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::ClaimSelection()
 	{
 		if (_idleFinalized) return;
+		// RestoreSelection can run inside Undo/Redo. A caret in newly
+		// inserted text is invalid to TSF until it knows the new length.
+		// CoreText receives the final range with NotifyTextChanged.
+		if (_textInputNotification && _textInputNotification->batch) {
+			_textInputNotification->selectionPending = true;
+			return;
+		}
 		// TSF already knows the selection it is setting. Echoing that change
 		// during TextUpdating can invalidate the next queued keyboard update.
 		if (_lock != NONE) return;
@@ -7751,7 +7833,14 @@ namespace Scintilla::Internal {
 		auto releasePrevious = [](Document *value) { value->Release(); };
 		if (document) document->AddRef();
 		std::unique_ptr<Document, decltype(releasePrevious)> requestedDocument(document, releasePrevious);
-		CheckDocumentChange();
+		// A previously obtained pointer can name a document now being read
+		// or notifying its watchers. Recheck both sides after host callbacks.
+		const auto checkAttachment = [&]() {
+			CheckDocumentChange();
+			if (document && (document->ReadLeaseCount() || document->ModificationInProgress() || document->InAtomicReplacement()))
+				winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		};
+		checkAttachment();
 		if (document == pdoc) return 0;
 		if (_settingDocumentPointer || _journal) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		_settingDocumentPointer = true;
@@ -7764,7 +7853,7 @@ namespace Scintilla::Internal {
 		// are rejected, while ordinary cancellation event ordering is preserved.
 		FinishCoreTextComposition();
 		if (!_idleFinalized) CancelModes();
-		CheckDocumentChange();
+		checkAttachment();
 		if (_journal) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		if (document == pdoc) return 0;
 		const auto oldLen{ DocPositionToAcp(pdoc->Length()) };
@@ -7895,13 +7984,19 @@ namespace Scintilla::Internal {
 			lex->SetInstance(static_cast<ILexer5 *>(PtrFromSPtr(lParam)));
 			return 0;
 		}
-		if (_readLeases != 0 || modifying)
+		const bool leased = pdoc->ReadLeaseCount() != 0;
+		if (leased || modifying)
 		{
 			if (iMessage == Message::SetReadOnly ||
 				iMessage == Message::SetDocPointer || iMessage == Message::GetDocPointer ||
 				iMessage == Message::GetCharacterPointer || iMessage == Message::GetRangePointer ||
 				iMessage == Message::Allocate || iMessage == Message::AllocateLines ||
 				iMessage == Message::AllocateLineCharacterIndex || iMessage == Message::ReleaseLineCharacterIndex ||
+				// A leased literal replacement also reads the word classification tables.
+				(leased && (iMessage == Message::SetChangeHistory || iMessage == Message::SetLineEndTypesAllowed ||
+					iMessage == Message::SetWordChars || iMessage == Message::SetWhitespaceChars ||
+					iMessage == Message::SetPunctuationChars || iMessage == Message::SetCharsDefault ||
+					iMessage == Message::SetCharacterCategoryOptimization)) ||
 				iMessage == Message::SetCodePage)
 				winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		}
@@ -7909,7 +8004,7 @@ namespace Scintilla::Internal {
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		if (_journal && (iMessage == Message::SetEOLMode || iMessage == Message::ConvertEOLs) &&
 			wParam != static_cast<uptr_t>(EndOfLine::Cr)) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
-		if (atomicReplacement || _readLeases != 0)
+		if (atomicReplacement || leased)
 		{
 			// Prepared text pointers and cloned undo state remain valid through
 			// synchronous notifications. A callback may inspect the document,
@@ -8186,8 +8281,15 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::CheckDocumentChange() const
 	{
 		if (_idleFinalized) winrt::throw_hresult(RO_E_CLOSED);
-		if (_readLeases || pdoc->ModificationInProgress() || pdoc->InAtomicReplacement())
+		if (pdoc->ReadLeaseCount() || pdoc->ModificationInProgress() || pdoc->InAtomicReplacement())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+	}
+
+	std::shared_ptr<const void> ScintillaWinUI::AcquireLexerChangeLease()
+	{
+		auto policy = pdoc->HoldLexerPolicy();
+		_lexerChangeLeases.fetch_add(1, std::memory_order_relaxed);
+		return policy;
 	}
 
 	void ScintillaWinUI::RequireLexerChange() const
@@ -8195,7 +8297,7 @@ namespace Scintilla::Internal {
 		if (_idleFinalized) winrt::throw_hresult(RO_E_CLOSED);
 		// Ordinary readers freeze bytes/undo, not optional UI-thread coloring.
 		// Regex publication additionally captures the document's style policy.
-		if (_committingDocumentPointer || _lexerChangeLeases || pdoc->ModificationInProgress() || pdoc->InAtomicReplacement())
+		if (_committingDocumentPointer || _lexerChangeLeases || pdoc->LexerPolicyHeld() || pdoc->ModificationInProgress() || pdoc->InAtomicReplacement())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 	}
 
@@ -8203,12 +8305,8 @@ namespace Scintilla::Internal {
 	{
 		if (_committingDocumentPointer || pdoc->ModificationInProgress() || pdoc->UndoSequenceDepth() != 0 || pdoc->TentativeActive())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		pdoc->SetReadLease(true);
 		if (_readLeases.fetch_add(1, std::memory_order_relaxed) == 0)
-		{
-			_readOnlyBeforeLease = pdoc->IsReadOnly();
-			pdoc->SetReadOnly(true);
-			pdoc->SetReadLease(true);
-		}
 	}
 
 	std::unique_ptr<WinUIEditor::EditorStateWriter> ScintillaWinUI::CaptureEditorState()
@@ -8233,7 +8331,7 @@ namespace Scintilla::Internal {
 		state.moveExtends = sel.MoveExtends();
 		state.tabWidth = pdoc->tabInChars;
 		state.indent = pdoc->indentInChars;
-		state.readOnly = _readOnlyBeforeLease;
+		state.readOnly = pdoc->ConfiguredReadOnly();
 		state.useTabs = pdoc->useTabs;
 		state.overtype = inOverstrike;
 		state.additionalSelectionTyping = additionalSelectionTyping;
@@ -8444,22 +8542,20 @@ namespace Scintilla::Internal {
 		return position < 0 ? Range(-1, -1) : Range(position, position + length);
 	}
 
-	std::pair<Range, Sci::Position> ScintillaWinUI::FindLiteralSlice(Sci::Position start, std::string_view text, bool matchCase, bool wholeWord) {
-		start = pdoc->MovePositionOutsideChar(start, 1, false);
-		const auto end = pdoc->Length();
-		if (start >= end || text.empty()) return {Range(-1, -1), end};
-		// Bound comparison work as well as scanned bytes. In particular, a long
-		// repeated prefix must not turn one UI slice into quadratic work. The
-		// fourfold allowance covers Unicode case-fold expansion; the API caps
-		// pattern size separately, including its per-call folding allocation.
-		const auto span = static_cast<Sci::Position>(std::clamp(size_t{256 * 1024} / (text.size() * 4), size_t{4}, size_t{32 * 1024}));
-		const auto next = pdoc->MovePositionOutsideChar(start + std::min(span, end - start), -1, false);
-		if (!pdoc->HasCaseFolder()) pdoc->SetCaseFolder(CaseFolderForEncoding());
-		auto length = static_cast<Sci::Position>(text.size());
-		const auto flags = (matchCase ? FindOption::MatchCase : FindOption::None) |
-			(wholeWord ? FindOption::WholeWord : FindOption::None);
-		const auto found = pdoc->FindText(start, end, text.data(), flags, &length, next);
-		return {found < 0 ? Range(-1, -1) : Range(found, found + length), next};
+	std::pair<Range, Sci::Position> ScintillaWinUI::FindLiteralSlice(Sci::Position start,
+		const LiteralPattern &pattern, Sci::Position reverseOrigin) {
+		CaseFolderUnicode folder;
+		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+		const bool previous = reverseOrigin >= 0;
+		const auto end = previous ? 0 : pdoc->LengthNoExcept();
+		auto cursor = start;
+		do {
+			Sci::Position length{};
+			const auto [found, next] = pdoc->FindLiteralSlice(cursor, reverseOrigin, pattern, length, folder, previous);
+			if (found >= 0) return {Range(found, found + length), next};
+			cursor = next;
+		} while (cursor != end && std::abs(cursor - start) < 512 * 1024 && std::chrono::steady_clock::now() < until);
+		return {Range(-1, -1), cursor};
 	}
 
 	Range ScintillaWinUI::AutomationUnitRange(Sci::Position position, bool word) {
@@ -8574,11 +8670,7 @@ namespace Scintilla::Internal {
 		auto leases = _readLeases.load(std::memory_order_relaxed);
 		while (leases != 0 && !_readLeases.compare_exchange_weak(leases, leases - 1,
 			std::memory_order_acq_rel, std::memory_order_relaxed)) {}
-		if (leases == 1)
-		{
-			pdoc->SetReadLease(false);
-			pdoc->SetReadOnly(_readOnlyBeforeLease);
-		}
+		if (leases) pdoc->SetReadLease(false);
 	}
 
 	void ScintillaWinUI::ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken)
@@ -8607,24 +8699,78 @@ namespace Scintilla::Internal {
 
 	std::shared_ptr<WinUIEditor::NativeDocumentJournal> ScintillaWinUI::PrepareJournalReplacement()
 	{
-		if (_readLeases != 1) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		if (_readLeases != 1 || pdoc->ReadLeaseCount() != 1) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		if (_journal) _journal->BeginReplacement();
 		return _journal;
 	}
 
+	Sci::Position ScintillaWinUI::TopDocumentPosition() const noexcept
+	{
+		return pdoc->LineStart(pcs->DocFromDisplay(topLine));
+	}
+
+	void ScintillaWinUI::PublishInlineEdits(InlineEdits &edits)
+	{
+		if (_readLeases != 1 || pdoc->ReadLeaseCount() != 1 || pdoc->ConfiguredReadOnly()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		auto previous = sel;
+		const auto top = topLine;
+		const auto offset = verticalOffset;
+		TextInputNotification notification(*this);
+		notification.BeginBatch();
+		try {
+			pdoc->PublishInlineEdits(edits);
+			notification.CommitBatch();
+		} catch (...) {
+			sel = std::move(previous);
+			SetTopLine(top, offset);
+			view.llc.Deallocate();
+			// A transient long line can pause the lexer. Recompute its
+			// admission from the restored document, not the failed prefix.
+			if (_syntaxState) {
+				try {
+					_syntaxState->Reset(*pdoc);
+					pdoc->SetStyleStorage(_syntaxState->PauseReason() == EditorSyntaxPauseReason::None);
+					if (pdoc->StyleStorageFailed()) PauseSyntaxForMemory();
+				} catch (...) {
+					try { PauseSyntaxForMemory(); } catch (...) {}
+				}
+			}
+			try { ResetSyntaxStyles(); NeedWrapping(); Redraw(); } catch (...) {}
+			throw;
+		}
+		if (_idleFinalized) return;
+		// A line-stable edit outside the viewport may not invalidate any
+		// pixels. Keep the byte anchor current and deliver the pending UI
+		// update even when no paint occurs. An earlier edit can also change
+		// multiline syntax on screen. Never invalidate the committed edit
+		// if scheduling presentation work fails.
+		posTopLine = TopDocumentPosition();
+		if (!(previous.RangeMain() == sel.RangeMain())) {
+			SelectionWritten(SelectionOrigin::Ordinary);
+			ContainerNeedsUpdate(Update::Selection);
+		}
+		try {
+			const bool restyle = _syntaxState && _syntaxState->PauseReason() == EditorSyntaxPauseReason::None &&
+				!edits.edits.empty() && edits.edits.front().position < posTopLine;
+			QueueIdleWork(restyle ? WorkItems::style : WorkItems::updateUI);
+			if (restyle) Redraw();
+		} catch (...) { errorStatus = Status::Failure; }
+	}
+
 	void ScintillaWinUI::PublishPreparedReplacement(Document &replacement, const char *previousText,
-		std::unique_ptr<IContractionState> preparedContraction, bool leased)
+		std::unique_ptr<IContractionState> preparedContraction, bool leased, Selection *mappedSelection, ReplacementBounds bounds)
 	{
 		CancelSmoothScroll();
-		if (leased ? _readLeases != 1 || _readOnlyBeforeLease : _readLeases || pdoc->IsReadOnly())
+		if (leased ? _readLeases != 1 || pdoc->ReadLeaseCount() != 1 || pdoc->ConfiguredReadOnly() : _readLeases || pdoc->IsReadOnly())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
-		// Keep the candidate read-only through notifications and journal
-		// terminalization. The owning lease restores its prior admission state.
-		if (leased) replacement.SetReadOnly(true);
 		auto previousSelection = sel;
 		const auto previousTopLine = topLine;
 		const auto previousVerticalOffset = verticalOffset;
 		const auto previousTopPosition = posTopLine;
+		const auto previousLine = pcs->DocFromDisplay(topLine);
+		const auto anchorUnchanged = TopDocumentPosition() == bounds.originalTop;
+		const auto previousSubLine = topLine - pcs->DisplayFromDoc(previousLine);
+		const auto previousLeading = mappedSelection ? DisplayHorizontalOffset() : 0;
 		const auto previousXOffset = xOffset;
 		const auto previousHorizontalViewport = _horizontalViewport;
 		const auto previousScrollWidth = scrollWidth;
@@ -8633,10 +8779,13 @@ namespace Scintilla::Internal {
 		const auto previousScrollAfterWrap = scrollToAfterWrap;
 		const bool optionalStyleStorage = pdoc->StyleStorageIsOptional();
 		const bool previousStyleStorage = pdoc->HasStyleStorage();
+		std::optional<TextInputNotification> notification;
+		if (mappedSelection) notification.emplace(*this).BeginBatch();
 		pcs.swap(preparedContraction);
 		try
 		{
 			pdoc->ReplaceWithPreparedDocument(replacement, previousText);
+			if (notification) notification->CommitBatch();
 		}
 		catch (...)
 		{
@@ -8681,10 +8830,28 @@ namespace Scintilla::Internal {
 			}
 			view.llc.Deallocate();
 			view.ClearAllTabstops();
-			SetEmptySelection(0);
+			if (mappedSelection) {
+				sel = std::move(*mappedSelection);
+				SelectionWritten(SelectionOrigin::Ordinary);
+				ContainerNeedsUpdate(Update::Selection);
+				QueueIdleWork(WorkItems::updateUI);
+				notification.reset();
+				ClaimSelection();
+			} else {
+				SetEmptySelection(0);
+			}
 			NeedWrapping();
 			ResetTrackedScrollWidth();
 			SetScrollBars();
+			if (mappedSelection) {
+				// Scrolling can continue during preparation. Preserve a newer UI
+				// anchor instead of overwriting it with the worker's old one.
+				const auto line = anchorUnchanged ?
+					pdoc->LineFromPosition(bounds.mappedTop) : std::min(previousLine, pdoc->LinesTotal() - 1);
+				SetTopLine(std::min(pcs->DisplayFromDoc(line), MaxScrollPos()), previousVerticalOffset);
+				SetVerticalScrollPos();
+				RestoreViewport(previousLeading, line, previousSubLine, previousVerticalOffset, true);
+			}
 			Redraw();
 		}
 		catch (...) { errorStatus = Status::Failure; }

@@ -466,11 +466,19 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         ReconcileFindOptionProjection();
     }
 
+    private void RevokeSourcePresentation()
+    {
+        _sourcePresentationEpoch++;
+        // Only signal here. The search continuation owns Find All cleanup
+        // and must not update XAML inside the input gate property callback.
+        _searchCancellation?.Cancel();
+    }
+
     internal bool SetCachedPresentationVisible(bool visible)
     {
         if (_disposed || _cachedPresentationHidden == !visible) return false;
         _cachedPresentationHidden = !visible;
-        if (!visible) _sourcePresentationEpoch++;
+        if (!visible) RevokeSourcePresentation();
         _markdownPreview?.SetCachedPresentationVisible(visible);
         if (_disposed || _cachedPresentationHidden != !visible) return false;
         if (!visible) CancelFileStatusCheck();
@@ -496,7 +504,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (_disposed) return;
         // Advance at the effective disable transition before a later re-enable
         // can admit a fresh deferred command; never run presentation work inline.
-        if (sender is Control control && !control.IsEnabled) _sourcePresentationEpoch++;
+        if (sender is Control control && !control.IsEnabled) RevokeSourcePresentation();
     }
 
     private void TextEditor_IsEnabledChanged(object sender, DependencyPropertyChangedEventArgs args)
@@ -504,7 +512,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (_disposed) return;
         // A stale deferred false notification after re-enable must not revoke a
         // newly admitted command; keep counting only while outer IsEnabled is still false.
-        if (args.NewValue is false && !IsEnabled) _sourcePresentationEpoch++;
+        if (args.NewValue is false && !IsEnabled) RevokeSourcePresentation();
         // Only a real public outer/ancestor enable starts a new modal admission.
         // Private operation releases must preserve an explicit polling pause.
         if ((bool)args.NewValue && IsEnabled) _fileStatusCheckingPaused = false;
@@ -583,7 +591,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     private void TextEditor_Unloaded(object sender, RoutedEventArgs e)
     {
         _presentationEverLoaded = true;
-        _sourcePresentationEpoch++;
+        RevokeSourcePresentation();
         _presentationLoadPending = false;
         _presentationLogPending = false;
         _cachedPresentationHidden = false;
@@ -1058,26 +1066,29 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         var control = FindAndReplacePlaceholder.Content as FindAndReplaceControl;
         if (control == null) return;
         TextEditorCore.Focus(FocusState.Programmatic);
+        var admitted = TextEditorCore.CaptureSearchAdmission();
         var search = InitiateFindAndReplaceAsync(e);
         var version = _searchRequestVersion;
+        bool StillCurrent() => admitted() && IsLoaded && version == _searchRequestVersion &&
+            FindAndReplacePlaceholder?.IsOpen == true && ReferenceEquals(FindAndReplacePlaceholder.Content, control);
         var found = await search;
         Task continuationWait = null;
         BeforeFindControlContinuation(ref continuationWait);
         if (continuationWait != null) await continuationWait;
-        if (!IsCurrentFindControl(control, version)) return;
+        if (!StillCurrent()) return;
         if (e.FindAndReplaceMode == FindAndReplaceMode.FindAll)
         {
             // Let the flyout finish its own focus restoration, including when a
             // short literal search completes synchronously inside Click.
             await Task.Delay(10);
-            if (IsCurrentFindControl(control, version))
+            if (StillCurrent())
             {
                 if (found && _findAllResults?.Rows.Count > 0)
                 {
                     FindAllList.SelectedIndex = 0;
                     FindAllList.ScrollIntoView(FindAllList.SelectedItem);
                     FindAllList.UpdateLayout();
-                    if (!IsCurrentFindControl(control, version)) return;
+                    if (!StillCurrent()) return;
                     // Keep the initial selection subtle. Pointer focus suppresses
                     // the focus rectangle; arrow/Tab navigation restores it.
                     if (FindAllList.ContainerFromIndex(0) is ListViewItem firstResult)
@@ -1098,16 +1109,12 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
                 // Wait for layout to refresh (ScrollViewer scroll to the found text) before focusing
                 await Task.Delay(10);
             }
-            if (IsCurrentFindControl(control, version))
+            if (StillCurrent())
                 FindAndReplaceControl.Focus(string.Empty, e.FindAndReplaceMode);
         }
     }
 
     partial void BeforeFindControlContinuation(ref Task wait);
-
-    private bool IsCurrentFindControl(FindAndReplaceControl control, long version) =>
-        CanExecuteSourceCommand && IsLoaded && version == _searchRequestVersion &&
-        FindAndReplacePlaceholder?.IsOpen == true && ReferenceEquals(FindAndReplacePlaceholder.Content, control);
 
     private void FindAndReplacePlaceholder_Closed(object sender, InAppNotificationClosedEventArgs e)
     {

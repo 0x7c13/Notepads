@@ -18,6 +18,12 @@ namespace WinUIEditor
 		Canceled = 8,
 		Failed = 9
 	};
+	struct EditorCopyRange
+	{
+		Int64 Start;
+		Int64 End;
+		Boolean AppendSeparator;
+	};
 	struct EditorSearchResult
 	{
 		EditorSearchStatus Status;

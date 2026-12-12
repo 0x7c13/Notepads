@@ -46,3 +46,6 @@
 		bool JournalFaulted();
 		Windows::Foundation::IAsyncActionWithProgress<uint64_t> RestoreUtf8Async(Windows::Storage::Streams::IInputStream baselineStream, uint64_t baselineLength, WinUIEditor::EditorJournalCheckpoint checkpoint);
 		Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> ReplaceRegexWithEmptyExclusionAsync(hstring pattern, bool matchCase, hstring replacement, int64_t origin, bool previous, bool replaceAll, int64_t excludedEmpty);
+		WinUIEditor::EditorSearchResult FindDirectionalSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin);
+		Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> ReplaceAllLiteralAsync(hstring const &pattern, bool matchCase, bool wholeWord, hstring const &replacement);
+		com_array<WinUIEditor::EditorCopyRange> GetSelectionCopyRanges();

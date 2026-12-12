@@ -57,6 +57,7 @@ public sealed partial class TextEditor
         _markdownSearchContext = request.SearchContext;
         if (request.FindAndReplaceMode != FindAndReplaceMode.FindAll) ClearFindAllResults();
         var version = _searchRequestVersion;
+        var admitted = TextEditorCore.CaptureSearchAdmission();
         using var cancellation = new CancellationTokenSource();
         _searchCancellation = cancellation;
         if (FindAndReplacePlaceholder?.IsOpen == true)
@@ -69,7 +70,7 @@ public sealed partial class TextEditor
             if (request.FindAndReplaceMode == FindAndReplaceMode.FindAll) BeginFindAll(request.SearchContext);
             await _documentOperations.RunAsync(async token =>
             {
-                if (!CanExecuteSourceCommand || version != _searchRequestVersion) return;
+                if (!admitted() || version != _searchRequestVersion) return;
                 var previous = request.SearchDirection == SearchDirection.Previous;
                 switch (request.FindAndReplaceMode)
                 {
@@ -106,7 +107,7 @@ public sealed partial class TextEditor
         Task completionWait = null;
         BeforeSearchResultPresentation(ref completionWait);
         if (completionWait != null) await completionWait;
-        if (!CanExecuteSourceCommand || cancellation.IsCancellationRequested || version != _searchRequestVersion)
+        if (!admitted() || cancellation.IsCancellationRequested || version != _searchRequestVersion)
         {
             // A completed Find All still owns its running marker even when the
             // presentation gate refuses the result. Retire that bookkeeping.
@@ -128,6 +129,12 @@ public sealed partial class TextEditor
             case EditorSearchStatus.TimedOut: resourceKey = "FindAndReplace_NotificationMsg_SearchTimedOut"; break;
             case EditorSearchStatus.ResourceLimit: resourceKey = "FindAndReplace_NotificationMsg_SearchLimit"; break;
             case EditorSearchStatus.Failed: resourceKey = "FindAndReplace_NotificationMsg_SearchFailed"; break;
+            case EditorSearchStatus.Stale:
+            case EditorSearchStatus.Canceled:
+                // A newer editor interaction owns focus, even if the flyout
+                // itself is still open and this was the last search request.
+                _searchRequestVersion++;
+                return false;
             default: return false;
         }
         var message = _resourceLoader.GetString(resourceKey);

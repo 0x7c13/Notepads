@@ -16,6 +16,8 @@
 			return _textLoadState && !_textLoadState->canceled.load() &&
 				_textLoadState->kind == TextLoadState::Kind::DocumentReplacement;
 		}
+		hstring _literalText;
+		std::optional<Scintilla::Internal::LiteralPattern> _literalPattern;
 		std::shared_ptr<::WinUIEditor::RegexJob> _regexJob;
 		Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> RunRegexOperationAsync(::WinUIEditor::RegexRequest request, std::shared_ptr<::WinUIEditor::RegexJob> job);
 		Windows::Foundation::IAsyncActionWithProgress<uint64_t> StartUtf8LoadAsync(Windows::Storage::Streams::IInputStream stream, uint64_t byteLength, bool preserveUndo, int32_t undoToken);

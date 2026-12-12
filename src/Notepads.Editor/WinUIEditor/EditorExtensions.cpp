@@ -81,15 +81,47 @@ namespace winrt::WinUIEditor::implementation
 		return view->AutomationFindText(start, end, text, backward, ignoreCase);
 	}
 
+	com_array<WinUIEditor::EditorCopyRange> Editor::GetSelectionCopyRanges()
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
+		return view->GetSelectionCopyRanges();
+	}
+
 	WinUIEditor::EditorSearchResult Editor::FindLiteralSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start)
+	{
+		return FindDirectionalSlice(pattern, matchCase, wholeWord, start, -1);
+	}
+
+	WinUIEditor::EditorSearchResult Editor::FindDirectionalSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin)
 	{
 		auto view = _editor.get();
 		if (!view || view->IsFinalized()) throw_hresult(RO_E_CLOSED);
 		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
-		if (CodePage() != Scintilla::CpUtf8 || start < 0 || start > Length()) throw hresult_invalid_argument();
-		if (pattern.size() > ::WinUIEditor::MaximumRegexInput)
-			return ::WinUIEditor::StatusResult(WinUIEditor::EditorSearchStatus::ResourceLimit);
-		const auto [range, next] = view->FindLiteralSlice(start, to_string(pattern), matchCase, wholeWord);
+		if (CodePage() != Scintilla::CpUtf8 || start < 0 || start > Length() ||
+			(reverseOrigin != -1 && (reverseOrigin < start || reverseOrigin > Length()))) throw hresult_invalid_argument();
+		const auto flags = (matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
+			(wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
+		if (!_literalPattern || _literalPattern->flags != flags || _literalText != pattern)
+		{
+			if (pattern.size() > ::WinUIEditor::MaximumLiteralInput)
+				return ::WinUIEditor::StatusResult(WinUIEditor::EditorSearchStatus::ResourceLimit);
+			Scintilla::Internal::CaseFolderUnicode folder;
+			try {
+				_literalPattern.emplace(to_string(pattern), flags, folder);
+				_literalText = pattern;
+			} catch (std::bad_alloc const &) {
+				_literalPattern.reset();
+				_literalText.clear();
+				return ::WinUIEditor::StatusResult(WinUIEditor::EditorSearchStatus::ResourceLimit);
+			}
+		}
+		const auto [range, next] = view->FindLiteralSlice(start, *_literalPattern, reverseOrigin);
+		if (range.start >= 0 || next == (reverseOrigin >= 0 ? 0 : Length()))
+		{
+			_literalPattern.reset();
+			_literalText.clear();
+		}
 		auto result = ::WinUIEditor::StatusResult(range.start < 0 ? WinUIEditor::EditorSearchStatus::NotFound : WinUIEditor::EditorSearchStatus::Found);
 		result.Start = range.start < 0 ? next : range.start;
 		result.End = range.end;
@@ -182,7 +214,6 @@ namespace winrt::WinUIEditor::implementation
 		auto progress = co_await get_progress_token();
 		cancellation.callback([state]() noexcept { state->canceled.store(true); });
 		cancellation.enable_propagation(false);
-		_textLoadState = state;
 		auto operation = LoadUtf8OperationAsync(std::move(stream), byteLength, preserveUndo, std::move(state), nullptr, undoToken);
 		operation.Progress([progress](auto const &, uint64_t consumed) { progress(consumed); });
 		co_await operation;
@@ -208,8 +239,11 @@ namespace winrt::WinUIEditor::implementation
 					active.reset();
 			}
 		};
-		view->AcquireLexerChangeLease();
+		const auto policy = view->AcquireLexerChangeLease();
 		LoadingState loadingState{_textLoadState, state, ::GetCurrentThreadId(), view};
+		// Only advertise a pending load after its policy lease and cleanup
+		// are in place. Allocation failure must leave the view reusable.
+		_textLoadState = state;
 		auto uiThread = apartment_context();
 		auto progress = co_await get_progress_token();
 		// Snapshot live policy on the UI thread. In-place undo preservation

@@ -101,6 +101,7 @@ public:
 	virtual void SetLineCharactersWidth(Sci::Line line, CountWidths width) noexcept = 0;
 	[[nodiscard]] virtual Scintilla::LineCharacterIndexType LineCharacterIndex() const noexcept = 0;
 	[[nodiscard]] virtual int IndexReferences(Scintilla::LineCharacterIndexType index) const noexcept = 0;
+	virtual void InheritIndexReferences(const ILineVector &source) noexcept = 0;
 	virtual bool AllocateLineCharacterIndex(Scintilla::LineCharacterIndexType lineCharacterIndex, Sci::Line lines) = 0;
 	virtual bool ReleaseLineCharacterIndex(Scintilla::LineCharacterIndexType lineCharacterIndex) = 0;
 	[[nodiscard]] virtual Sci::Position IndexLineStart(Sci::Line line, Scintilla::LineCharacterIndexType lineCharacterIndex) const noexcept = 0;
@@ -321,6 +322,12 @@ public:
 	int IndexReferences(LineCharacterIndexType index) const noexcept override {
 		return index == LineCharacterIndexType::Utf16 ? startsUTF16.refCount : startsUTF32.refCount;
 	}
+	void InheritIndexReferences(const ILineVector &source) noexcept override {
+		if (startsUTF16.Active())
+			startsUTF16.refCount = std::max(1, source.IndexReferences(LineCharacterIndexType::Utf16));
+		if (startsUTF32.Active())
+			startsUTF32.refCount = std::max(1, source.IndexReferences(LineCharacterIndexType::Utf32));
+	}
 	bool AllocateLineCharacterIndex(LineCharacterIndexType lineCharacterIndex, Sci::Line lines) override {
 		const LineCharacterIndexType activeIndicesStart = activeIndices;
 		bool added32 = false;
@@ -344,13 +351,12 @@ public:
 	}
 	bool ReleaseLineCharacterIndex(LineCharacterIndexType lineCharacterIndex) override {
 		const LineCharacterIndexType activeIndicesStart = activeIndices;
-		if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf32)) {
-			startsUTF32.Release();
-		}
-		if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf16)) {
-			startsUTF16.Release();
-		}
-		SetActiveIndices();
+		// Destroying a peer may drop one reference during a leased read.
+		// Only write the shared active mask on the last release.
+		if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf32) && startsUTF32.Release())
+			SetActiveIndices();
+		if (FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf16) && startsUTF16.Release())
+			SetActiveIndices();
 		return activeIndicesStart != activeIndices;
 	}
 	[[nodiscard]] Sci::Position IndexLineStart(Sci::Line line, LineCharacterIndexType lineCharacterIndex) const noexcept override {
@@ -384,15 +390,24 @@ CellBuffer::~CellBuffer() noexcept = default;
 
 size_t CellBuffer::UndoMemoryUsage() const noexcept { return uh->MemoryUsage(); }
 
-void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check, Sci::Position undoToken) {
+void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check, Sci::Position undoToken, const ReplacementBounds *bounds) {
 	for (const auto index : { LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32 }) {
-		while (plv->IndexReferences(index) < previous.plv->IndexReferences(index))
+		// A worker only needs to build each active index once. Attached
+		// views own the references and may be released before publication.
+		if (FlagSet(previous.plv->LineCharacterIndex(), index) && !plv->IndexReferences(index))
 			AllocateLineCharacterIndex(index);
 	}
 	const auto previousLength = static_cast<size_t>(previous.Length());
 	const auto finalLength = static_cast<size_t>(Length());
 	if (finalLength > SIZE_MAX - previousLength) throw std::bad_alloc();
-	auto prepared = previous.uh->Clone(check, previousLength + finalLength);
+	auto payload = bounds ? static_cast<size_t>(bounds->oldEnd - bounds->start) +
+		static_cast<size_t>(bounds->newEnd - bounds->start) : previousLength + finalLength;
+	if (bounds && bounds->deltas) {
+		payload = 0;
+		for (const auto &edit : bounds->deltas->edits)
+			payload += edit.removed.size() + bounds->deltas->replacement.size();
+	}
+	auto prepared = previous.uh->Clone(check, payload);
 	prepared->BeginUndoAction();
 	bool startSequence = false;
 	const auto oldText = previous.AllView();
@@ -400,22 +415,44 @@ void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std:
 	// Split views avoid flattening either native gap buffer. Bounded actions
 	// retain scalar boundaries, including a scalar crossing the physical gap.
 	std::array<char, 65536> scratch;
-	auto append = [&](SplitView text, ActionType type) {
-		for (size_t offset = 0; offset < text.length;) {
+	auto append = [&](SplitView text, ActionType type, size_t start, size_t end, size_t position) {
+		for (size_t offset = start; offset < end;) {
 			if (check) check();
-			auto count = std::min(scratch.size(), text.length - offset);
+			auto count = std::min(scratch.size(), end - offset);
 			if (utf8Substance)
-				while (offset + count < text.length && count && UTF8IsTrailByte(text.CharAt(offset + count))) --count;
-			if (!count) count = std::min(scratch.size(), text.length - offset);
+				while (offset + count < end && count && UTF8IsTrailByte(text.CharAt(offset + count))) --count;
+			if (!count) count = std::min(scratch.size(), end - offset);
 			const auto firstCount = offset < text.length1 ? std::min(count, text.length1 - offset) : 0;
 			if (firstCount) memcpy(scratch.data(), text.segment1 + offset, firstCount);
 			if (count > firstCount) memcpy(scratch.data() + firstCount, text.segment2 + offset + firstCount, count - firstCount);
-			prepared->AppendAction(type, type == ActionType::remove ? 0 : offset, scratch.data(), count, startSequence);
+			prepared->AppendAction(type, type == ActionType::remove ? position : offset, scratch.data(), count, startSequence);
 			offset += count;
 		}
 	};
-	append(oldText, ActionType::remove);
-	append(newText, ActionType::insert);
+	if (bounds && bounds->deltas) {
+		for (const auto &edit : bounds->deltas->edits) {
+			if (check) check();
+			prepared->AppendAction(ActionType::remove, edit.position, edit.removed.data(), edit.removed.size(), startSequence);
+			const auto &replacement = bounds->deltas->replacement;
+			if (!replacement.empty())
+				prepared->AppendAction(ActionType::insert, edit.position, replacement.data(), replacement.size(), startSequence);
+		}
+	} else if (bounds) {
+		// Keep the two outer matches as independent edits so Scintilla
+		// places Undo/Redo at their true endpoints. Compress the interior.
+		const auto &b = *bounds;
+		append(oldText, ActionType::remove, b.start, b.oldFirstEnd, b.start);
+		append(newText, ActionType::insert, b.start, b.newFirstEnd, b.start);
+		if (b.oldFirstEnd < b.oldEnd) {
+			append(oldText, ActionType::remove, b.oldMiddle, b.oldLastStart, b.newMiddle);
+			append(newText, ActionType::insert, b.newMiddle, b.newLastStart, b.newMiddle);
+			append(oldText, ActionType::remove, b.oldLastStart, b.oldEnd, b.newLastStart);
+			append(newText, ActionType::insert, b.newLastStart, b.newEnd, b.newLastStart);
+		}
+	} else {
+		append(oldText, ActionType::remove, 0, oldText.length, 0);
+		append(newText, ActionType::insert, 0, newText.length, 0);
+	}
 	if (undoToken)
 		prepared->AppendAction(ActionType::container, undoToken, nullptr, 0, startSequence);
 	prepared->EndUndoAction();
@@ -425,6 +462,8 @@ void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std:
 }
 
 void CellBuffer::SwapContents(CellBuffer &other) noexcept {
+	// The owner thread knows which views still hold index references.
+	other.plv->InheritIndexReferences(*plv);
 	using std::swap;
 	swap(hasStyles, other.hasStyles);
 	swap(optionalStyles, other.optionalStyles);
@@ -518,7 +557,7 @@ SplitView CellBuffer::AllView() const noexcept {
 const char *CellBuffer::InsertString(Sci::Position position, const char *s, Sci::Position insertLength, bool &startSequence) {
 	// InsertString and DeleteChars are the bottleneck though which all changes occur
 	const char *data = s;
-	if (!readOnly) {
+	if (!IsReadOnly()) {
 		if (collectingUndo) {
 			// Save into the undo/redo stack, but only the characters - not the formatting
 			// This takes up about half load time
@@ -624,7 +663,7 @@ const char *CellBuffer::DeleteChars(Sci::Position position, Sci::Position delete
 	// InsertString and DeleteChars are the bottleneck though which all changes occur
 	PLATFORM_ASSERT(deleteLength > 0);
 	const char *data = nullptr;
-	if (!readOnly) {
+	if (!IsReadOnly()) {
 		if (collectingUndo) {
 			// Save into the undo/redo stack, but only the characters - not the formatting
 			// The gap would be moved to position anyway for the deletion so this doesn't cost extra
@@ -783,7 +822,7 @@ Sci::Line CellBuffer::LineFromPositionIndex(Sci::Position pos, LineCharacterInde
 }
 
 bool CellBuffer::IsReadOnly() const noexcept {
-	return readOnly;
+	return readOnly || IsReadLeaseActive();
 }
 
 void CellBuffer::SetReadOnly(bool set) noexcept {
@@ -819,7 +858,10 @@ bool CellBuffer::SetStyleStorage(bool enabled, bool optional) {
 #ifdef _DEBUG
 		if (enabled) CheckStyleAllocationForTesting(1);
 #endif
-		if (enabled) replacement.InsertValue(0, Length(), 0);
+		if (enabled) {
+			if (inlineCapacity) replacement.ReAllocate(inlineCapacity);
+			replacement.InsertValue(0, Length(), 0);
+		}
 	} catch (const std::bad_alloc &) {
 		if (!optional) throw;
 		optionalStyles = true;
@@ -970,6 +1012,65 @@ CountWidths CountCharacterWidthsUTF8(std::string_view sv) noexcept {
 	return cw;
 }
 
+}
+
+InlineEdits::InlineEdits() = default;
+InlineEdits::~InlineEdits() = default;
+
+void CellBuffer::ReserveInlineCapacity(Sci::Position extra) {
+	substance.ReserveInsertion(extra);
+	if (hasStyles) {
+		try {
+#ifdef _DEBUG
+			CheckStyleAllocationForTesting(2);
+#endif
+			style.ReserveInsertion(extra);
+		} catch (const std::bad_alloc &) {
+			if (!optionalStyles) throw;
+			DropOptionalStyles();
+		}
+	}
+}
+
+void CellBuffer::PrepareInlineHistory(InlineEdits &plan, const std::function<void()> &check) const {
+	// Only a branch edit can overwrite existing redo data. Keep the original
+	// available in that case. Appends normally need no history copy at all.
+	if (CanRedo()) {
+		size_t added = 0;
+		for (const auto &edit : plan.edits) added += edit.removed.size() + plan.replacement.size();
+		plan.history = uh->Clone(check, added);
+	}
+	plan.prepared = true;
+}
+
+void CellBuffer::AppendInlineHistory(const InlineEdits &plan) {
+	uh->BeginUndoAction();
+	bool startSequence = false;
+	for (const auto &edit : plan.edits) {
+		uh->AppendAction(ActionType::remove, edit.position, edit.removed.data(), edit.removed.size(), startSequence);
+		if (!plan.replacement.empty())
+			uh->AppendAction(ActionType::insert, edit.position, plan.replacement.data(), plan.replacement.size(), startSequence);
+	}
+	uh->EndUndoAction();
+}
+
+// Publication has reserved the maximum length (including rollback). These
+// scalar-aligned edits cannot add/remove a line or join a CR/LF pair.
+void CellBuffer::ApplyInlineBytes(Sci::Position position, std::string_view bytes, bool insert) noexcept {
+	const auto length = static_cast<Sci::Position>(bytes.size());
+	const auto line = plv->LineFromPosition(position);
+	if (insert) {
+		substance.InsertFromArray(position, bytes.data(), 0, length);
+		if (hasStyles) style.InsertValue(position, length, 0);
+	} else {
+		substance.DeleteRange(position, length, true);
+		if (hasStyles) style.DeleteRange(position, length, true);
+	}
+	plv->InsertText(line, insert ? length : -length);
+	if (MaintainingLineCharacterIndex()) {
+		const auto widths = CountCharacterWidthsUTF8(bytes);
+		plv->InsertCharacters(line, insert ? widths : -widths);
+	}
 }
 
 bool CellBuffer::MaintainingLineCharacterIndex() const noexcept {

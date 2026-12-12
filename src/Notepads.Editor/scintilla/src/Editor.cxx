@@ -5165,6 +5165,19 @@ bool Editor::CopyLineRange(SelectionText *ss, bool allowProtected) {
 	return false;
 }
 
+void Editor::ForEachCopyRange(const std::function<void(Sci::Position, Sci::Position, bool)> &visit) {
+	const bool rectangular = sel.selType == Selection::SelTypes::rectangle;
+	std::vector<SelectionRange> ranges = sel.RangesCopy();
+	if (rectangular)
+		std::sort(ranges.begin(), ranges.end());
+	for (size_t part = 0; part < ranges.size(); ++part) {
+		const bool more = part + 1 < ranges.size();
+		const bool separator = rectangular ?
+			(!more || DisplayFromPosition(ranges[part].Start()) != DisplayFromPosition(ranges[part + 1].Start())) : more;
+		visit(ranges[part].Start().Position(), ranges[part].End().Position(), separator);
+	}
+}
+
 void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {
 	if (sel.Empty()) {
 		if (allowLineCopy) {
@@ -5172,24 +5185,11 @@ void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {
 		}
 	} else {
 		std::string text;
-		std::vector<SelectionRange> rangesInOrder = sel.RangesCopy();
-		if (sel.selType == Selection::SelTypes::rectangle)
-			std::sort(rangesInOrder.begin(), rangesInOrder.end());
-		const bool rectangular = sel.selType == Selection::SelTypes::rectangle;
-		const std::string_view separator = rectangular ? pdoc->EOLString() : copySeparator;
-		for (size_t part = 0; part < rangesInOrder.size(); part++) {
-			text.append(RangeText(rangesInOrder[part].Start().Position(), rangesInOrder[part].End().Position()));
-			bool nextRow = true;
-			if (rectangular && part + 1 < rangesInOrder.size()) {
-				const auto current = DisplayFromPosition(rangesInOrder[part].Start());
-				const auto next = DisplayFromPosition(rangesInOrder[part + 1].Start());
-				nextRow = current != next;
-			}
-			if ((rectangular && nextRow) || (!rectangular && part < rangesInOrder.size() - 1)) {
-				// Append unless simple selection or last part of multiple selection
-				text.append(separator);
-			}
-		}
+		const std::string_view separator = sel.selType == Selection::SelTypes::rectangle ? pdoc->EOLString() : copySeparator;
+		ForEachCopyRange([&](Sci::Position start, Sci::Position end, bool appendSeparator) {
+			text.append(RangeText(start, end));
+			if (appendSeparator) text.append(separator);
+		});
 		ss->Copy(text, pdoc->dbcsCodePage,
 			vs.styles[StyleDefault].characterSet, sel.IsRectangular(), sel.selType == Selection::SelTypes::lines);
 	}

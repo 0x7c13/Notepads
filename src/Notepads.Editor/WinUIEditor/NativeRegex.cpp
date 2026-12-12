@@ -5,6 +5,7 @@
 
 #include "pch.h"
 #include "NativeRegex.h"
+#include "Helpers.h"
 #include "RegexReplacement.h"
 #include <list>
 
@@ -224,6 +225,117 @@ namespace WinUIEditor
 		auto status = Interruption();
 		if (status != Status::Found) throw RegexFailure{status};
 	}
+	// Keep original word boundaries. Delay construction of a second document
+	// until we know this is not a bounded incremental transaction.
+	winrt::WinUIEditor::EditorSearchResult ReplaceAllLiteral(Scintilla::Internal::Document const &document, SplitText source,
+		Scintilla::Internal::Selection &selection, Scintilla::Internal::InlineEdits &plan,
+		Scintilla::Internal::ReplacementBounds &bounds, RegexRequest const &request, RegexJob const &job,
+		std::function<void(std::string_view)> const &emit)
+	{
+		auto result = StatusResult(Status::NotFound);
+		if (request.pattern.empty()) return result;
+		plan.replacement = Scintilla::Internal::Document::TransformLineEnds(winrt::to_string(request.replacement), Scintilla::EndOfLine::Cr);
+		const auto &replacement = plan.replacement;
+		const auto flags = (request.matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
+			(request.wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
+		Scintilla::Internal::CaseFolderUnicode folder;
+		const Scintilla::Internal::LiteralPattern pattern(winrt::to_string(request.pattern), flags, folder);
+		Scintilla::Internal::SelectionPosition top(bounds.originalTop);
+		Sci::Position cursor = 0, length = 0;
+		int64_t delta = 0, emitted = 0;
+		bool streaming = false;
+		size_t changed = 0;
+		// Bound synchronous notifications and the amount of text which must
+		// be reversible without allocation during publication.
+		const size_t maxEdits = source.Length() < 1024 * 1024 ? 32 : 128;
+		constexpr size_t maxJournalEdits = 4096;
+		constexpr size_t byteBudget = 128 * 1024;
+		auto stream = [&](int64_t start, int64_t end) {
+			EmitRange(source, emitted, start, job, emit);
+			emit(replacement);
+			emitted = end;
+		};
+		auto beginStream = [&]() {
+			int64_t shift = 0;
+			for (const auto &edit : plan.edits) {
+				const auto start = edit.position - shift;
+				stream(start, start + static_cast<int64_t>(edit.removed.size()));
+				shift += static_cast<int64_t>(replacement.size()) - static_cast<int64_t>(edit.removed.size());
+			}
+			streaming = true;
+		};
+		while (cursor < source.Length())
+		{
+			job.Check();
+			const auto [found, next] = document.FindLiteralSlice(cursor, 0, pattern, length, folder, false);
+			if (found < 0) {
+				cursor = next;
+				continue;
+			}
+			if (length <= 0) throw RegexFailure{Status::Failed};
+			const auto position = static_cast<Sci::Position>(found + delta);
+			delta += static_cast<int64_t>(replacement.size()) - length;
+			if (source.Length() + delta > INT32_MAX) throw RegexFailure{Status::ResourceLimit};
+			const auto inserted = static_cast<Sci::Position>(replacement.size());
+			if (!result.MatchCount) {
+				bounds.start = found;
+				bounds.oldFirstEnd = found + length;
+				bounds.newFirstEnd = position + inserted;
+				bounds.oldMiddle = bounds.oldFirstEnd;
+				bounds.newMiddle = bounds.newFirstEnd;
+			} else if (!inserted && bounds.oldMiddle == bounds.oldFirstEnd) {
+				// Undo coalesces consecutive deletes at the same position. Keep
+				// the first untouched gap outside the compressed middle.
+				if (found == bounds.oldFirstEnd) bounds.oldFirstEnd = found + length;
+				bounds.oldMiddle = found == bounds.oldEnd ? bounds.oldFirstEnd : found;
+				bounds.newMiddle = position;
+			}
+			bounds.oldLastStart = found;
+			bounds.newLastStart = position;
+			bounds.oldEnd = found + length;
+			bounds.newEnd = position + inserted;
+			if (!streaming) {
+				changed += static_cast<size_t>(length) + replacement.size();
+				if (plan.edits.size() == maxJournalEdits || changed > byteBudget ||
+					(plan.edits.size() >= maxEdits && changed * 8 > static_cast<size_t>(source.Length())))
+					beginStream();
+			}
+			if (streaming) stream(found, found + length);
+			else {
+				std::string removed(static_cast<size_t>(length), '\0');
+				document.GetCharRange(removed.data(), found, length);
+				plan.edits.push_back({position, std::move(removed)});
+			}
+			selection.MovePositions(false, position, length);
+			const bool afterMatch = top.Position() >= position + length;
+			top.MoveForInsertDelete(false, position, length, false);
+			if (inserted) {
+				selection.MovePositions(true, position, inserted);
+				top.MoveForInsertDelete(true, position, inserted, afterMatch);
+			}
+			cursor = found + length;
+			result = {Status::Found, found, cursor, result.MatchCount + 1, 0, -1};
+		}
+		if (!result.MatchCount) return result;
+		bounds.mappedTop = top.Position();
+		if (!streaming) {
+			// Even if line structure or notification count requires a shadow
+			// document, a complete bounded list still permits a delta journal.
+			plan.finalLength = static_cast<Sci::Position>(source.Length() + delta);
+			if (plan.edits.size() <= maxEdits) {
+				const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage() : 0;
+				if (!HasMemoryHeadroom(branch + changed + 1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
+				if (document.PrepareInlineEdits(plan, [&]() {
+					job.Check();
+					if (!HasMemoryHeadroom(1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
+				})) return result;
+			}
+			beginStream();
+		}
+		EmitRange(source, emitted, source.Length(), job, emit);
+		return result;
+	}
+
 	winrt::WinUIEditor::EditorSearchResult RunRegex(SplitText source, RegexRequest const &request,
 		RegexJob const &job, std::function<void(std::string_view)> const &emit)
 	{

@@ -10,6 +10,7 @@
 
 #ifndef CELLBUFFER_H
 #define CELLBUFFER_H
+#include <atomic>
 #include <functional>
 
 namespace Scintilla::Internal {
@@ -35,6 +36,31 @@ public:
 
 class UndoHistory;
 class ChangeHistory;
+
+// A bounded group of single-line UTF-8 edits. Positions refer to the state
+// immediately before each edit, not to a growth-dependent live gap pointer.
+struct InlineEdits;
+struct ReplacementBounds {
+	const InlineEdits *deltas{};
+	Sci::Position start{}, oldFirstEnd{}, newFirstEnd{}, oldLastStart{}, newLastStart{}, oldEnd{}, newEnd{};
+	Sci::Position oldMiddle{}, newMiddle{};
+	Sci::Position originalTop{}, mappedTop{};
+};
+
+struct InlineEdits {
+	struct Edit {
+		Sci::Position position;
+		std::string removed;
+	};
+	std::vector<Edit> edits;
+	std::string replacement;
+	Sci::Position peakLength{};
+	Sci::Position finalLength{};
+	bool prepared{};
+	std::unique_ptr<UndoHistory> history;
+	InlineEdits();
+	~InlineEdits();
+};
 
 /**
  * The line vector contains information about each of the lines in a cell buffer.
@@ -117,7 +143,9 @@ private:
 	SplitVector<char> substance;
 	SplitVector<char> style;
 	bool readOnly;
-	bool readLease{};
+	// Leases belong to this document, never to swapped candidate contents.
+	std::atomic<unsigned int> readLease{0};
+	Sci::Position inlineCapacity{};
 	bool utf8Substance;
 	Scintilla::LineEndType utf8LineEnds;
 
@@ -137,6 +165,11 @@ private:
 	void BasicInsertString(Sci::Position position, const char *s, Sci::Position insertLength);
 	void BasicDeleteChars(Sci::Position position, Sci::Position deleteLength);
 	void DropOptionalStyles() noexcept;
+	friend class Document;
+	void ReserveInlineCapacity(Sci::Position extra);
+	void PrepareInlineHistory(InlineEdits &plan, const std::function<void()> &check) const;
+	void AppendInlineHistory(const InlineEdits &plan);
+	void ApplyInlineBytes(Sci::Position position, std::string_view bytes, bool insert) noexcept;
 
 public:
 
@@ -147,7 +180,7 @@ public:
 	CellBuffer &operator=(const CellBuffer &) = delete;
 	CellBuffer &operator=(CellBuffer &&) = delete;
 	~CellBuffer() noexcept;
-	void PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check = {}, Sci::Position undoToken = 0);
+	void PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check = {}, Sci::Position undoToken = 0, const ReplacementBounds *bounds = nullptr);
 	size_t UndoMemoryUsage() const noexcept;
 	void SwapContents(CellBuffer &other) noexcept;
 
@@ -192,8 +225,13 @@ public:
 
 	[[nodiscard]] bool IsReadOnly() const noexcept;
 	void SetReadOnly(bool set) noexcept;
-	void SetReadLease(bool value) noexcept { readLease = value; }
-	[[nodiscard]] bool IsReadLeaseActive() const noexcept { return readLease; }
+	void SetReadLease(bool acquire) noexcept {
+		if (acquire) readLease.fetch_add(1, std::memory_order_relaxed);
+		else readLease.fetch_sub(1, std::memory_order_acq_rel);
+	}
+	[[nodiscard]] unsigned int ReadLeaseCount() const noexcept { return readLease.load(std::memory_order_acquire); }
+	[[nodiscard]] bool IsReadLeaseActive() const noexcept { return ReadLeaseCount() != 0; }
+	[[nodiscard]] bool ConfiguredReadOnly() const noexcept { return readOnly; }
 	[[nodiscard]] bool IsLarge() const noexcept;
 	[[nodiscard]] bool HasStyles() const noexcept;
 	[[nodiscard]] bool StyleStorageIsOptional() const noexcept { return optionalStyles; }

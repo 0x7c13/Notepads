@@ -28,6 +28,15 @@ public:
 };
 
 class Document;
+
+// Owned by the search operation. No document bytes or case folder are retained.
+struct LiteralPattern {
+	std::string bytes;
+	FindOption flags;
+	std::string folded;
+	size_t probe{};
+	LiteralPattern(std::string text, FindOption options, CaseFolder &folder);
+};
 class LineMarkers;
 class LineLevels;
 class LineState;
@@ -366,6 +375,7 @@ public:
 
 private:
 	std::atomic<int> refCount;
+	std::weak_ptr<const void> lexerPolicyLease;
 	CellBuffer cb;
 	CharClassify charClass;
 	CharacterCategoryMap charMap;
@@ -486,6 +496,8 @@ public:
 	Sci::Position Redo();
 	bool CanUndo() const noexcept { return cb.CanUndo(); }
 	bool CanRedo() const noexcept { return cb.CanRedo(); }
+	// StartUndo/StartRedo only count steps, without advancing the history.
+	int HistorySteps(bool redo) noexcept { return redo ? cb.StartRedo() : cb.StartUndo(); }
 	void DeleteUndoHistory() noexcept { cb.DeleteUndoHistory(); }
 	bool SetUndoCollection(bool collectUndo) noexcept {
 		return cb.SetUndoCollection(collectUndo);
@@ -606,8 +618,20 @@ public:
 	}
 	bool StyleStorageFailed() const noexcept { return cb.StyleStorageFailed(); }
 	void PrepareWholeDocumentReplacement(Document &replacement, Sci::Position undoToken = 0) const;
-	void SetReadLease(bool value) noexcept { cb.SetReadLease(value); }
-	void PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check) const;
+	void SetReadLease(bool acquire) noexcept { cb.SetReadLease(acquire); }
+	unsigned int ReadLeaseCount() const noexcept { return cb.ReadLeaseCount(); }
+	bool ConfiguredReadOnly() const noexcept { return cb.ConfiguredReadOnly(); }
+	// UI-thread acquisition, arbitrary-thread retirement. A load may change
+	// the view's document before it releases the original policy snapshot.
+	std::shared_ptr<const void> HoldLexerPolicy() {
+		auto token = lexerPolicyLease.lock();
+		if (!token) lexerPolicyLease = token = std::make_shared<char>();
+		return token;
+	}
+	bool LexerPolicyHeld() const noexcept { return !lexerPolicyLease.expired(); }
+	bool PrepareInlineEdits(InlineEdits &plan, const std::function<void()> &check) const;
+	void PublishInlineEdits(InlineEdits &plan);
+	void PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check, const ReplacementBounds *bounds = nullptr) const;
 	SplitView AllView() const noexcept { return cb.AllView(); }
 	size_t UndoMemoryUsage() const noexcept { return cb.UndoMemoryUsage(); }
 	void SwapPreparedContents(Document &replacement) noexcept;
@@ -626,6 +650,14 @@ public:
 	void SetCaseFolder(std::unique_ptr<CaseFolder> pcf_) noexcept;
 	// candidateEnd optionally bounds forward literal match starts, not match ends.
 	Sci::Position FindText(Sci::Position minPos, Sci::Position maxPos, const char *search, Scintilla::FindOption flags, Sci::Position *length, Sci::Position candidateEnd = -1);
+	// The caller owns the case folder and a stable document for the slice.
+	std::pair<Sci::Position, Sci::Position> FindLiteralSlice(Sci::Position cursor, Sci::Position origin,
+		const LiteralPattern &pattern, Sci::Position &length, CaseFolder &folder, bool previous) const;
+private:
+	Sci::Position FindLiteral(Sci::Position minPos, Sci::Position maxPos, const char *search, Scintilla::FindOption flags,
+		Sci::Position *length, Sci::Position candidateEnd, CaseFolder *folder, Sci::Position reverseLimit = -1,
+		Sci::Position *resume = nullptr, const LiteralPattern *prepared = nullptr) const;
+public:
 	const char *SubstituteByPosition(const char *text, Sci::Position *length);
 	Scintilla::LineCharacterIndexType LineCharacterIndex() const noexcept;
 	void AllocateLineCharacterIndex(Scintilla::LineCharacterIndexType lineCharacterIndex);

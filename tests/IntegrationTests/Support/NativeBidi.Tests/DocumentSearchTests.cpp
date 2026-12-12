@@ -526,6 +526,140 @@ size_t CheckDocumentSearchBounds() {
             }
         }
     }
+    {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "\xf0\x9f\x98\x80" "ab");
+        Sci::Position length = 2;
+        require(document.FindText(1, 0, "ab", FindOption::MatchCase, &length) < 0,
+            "Reverse endpoints aligned to the same scalar leave no candidates.");
+    }
+    // Both directions must advance past cheap mismatches even for long
+    // patterns, while a comparison crossing a slice stays eligible.
+    for (const auto flags : {FindOption::None, FindOption::MatchCase, FindOption::WholeWord}) {
+        for (const bool previous : {false, true}) {
+            CaseFolderUnicode folder;
+            Document document(DocumentOption::Default);
+            document.SetDBCSCodePage(CpUtf8);
+            document.SetCaseFolder(std::make_unique<CaseFolderUnicode>());
+            const std::string sliceText = std::string(32765, ' ') + " Stra\xc3\x9f" "e " + std::string(32765, ' ');
+            document.InsertString(0, sliceText);
+            const Sci::Position origin = previous ? document.Length() : 0;
+            for (const std::string &query : {std::string("Stra\xc3\x9f" "e"), std::string("STRASSE"), std::string(32768, 'y')}) {
+                auto expectedLength = static_cast<Sci::Position>(query.size());
+                const auto expected = document.FindText(origin, previous ? 0 : document.Length(), query.data(), flags, &expectedLength);
+                const LiteralPattern prepared(query, flags, folder);
+                Sci::Position cursor = origin;
+                int calls = 0;
+                for (;;) {
+                    Sci::Position length = 0;
+                    const auto [found, next] = document.FindLiteralSlice(cursor, origin, prepared, length, folder, previous);
+                    require(++calls <= 4, "Long, unrelated literals must not degenerate into pattern-sized allocations per few bytes.");
+                    if (found >= 0 || next == (previous ? 0 : document.Length())) {
+                        require(found == expected && (found < 0 || length == expectedLength), "Directional slices match Scintilla across a byte boundary.");
+                        break;
+                    }
+                    require(previous ? next < cursor : next > cursor, "A search slice must advance.");
+                    cursor = next;
+                }
+            }
+        }
+    }
+    {
+        // ASCII tail rejection must stop at a variable-width Unicode fold.
+        CaseFolderUnicode folder;
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, std::string(64, 'a') + "\xc3\x9f" + std::string(64, 'a'));
+        LiteralPattern pattern(std::string(16, 'a') + "SS", FindOption::None, folder);
+        for (bool previous : {false, true}) {
+            const auto origin = previous ? document.Length() : 0;
+            Sci::Position length = 0;
+            const auto hit = document.FindLiteralSlice(origin, origin, pattern, length, folder, previous);
+            require(hit.first == 48 && length == 18, "ASCII fast rejection skipped a Unicode match.");
+        }
+    }
+    // Simulate failure both at the history tip and while replacing a redo branch.
+    for (bool branch : {false, true}) {
+        struct Fault final : DocWatcher {
+            int remaining = 3;
+            bool aborted = false;
+            void NotifyModified(Document *, DocModification change, void *) override {
+                if (FlagSet(change.modificationType, ModificationFlags::DeleteText | ModificationFlags::InsertText) &&
+                    --remaining == 0) throw std::bad_alloc();
+            }
+            void NotifyTransactionAborted(Document *, void *) noexcept override { aborted = true; }
+            void NotifyModifyAttempt(Document *, void *) override {}
+            void NotifySavePoint(Document *, void *, bool) override {}
+            void NotifyDeleted(Document *, void *) noexcept override {}
+            void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
+            void NotifyErrorOccurred(Document *, void *, Scintilla::Status) override {}
+            void NotifyGroupCompleted(Document *, void *) noexcept override {}
+        } watcher;
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "cat\rcat!"sv);
+        document.SetSavePoint();
+        document.TentativeStart();
+        document.InsertString(8, std::string(1024, 'q'));
+        document.TentativeUndo();
+        if (branch) {
+            document.InsertString(8, "z"sv);
+            document.Undo();
+        }
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+        document.DecorationSetCurrentIndicator(8);
+        document.DecorationFillRange(0, 5, 3);
+        const auto originalUndo = document.UndoCurrent();
+        document.AddWatcher(&watcher, nullptr);
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.replacement = "foxes";
+        plan.edits = {{0, "cat"}, {6, "cat"}};
+        require(document.PrepareInlineEdits(plan, [] {}), "Two simple edits should be incremental.");
+        bool failed = false;
+        try { document.PublishInlineEdits(plan); }
+        catch (const std::bad_alloc &) { failed = true; }
+        document.RemoveWatcher(&watcher, nullptr);
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        std::string restored(document.Length(), '\0');
+        document.GetCharRange(restored.data(), 0, document.Length());
+        require(failed && watcher.aborted && restored == "cat\rcat!" && document.LineStart(1) == 4 &&
+            document.UndoCurrent() == originalUndo && document.IsSavePoint() && document.CanRedo() == branch &&
+            document.decorations->ValueAt(8, 0) == 5 && document.decorations->End(8, 0) == 3,
+            "Failed sparse publication changed text, decoration, line, save point or history.");
+        if (branch) {
+            document.Redo();
+            require(document.Length() == 9 && document.CharAt(8) == 'z', "Rollback lost the redo tail.");
+        } else {
+            document.Undo();
+            document.Redo();
+            require(document.Length() == 8 && document.CharAt(0) == 'c' && document.CharAt(7) == '!',
+                "Rollback must restore the active scrap cursor after abandoned tentative input.");
+        }
+    }
+#ifdef _DEBUG
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "cat"sv);
+        document.SetStyleStorage(true);
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.replacement = "kitten";
+        plan.edits = {{0, "cat"}};
+        require(document.PrepareInlineEdits(plan, [] {}), "Optional styles allow inline growth.");
+        FailStyleAllocationForTesting(2);
+        document.PublishInlineEdits(plan);
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        require(document.Length() == 6 && document.CharAt(0) == 'k' && document.StyleStorageFailed() &&
+            !document.HasStyleStorage(), "A failed optional style allocation must preserve the text edit.");
+    }
+#endif
     // Candidate limits constrain starts only: matches and whole-word checks
     // retain the complete document range, including across the buffer gap.
     for (const auto haystack : {"a\0b a\0b"sv, " prefix prefixX PREFIX "sv, "\xc3\x9f SS ss "sv, "\xe4\xb8\xad\xe6\x96\x87 x"sv}) {

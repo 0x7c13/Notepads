@@ -106,11 +106,12 @@ namespace winrt::WinUIEditor::implementation
 					if (pending.size() == BlockBytes) Flush(false, job);
 				}
 			}
-			void Prepare(Scintilla::Internal::Document const &source, ::WinUIEditor::RegexJob const &job)
+			void Prepare(Scintilla::Internal::Document const &source, ::WinUIEditor::RegexJob const &job,
+				const Scintilla::Internal::ReplacementBounds *bounds)
 			{
 				Flush(true, job);
 				auto check = [&]() { job.Check(); CheckMemory(1024 * 1024); };
-				source.PrepareLeasedReplacement(*document, check);
+				source.PrepareLeasedReplacement(*document, check, bounds);
 				contraction = Scintilla::Internal::ContractionStateCreate(source.IsLarge());
 				contraction->InsertLines(0, source.LinesTotal() - 1);
 				auto view = Split(source.AllView());
@@ -178,6 +179,25 @@ namespace winrt::WinUIEditor::implementation
 		CompleteRegexAsync(operation, RunRegexOperationAsync(std::move(request), std::move(job)));
 		return operation.as<SearchOperation>();
 	}
+	Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> Editor::ReplaceAllLiteralAsync(
+		hstring const &pattern, bool matchCase, bool wholeWord, hstring const &replacement)
+	{
+		auto job = std::make_shared<::WinUIEditor::RegexJob>();
+		// Literal scans are cancellable at each bounded slice, without ICU's timeout.
+		job->deadline = std::chrono::steady_clock::time_point::max();
+		auto operation = make_self<RegexOperation>(job);
+		if (pattern.size() > ::WinUIEditor::MaximumLiteralInput)
+		{
+			operation->Finish(::WinUIEditor::StatusResult(Status::ResourceLimit));
+			return operation.as<SearchOperation>();
+		}
+		::WinUIEditor::RegexRequest request{std::wstring(pattern), std::wstring(replacement), matchCase};
+		request.replace = request.replaceAll = request.literal = true;
+		request.wholeWord = wholeWord;
+		CompleteRegexAsync(operation, RunRegexOperationAsync(std::move(request), std::move(job)));
+		return operation.as<SearchOperation>();
+	}
+
 	Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> Editor::RunRegexOperationAsync(
 		::WinUIEditor::RegexRequest request, std::shared_ptr<::WinUIEditor::RegexJob> job)
 	{
@@ -190,8 +210,8 @@ namespace winrt::WinUIEditor::implementation
 		if (CodePage() != Scintilla::CpUtf8 || request.origin < 0 || request.origin > Length() ||
 			request.excludedEmpty < -1 || request.excludedEmpty > Length()) throw hresult_invalid_argument();
 		if (request.replace && (ReadOnly() || !view->IsEnabled())) { result.Status = Status::ReadOnly; co_return result; }
+		const auto policy = view->AcquireLexerChangeLease();
 		_regexJob = job;
-		view->AcquireLexerChangeLease();
 		struct ActiveJob
 		{
 			std::shared_ptr<::WinUIEditor::RegexJob> &active;
@@ -226,6 +246,13 @@ namespace winrt::WinUIEditor::implementation
 		auto const &document = view->LeasedDocument();
 		if (document.LengthNoExcept() > INT32_MAX) { result.Status = Status::ResourceLimit; co_return result; }
 		auto source = Split(document.AllView());
+		std::optional<Scintilla::Internal::Selection> mappedSelection;
+		Scintilla::Internal::InlineEdits edits;
+		Scintilla::Internal::ReplacementBounds bounds;
+		if (request.literal) {
+			mappedSelection = view->CopySelectionState();
+			bounds.originalTop = view->TopDocumentPosition();
+		}
 		std::shared_ptr<::WinUIEditor::NativeDocumentJournal> journal;
 		if (request.replaceAll) journal = view->PrepareJournalReplacement();
 		struct JournalPreparation
@@ -243,7 +270,7 @@ namespace winrt::WinUIEditor::implementation
 		try
 		{
 			ComScope com;
-			result = ::WinUIEditor::RunRegex(source, request, *job, [&](auto bytes)
+			const auto emit = [&](std::string_view bytes)
 			{
 				if (!request.replaceAll)
 				{
@@ -252,12 +279,22 @@ namespace winrt::WinUIEditor::implementation
 				}
 				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
 				candidate->Emit(bytes, *job);
-			});
+			};
+			result = request.literal ? ::WinUIEditor::ReplaceAllLiteral(document, source, *mappedSelection, edits, bounds, request, *job, emit) :
+				::WinUIEditor::RunRegex(source, request, *job, emit);
 			if (request.replaceAll && result.Status == Status::Found)
 			{
-				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
-				candidate->Prepare(document, *job);
-				if (journal) journal->StageReplacement(candidate->document->AllView(), [&]() { job->Check(); });
+				if (!edits.prepared) {
+					if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions);
+					if (request.literal && edits.edits.size() == result.MatchCount) bounds.deltas = &edits;
+					candidate->Prepare(document, *job, request.literal ? &bounds : nullptr);
+				}
+				if (journal) {
+					const auto check = [&]() { job->Check(); };
+					if (request.literal && edits.edits.size() == result.MatchCount)
+						journal->StageInline(edits, check);
+					else journal->StageReplacement(candidate->document->AllView(), check);
+				}
 			}
 		}
 		catch (::WinUIEditor::RegexFailure const &failure) { result.Status = failure.status; result.ErrorOffset = failure.offset; }
@@ -276,7 +313,9 @@ namespace winrt::WinUIEditor::implementation
 			else if (request.replace && !view->IsEnabled()) result.Status = Status::ReadOnly;
 			if (request.replaceAll && result.Status == Status::Found)
 			{
-				view->PublishPreparedReplacement(*candidate->document, candidate->previousText.data(), std::move(candidate->contraction), true);
+				if (edits.prepared) view->PublishInlineEdits(edits);
+				else view->PublishPreparedReplacement(*candidate->document, candidate->previousText.data(), std::move(candidate->contraction), true,
+					mappedSelection ? &*mappedSelection : nullptr, bounds);
 				committed = true;
 				if (journal) journal->CommitReplacement();
 				result.Revision = view->DocumentRevision();
@@ -306,6 +345,11 @@ namespace winrt::WinUIEditor::implementation
 			result.Status = disconnected ? Status::Canceled :
 				(error.code() == RO_E_CLOSED && view->IsFinalized() ?
 					(!committed && job->canceled.load() ? Status::Canceled : Status::Stale) : Status::Failed);
+		}
+		catch (std::bad_alloc const &)
+		{
+			if (GetCurrentThreadId() != owningThreadId) std::terminate();
+			result.Status = Status::ResourceLimit;
 		}
 		catch (...)
 		{

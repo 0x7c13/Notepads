@@ -231,7 +231,6 @@ namespace winrt::WinUIEditor::implementation
 		auto progress = co_await get_progress_token();
 		cancellation.callback([state]() noexcept { state->canceled.store(true); });
 		cancellation.enable_propagation(false);
-		_textLoadState = state;
 		auto operation = LoadUtf8OperationAsync(std::move(stream), length, false, state, std::move(checkpoint));
 		operation.Progress([progress](auto const &, uint64_t consumed) { progress(consumed); });
 		co_await operation;

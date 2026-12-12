@@ -8,6 +8,9 @@
 // Copyright 2013 by Neil Hodgson <neilh@scintilla.org>
 // The License.txt file describes the conditions under which this software may be distributed.
 
+// Modifications Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
+// See LICENSE.txt in the project root for the Notepads modifications.
+
 #include <cassert>
 #include <cstring>
 
@@ -615,24 +618,29 @@ class CaseConverter final : public ICaseConverter {
 	CharacterToConversion characterToConversion;
 	// The parallel arrays
 	std::vector<int> characters;
+	// Each entry gives the first mapping in or after a 256-code-point
+	// page. Most Unicode pages have no case conversions at all.
+	std::vector<size_t> pageStarts;
+	const char *latin1[256]{};
 	std::vector<ConversionString> conversions;
 
 public:
-	CaseConverter() noexcept = default;
-	[[nodiscard]] bool Initialised() const noexcept {
-		return !characters.empty();
+	explicit CaseConverter(CaseConversion conversion) {
+		SetupConversions(conversion);
 	}
 	void Add(int character, std::string_view conversion_) {
 		characterToConversion.emplace_back(character, conversion_);
 	}
 	const char *Find(int character) {
-		const std::vector<int>::iterator it = std::lower_bound(characters.begin(), characters.end(), character);
-		if (it == characters.end())
-			return nullptr;
-		else if (*it == character)
-			return conversions[it - characters.begin()].conversion;
-		else
-			return nullptr;
+		if (static_cast<unsigned int>(character) < std::size(latin1)) return latin1[character];
+		const auto page = static_cast<unsigned int>(character) >> 8;
+		if (page + 1 >= pageStarts.size()) return nullptr;
+		const auto begin = pageStarts[page];
+		const auto end = pageStarts[page + 1];
+		if (begin == end) return nullptr;
+		const auto last = characters.begin() + end;
+		const auto it = std::lower_bound(characters.begin() + begin, last, character);
+		return it != last && *it == character ? conversions[it - characters.begin()].conversion : nullptr;
 	}
 	size_t CaseConvertString(char *converted, size_t sizeConverted, const char *mixed, size_t lenMixed) override {
 		size_t lenConverted = 0;
@@ -685,14 +693,18 @@ public:
 			characters.push_back(chConv.character);
 			conversions.push_back(chConv.conversion);
 		}
+		for (size_t i = 0; i < characters.size(); ++i) {
+			const auto page = static_cast<unsigned int>(characters[i]) >> 8;
+			if (page >= pageStarts.size()) pageStarts.resize(page + 1, i);
+			if (!page && !latin1[characters[i]]) latin1[characters[i]] = conversions[i].conversion;
+		}
+		pageStarts.push_back(characters.size());
 		// Empty the original calculated data completely
 		CharacterToConversion().swap(characterToConversion);
 	}
 	void AddSymmetric(CaseConversion conversion, int lower, int upper);
 	void SetupConversions(CaseConversion conversion);
 };
-
-CaseConverter caseConvList[3];
 
 void CaseConverter::AddSymmetric(CaseConversion conversion, int lower, int upper) {
 	const int character = (conversion == CaseConversion::upper) ? lower : upper;
@@ -764,13 +776,14 @@ void CaseConverter::SetupConversions(CaseConversion conversion) {
 }
 
 CaseConverter *ConverterForConversion(CaseConversion conversion) {
+	// A background replacement and the UI may perform the first fold
+	// concurrently. Publish only fully initialized, immutable tables.
+	static CaseConverter converters[] = {
+		CaseConverter(CaseConversion::fold), CaseConverter(CaseConversion::upper), CaseConverter(CaseConversion::lower)
+	};
 	const unsigned index = static_cast<unsigned>(conversion);
-	assert(index < std::size(caseConvList));
-	CaseConverter *pCaseConv = &caseConvList[index];
-	if (!pCaseConv->Initialised()) {
-		pCaseConv->SetupConversions(conversion);
-	}
-	return pCaseConv;
+	assert(index < std::size(converters));
+	return &converters[index];
 }
 
 }

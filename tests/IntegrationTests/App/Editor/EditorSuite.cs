@@ -203,6 +203,13 @@ internal static partial class EditorSuite
                 log.AppendLine($"PASS: native regex allocation observation; document={documentBytes} bytes, managed delta={peakManaged - managedBefore}, app memory delta={peakNative - nativeBefore}. This is not a maximum-size or frame-rate claim.");
                 return;
             }
+            if (arguments == "--literal-performance")
+            {
+                await MeasureLiteralPerformanceAsync(core, log);
+                core.Dispose();
+                log.AppendLine("PASS: literal search and replacement observations.");
+                return;
+            }
             if (arguments == "--search")
             {
                 await CheckSearchBehaviorAsync(core);
@@ -2144,8 +2151,218 @@ internal static partial class EditorSuite
         finally { ApplicationPreferences.EditorDefaultTabIndents = previousIndent; }
     }
 
+    private static async Task CheckLiteralSearchSlicesAsync(TextEditorCore core)
+    {
+        var native = ((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        var query = new SearchContext("abcd", matchCase: true);
+        foreach (var previous in new[] { false, true })
+        {
+            var text = new string('x', 32766) + "abcd" + new string('z', 32766);
+            core.SetText(text);
+            var origin = previous ? text.Length : 0;
+            core.SetTextSelectionPosition(origin, origin);
+            var match = await core.FindAsync(query, previous, true);
+            Check(match.Status == WinUIEditor.EditorSearchStatus.Found && match.Start == 32766 && match.End == 32770,
+                "A literal match may straddle either direction's candidate boundary.");
+            core.SetTextSelectionPosition(32768, 32768);
+            Check((await core.FindAsync(query, previous, true)).Status == WinUIEditor.EditorSearchStatus.NotFound,
+                "A sliced match cannot cross the original search limit.");
+        }
+
+        var large = new string('a', 1024 * 1024);
+        core.SetText(large);
+        core.SetTextSelectionPosition(0, 0);
+        var missing = new SearchContext(new string('a', 127) + "b");
+        var pending = core.ReplaceAsync(missing, "z");
+        Check(!pending.IsCompleted, "A long unsuccessful literal scan must yield to the dispatcher.");
+        core.SetTextSelectionPosition(1, 1);
+        Check((await pending).Status == WinUIEditor.EditorSearchStatus.Stale && native.CurrentPos == 1,
+            "Selection changes invalidate a suspended replacement.");
+        foreach (var all in new[] { false, true })
+        {
+            using var cancellation = new System.Threading.CancellationTokenSource();
+            var revision = native.DocumentRevision;
+            var task = all ? core.ReplaceAllAsync(new SearchContext("a"), "aa", cancellation.Token) :
+                core.FindAsync(missing, false, true, cancellation.Token);
+            Check(!task.IsCompleted, "Large literal searches and replacements must return control before completion.");
+            cancellation.Cancel();
+            try { Check((await task).Status == WinUIEditor.EditorSearchStatus.Canceled, "A canceled literal operation cannot publish."); }
+            catch (OperationCanceledException) { }
+            Check(native.DocumentRevision == revision && !native.ReadOnly && native.CurrentPos == 1,
+                "Cancellation drains the read lease without publishing a partial edit.");
+        }
+
+        core.SetText("cat foo");
+        native.SetSel(7, 4);
+        await core.ReplaceAllAsync(new SearchContext("cat"), "kitten");
+        Check(native.Anchor == 10 && native.CurrentPos == 7, "Literal replacement maps a reversed selection past the edit.");
+
+        core.Undo();
+        Check(native.CurrentPos == 3 && core.GetText() == "cat foo", "Undo ends at the first original match.");
+        core.Redo();
+        Check(native.CurrentPos == 6 && core.GetText() == "kitten foo", "Redo ends at the last replacement.");
+
+        var longPattern = new string('x', 32769);
+        core.SetText(longPattern + " tail");
+        native.SetSel(0, 0);
+        Check((await core.FindAsync(new SearchContext(longPattern), false, true)).Status == WinUIEditor.EditorSearchStatus.Found,
+            "Ordinary find does not inherit the 32K regex limit.");
+        Check((await core.ReplaceAllAsync(new SearchContext(longPattern), "y")).MatchCount == 1 && core.GetText() == "y tail",
+            "A long ordinary pattern also works for replace-all.");
+
+        core.SetText(large + "cat");
+        var fenced = core.ReplaceAllAsync(new SearchContext("cat"), "dog");
+        using (core.AcquireInputDisable()) { }
+        try { Check((await fenced).Status != WinUIEditor.EditorSearchStatus.Found, "Transient disables cancel staged edits."); }
+        catch (OperationCanceledException) { }
+        Equal(large + "cat", core.GetText(), "No stale replacement published after re-enable.");
+
+        var oldWrap = core.TextWrapping;
+        core.TextWrapping = TextWrapping.NoWrap;
+        var middle = string.Concat(System.Linq.Enumerable.Repeat(new string('q', 127) + "\r", 10000));
+        var journalFile = await ApplicationData.Current.LocalFolder.CreateFileAsync("sparse-" + Guid.NewGuid().ToString("N") + ".npj");
+        try
+        {
+            core.SetText("cat\r" + middle + "cat tail");
+            native.StartJournal(journalFile.Path, 0);
+            native.SetSel(128004, 128004);
+            native.FirstVisibleLine = 800;
+            var top = native.FirstVisibleLine;
+            using var before = native.AcquireJournalCheckpoint();
+            await before.FlushAsync();
+            var sparse = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "kitten");
+            Check(sparse.MatchCount == 2 && top > 0 && native.FirstVisibleLine == top && native.CurrentPos == 128007,
+                "Sparse edits keep the viewport and map selections across the first edit.");
+            using var after = native.AcquireJournalCheckpoint();
+            await after.FlushAsync();
+            Check(after.CommittedSequence == before.CommittedSequence + 1 &&
+                after.CommittedByteLength - before.CommittedByteLength < 1024,
+                "Sparse replacements journal one group without untouched bytes.");
+            var expected = "kitten\r" + middle + "kitten tail";
+            Equal(expected, core.GetText(), "Sparse replacement content.");
+            var baseline = Encoding.UTF8.GetBytes("cat\r" + middle + "cat tail");
+            var recovered = new WinUIEditor.EditorBaseControl();
+            using (var stream = await CreateUtf8StreamAsync(baseline))
+            using (var input = stream.GetInputStreamAt(0))
+                await recovered.Editor.RestoreUtf8Async(input, (ulong)baseline.Length, after);
+            Equal(expected, recovered.Editor.GetText(recovered.Editor.Length + 1), "One delta group replays both distant edits.");
+            GC.KeepAlive(recovered);
+            core.Undo();
+            Check(native.CurrentPos == 3 && core.GetText() == "cat\r" + middle + "cat tail", "One undo restores distant edits.");
+            core.Redo();
+            Check(native.CurrentPos == middle.Length + 13 && core.GetText() == "kitten\r" + middle + "kitten tail",
+                "Redo stops before untouched trailing text.");
+        }
+        finally
+        {
+            await native.StopJournalAsync();
+            await journalFile.DeleteAsync();
+        }
+        var dense = string.Concat(System.Linq.Enumerable.Repeat("cat x\r", 2000));
+        core.SetText(dense);
+        native.SetSel(6000, 6000);
+        native.FirstVisibleLine = 800;
+        var denseTop = native.FirstVisibleLine;
+        Check((await core.ReplaceAllAsync(new SearchContext("cat"), "dog")).MatchCount == 2000 &&
+            denseTop > 0 && native.FirstVisibleLine == denseTop && core.GetText() == dense.Replace("cat", "dog"),
+            "Dense publication preserves the viewport.");
+        core.Undo();
+        Check(core.GetText() == dense && native.CurrentPos == 3, "Dense undo preserves the first match endpoint.");
+        core.Redo();
+        Check(native.CurrentPos == dense.Length - 3, "Dense redo stops before the untouched suffix.");
+        foreach (var prefix in new[] { "", "catcat" })
+        {
+            core.SetText(prefix + dense);
+            Check((await core.ReplaceAllAsync(new SearchContext("cat"), "")).MatchCount == (ulong)(2000 + prefix.Length / 3),
+                "Dense deletion counts adjacent and separated matches.");
+            Equal(dense.Replace("cat", ""), core.GetText(), "Dense deletion preserves gaps.");
+            core.Undo();
+            Check(core.GetText() == prefix + dense && native.CurrentPos == prefix.Length + 3,
+                "Undo coalesces initial adjacent deletes, without consuming the first gap.");
+            core.Redo();
+            Check(native.CurrentPos == 1999 * 3 && core.GetText() == dense.Replace("cat", ""),
+                "Redo stops at the last deletion.");
+        }
+        var lines = string.Concat(System.Linq.Enumerable.Repeat("cat\r", 2000));
+        core.SetText(lines);
+        native.FirstVisibleLine = 800;
+        var firstLine = native.FirstVisibleLine;
+        Check((await core.ReplaceAllAsync(new SearchContext("cat\r"), "dog\r")).MatchCount == 2000 &&
+            native.FirstVisibleLine == firstLine, "A match ending exactly at the top line must not scroll up.");
+        // Above the UI edit budget, a complete sparse list can still
+        // supply a compact undo record and recovery frames.
+        var block = "cat" + new string('z', 2045) + "\r";
+        var scattered = string.Concat(System.Linq.Enumerable.Repeat(block, 129));
+        core.SetText(scattered);
+        var countBefore = native.UndoActions;
+        Check((await core.ReplaceAllAsync(new SearchContext("cat"), "dog")).MatchCount == 129 &&
+            native.UndoActions - countBefore == 258, "Sparse shadow publication retains individual changes for undo.");
+        core.Undo();
+        Equal(scattered, core.GetText(), "Sparse shadow undo restores distant matches.");
+        core.TextWrapping = oldWrap;
+
+        core.SetText("ﬀ ff");
+        Check((await core.ReplaceAllAsync(new SearchContext("ff"), "z")).MatchCount == 2,
+            "A three-byte ligature folds to a two-byte query.");
+        Equal("z z", core.GetText(), "Folded edits must remove the original UTF-8 byte lengths.");
+        core.Undo();
+        Equal("ﬀ ff", core.GetText(), "Undo restores a width-changing folded match.");
+        core.SetText("ß SS ssx");
+        var replaced = await core.ReplaceAllAsync(new SearchContext("SS", matchWholeWord: true), "$1\\n\r\nΩ");
+        Check(replaced.Status == WinUIEditor.EditorSearchStatus.Found && replaced.MatchCount == 2,
+            "Literal replace-all uses Scintilla's variable-length folding and word classes.");
+        Equal("$1\\n\rΩ $1\\n\rΩ ssx", core.GetText(), "Literal replacements preserve dollar signs and slashes and normalize CRLF.");
+        core.Undo();
+        Equal("ß SS ssx", core.GetText(), "A staged replacement has one undo record.");
+
+        foreach (var (selected, expected) in new[] {
+            (new string(' ', 16383) + "😀Ω\0z", "😀Ω z"),
+            (new string('x', 1999) + new string(' ', 32768) + "y", new string('x', 1999) + " "),
+            (new string('x', 1999) + new string(' ', 32768), new string('x', 1999)),
+            (new string('\u2003', 16384), string.Empty),
+            (large, new string('a', 2000)) })
+        {
+            core.SetText(selected);
+            core.SelectAll();
+            Equal(expected, await core.ReadWebSearchTextAsync(), "Bounded web selection follows Trim, NUL and Unicode boundaries.");
+        }
+        core.SetText(new string(' ', 65536) + "late");
+        core.SelectAll();
+        var capture = core.CaptureOwnerCommandAdmission;
+        try
+        {
+            var active = true;
+            core.CaptureOwnerCommandAdmission = () => () => active;
+            var deferred = core.ReadWebSearchTextAsync();
+            Check(!deferred.IsCompleted, "A long leading blank selection yields before scanning to its end.");
+            active = false;
+            Check(await deferred == null, "A revoked web command does not dispatch a stale selection.");
+        }
+        finally { core.CaptureOwnerCommandAdmission = capture; }
+        var acrossFence = core.ReadWebSearchTextAsync();
+        using (core.AcquireInputDisable()) { }
+        Check(await acrossFence == null, "A transient core input fence revokes a deferred web search.");
+        core.SetText(large);
+        var acrossDisable = core.FindAsync(missing, false, true);
+        using (core.AcquireInputDisable()) { }
+        Check((await acrossDisable).Status == WinUIEditor.EditorSearchStatus.Stale, "A re-enabled editor cannot publish a pre-disable search.");
+        core.SetText("cat\rdog");
+        native.SetSel(4, 7);
+        native.AddSelection(3, 0);
+        native.SetCopySeparator("|");
+        try { Equal(core.GetSelectedText().Trim(), await core.ReadWebSearchTextAsync(), "Web search keeps native multiple selection order."); }
+        finally { native.SetCopySeparator(string.Empty); native.SetSel(0, 0); }
+        native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+        native.RectangularSelectionAnchor = 1;
+        native.RectangularSelectionCaret = 6;
+        Equal(core.GetSelectedText().Trim(), await core.ReadWebSearchTextAsync(), "Web search keeps rectangular row separators.");
+        native.SelectionMode = WinUIEditor.SelectionMode.Stream;
+        native.SetSel(0, 0);
+    }
+
     private static async Task CheckSearchBehaviorAsync(TextEditorCore core)
     {
+        await CheckLiteralSearchSlicesAsync(core);
         WriteDiagnostic("Search behavior: preparing case-sensitive text");
         var caseSensitive = new SearchContext("TEST", matchCase: true);
         core.SetText("test TEST tester test_value");

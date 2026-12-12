@@ -682,6 +682,23 @@ namespace WinUIEditor
 		_replacementSequence = _sequence + 1;
 		_replacementOldLength = _document->Length();
 	}
+	void NativeDocumentJournal::StageInline(const Scintilla::Internal::InlineEdits &plan, std::function<void()> const &check)
+	{
+		_replacementNewLength = plan.finalLength;
+		_file->AppendCancellable(JournalFrameKind::Begin, _replacementSequence, 0, 0, 0, {}, check);
+		_replacementStaged = true;
+		for (const auto &edit : plan.edits) {
+			check();
+			_file->AppendCancellable(JournalFrameKind::Delete, _replacementSequence, edit.position, edit.removed.size(), 0, {}, check);
+			for (size_t offset = 0; offset < plan.replacement.size();) {
+				const auto count = std::min(size_t{ChunkLength}, plan.replacement.size() - offset);
+				_file->AppendCancellable(JournalFrameKind::Insert, _replacementSequence, edit.position + offset, count, 0,
+					{plan.replacement.data() + offset, count}, check);
+				offset += count;
+			}
+		}
+		_file->WaitForQueueDrain(check);
+	}
 	void NativeDocumentJournal::StageReplacement(Scintilla::Internal::SplitView text, std::function<void()> const &check)
 	{
 		_replacementNewLength = text.length;

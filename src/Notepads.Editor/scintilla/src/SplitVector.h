@@ -84,6 +84,8 @@ public:
 		growSize = growSize_;
 	}
 
+	void ReserveInsertion(ptrdiff_t additional) { RoomFor(additional); }
+
 	/// Reallocate the storage for the buffer to be newSize and
 	/// copy existing contents to the new buffer.
 	/// Must not be used to decrease the size of the buffer.
@@ -255,12 +257,12 @@ public:
 	/// Delete a range from the buffer.
 	/// Deleting positions outside the current range fails.
 	/// Cannot be noexcept as vector::shrink_to_fit may be called and it may throw.
-	void DeleteRange(ptrdiff_t position, ptrdiff_t deleteLength) {
+	void DeleteRange(ptrdiff_t position, ptrdiff_t deleteLength, bool retainStorage = false) {
 		PLATFORM_ASSERT((position >= 0) && (position + deleteLength <= lengthBody));
 		if ((position < 0) || ((position + deleteLength) > lengthBody)) {
 			return;
 		}
-		if ((position == 0) && (deleteLength == lengthBody)) {
+		if (!retainStorage && (position == 0) && (deleteLength == lengthBody)) {
 			// Full deallocation returns storage and is faster
 			Init();
 		} else if (deleteLength > 0) {
