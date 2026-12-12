@@ -30,6 +30,9 @@ public sealed partial class TextEditorCore
             return new(SearchResult(EditorSearchStatus.ResourceLimit), rows, false);
         var revision = Native.DocumentRevision;
         var watch = Stopwatch.StartNew();
+        cancellation.ThrowIfCancellationRequested();
+        using var literal = context.UseRegex ? null :
+            await Native.CreateLiteralSearchAsync(context.SearchText, context.MatchCase, context.MatchWholeWord, false).AsTask(cancellation);
         long lastYield = -8;
         long position = 0;
         long excludedEmpty = -1;
@@ -52,9 +55,8 @@ public sealed partial class TextEditorCore
             }
             else
             {
-                // Native bounds candidate starts and comparison work, while a match
-                // may cross the slice boundary. It preserves target/selection state.
-                match = Native.FindLiteralSlice(context.SearchText, context.MatchCase, context.MatchWholeWord, position);
+                // Keep partial matches across yields, including folds spanning the slice.
+                match = literal.Next(position, position == 0);
                 if (match.Status == EditorSearchStatus.NotFound && match.Start < Native.Length)
                 {
                     position = match.Start;

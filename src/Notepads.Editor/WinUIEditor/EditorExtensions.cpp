@@ -88,6 +88,87 @@ namespace winrt::WinUIEditor::implementation
 		return view->GetSelectionCopyRanges();
 	}
 
+	static WinUIEditor::EditorSearchResult LiteralResult(com_ptr<EditorBaseControl> const &view,
+		const Scintilla::Internal::Range &range, Sci::Position next)
+	{
+		auto result = ::WinUIEditor::StatusResult(range.start < 0 ? WinUIEditor::EditorSearchStatus::NotFound : WinUIEditor::EditorSearchStatus::Found);
+		result.Start = range.start < 0 ? next : range.start;
+		result.End = range.end;
+		result.Revision = view->DocumentRevision();
+		result.SelectionRevision = view->SelectionRevision();
+		return result;
+	}
+
+	// A suspended Find All and a concurrent Find Next must never share a cursor.
+	struct LiteralSearchSession : implements<LiteralSearchSession, WinUIEditor::IEditorLiteralSearch, Windows::Foundation::IClosable>
+	{
+		const DWORD thread = GetCurrentThreadId();
+		weak_ref<EditorBaseControl> owner;
+		const uint64_t revision, attachment;
+		const int64_t length;
+		const bool previous;
+		int64_t expected = -1, origin = -1;
+		std::optional<Scintilla::Internal::LiteralSearch> search;
+
+		LiteralSearchSession(com_ptr<EditorBaseControl> const &view, int64_t size, bool reverse) :
+			owner(view->get_weak()), revision(view->DocumentRevision()), attachment(view->DocumentAttachmentGeneration()),
+			length(size), previous(reverse) {}
+
+		void Prepare(hstring const &pattern, Scintilla::FindOption flags)
+		{
+			if (pattern.size() > ::WinUIEditor::MaximumLiteralInput) return;
+			Scintilla::Internal::CaseFolderUnicode folder;
+			try {
+				search.emplace(to_string(pattern), flags, folder, previous);
+			} catch (std::bad_alloc const &) {
+				// Next reports the same resource limit as the position-based API.
+			}
+		}
+
+		WinUIEditor::EditorSearchResult Next(int64_t start, bool singleSlice)
+		{
+			if (thread != GetCurrentThreadId()) throw_hresult(RPC_E_WRONG_THREAD);
+			auto view = owner.get();
+			if (!view || view->IsFinalized()) throw_hresult(RO_E_CLOSED);
+			if (view->DocumentRevision() != revision || view->DocumentAttachmentGeneration() != attachment ||
+				view->PublicWndProc(Scintilla::Message::GetCodePage, 0, 0) != Scintilla::CpUtf8)
+				return ::WinUIEditor::StatusResult(WinUIEditor::EditorSearchStatus::Stale);
+			if (!search) return ::WinUIEditor::StatusResult(WinUIEditor::EditorSearchStatus::ResourceLimit);
+			if (start < 0 || start > length) throw hresult_invalid_argument();
+			if (previous && start != expected) origin = start;
+			const auto [range, next] = view->FindLiteralSlice(start, search->pattern, origin, singleSlice, &*search);
+			expected = range.start < 0 ? next : -1;
+			return LiteralResult(view, range, next);
+		}
+
+		void Close()
+		{
+			if (thread != GetCurrentThreadId()) throw_hresult(RPC_E_WRONG_THREAD);
+			search.reset();
+			owner = nullptr;
+		}
+	};
+
+	Windows::Foundation::IAsyncOperation<WinUIEditor::IEditorLiteralSearch> Editor::CreateLiteralSearchAsync(hstring pattern, bool matchCase, bool wholeWord, bool previous)
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
+		if (CodePage() != Scintilla::CpUtf8) throw hresult_invalid_argument();
+		const auto flags = (matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
+			(wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
+		auto session = make_self<LiteralSearchSession>(view, Length(), previous);
+		view = nullptr;
+		// Only immutable query data is prepared off-thread. The weak owner
+		// and document versions are checked on the UI thread in Next.
+		if (pattern.size() > 32768 && pattern.size() <= ::WinUIEditor::MaximumLiteralInput) {
+			auto cancellation = co_await get_cancellation_token();
+			co_await resume_background();
+			if (cancellation()) throw hresult_canceled();
+		}
+		session->Prepare(pattern, flags);
+		co_return session.as<WinUIEditor::IEditorLiteralSearch>();
+	}
+
 	WinUIEditor::EditorSearchResult Editor::FindLiteralSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start)
 	{
 		// Find All must yield after its first bounded scan so that a
@@ -131,12 +212,7 @@ namespace winrt::WinUIEditor::implementation
 			_literalPattern.reset();
 			_literalText.clear();
 		}
-		auto result = ::WinUIEditor::StatusResult(range.start < 0 ? WinUIEditor::EditorSearchStatus::NotFound : WinUIEditor::EditorSearchStatus::Found);
-		result.Start = range.start < 0 ? next : range.start;
-		result.End = range.end;
-		result.Revision = view->DocumentRevision();
-		result.SelectionRevision = view->SelectionRevision();
-		return result;
+		return LiteralResult(view, range, next);
 	}
 
 	Windows::Storage::Streams::IBuffer Editor::ReadUtf8Range(int64_t offset, int32_t maxBytes)

@@ -8631,7 +8631,7 @@ namespace Scintilla::Internal {
 	}
 
 	std::pair<Range, Sci::Position> ScintillaWinUI::FindLiteralSlice(Sci::Position start,
-		const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice) {
+		const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice, LiteralSearch *stream) {
 		CaseFolderUnicode folder;
 		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
 		const bool previous = reverseOrigin >= 0;
@@ -8639,7 +8639,8 @@ namespace Scintilla::Internal {
 		auto cursor = start;
 		do {
 			Sci::Position length{};
-			const auto [found, next] = pdoc->FindLiteralSlice(cursor, reverseOrigin, pattern, length, folder, previous);
+			const auto [found, next] = stream ? stream->Next(*pdoc, cursor, reverseOrigin, length, folder) :
+				pdoc->FindLiteralSlice(cursor, reverseOrigin, pattern, length, folder, previous);
 			if (found >= 0) return {Range(found, found + length), next};
 			cursor = next;
 		} while (!singleSlice && cursor != end && std::abs(cursor - start) < 512 * 1024 && std::chrono::steady_clock::now() < until);

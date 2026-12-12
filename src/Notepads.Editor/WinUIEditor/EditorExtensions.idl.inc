@@ -44,3 +44,4 @@
 		EditorSearchResult FindDirectionalSlice(String pattern, Boolean matchCase, Boolean wholeWord, Int64 start, Int64 reverseOrigin);
 		Windows.Foundation.IAsyncOperation<EditorSearchResult> ReplaceAllLiteralAsync(String pattern, Boolean matchCase, Boolean wholeWord, String replacement);
 		EditorCopyRange[] GetSelectionCopyRanges();
+		Windows.Foundation.IAsyncOperation<IEditorLiteralSearch> CreateLiteralSearchAsync(String pattern, Boolean matchCase, Boolean wholeWord, Boolean previous);

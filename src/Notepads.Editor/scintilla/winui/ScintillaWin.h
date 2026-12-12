@@ -181,7 +181,7 @@ namespace Scintilla::Internal {
 		Sci::Position AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept;
 		std::wstring AutomationText(Sci::Position start, Sci::Position end) const;
 		std::wstring DecodeDocumentText(std::string_view text) const;
-		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice);
+		std::pair<Range, Sci::Position> FindLiteralSlice(Sci::Position start, const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice, LiteralSearch *stream);
 		std::pair<Sci::Line, Sci::Line> AutomationVisibleDisplayRows();
 		std::vector<Range> AutomationVisibleLineRanges();
 		std::vector<PRectangle> AutomationRangeRectangles(Sci::Position start, Sci::Position end, bool *clipped = nullptr);

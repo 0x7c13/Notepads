@@ -2568,6 +2568,209 @@ LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder 
 	}
 }
 
+LiteralSearch::LiteralSearch(std::string text, FindOption options, CaseFolder &folder, bool previous_) :
+	previous(previous_), pattern(std::move(text), options, folder) {
+	const std::string_view key = pattern.folded.empty() ? pattern.bytes : pattern.folded;
+	// Short needles have a fixed comparison bound and need no extra storage.
+	if (key.size() < 16) return;
+	if (key.size() > UINT32_MAX) throw std::bad_alloc();
+	prefix.resize(key.size());
+	if (!pattern.folded.empty()) widths.resize(key.size());
+	const auto at = [&](size_t i) { return key[previous ? key.size() - 1 - i : i]; };
+	for (size_t i = 1, k = 0; i < key.size(); ++i) {
+		while (k && at(i) != at(k)) k = prefix[k - 1];
+		if (at(i) == at(k)) ++k;
+		prefix[i] = static_cast<uint32_t>(k);
+	}
+	// On a mismatch, a border expecting the very same byte will fail
+	// too. Skip these chains (e.g. a million 'a's followed by 'b').
+	// The last entry is used after a full match and must stay intact.
+	for (size_t i = 1; i < key.size(); ++i) {
+		const auto k = prefix[i - 1];
+		if (k && at(i) == at(k)) prefix[i - 1] = prefix[k - 1];
+	}
+	if (!pattern.folded.empty()) {
+		asciiShift.fill(static_cast<uint8_t>(std::min<size_t>(255, key.size())));
+		for (size_t i = std::min<size_t>(255, key.size() - 1); i; --i) {
+			const auto ch = static_cast<unsigned char>(at(key.size() - 1 - i));
+			if (ch < asciiShift.size()) asciiShift[ch] = static_cast<uint8_t>(i);
+		}
+	} else if (!previous) {
+		// Only used for a bulk skip, never to drive a per-candidate loop.
+		std::array<uint32_t, 256> counts{};
+		for (const unsigned char ch : key) ++counts[ch];
+		for (size_t i = 1; i < key.size(); ++i) {
+			if (counts[static_cast<unsigned char>(key[i])] < counts[static_cast<unsigned char>(key[filter])])
+				filter = i;
+		}
+	}
+}
+
+std::pair<Sci::Position, Sci::Position> LiteralSearch::Next(const Document &document, Sci::Position cursor,
+	Sci::Position origin, Sci::Position &length, CaseFolder &folder) {
+	if (prefix.empty()) return document.FindLiteralSlice(cursor, origin, pattern, length, folder, previous);
+	const auto view = document.AllView();
+	const auto end = previous ? 0 : document.LengthNoExcept();
+	// Compare before aligning: a seek into a multi-byte scalar may
+	// round to the continuation even though it starts a new search.
+	const bool continuing = cursor == continuation;
+	if (!continuing) matched = slot = filled = sourceBytes = 0;
+	continuation = -1;
+	cursor = document.MovePositionOutsideChar(cursor, previous ? -1 : 1, false);
+	if (cursor == end) return {-1, end};
+	constexpr Sci::Position span = 32 * 1024;
+	const auto limit = previous ? document.MovePositionOutsideChar(cursor - std::min(span, cursor), 1, false) :
+		document.MovePositionOutsideChar(cursor + std::min(span, end - cursor), -1, false);
+	const bool word = FlagSet(pattern.flags, FindOption::WholeWord);
+	const bool wordStart = FlagSet(pattern.flags, FindOption::WordStart);
+	const std::string_view key = pattern.folded.empty() ? pattern.bytes : pattern.folded;
+	const auto at = [&](size_t i) { return key[previous ? key.size() - 1 - i : i]; };
+	// KMP failure links retain overlapping candidates even when a full
+	// match fails a word boundary or starts/ends inside a case expansion.
+	const auto advance = [&](char ch) {
+		while (matched && ch != at(matched)) matched = prefix[matched - 1];
+		if (ch == at(matched)) ++matched;
+		if (matched != key.size()) return false;
+		matched = prefix.back();
+		return true;
+	};
+	if (pattern.folded.empty()) {
+		length = static_cast<Sci::Position>(key.size());
+		if (!previous && !matched) {
+			// Both probes must occur for a match. Search at most once per
+			// block for each, then switch to streaming even on dense hits.
+			for (const auto offset : {size_t{0}, filter}) {
+				const auto candidates = std::min(limit - cursor, end - cursor - length + 1);
+				if (candidates <= 0) return {-1, end};
+				const auto hit = SplitFindChar(view, cursor + offset, candidates, static_cast<unsigned char>(key[offset]));
+				if (hit < 0) return {-1, limit};
+				cursor = hit - static_cast<Sci::Position>(offset);
+				if (!filter) break;
+			}
+			// Sparse starts favour memchr. Charge both candidate visits and
+			// suffix comparisons against bytes skipped, then fall back to KMP
+			// before dense prefixes can amplify the work. Never read a suffix
+			// beyond this block here: KMP handles every cross-block candidate.
+			const auto base = cursor;
+			size_t cost = 0;
+			while (limit - cursor >= length && cost <= static_cast<size_t>(cursor - base) + 128) {
+				const auto hit = SplitFindChar(view, cursor, limit - cursor, static_cast<unsigned char>(key.front()));
+				if (hit < 0) return {-1, limit};
+				cursor = hit;
+				if (limit - cursor < length) break;
+				cost += 8;
+				if (view.CharAt(cursor + length - 1) == key.back() &&
+					SplitMatch(view, cursor + 1, key.substr(1), cost) &&
+					document.MatchesWordOptions(word, wordStart, cursor, length))
+					return {cursor, limit};
+				++cursor;
+			}
+		}
+		while (cursor != limit) {
+			const auto ch = view.CharAt(previous ? --cursor : cursor++);
+			if (advance(ch)) {
+				const auto start = previous ? cursor : cursor - length;
+				if (document.MatchesWordOptions(word, wordStart, start, length)) return {start, limit};
+			}
+		}
+	} else {
+		// Only probe after a full block. Re-scanning an entire ASCII run
+		// after each hit would penalise dense Find All / Replace All.
+		const auto block = static_cast<size_t>(previous ? cursor - limit : limit - cursor);
+		if (continuing && key.size() <= block / 2) {
+			const auto data = view.ContiguousData(std::min(cursor, limit), block);
+			if (data && ASCIIPrefixLength({data, block}) == block) {
+				const auto absent = [&](char ch) {
+					const auto upper = MakeUpperCase(ch);
+					return !std::memchr(data, ch, block) && (upper == ch || !std::memchr(data, upper, block));
+				};
+				if (!matched && absent(at(0))) {
+					continuation = limit;
+					return {-1, limit};
+				}
+				if (absent(at(key.size() - 1))) {
+					// No hit can end here. Only the last m-1 bytes can
+					// participate in a match crossing the next boundary.
+					matched = slot = filled = sourceBytes = 0;
+					const auto tail = static_cast<Sci::Position>(key.size() - 1);
+					cursor = previous ? limit + tail : limit - tail;
+				} else if (!matched && !filled) {
+					// Skip impossible starts using the last byte, then resume
+					// KMP at the first plausible one. Leave the trailing partial
+					// candidate to KMP so matches can still cross the slice.
+					const auto last = static_cast<unsigned char>(at(key.size() - 1));
+					size_t skipped = 0;
+					while (block - skipped >= key.size()) {
+						const auto offset = previous ? block - skipped - key.size() : skipped + key.size() - 1;
+						const auto ch = static_cast<unsigned char>(MakeLowerCase(data[offset]));
+						if (ch == last && MakeLowerCase(data[previous ? block - 1 - skipped : skipped]) == at(0))
+							break;
+						skipped += asciiShift[ch];
+					}
+					cursor += previous ? -static_cast<Sci::Position>(skipped) : static_cast<Sci::Position>(skipped);
+				}
+			}
+		}
+		// Fold a source scalar once, reversing both scalar order and folded
+		// byte order for Find Previous. The rolling window maps a full key
+		// back to source bytes without re-folding a potentially huge prefix.
+		while (previous ? cursor > limit : cursor < limit) {
+			auto start = previous ? cursor - 1 : cursor;
+			if (previous && UTF8IsTrailByte(view.CharAt(start))) start = document.NextPosition(cursor, -1);
+			const auto lead = static_cast<unsigned char>(view.CharAt(start));
+			char folded[UTF8MaxBytes * 4 + 1];
+			size_t count = 1;
+			int width = 1;
+			if (UTF8IsAscii(lead)) {
+				folded[0] = MakeLowerCase(lead);
+				if (!filled) {
+					// ASCII source offsets are exact until the first non-ASCII
+					// scalar. Avoid ring traffic on plain text.
+					cursor = previous ? start : start + 1;
+					if (advance(folded[0])) {
+						length = static_cast<Sci::Position>(key.size());
+						const auto position = previous ? cursor : cursor - length;
+						if (document.MatchesWordOptions(word, wordStart, position, length)) return {position, limit};
+					}
+					continue;
+				}
+			} else {
+				if (!filled && matched) {
+					std::fill_n(widths.begin(), matched, uint8_t{1});
+					filled = slot = sourceBytes = matched;
+				}
+				char bytes[UTF8MaxBytes]{static_cast<char>(lead)};
+				const int expected = static_cast<int>(std::min<Sci::Position>(UTF8BytesOfLead[lead], (previous ? cursor : limit) - start));
+				for (int b = 1; b < expected; ++b) bytes[b] = view.CharAt(start + b);
+				width = UTF8Classify(bytes, expected) & UTF8MaskWidth;
+				count = folder.Fold(folded, sizeof(folded), bytes, width);
+			}
+			cursor = previous ? start : start + width;
+			// A match can only begin at a scalar boundary. If no match
+			// is in flight, a mismatching expansion needs no offset entries.
+			if (!matched && !filled && count && folded[previous ? count - 1 : 0] != at(0)) continue;
+			for (size_t i = 0; i < count; ++i) {
+				const auto ch = folded[previous ? count - 1 - i : i];
+				if (filled == key.size()) sourceBytes -= widths[slot];
+				else ++filled;
+				widths[slot] = static_cast<uint8_t>(i ? 0 : width);
+				if (!i) sourceBytes += width;
+				if (++slot == key.size()) slot = 0;
+				if (advance(ch) && i + 1 == count && widths[slot]) {
+					length = static_cast<Sci::Position>(sourceBytes);
+					const auto position = previous ? cursor : cursor - length;
+					if (document.MatchesWordOptions(word, wordStart, position, length)) return {position, limit};
+				}
+			}
+			// Once all candidates fail, no offsets from this scalar can
+			// contribute to a future hit. Re-enable the ASCII path.
+			if (!matched) filled = slot = sourceBytes = 0;
+		}
+	}
+	continuation = limit;
+	return {-1, limit};
+}
+
 std::pair<Sci::Position, Sci::Position> Document::FindLiteralSlice(Sci::Position cursor, Sci::Position origin,
 	const LiteralPattern &pattern, Sci::Position &length, CaseFolder &folder, bool previous) const {
 	const Sci::Position end = previous ? 0 : LengthNoExcept();

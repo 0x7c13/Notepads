@@ -107,8 +107,8 @@ namespace winrt::WinUIEditor::implementation
 		std::wstring DecodeDocumentText(std::string_view text) { return _scintilla->DecodeDocumentText(text); }
 		Scintilla::Internal::Range AutomationFindText(int64_t start, int64_t end, std::wstring_view text, bool backward, bool ignoreCase)
 		{ return _scintilla->AutomationFindText(static_cast<Sci::Position>(start), static_cast<Sci::Position>(end), text, backward, ignoreCase); }
-		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, const Scintilla::Internal::LiteralPattern &pattern, int64_t reverseOrigin, bool singleSlice)
-		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), pattern, static_cast<Sci::Position>(reverseOrigin), singleSlice); }
+		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, const Scintilla::Internal::LiteralPattern &pattern, int64_t reverseOrigin, bool singleSlice, Scintilla::Internal::LiteralSearch *stream = nullptr)
+		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), pattern, static_cast<Sci::Position>(reverseOrigin), singleSlice, stream); }
 		com_array<WinUIEditor::EditorCopyRange> GetSelectionCopyRanges()
 		{
 			std::vector<WinUIEditor::EditorCopyRange> ranges;

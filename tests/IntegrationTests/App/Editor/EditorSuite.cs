@@ -2192,6 +2192,16 @@ internal static partial class EditorSuite
                 "Cancellation drains the read lease without publishing a partial edit.");
         }
 
+        using (var cancellation = new System.Threading.CancellationTokenSource())
+        {
+            var largeQuery = new SearchContext(new string('a', 128 * 1024) + "z");
+            var task = core.FindAsync(largeQuery, false, true, cancellation.Token);
+            cancellation.Cancel();
+            try { Check((await task).Status == WinUIEditor.EditorSearchStatus.Canceled, "Background preparation must honor cancellation."); }
+            catch (OperationCanceledException) { }
+            Check(native.CurrentPos == 1 && native.Anchor == 1, "Canceling a long query cannot change the selection.");
+        }
+
         core.SetText("cat foo");
         native.SetSel(7, 4);
         await core.ReplaceAllAsync(new SearchContext("cat"), "kitten");
@@ -2223,6 +2233,52 @@ internal static partial class EditorSuite
             "Ordinary find does not inherit the 32K regex limit.");
         Check((await core.ReplaceAllAsync(new SearchContext(longPattern), "y")).MatchCount == 1 && core.GetText() == "y tail",
             "A long ordinary pattern also works for replace-all.");
+
+        var standalone = new WinUIEditor.EditorBaseControl();
+        try
+        {
+            standalone.Editor.CodePage = 65001;
+            standalone.Editor.SetText(new string('x', 32767) + "ß!");
+            using var session = await standalone.Editor.CreateLiteralSearchAsync(new string('z', 16), false, false, false);
+            standalone.Editor.CodePage = 0;
+            Check(session.Next(0, true).Status == WinUIEditor.EditorSearchStatus.Stale,
+                "A suspended UTF-8 search cannot resume under a different code page.");
+        }
+        finally { standalone.Editor.PrivateLexerCall(0x4e50000b, 0); }
+
+        // Exactly 32767 UTF-8 bytes while staying inside Find All's UTF-16 limit.
+        var foldedPrefix = new string('x', 32764) + "中";
+        var foldedText = foldedPrefix + "ß!";
+        var foldedQuery = new SearchContext(foldedPrefix + "ss!");
+        core.SetText(foldedText + " " + foldedText);
+        using (var first = await native.CreateLiteralSearchAsync(foldedQuery.SearchText, false, false, false))
+        using (var second = await native.CreateLiteralSearchAsync(foldedQuery.SearchText, false, false, false))
+        {
+            var partial = first.Next(0, true);
+            Check(partial.Status == WinUIEditor.EditorSearchStatus.NotFound && partial.Start == 32767,
+                "A partial fold must resume at a scalar boundary.");
+            var other = second.Next(1, true);
+            Check(other.Status == WinUIEditor.EditorSearchStatus.NotFound && other.Start > partial.Start,
+                "Interleaved searches must advance independently.");
+            var resumed = first.Next(partial.Start, true);
+            Check(resumed.Status == WinUIEditor.EditorSearchStatus.Found && resumed.Start == 0 && resumed.End == 32770,
+                "A resumed match must retain its prefix and original byte range.");
+            var rows = await core.FindAllAsync(foldedQuery, default);
+            Check(rows.Rows.Count == 2 && rows.Rows[1].Start == 32771 && rows.Rows[1].End == 65541,
+                "Find All must carry a long folded pattern across hits and yields.");
+            Check((await core.ReplaceAllAsync(foldedQuery, "ok")).MatchCount == 2 && core.GetText() == "ok ok",
+                "Replace All must consume the same source ranges as Find All.");
+            Check(second.Next(other.Start, true).Status == WinUIEditor.EditorSearchStatus.Stale,
+                "Resuming after a document change must discard the old prefix.");
+        }
+        foreach (var previous in new[] { false, true })
+        {
+            core.SetText(foldedText);
+            native.SetSel(100, 100);
+            var wrapped = await core.FindAsync(foldedQuery, previous, false);
+            Check(wrapped.Status == WinUIEditor.EditorSearchStatus.Found && wrapped.Start == 0 && wrapped.End == 32770,
+                "Wrapping in either direction must start a fresh scan across the original caret.");
+        }
 
         core.SetText(large + "cat");
         var fenced = core.ReplaceAllAsync(new SearchContext("cat"), "dog");

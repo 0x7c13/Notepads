@@ -234,13 +234,14 @@ namespace WinUIEditor
 	{
 		auto result = StatusResult(Status::NotFound);
 		if (request.pattern.empty()) return result;
+		job.Check();
 		plan.replacement = Scintilla::Internal::Document::TransformLineEnds(winrt::to_string(request.replacement), Scintilla::EndOfLine::Cr);
 		const auto &replacement = plan.replacement;
 		const auto flags = (request.matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
 			(request.wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
 		Scintilla::Internal::CaseFolderUnicode folder;
-		const Scintilla::Internal::LiteralPattern pattern(winrt::to_string(request.pattern), flags, folder);
-		bounds.sameLength = request.matchCase && replacement.size() == pattern.bytes.size();
+		Scintilla::Internal::LiteralSearch search(winrt::to_string(request.pattern), flags, folder, false);
+		bounds.sameLength = request.matchCase && replacement.size() == search.pattern.bytes.size();
 		Scintilla::Internal::SelectionPosition top(bounds.originalTop);
 		Scintilla::Internal::ReplacementSelection mapped(selection);
 		Sci::Position cursor = 0, length = 0;
@@ -274,7 +275,7 @@ namespace WinUIEditor
 		while (cursor < source.Length())
 		{
 			job.Check();
-			const auto [found, next] = document.FindLiteralSlice(cursor, 0, pattern, length, folder, false);
+			const auto [found, next] = search.Next(document, cursor, 0, length, folder);
 			if (found < 0) {
 				cursor = next;
 				continue;

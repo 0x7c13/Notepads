@@ -702,6 +702,101 @@ size_t CheckDocumentSearchBounds() {
         }
     }
     {
+        CaseFolderUnicode folder;
+        const auto repeat = [](std::string_view unit, int count) {
+            std::string text;
+            while (count-- > 0) text += unit;
+            return text;
+        };
+        const auto scan = [&](const std::string &text, const std::string &query, Sci::Position expected,
+            Sci::Position width, FindOption flags) {
+            Document document(DocumentOption::Default);
+            document.SetDBCSCodePage(CpUtf8);
+            document.InsertString(0, text);
+            document.InsertString(32768, "!"sv);
+            document.DeleteChars(32768, 1);
+            for (const bool previous : {false, true}) {
+                LiteralSearch search(query, flags, folder, previous);
+                const auto origin = previous ? document.Length() : 0;
+                const auto end = previous ? 0 : document.Length();
+                auto cursor = origin;
+                for (;;) {
+                    Sci::Position length = 0;
+                    const auto [found, next] = search.Next(document, cursor, origin, length, folder);
+                    if (found >= 0 || next == end) {
+                        require(found == expected && (found < 0 || length == width),
+                            "A streamed literal must return the original source range in either direction.");
+                        break;
+                    }
+                    const auto consumed = previous ? cursor - next : next - cursor;
+                    require(consumed >= 32765 && consumed <= 32768,
+                        "Near misses must consume a full block except for a split UTF-8 scalar.");
+                    cursor = next;
+                }
+            }
+        };
+        for (const auto flags : {FindOption::None, FindOption::MatchCase}) {
+            scan(std::string(262144, 'a'), repeat("aaaaaaab", 9) + "aaaaaaaa", -1, 0, flags);
+            scan(std::string(262144, 'x'), repeat("ab", 65) + "xx", -1, 0, flags);
+            scan(repeat("aaaaaaaaab", 26215), repeat("aaaaaaaaab", 6554) + "aaaaaaaaacaaaaaaaaab", -1, 0, flags);
+            const auto prefix = repeat("ab", 32768);
+            scan(prefix + prefix + prefix + prefix, prefix + "cb", -1, 0, flags);
+            scan(prefix + prefix + "bb" + prefix, prefix + "bb", 65536, 65538, flags);
+            const auto chinese = repeat("\xe4\xb8\xad", 32768);
+            scan(chinese + chinese, chinese + "\xe6\x96\x87", -1, 0, flags);
+            scan(chinese + chinese + "\xe6\x96\x87", chinese + "\xe6\x96\x87", 98304, 98307, flags);
+        }
+        // Exercise both the ASCII skip within a continuation and the KMP
+        // suffix retained for a cross-slice (or case-expanding) match.
+        for (const int start : {40000, 65530, 65536}) {
+            const std::string padding(start, 'a');
+            scan(padding + "Project Settings ENABLED" + padding, "project settings enabled", start, 24, FindOption::None);
+            scan(padding + "aZ!" + padding, "az!", start, 3, FindOption::None);
+            scan(padding + "a\xc3\x9f!" + padding, "ass!", start, 4, FindOption::None);
+        }
+        // The second ASCII block has no possible match end. Its tail
+        // must survive the skip in either direction, including mixed case.
+        const std::string ascii(65536, 'x'), tail(16, 'x');
+        scan(ascii + "B", tail + "b", 65520, 17, FindOption::None);
+        // Align the reverse block with the physical gap so it too is contiguous.
+        scan(std::string(32767, 'y') + "B" + ascii, "b" + tail, 32767, 17, FindOption::None);
+        scan(ascii + "UPPERCASEPATTERN", "uppercasepattern", 65536, 16, FindOption::None);
+        scan("UPPERCASEPATTERN" + ascii, "uppercasepattern", 0, 16, FindOption::None);
+        scan(std::string(32768, 'x') + "UPPERCASEPATTERN" + ascii,
+            "uppercasepattern", 32768, 16, FindOption::None);
+        const std::string sparseKey = "a123456789abcdef";
+        scan(std::string(2000, 'x') + sparseKey + std::string(32768, 'x'), sparseKey, 2000, 16, FindOption::MatchCase);
+        scan(std::string(32760, 'a') + " " + std::string(16, 'a') + " " + std::string(32768, 'x'),
+            std::string(16, 'a'), 32761, 16, FindOption::MatchCase | FindOption::WholeWord);
+        const std::string left(32767, 'x'), right(32767, 'y');
+        const std::string sharpS = "\xc3\x9f";
+        scan(left + "\r\n" + right, left + "\r\n" + right, 0, 65536, FindOption::None);
+        scan(left + "\xf0\x9f", left + "!", -1, 0, FindOption::None);
+        scan(left + "c", left + "b", -1, 0, FindOption::None);
+        scan(left + "xxxxxZ", left + "Z", 5, 32768, FindOption::None);
+        scan(left + "xxx", std::string(16, 'x'), -1, 0, FindOption::WholeWord);
+        scan(left + sharpS + right, left + "SS" + right, 0, 65536, FindOption::None);
+        for (const bool previous : {false, true}) {
+            Document document(DocumentOption::Default);
+            document.SetDBCSCodePage(CpUtf8);
+            const std::string run(32766, 'x');
+            document.InsertString(0, previous ? "!" + sharpS + run : run + sharpS + "!");
+            LiteralSearch search(previous ? "!ss" + run : run + "ss!", FindOption::None, folder, previous);
+            const auto origin = previous ? document.Length() : 0;
+            Sci::Position length = 0;
+            const auto [hit, next] = search.Next(document, origin, origin, length, folder);
+            require(hit < 0 && next == (previous ? 1 : 32768), "Expected a partial match ending at a folded scalar.");
+            const auto seek = previous ? next + 1 : next - 1;
+            require(search.Next(document, seek, seek, length, folder).first < 0,
+                "A seek inside a scalar must discard the prefix even when aligned to the old cursor.");
+        }
+        scan(left + sharpS + right, left + "s", -1, 0, FindOption::None);
+        scan(left + sharpS + right, "s" + right, -1, 0, FindOption::None);
+        scan(left + "\xef\xac\x83" + right, left + "FFI" + right, 0, 65537, FindOption::None);
+        scan(left + "\xf0\x9f\x98\x80" + right, left + "\xf0\x9f\x98\x80" + right, 0, 65538, FindOption::None);
+        scan(left + " a a a a a a a a a a", "a a a a a a a a a a", 32768, 19, FindOption::WholeWord);
+    }
+    {
         Document document(DocumentOption::Default);
         document.InsertString(0, std::string(65536, 'q'));
         document.Undo();

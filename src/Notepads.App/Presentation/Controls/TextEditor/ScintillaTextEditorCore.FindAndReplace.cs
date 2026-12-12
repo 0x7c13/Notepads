@@ -66,6 +66,8 @@ public sealed partial class TextEditorCore
         var admitted = CaptureSearchAdmission();
         var length = Native.Length;
         var watch = Stopwatch.StartNew();
+        cancellation.ThrowIfCancellationRequested();
+        using var search = await Native.CreateLiteralSearchAsync(context.SearchText, context.MatchCase, context.MatchWholeWord, previous).AsTask(cancellation);
         var firstTurn = true;
         var cursor = origin;
         while (true)
@@ -74,8 +76,7 @@ public sealed partial class TextEditorCore
             if (!admitted() || (editing && !CanEdit) || attachment != _view.DocumentAttachmentGeneration ||
                 revision != Native.DocumentRevision || selection != Native.SelectionRevision || content != ContentVersion)
                 return SearchResult(EditorSearchStatus.Stale);
-            var match = Native.FindDirectionalSlice(context.SearchText, context.MatchCase, context.MatchWholeWord,
-                cursor, previous ? origin : -1);
+            var match = search.Next(cursor, false);
             if (match.Status != EditorSearchStatus.NotFound)
             {
                 if (match.Status == EditorSearchStatus.Found) match.MatchCount = 1;

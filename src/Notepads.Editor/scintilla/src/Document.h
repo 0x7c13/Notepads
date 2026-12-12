@@ -11,6 +11,7 @@
 #ifndef DOCUMENT_H
 #define DOCUMENT_H
 
+#include <array>
 #include <atomic>
 
 namespace Scintilla::Internal {
@@ -36,6 +37,28 @@ struct LiteralPattern {
 	std::string folded;
 	size_t probe{};
 	LiteralPattern(std::string text, FindOption options, CaseFolder &folder);
+};
+
+// One instance per operation, on a stable document. A continuation cursor
+// counts consumed source bytes, not candidate starts. No document is retained.
+class LiteralSearch {
+	std::vector<uint32_t> prefix;
+	// Each folded byte records its source width, or zero inside a fold.
+	std::vector<uint8_t> widths;
+	size_t slot = 0;
+	size_t filled = 0;
+	size_t sourceBytes = 0;
+	size_t matched = 0;
+	Sci::Position continuation = -1;
+	const bool previous;
+	size_t filter = 0;
+	// Bad-character shifts in search order, used on verified ASCII only.
+	std::array<uint8_t, 128> asciiShift;
+public:
+	const LiteralPattern pattern;
+	LiteralSearch(std::string text, FindOption options, CaseFolder &folder, bool previous_);
+	std::pair<Sci::Position, Sci::Position> Next(const Document &document, Sci::Position cursor,
+		Sci::Position origin, Sci::Position &length, CaseFolder &folder);
 };
 class LineMarkers;
 class LineLevels;
