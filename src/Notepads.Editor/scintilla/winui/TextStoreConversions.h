@@ -231,6 +231,25 @@ struct DocumentTextChangeWindow {
 	}
 };
 
+// In CR documents the CR of a pair accounts for the line break. The
+// position between CR and LF therefore maps to the same ACP as after LF.
+inline std::wstring CanonicalInput(std::wstring_view input, LONG start, LONG *anchor = nullptr, LONG *caret = nullptr) {
+	std::wstring result;
+	result.reserve(input.size());
+	const auto originalAnchor = anchor ? *anchor : 0;
+	const auto originalCaret = caret ? *caret : 0;
+	for (size_t i = 0; i < input.size(); ++i) {
+		if (input[i] == L'\n' && i && input[i - 1] == L'\r') {
+			const auto skipped = start + static_cast<std::int64_t>(i);
+			if (anchor && originalAnchor > skipped) --*anchor;
+			if (caret && originalCaret > skipped) --*caret;
+		} else {
+			result.push_back(input[i] == L'\n' ? L'\r' : input[i]);
+		}
+	}
+	return result;
+}
+
 struct Replacement {
 	LONG end;
 	LONG length;

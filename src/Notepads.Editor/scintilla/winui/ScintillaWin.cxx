@@ -1929,28 +1929,43 @@ namespace Scintilla::Internal {
 			session.Finish();
 			return;
 		}
+		// CoreText's selection and notification range describe the requested
+		// text. Map both endpoints before applying secondary-caret corrections.
+		LONG start{ selection.StartCaretPosition };
+		LONG end{ selection.EndCaretPosition };
+		std::wstring_view input{text.c_str(), text.size()};
+		std::wstring canonical;
+		const bool normalized = pdoc->eolMode == EndOfLine::Cr && input.find(L'\n') != std::wstring_view::npos;
+		if (normalized) {
+			canonical = TextStoreConversions::CanonicalInput(input, range.StartCaretPosition, &start, &end);
+			input = canonical;
+		}
 		TS_TEXTCHANGE chg{};
-		const auto hr{ SetText(0, range.StartCaretPosition, range.EndCaretPosition, text.c_str(), text.size(), &chg) };
+		const auto hr{ SetText(0, range.StartCaretPosition, range.EndCaretPosition, input.data(), static_cast<ULONG>(input.size()), &chg) };
 		if (FAILED(hr)) {
 			session.Finish();
 			return;
 		}
 
-		LONG start{ selection.StartCaretPosition };
-		LONG end{ selection.EndCaretPosition };
 		LONG documentEnd = 0;
 		const bool validDocument = TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), documentEnd);
 		bool validSelection = validDocument;
 
-		if (_multiCorrect != 0 && start == _multiInsert)
+		// A service may select part of its insertion, not just echo its end.
+		// Secondary carets before the main insertion shift the whole range.
+		if (_multiCorrect != 0)
 		{
-			validSelection = validSelection && TextStoreConversions::TryAcpAdd(start, _multiCorrect, start) &&
-				TextStoreConversions::TryAcpAdd(end, _multiCorrect, end);
+			// Endpoints in the trailing text move with the primary insertion
+			// too, independently of whether that insertion contained a LF.
+			if (start >= range.StartCaretPosition)
+				validSelection = validSelection && TextStoreConversions::TryAcpAdd(start, _multiCorrect, start);
+			if (end >= range.StartCaretPosition)
+				validSelection = validSelection && TextStoreConversions::TryAcpAdd(end, _multiCorrect, end);
 		}
 		// CoreText has already applied its requested single range. Reconcile
 		// any different actual interval, including a later secondary caret that
 		// changes no coordinates of the main caret.
-		const bool resynchronize = chg.acpStart != range.StartCaretPosition || chg.acpOldEnd != range.EndCaretPosition ||
+		const bool resynchronize = normalized || chg.acpStart != range.StartCaretPosition || chg.acpOldEnd != range.EndCaretPosition ||
 			chg.acpNewEnd != replacement.end;
 		_multiInsert = 0;
 		_multiCorrect = 0;
@@ -3413,6 +3428,7 @@ namespace Scintilla::Internal {
 		WndProc(Message::SetCodePage, CpUtf8, 0);
 		++scenarios;
 
+		WndProc(Message::SetEOLMode, static_cast<uptr_t>(EndOfLine::Cr), 0);
 		struct MutationCase
 		{
 			const char *source;
@@ -3425,6 +3441,7 @@ namespace Scintilla::Internal {
 		};
 		for (const bool atSelection : {false, true})
 			for (const auto &fixture : std::array{
+				MutationCase{"ab", 1, 1, L"x\r\ny\n", L"ax\ry\rb", {1, 1, 5}, 1, 5},
 				MutationCase{"", 0, 0, L"\u4f60\u597d", L"\u4f60\u597d", {0, 0, 2}, 0, 2},
 				MutationCase{"", 0, 0, L"\u00e9a", L"\u00e9a", {0, 0, 2}, 0, 2},
 				MutationCase{"", 0, 0, L"\U0001f600a", L"\U0001f600a", {0, 0, 3}, 0, 3},
@@ -4023,6 +4040,59 @@ namespace Scintilla::Internal {
 			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
 			require(args->result == CoreTextTextUpdatingResult::Succeeded && AutomationText(0, pdoc->Length()) == text && settled(),
 				"A multi-character non-ASCII CoreText commit threw after changing the document.");
+			++scenarios;
+		}
+		// The attachment test above replaced the document. Reapply the host's
+		// CR policy on the new document before simulating multiline input.
+		WndProc(Message::SetEOLMode, static_cast<uptr_t>(EndOfLine::Cr), 0);
+		for (const auto &fixture : std::array<std::array<LONG, 4>, 4>{{{2, 2, 2, 2}, {3, 3, 3, 3}, {4, 6, 3, 5}, {1, 7, 1, 6}}})
+		{
+			_tsfCore = false;
+			multipleSelection = additionalSelectionTyping = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
+			WndProc(Message::EmptyUndoBuffer, 0, 0);
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			std::array<int32_t, 5> notice{};
+			context->changed = [&](CoreTextRange old, int32_t length, CoreTextRange current) {
+				notice = {old.StartCaretPosition, old.EndCaretPosition, length, current.StartCaretPosition, current.EndCaretPosition};
+			};
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {1, 1}; args->selection = {fixture[0], fixture[1]}; args->text = L"x\r\ny\n";
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			if (args->result != CoreTextTextUpdatingResult::Succeeded || !settled() ||
+				notice != std::array<int32_t, 5>{0, 7, 6, fixture[2], fixture[3]} ||
+				AutomationText(0, pdoc->Length()) != L"ax\ry\rb" || sel.MainAnchor() != fixture[2] || sel.MainCaret() != fixture[3]) {
+				throw std::runtime_error("CoreText multiline selection " + std::to_string(fixture[0]) +
+					": oldEnd=" + std::to_string(notice[1]) + " length=" + std::to_string(notice[2]) +
+					" notified=" + std::to_string(notice[3]) + "," + std::to_string(notice[4]) +
+					" actual=" + std::to_string(sel.MainAnchor()) + "," + std::to_string(sel.MainCaret()) +
+					" bytes=" + std::to_string(pdoc->Length()) + " settled=" + std::to_string(settled()));
+			}
+			context->changed = {};
+			_tsfCore = false;
+			WndProc(Message::Undo, 0, 0);
+			require(AutomationText(0, pdoc->Length()) == L"ab", "Multiline CoreText input must undo in one step.");
+			++scenarios;
+		}
+		struct MultiInput { std::wstring_view text; LONG start, end, anchor, caret; };
+		for (const auto &fixture : std::array{
+			MultiInput{L"x\r\ny", 3, 7, 6, 9}, MultiInput{L"x\ry", 3, 6, 6, 9},
+			MultiInput{L"x\ny", 3, 6, 6, 9}, MultiInput{L"x\r\ny", 3, 8, 6, 10},
+			MultiInput{L"x\r\ny", 8, 8, 10, 10}})
+		{
+			_tsfCore = false;
+			resetDocument(true);
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {3, 3}; args->selection = {fixture.start, fixture.end}; args->text = winrt::hstring{fixture.text};
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				AutomationText(0, pdoc->Length()) == L"x\ryaa\rx\rybb" && sel.MainAnchor() == fixture.anchor && sel.MainCaret() == fixture.caret,
+				"CoreText did not shift a normalized selection past the secondary insertion.");
 			++scenarios;
 		}
 		struct CoreSelectionCase { std::wstring_view text, expected; LONG end; Sci::Position caret; };
@@ -5316,7 +5386,14 @@ namespace Scintilla::Internal {
 		}
 		else
 		{
-			const auto text{ EncodeWString({ pchText, cch }) };
+			std::wstring_view input{pchText, cch};
+			std::wstring canonical;
+			if (pdoc->eolMode == EndOfLine::Cr && input.find(L'\n') != std::wstring_view::npos) {
+				canonical = TextStoreConversions::CanonicalInput(input, acpStart);
+				input = canonical;
+				insertedUnits = static_cast<std::int64_t>(input.size());
+			}
+			const auto text{ EncodeWString(input) };
 			// Legacy font encoding can differ from document geometry (CP0
 			// with a DBCS charset). Use the actual encoded document units.
 			// UTF8 conversion preserves the input's UTF16 width without a scan.
