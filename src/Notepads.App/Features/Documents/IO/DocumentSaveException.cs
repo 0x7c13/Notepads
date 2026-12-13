@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 
 namespace Notepads.Features.Documents.IO;
 
-internal enum DocumentSaveStage { Coordinate, VerifyVersion, Unverified, Conflict, Superseded, OpenTarget, PrepareSnapshot, WriteTarget, CommitTarget, ConfirmCommit }
+internal enum DocumentSaveStage { Coordinate, VerifyVersion, Unverified, Conflict, Superseded, OpenTarget, PrepareSnapshot, WriteTarget, CommitTarget, ConfirmCommit, ReplacementChanged }
 
 internal sealed class DocumentSaveException : IOException
 {

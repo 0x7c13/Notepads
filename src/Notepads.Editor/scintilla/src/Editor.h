@@ -202,6 +202,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 
 	// Optimization that avoids superfluous invalidations
 	bool redrawPendingText = false;
+	bool batchSingleLineRedraw = false;
 	bool redrawPendingMargin = false;
 
 	/** Style resources may be expensive to allocate so are cached between uses.
@@ -261,6 +262,8 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	int ticksToDwell;
 	bool dwelling;
 	enum class TextUnit { character, word, subLine, wholeLine } selectionUnit;
+	bool selectionGestureRetired = false;
+	void RetireReplacementGesture() noexcept;
 	Point ptMouseLast;
 	bool dragDropEnabled;
 	enum class DragDrop { none, initial, dragging } inDragDrop;
@@ -331,6 +334,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	virtual void Finalise();
 
 	void InvalidateStyleData() noexcept;
+	void EnsureWidthTicker() noexcept;
 	void InvalidateTrackedScrollWidth(bool metrics = false) noexcept;
 	void ResetTrackedScrollWidth() noexcept;
 	int MeasureVisibleLineWidth(bool allowLeadingLayout = false); // -1 when no measurement surface is available.
@@ -389,6 +393,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	SelectionPosition SelectionStart() noexcept;
 	SelectionPosition SelectionEnd() noexcept;
 	void SetRectangularRange();
+	virtual bool HasRectangularPreeditRanges() const noexcept { return false; }
 	enum class RectangularReplacement { unchanged, prepared, unavailable };
 	RectangularReplacement PrepareRectangularReplacement(std::vector<bool> *replacedSelections = nullptr);
 	void ThinRectangularRange();
@@ -397,6 +402,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	SelectionRange LineSelectionRange(SelectionPosition currentPos_, SelectionPosition anchor_) const noexcept;
 	enum class SelectionOrigin { Ordinary, Scroll };
 	virtual void SelectionWritten(SelectionOrigin) noexcept {}
+	virtual void RestoreWrappedAnchor(Sci::Position, double) {}
 	void SetSelection(SelectionPosition currentPos_, SelectionPosition anchor_, SelectionOrigin origin = SelectionOrigin::Ordinary);
 	void SetSelection(Sci::Position currentPos_, Sci::Position anchor_, SelectionOrigin origin = SelectionOrigin::Ordinary);
 	void SetSelection(SelectionPosition currentPos_, SelectionOrigin origin = SelectionOrigin::Ordinary);
@@ -419,6 +425,21 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	Point PointMainCaret();
 	void SetLastXChosen();
 	TextPositionX GetLastXChosen(Point sourcePoint);
+	// Keep uncommitted snapshots separate from ordinary per-action history.
+	struct PendingReplacementHistory {
+		int start;
+		Selection selection;
+		Sci::Line topLine;
+		// Only non-publishing views need a spare map for whole-document edits.
+		std::unique_ptr<IContractionState> originalLines;
+		Sci::Position topPosition;
+		double offset;
+		WrapPending wrapping;
+		std::optional<LineDocSub> scroll;
+		std::optional<Selection> mapped;
+		bool peer;
+	};
+	std::optional<PendingReplacementHistory> pendingReplacementHistory;
 	void RememberSelectionForUndo(int index);
 	void RememberSelectionOntoStack(int index);
 	void RememberCurrentSelectionForRedoOntoStack();
@@ -458,7 +479,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 
 	bool Wrapping() const noexcept;
 	void NeedWrapping(Sci::Line docLineStart=0, Sci::Line docLineEnd=WrapPending::lineLarge);
-	bool WrapOneLine(Surface *surface, Sci::Line lineToWrap);
+	bool WrapOneLine(Surface *surface, Sci::Line lineToWrap, std::shared_ptr<LineLayout> *wrapped = nullptr);
 	bool WrapBlock(Surface *surface, Sci::Line lineToWrap, Sci::Line lineToWrapEnd);
 	enum class WrapScope {wsAll, wsVisible, wsIdle};
 	bool WrapLines(WrapScope ws);
@@ -592,7 +613,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	bool CopyLineRange(SelectionText *ss, bool allowProtected=true);
 	void CopySelectionRange(SelectionText *ss, bool allowLineCopy=false);
 public:
-	void ForEachCopyRange(const std::function<void(Sci::Position, Sci::Position, bool)> &visit);
+	bool AppendCopySeparator(const SelectionRange &range, const SelectionRange *next);
 protected:
 	void CopyRangeToClipboard(Sci::Position start, Sci::Position end);
 	void CopyText(size_t length, const char *text);

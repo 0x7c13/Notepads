@@ -50,6 +50,7 @@ internal static class TextStoreReadTests
         await CheckRetiredEntriesAsync(log);
         await CheckRetiredTextServicesAsync(log);
         await CheckTextStoreGeometryOutputsAsync(log);
+        await CheckShiftedRectangularInputAsync(log);
         await CheckReadOnlyCommandsAsync(log);
         await CheckNativeAdmissionAndPasteAsync(log);
         using (var malformedCore = new TextEditorCore())
@@ -200,6 +201,161 @@ internal static class TextStoreReadTests
         }
         finally { host.Children.Remove(core); }
         log.AppendLine("PASS: real raw text geometry keeps successful clipping and clears all failure outputs inside its COM exception fence.");
+    }
+
+    private static async Task CheckShiftedRectangularInputAsync(StringBuilder log)
+    {
+        var host = (Panel)Windows.UI.Xaml.Window.Current.Content;
+        using var core = new TextEditorCore
+        {
+            Width = 360, Height = 120, IsHitTestVisible = false, DisplayLineNumbers = false,
+            FontFamily = new Windows.UI.Xaml.Media.FontFamily("Consolas"),
+            TextWrapping = Windows.UI.Xaml.TextWrapping.NoWrap, RightToLeftReadingOrder = false
+        };
+        var view = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
+        var native = view.Editor;
+        try
+        {
+            host.Children.Add(core);
+            await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(() => view.IsLoaded && view.ActualWidth > 0 && view.ActualHeight > 0,
+                "The rectangle uses measured editor geometry.");
+            foreach (var wrap in new[] { Windows.UI.Xaml.TextWrapping.NoWrap, Windows.UI.Xaml.TextWrapping.Wrap })
+            foreach (var mainFirst in new[] { false, true })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () =>
+                {
+                    core.TextWrapping = wrap;
+                    core.SetText("catfoo\rdogbar");
+                });
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = mainFirst ? 13 : 3;
+                native.RectangularSelectionCaret = mainFirst ? 3 : 13;
+                var top = mainFirst ? 1 : 0;
+                var bottom = 1 - top;
+                Check(native.Selections == 2 && native.GetSelectionNStart(top) == 3 && native.GetSelectionNEnd(top) == 6 &&
+                    native.GetSelectionNStart(bottom) == 10 && native.GetSelectionNEnd(bottom) == 13,
+                    "Both rows initially select columns three through six.");
+                var result = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "C");
+                Check(result.MatchCount == 1 && core.GetText() == "Cfoo\rdogbar" && native.Selections == 2 &&
+                    native.GetSelectionNStart(top) == 1 && native.GetSelectionNEnd(top) == 4 &&
+                    native.GetSelectionNStart(bottom) == 8 && native.GetSelectionNEnd(bottom) == 11,
+                    "Only the first selected span moves to a new column.");
+                core.TypeText("X");
+                Check(core.GetText() == "CX\rdogX",
+                    $"Each row inserts at its own start. Got '{core.GetText()}' with {wrap}, mainFirst={mainFirst}.");
+                // Paste advances the row carets but retains the thin rectangle
+                // bounds established after deleting the two spans ("C\rdog").
+                Check(native.SelectionMode == WinUIEditor.SelectionMode.Thin && native.Selections == 2 &&
+                    native.MainSelection == (mainFirst ? top : bottom) &&
+                    native.GetSelectionNCaret(top) == 2 && native.GetSelectionNCaret(bottom) == 7 &&
+                    native.RectangularSelectionAnchor == (mainFirst ? 5 : 1) &&
+                    native.RectangularSelectionCaret == (mainFirst ? 1 : 5),
+                    $"Check independent bounds and row carets. Got {native.RectangularSelectionAnchor}/{native.RectangularSelectionCaret}, main={native.MainSelection}, carets={native.GetSelectionNCaret(0)}/{native.GetSelectionNCaret(1)}, {wrap}, mainFirst={mainFirst}.");
+                core.Undo();
+                Check(core.GetText() == "Cfoo\rdogbar", "One undo removes the rectangular input alone.");
+
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("aaaXend\rbbbXend\rcccXend"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = mainFirst ? 20 : 3;
+                native.RectangularSelectionCaret = mainFirst ? 3 : 20;
+                Check(native.Selections == 3 && native.GetSelectionNStart(1) == 11 && native.GetSelectionNEnd(1) == 12,
+                    "The middle row initially selects X.");
+                var collapsed = await core.ReplaceAllAsync(new SearchContext("bbbX", matchCase: true), "q");
+                Check(collapsed.MatchCount == 1 && native.Selections == 3 && native.GetSelectionNStart(1) == 8 &&
+                    native.GetSelectionNEnd(1) == 8, "The middle span collapses before the replacement.");
+                core.TypeText("Z");
+                Check(core.GetText() == "aaaZend\rZqend\rcccZend" && native.Selections == 3 &&
+                    native.GetSelectionNCaret(native.MainSelection) == (mainFirst ? 4 : 18),
+                    $"A collapsed middle caret retains its mapped column with {wrap}, mainFirst={mainFirst}.");
+                core.Undo();
+                Check(core.GetText() == "aaaXend\rqend\rcccXend", "The three row edits undo together.");
+
+                if (wrap != Windows.UI.Xaml.TextWrapping.Wrap) continue;
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("dogbar\rcatfoo"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = mainFirst ? 13 : 3;
+                native.RectangularSelectionCaret = mainFirst ? 3 : 13;
+                var prefix = new string('x', 120) + " abcdefghij";
+                var revision = native.DocumentRevision;
+                Task<WinUIEditor.EditorSearchResult> pending = null;
+                await EditorTestLayout.AfterPaintAsync(native,
+                    () => pending = core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), prefix),
+                    TimeSpan.FromSeconds(20), acceptsPaint: () => native.DocumentRevision != revision && !native.ReadOnly);
+                Check((await pending).MatchCount == 1 && native.WrapCount(1) > 1 && native.Selections == 2 &&
+                    native.GetSelectionNStart(top) == 3 && native.GetSelectionNEnd(top) == 6 &&
+                    native.GetSelectionNStart(bottom) == 7 + prefix.Length && native.GetSelectionNEnd(bottom) == 10 + prefix.Length,
+                    "The second selected span must move onto a real soft row.");
+                core.TypeText("X");
+                Check(core.GetText() == "dogX\r" + prefix + "X", "A wrapped replacement must leave every prefix byte intact.");
+                core.Undo();
+                Check(core.GetText() == "dogbar\r" + prefix + "foo", "Undo restores the wrapped row spans.");
+                core.Redo();
+                Check(core.GetText() == "dogX\r" + prefix + "X", "Redo restores both insertions on the intended rows.");
+            }
+
+            // Measure the actual soft break so the selected xxx straddles
+            // it after the prefix grows, regardless of the monitor DPI.
+            await EditorTestLayout.AfterPaintAsync(native, () => core.SetText(new string('x', 160)));
+            var columns = 1;
+            while (columns < 160 && native.PointYFromPosition(columns) == native.PointYFromPosition(0)) columns++;
+            Check(columns > 6 && columns < 160, "Measure a wrapped row in the test viewport.");
+            var growing = new string('x', columns - 1);
+            foreach (var first in new[] { false, true })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("dogxxx\rcatxxx"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = first ? 13 : 3;
+                native.RectangularSelectionCaret = first ? 3 : 13;
+                var result = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), growing);
+                Check(result.MatchCount == 1 && native.Selections == 2, "The prefix grows before the second span.");
+                // Type without waiting for the first paint of the new document.
+                core.TypeText("X");
+                Check(core.GetText() == "dogX\r" + growing + "X", "Input replaces the entire span across the soft break.");
+                core.Undo();
+                Check(core.GetText() == "dogxxx\r" + growing + "xxx" &&
+                    native.PointYFromPosition(7 + growing.Length) < native.PointYFromPosition(9 + growing.Length),
+                    "Undo restores the three characters on opposite sides of a real soft break.");
+            }
+
+            await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("dogxxx\rCat\rpigxxx"));
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 3;
+            native.RectangularSelectionCaret = 17;
+            Check(native.Selections == 3 && native.GetSelectionNStart(1) == 10 && native.GetSelectionNEnd(1) == 10,
+                "The short middle row has only an end-of-line caret.");
+            var middle = new string('x', columns);
+            var expanded = await core.ReplaceAllAsync(new SearchContext("Ca", matchCase: true), middle);
+            Check(expanded.MatchCount == 1, "Grow the middle row across a soft break.");
+            core.TypeText("X");
+            Check(core.GetText() == "dogX\r" + middle + "tX\rpigX",
+                "The middle caret must not be projected onto the following line before paint.");
+
+            core.TextWrapping = Windows.UI.Xaml.TextWrapping.NoWrap;
+            foreach (var capture in new ulong[] { 15, 16, 18, 19 })
+            foreach (var replacement in new[] { "elephant", "elephant\rnew" })
+            {
+                // A newline forces whole-document publication. The short,
+                // line-preserving case takes the incremental path.
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("cat\rblue\rred"));
+                var pending = core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), replacement);
+                Check(native.ReadOnly, "The gesture begins under the replacement lease.");
+                native.SetSel(4, capture == 15 ? 8 : 9);
+                Check(native.PrivateLexerCall(0x4e50000e, capture) == 1, "Start a captured selection or pending drag.");
+                Check((await pending).MatchCount == 1 &&
+                    native.SelectionStart == replacement.Length + 1 && native.SelectionEnd == replacement.Length + (capture == 15 ? 5 : 6),
+                    "Publication maps the live gesture selection.");
+                Check(native.PrivateLexerCall(0x4e50000e, 17) == 1, "A late drag move and release preserve the mapped selection.");
+            }
+
+            await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("cat\rblue\rred"));
+            native.SetSel(4, 8);
+            Check(native.PrivateLexerCall(0x4e50000e, 15) == 1, "Start capture before the regex command owns the selection.");
+            var regex = await core.ReplaceAllAsync(new SearchContext("cat", useRegex: true), "elephant");
+            Check(regex.MatchCount == 1 && native.PrivateLexerCall(0x4e50000e, 17) == 1,
+                "A late release also preserves the selection published by regex replacement.");
+        }
+        finally { host.Children.Remove(core); }
+        log.AppendLine("PASS: rectangular input after Replace All honors independently shifted rows in both directions.");
     }
 
     private static async Task CheckNativeAdmissionAndPasteAsync(StringBuilder log)
@@ -819,6 +975,8 @@ internal static class TextStoreReadTests
             Check(canceled && operation.Status == Windows.Foundation.AsyncStatus.Canceled && !view.HasTextStoreLock,
                 "Explicit IAsyncInfo.Cancel during the pending lock wait takes precedence over live-UI RO_E_CLOSED retirement");
             Check(core.IsLoaded, "The managed editor must still be loaded after native retirement.");
+            core.TestStartReadingTimer();
+            Check(core.TestReadingTimerEnabled, "Exercise an active timer with a late tick after native retirement.");
             core.TestReadingTick();
             Check(!core.TestReadingTimerEnabled, "A late reading-aids tick must stop without accessing a retired view again.");
             await native.StopJournalAsync();
@@ -1218,7 +1376,7 @@ internal static class TextStoreReadTests
             var sample = core.TestRawOccurrenceRange();
             Check(sample.Item1 >= 0 && sample.Item2 >= sample.Item1 && sample.Item2 <= native.Length,
                 "A raw continuation run cannot retreat outside its bounded occurrence sample");
-            Check(native.PrivateLexerCall(BoundaryProbeOpcode, 0) == 118 && !view.HasTextStoreLock,
+            Check(native.PrivateLexerCall(BoundaryProbeOpcode, 0) == 135 && !view.HasTextStoreLock,
                 "Actual classic TSF ABI/drain faults, asynchronous upgrade and CoreText update failures release their session state");
             log.AppendLine("PASS: actual CoreText lock ownership, body/drain failures, exactly-once failed queue items and remaining-queue recovery.");
             foreach (var source in new[] { "", "😀", "A😀B", "😀😀", "中😀\r\n\0z", new string('x', 127) + "😀z",

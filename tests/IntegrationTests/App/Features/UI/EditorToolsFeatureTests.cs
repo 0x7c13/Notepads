@@ -187,6 +187,7 @@ internal static class EditorToolsFeatureTests
                 "Zero-width regex results advance without looping or splitting Unicode characters.");
             var bad = await core.FindAllAsync(new SearchContext("[", useRegex: true), CancellationToken.None);
             Check(bad.Summary.Status == EditorSearchStatus.InvalidPattern, "Find all shares the existing regex error contract.");
+            await VerifyDeferredFindAllAsync(editor);
             native.SetSel(0, native.Length);
             editor.TypeText(new string('a', TextEditorCore.MaximumSearchResults + 1));
             var capped = await core.FindAllAsync(new SearchContext("a", true), CancellationToken.None);
@@ -220,6 +221,43 @@ internal static class EditorToolsFeatureTests
         }
         finally { ApplicationPreferences.EditorReadingAids = preferences; }
         log.AppendLine("PASS: reading aids, Unicode brace/occurrence geometry, line undo, find-all Unicode/regex/bounds/stale guards.");
+    }
+
+    private static async Task VerifyDeferredFindAllAsync(TextEditor editor)
+    {
+        await UntilAsync(() => !editor.TestFindVisible, "The previous query has closed.");
+        editor.TestNativeCore.SelectAll();
+        editor.TypeText("cat");
+        editor.ShowFindAndReplaceControl(false);
+        var find = Named<FindAndReplaceControl>(editor, "FindAndReplaceControl");
+        var query = Named<TextBox>(find, "FindBar");
+        query.Text = "dog";
+        var button = Named<MenuFlyoutItem>(find, "FindAllButton");
+        await UntilAsync(() => query.FocusState != FocusState.Unfocused && button.IsEnabled,
+            "The query is focused and Find All is available.");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = editor.TestHoldDocumentOperationAsync(() => release.Task);
+        var edit = editor.TestSourceFindAsync(new SearchContext("cat"), mode: FindAndReplaceMode.ReplaceAll, replacement: "dog");
+        try
+        {
+            try
+            {
+                Invoke(button);
+                await UntilAsync(() => editor.TestCommandSearchContext is SearchContext { SearchText: "dog" } &&
+                    editor.TestNativeCore.HasPendingReplacement, "The real Find All command waits for the admitted replacement.");
+            }
+            finally
+            {
+                release.TrySetResult();
+                await Task.WhenAll(held, edit).WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            Check(await edit, "The deferred navigation leaves the replacement intact.");
+            await UntilAsync(() => editor.TestFindAllList?.Items.Count == 1 && editor.TestFindAllList.SelectedIndex == 0 &&
+                editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem first && first.FocusState == FocusState.Pointer,
+                "The deferred Find All command selects and focuses the first result.");
+        }
+        finally { editor.HideFindAndReplaceControl(); }
+        await UntilAsync(() => !editor.TestFindVisible, "The deferred query has closed.");
     }
 
     private static async Task VerifyFindAllSizingAsync(FeatureTestHost host, TextEditor editor)

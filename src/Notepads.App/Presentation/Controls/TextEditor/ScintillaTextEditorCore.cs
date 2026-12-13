@@ -52,7 +52,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private FontRenderingMode _fontRendering = FontRenderingMode.Grayscale;
     private double _dpiScale = 1;
     private readonly AccessibilitySettings _accessibility = new();
-    private Editor Native => _view.Editor;
+    private Editor Native { get; }
     private readonly KeyboardCommandHandler _keyboardCommandHandler;
     private volatile bool _disposed;
     private bool _settingText;
@@ -172,6 +172,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         // Native BiDi places text and the gutter without reflecting their glyphs.
         FlowDirection = FlowDirection.LeftToRight;
         _view = new EditorBaseControl();
+        Native = _view.Editor;
         _inputDisableState = new(this, _view, () => _disposed);
         _view.MouseWheelZoomEnabled = false;
         _lineNumberGlowStart = new GradientStop { Color = Colors.Transparent };
@@ -230,7 +231,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         TextWrapping = ApplicationPreferences.EditorDefaultWordWrap.ToTextWrapping();
         DisplayLineNumbers = ApplicationPreferences.EditorDisplayLineNumbers;
         DisplayLineHighlighter = ApplicationPreferences.EditorDisplayLineHighlighter;
-        Native.Modified += OnNativeModified;
+        _view.ModificationSummary += OnNativeModified;
         Native.CharAdded += OnNativeCharAdded;
         Native.UpdateUI += OnNativeUpdateUI;
         Loaded += MarkdownViewport_Loaded;
@@ -462,23 +463,23 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     private void HideLineNumberGlow() => _lineNumberReveal.BorderThickness = new Thickness(0);
 
-    private void OnNativeModified(Editor sender, ModifiedEventArgs args)
+    private void OnNativeModified(int type, int position, int length, int linesAdded, int token)
     {
-        if ((args.ModificationType & (int)ModificationFlags.ChangeStyle) != 0) InvalidateBraceStyles();
-        var textChanged = (args.ModificationType & (int)TextModifications) != 0;
+        if ((type & (int)ModificationFlags.ChangeStyle) != 0) InvalidateBraceStyles();
+        var textChanged = (type & (int)TextModifications) != 0;
         if (textChanged) ContentVersion++;
-        if ((args.ModificationType & (int)IndentationUndoNotifications) != 0) OnIndentationUndoNotification(args);
+        if ((type & (int)IndentationUndoNotifications) != 0) OnIndentationUndoNotification((ModificationFlags)type, token);
         if (!textChanged) return;
         ClearMarkdownSearchMatch();
-        if (args.Position <= DocumentTitle.SampleBytes) LeadingTextVersion++;
-        _lastInsertionStart = (args.ModificationType & (int)ModificationFlags.InsertText) != 0 ? args.Position : -1;
-        _lastInsertionEnd = args.Position + args.Length;
+        if (position <= DocumentTitle.SampleBytes) LeadingTextVersion++;
+        _lastInsertionStart = (type & (int)ModificationFlags.InsertText) != 0 ? position : -1;
+        _lastInsertionEnd = (long)position + length;
         if (_settingText) return;
-        NotifyMarkdownModification(args);
+        NotifyMarkdownModification(type, position, length);
         UpdateSyntaxStatus();
-        if (args.Position <= IndentationDetector.SampleBytes) QueueIndentationStatus();
-        if (args.Position <= DocumentLanguages.DetectionSampleBytes) QueueLanguageDetection();
-        if (args.LinesAdded != 0 && LineNumberDigits() != _lineNumberDigits)
+        if (position <= IndentationDetector.SampleBytes) QueueIndentationStatus();
+        if (position <= DocumentLanguages.DetectionSampleBytes) QueueLanguageDetection();
+        if (linesAdded != 0 && LineNumberDigits() != _lineNumberDigits)
             UpdateLineNumberMargin();
         TextChanging?.Invoke(this, EventArgs.Empty);
         TextChanged?.Invoke(this, new RoutedEventArgs());
@@ -635,10 +636,20 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     private string ReadRange(long start, long end)
     {
-        var previousStart = Native.TargetStart;
-        var previousEnd = Native.TargetEnd;
-        try { Native.SetTargetRange(start, end); return Native.GetTargetText(); }
-        finally { Native.SetTargetRange(previousStart, previousEnd); }
+        var native = Native;
+        var previousStart = native.TargetStart;
+        var previousEnd = native.TargetEnd;
+        var startSpace = native.TargetStartVirtualSpace;
+        var endSpace = native.TargetEndVirtualSpace;
+        try { native.SetTargetRange(start, end); return native.GetTargetText(); }
+        finally
+        {
+            // SetTargetRange clears both virtual offsets, including when
+            // restoring a reversed target between pages of a web search.
+            native.SetTargetRange(previousStart, previousEnd);
+            if (startSpace != 0) native.TargetStartVirtualSpace = startSpace;
+            if (endSpace != 0) native.TargetEndVirtualSpace = endSpace;
+        }
     }
 
     private long ReplaceRange(long start, long end, string text)
@@ -742,12 +753,13 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         startLineIndex = checked((int)startLine + 1);
         endLineIndex = checked((int)endLine + 1);
         startColumnIndex = checked((int)Native.CountCodeUnits(Native.PositionFromLine(startLine), start) + 1);
-        endColumnIndex = checked((int)Native.CountCodeUnits(Native.PositionFromLine(endLine), end) + 1);
+        endColumnIndex = start == end ? startColumnIndex : checked((int)Native.CountCodeUnits(Native.PositionFromLine(endLine), end) + 1);
         long selectedLength = 0;
         for (var selection = 0; selection < Native.Selections; selection++)
         {
             var rangeStart = Native.GetSelectionNStart(selection);
             var rangeEnd = Native.GetSelectionNEnd(selection);
+            if (rangeEnd == rangeStart) continue;
             selectedLength += ToUtf16(rangeEnd) - ToUtf16(rangeStart);
             if (lineEnding == LineEnding.Crlf)
             {
@@ -888,7 +900,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private void OnCoreUnloaded(object sender, RoutedEventArgs e)
     {
         _loadGeneration++;
-        _replacement?.Cancellation.Cancel();
+        if (!HasDocumentReplacement) _replacement?.Cancellation.Cancel();
     }
 
     private async Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args, Func<bool> canExecute)
@@ -983,7 +995,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
             _indentationStatusTimer.Tick -= OnIndentationStatusTick;
         }
         UnhookExternalEvents();
-        Native.Modified -= OnNativeModified;
+        _view.ModificationSummary -= OnNativeModified;
         Native.CharAdded -= OnNativeCharAdded;
         Native.UpdateUI -= OnNativeUpdateUI;
         Native.Painted -= OnNativeMarkdownPainted;

@@ -1123,6 +1123,7 @@ bool ScreenLineLayout::FillTextLayoutFormats(const IScreenLine *screenLine, IDWr
 		layoutPosition += units;
 	}
 
+	if (!numRepresentations && !numTabs) return complete;
 	layoutPosition = 0;
 	for (size_t bytePosition = 0; bytePosition < screenLine->Length();) {
 		const unsigned char uch = screenLine->Text()[bytePosition];

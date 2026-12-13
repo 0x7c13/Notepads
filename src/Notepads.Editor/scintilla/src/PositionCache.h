@@ -48,6 +48,7 @@ enum class PointEnd {
 class BidiData {
 public:
 	std::vector<XYPOSITION> widthReprs;
+	bool plainASCII = false;
 	void Resize(size_t maxLineLength_);
 };
 
@@ -105,6 +106,7 @@ struct ScreenLineLayoutKey {
 };
 
 class Representation;
+class IPositionCache;
 
 class LineLayout : public XPositions {
 private:
@@ -114,6 +116,7 @@ private:
 		std::vector<TextSegment> segments;
 		std::array<int, 2> braceOffsets;
 		unsigned char braceStyle;
+		XWidth uniformAdvance = 0;
 	};
 	// Foreground and background can have different selection/indicator breaks.
 	mutable std::array<std::unique_ptr<PaintSegmentCache>, 2> paintSegments;
@@ -196,7 +199,7 @@ public:
 	void InstallStorage(BackgroundLineGeometry &geometry);
 	void Resize(int maxLineLength_);
 	void ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_);
-	void EnsureBidiData() const;
+	void EnsureBidiData(bool plainASCII = false) const;
 	void ClearPositions();
 	void Invalidate(ValidLevel validity_) noexcept;
 	void ClearScreenLayouts() const noexcept;
@@ -223,8 +226,14 @@ public:
 	[[nodiscard]] int LastStyle() const noexcept;
 	void WrapLine(const Document *pdoc, Sci::Position posLineStart, Wrap wrapState, XYPOSITION wrapWidth);
 	void SetParagraphLines(const IParagraphLayout &candidate);
-	void CalculatePositions(Sci::Line line, const TabStopProvider &tsp, const ViewStyle &vstyle, bool hasTabRepresentation) noexcept;
-	void PrimePlainPaintSegments(std::vector<TextSegment> segments);
+	// Returns the common measured advance when uniformity is proven, zero otherwise.
+	XWidth CalculatePositions(Sci::Line line, const TabStopProvider &tsp, const ViewStyle &vstyle, bool hasTabRepresentation) noexcept;
+	void PrimePlainPaintSegments(std::vector<TextSegment> segments, XWidth uniformAdvance = 0);
+	bool HasUniformPlainSegments() const noexcept {
+		return (paintSegments[0] && paintSegments[0]->uniformAdvance > 0) ||
+			(paintSegments[1] && paintSegments[1]->uniformAdvance > 0);
+	}
+	bool TryUpdatePlainTail(std::string_view tail, IPositionCache &cache, Surface *surface, const ViewStyle &vs);
 };
 
 struct ScreenLine : public IScreenLine {
@@ -405,6 +414,8 @@ public:
 	virtual size_t GetSize() const noexcept = 0;
 	virtual void MeasureWidths(Surface *surface, const ViewStyle &vstyle, unsigned int styleNumber,
 		bool unicode, std::string_view sv, XYPOSITION *positions, bool needsLocking) = 0;
+	void MeasureTextSegment(Surface *surface, const ViewStyle &vs, unsigned int style, bool unicode,
+		std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking);
 };
 
 std::unique_ptr<IPositionCache> CreatePositionCache();

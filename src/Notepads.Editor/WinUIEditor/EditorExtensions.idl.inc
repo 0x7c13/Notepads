@@ -43,5 +43,7 @@
 		// -1 searches forward. Backward slices keep their initial match end limit.
 		EditorSearchResult FindDirectionalSlice(String pattern, Boolean matchCase, Boolean wholeWord, Int64 start, Int64 reverseOrigin);
 		Windows.Foundation.IAsyncOperation<EditorSearchResult> ReplaceAllLiteralAsync(String pattern, Boolean matchCase, Boolean wholeWord, String replacement);
-		EditorCopyRange[] GetSelectionCopyRanges();
+		Windows.Foundation.IAsyncOperation<IEditorSelectionCopy> CreateSelectionCopyAsync();
 		Windows.Foundation.IAsyncOperation<IEditorLiteralSearch> CreateLiteralSearchAsync(String pattern, Boolean matchCase, Boolean wholeWord, Boolean previous);
+		String GetSearchWord(Int32 maxBytes);
+		IEditorLiteralSearch CreateLiteralSearch(String pattern, Boolean matchCase, Boolean wholeWord, Boolean previous);

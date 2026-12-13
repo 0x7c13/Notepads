@@ -28,6 +28,7 @@ public sealed partial class TextEditor
         CancellationToken cancellation)
     {
         if (_disposed || _windowMoveReserved) throw new InvalidOperationException("The tab is already moving or closed.");
+        if (HasPendingReplacement) return;
         _windowMoveReserved = true; // Reserve before waiting for preceding save/reload operations.
         using var requested = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         _windowMoveCancellation = requested;
@@ -35,6 +36,8 @@ public sealed partial class TextEditor
         {
             await RunDocumentOperationAsync(async token =>
             {
+                // A replacement can also arrive while the move waits behind I/O.
+                if (HasPendingReplacement) return;
                 using var viewInputDisable = _inputDisableState.Acquire(); // Includes the diff panes.
                 using var coreInputDisable = TextEditorCore.AcquireInputDisable();
                 try

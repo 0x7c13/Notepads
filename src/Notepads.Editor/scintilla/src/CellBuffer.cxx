@@ -90,7 +90,8 @@ public:
 	virtual void SetPerLine(PerLine *pl) noexcept = 0;
 	virtual void InsertText(Sci::Line line, Sci::Position delta) noexcept = 0;
 	virtual void InsertLine(Sci::Line line, Sci::Position position, bool lineStart) = 0;
-	virtual void InsertLines(Sci::Line line, const Sci::Position *positions, size_t lines, bool lineStart) = 0;
+	virtual void InsertLines(Sci::Line line, const Sci::Position *positions, size_t lines, bool lineStart,
+		Sci::Position asciiAppendAt = -1) = 0;
 	virtual void SetLineStart(Sci::Line line, Sci::Position position) noexcept = 0;
 	virtual void RemoveLine(Sci::Line line) = 0;
 	[[nodiscard]] virtual Sci::Line Lines() const noexcept = 0;
@@ -99,6 +100,7 @@ public:
 	[[nodiscard]] virtual Sci::Position LineStart(Sci::Line line) const noexcept = 0;
 	virtual void InsertCharacters(Sci::Line line, CountWidths delta) noexcept = 0;
 	virtual void SetLineCharactersWidth(Sci::Line line, CountWidths width) noexcept = 0;
+	virtual void SetIndexBoundary(Sci::Line line, Sci::Line from, CountWidths delta) noexcept = 0;
 	[[nodiscard]] virtual Scintilla::LineCharacterIndexType LineCharacterIndex() const noexcept = 0;
 	[[nodiscard]] virtual int IndexReferences(Scintilla::LineCharacterIndexType index) const noexcept = 0;
 	virtual void InheritIndexReferences(const ILineVector &source) noexcept = 0;
@@ -218,6 +220,12 @@ public:
 		startsUTF32.starts.DeleteAll();
 		startsUTF16.starts.DeleteAll();
 	}
+	void CopyReplacementIndexes(const LineVector &source) {
+		starts.CopyFrom(source.starts);
+		startsUTF16.starts.CopyFrom(source.startsUTF16.starts);
+		if (perLine && Lines() > 1)
+			perLine->InsertLines(0, Lines() - 1);
+	}
 	void SetPerLine(PerLine *pl) noexcept override {
 		perLine = pl;
 	}
@@ -241,7 +249,8 @@ public:
 			perLine->InsertLine(line);
 		}
 	}
-	void InsertLines(Sci::Line line, const Sci::Position *positions, size_t lines, bool lineStart) override {
+	void InsertLines(Sci::Line line, const Sci::Position *positions, size_t lines, bool lineStart,
+		Sci::Position asciiAppendAt) override {
 		const POS lineAsPos = pos_cast(line);
 		if constexpr (std::is_convertible_v<Sci::Position *, POS *>) {
 			starts.InsertPartitions(lineAsPos, positions, lines);
@@ -249,12 +258,19 @@ public:
 			starts.InsertPartitionsWithCast(lineAsPos, positions, lines);
 		}
 		if (activeIndices != LineCharacterIndexType::None) {
-			if (FlagSet(activeIndices, LineCharacterIndexType::Utf32)) {
-				startsUTF32.InsertLines(line, lines);
-			}
-			if (FlagSet(activeIndices, LineCharacterIndexType::Utf16)) {
-				startsUTF16.InsertLines(line, lines);
-			}
+			const auto insertIndex = [&](LineStartIndex<POS> &index) {
+				if (!index.Active()) return;
+				if (asciiAppendAt < 0) {
+					index.InsertLines(line, lines);
+					return;
+				}
+				// The sentinel still holds the original character length
+				// until BasicInsertString finishes all batches for this append.
+				const POS offset = index.starts.Length() - pos_cast(asciiAppendAt);
+				index.starts.InsertPartitionsWithCast(lineAsPos, positions, lines, offset);
+			};
+			insertIndex(startsUTF32);
+			insertIndex(startsUTF16);
 		}
 		if (perLine) {
 			if ((line > 0) && lineStart)
@@ -316,6 +332,16 @@ public:
 		}
 	}
 
+	void SetIndexBoundary(Sci::Line line, Sci::Line from, CountWidths delta) noexcept override {
+		const auto set = [=](LineStartIndex<POS> &index, Sci::Position distance) {
+			if (index.Active()) {
+				const auto origin = index.starts.PositionFromPartition(pos_cast(from));
+				index.starts.SetPartitionStartPosition(pos_cast(line), pos_cast(origin + distance));
+			}
+		};
+		set(startsUTF16, delta.WidthUTF16());
+		set(startsUTF32, delta.WidthUTF32());
+	}
 	[[nodiscard]] LineCharacterIndexType LineCharacterIndex() const noexcept override {
 		return activeIndices;
 	}
@@ -388,6 +414,17 @@ CellBuffer::CellBuffer(bool hasStyles_, bool largeDocument_) :
 
 CellBuffer::~CellBuffer() noexcept = default;
 
+void CellBuffer::CopyReplacementIndexes(const CellBuffer &source) {
+	// The constructor selects the same concrete table for both buffers.
+	PLATFORM_ASSERT(largeDocument == source.largeDocument);
+	if (largeDocument)
+		static_cast<LineVector<Sci::Position> &>(*plv).CopyReplacementIndexes(
+			static_cast<const LineVector<Sci::Position> &>(*source.plv));
+	else
+		static_cast<LineVector<int> &>(*plv).CopyReplacementIndexes(
+			static_cast<const LineVector<int> &>(*source.plv));
+}
+
 size_t CellBuffer::UndoMemoryUsage(bool forAppend) const noexcept {
 	return uh->MemoryUsage(forAppend && collectingUndo);
 }
@@ -398,25 +435,89 @@ void ReplacementBounds::Add(Span span) {
 		spans.back().oldEnd = span.oldEnd;
 		return;
 	}
-	// Leave first and last matches distinct for Undo/Redo caret placement.
-	// An extra delete/insert pair costs two 56-byte journal headers.
+	// Leave the first and last matches distinct for caret placement. A
+	// gap costs twice its length. Live transfer saves 24 bytes per action.
 	if (spans.size() >= 3) {
 		auto &previous = spans[spans.size() - 2];
 		auto &last = spans.back();
-		// Keep sparse ranges while the index fits in 6 MiB. Beyond that
-		// raise the gap cost for new ranges only. Two extra ranges pay
-		// one more byte each, so even a 2 GiB source cannot reach 500k
-		// ranges (a million remove/insert actions in live transfer).
-		constexpr size_t budget = 6 * 1024 * 1024 / sizeof(Span);
+		const uint32_t gap = last.oldStart - previous.oldEnd;
+		const bool deletion = last.newStart == last.newEnd;
+		const uint32_t saved = (previous.newStart != previous.newEnd) + !deletion;
+		// Bound the table even on multi-million-match inputs. Only charge
+		// extra for new gaps after exhausting the live action budget.
+		const size_t budget = deletion ? 1000000 : 500000;
 		const size_t extra = spans.size() > budget ? (spans.size() - budget) / 2 : 0;
-		if (last.oldStart - previous.oldEnd < 112 + extra) {
+		if (gap < saved * 12 + extra) {
 			previous.oldEnd = last.oldEnd;
 			previous.newEnd = last.newEnd;
 			last = span;
 			return;
 		}
+		// A run of pure deletions needs one new insert action for the
+		// retained gaps. Amortize it over the run, not just the first pair.
+		// Each profitable gap saves at least two bytes, so look back at
+		// most twelve gaps. The first and newest matches remain separate.
+		if (!saved && gap < 12) {
+			uint32_t credit = 0;
+			for (size_t i = spans.size() - 1; i > 1; --i) {
+				auto &first = spans[i - 1];
+				const auto distance = spans[i].oldStart - first.oldEnd;
+				if (first.newStart != first.newEnd || distance >= 12) break;
+				credit += 12 - distance;
+				if (credit >= 12) {
+					first.oldEnd = last.oldEnd;
+					first.newEnd = last.newEnd;
+					spans[i] = span;
+					spans.resize(i + 1);
+					return;
+				}
+			}
+		}
 	}
 	spans.push_back(span);
+}
+
+void ReplacementBounds::LimitActions(size_t available) {
+	// UTF-8 alignment can shorten a 64 KiB action by up to three bytes.
+	// Include both long actions and the retained undo prefix in the budget.
+	const auto actions = [](Span s) -> size_t {
+		constexpr size_t block = 65536 - 3;
+		return (s.oldEnd - s.oldStart + block - 1) / block +
+			(s.newEnd - s.newStart + block - 1) / block;
+	};
+	size_t total = 0;
+	for (const auto &s : spans) total += actions(s);
+	// Only absorb as many cheap interior gaps as needed. A uniform file
+	// just over the limit must not suddenly become one huge undo record.
+	// Avoid copying distant gaps for a history already too large to move.
+	for (uint32_t gap = 24; total > available && spans.size() > 3 && gap <= 3072; gap *= 2) {
+		size_t out = 1;
+		for (size_t i = 2; i + 1 < spans.size(); ++i) {
+			auto &run = spans[out];
+			const auto next = spans[i];
+			if (total > available && next.oldStart - run.oldEnd <= gap) {
+				auto cost = actions(run);
+				bool absorbed = false;
+				// Two deletes with a gap still need two actions. Try a
+				// third, but never absorb bytes without reducing the count.
+				for (size_t j = i; j <= i + 1 && j + 1 < spans.size(); ++j) {
+					if (spans[j].oldStart - spans[j - 1].oldEnd > gap) break;
+					const Span merged{run.oldStart, spans[j].oldEnd, run.newStart, spans[j].newEnd};
+					cost += actions(spans[j]);
+					if (actions(merged) >= cost) continue;
+					total -= cost - actions(merged);
+					run = merged;
+					absorbed = true;
+					i = j;
+					break;
+				}
+				if (absorbed) continue;
+			}
+			spans[++out] = next;
+		}
+		spans[++out] = spans.back();
+		spans.resize(out + 1);
+	}
 }
 
 size_t ReplacementBounds::Payload() const noexcept {
@@ -429,6 +530,9 @@ size_t ReplacementBounds::Payload() const noexcept {
 }
 
 void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std::function<void()> &check, Sci::Position undoToken, const ReplacementBounds *bounds) {
+	// The candidate has no lexer of its own. Keep the active line-end
+	// interpretation of the live document across publication and replay.
+	SetLineEndTypes(previous.GetLineEndTypes());
 	for (const auto index : { LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32 }) {
 		// A worker only needs to build each active index once. Attached
 		// views own the references and may be released before publication.
@@ -453,10 +557,18 @@ void CellBuffer::PrepareWholeDocumentUndo(const CellBuffer &previous, const std:
 	// Split views avoid flattening either native gap buffer. Bounded actions
 	// retain scalar boundaries, including a scalar crossing the physical gap.
 	std::array<char, 65536> scratch;
+	// The callback polls cancellation and process memory. Keep the same
+	// 64 KiB bound for large copies and poll at least every 256 tiny actions.
+	size_t remaining = 0;
 	auto append = [&](SplitView text, ActionType type, size_t start, size_t end, size_t position) {
 		for (size_t offset = start; offset < end;) {
-			if (check) check();
 			auto count = std::min(scratch.size(), end - offset);
+			const auto charge = std::max<size_t>(256, count);
+			if (charge > remaining) {
+				if (check) check();
+				remaining = scratch.size();
+			}
+			remaining -= charge;
 			if (utf8Substance)
 				while (offset + count < end && count && UTF8IsTrailByte(text.CharAt(offset + count))) --count;
 			if (!count) count = std::min(scratch.size(), end - offset);
@@ -547,6 +659,23 @@ void CellBuffer::GetStyleRange(unsigned char *buffer, Sci::Position position, Sc
 		return;
 	}
 	style.GetRange(reinterpret_cast<char *>(buffer), position, lengthRetrieve);
+}
+
+bool CellBuffer::MatchesTextAndStyle(Sci::Position start, std::string_view text, const unsigned char *styles) const noexcept {
+	if (start < 0 || start > substance.Length() || text.size() > static_cast<size_t>(substance.Length() - start))
+		return false;
+	if (text.empty()) return true;
+	// Layout workers may read concurrently. Compare each side of each gap
+	// in place; moving a gap would also invalidate outstanding text views.
+	const auto matches = [&](const SplitVector<char> &buffer, const char *expected) {
+		const auto length = static_cast<Sci::Position>(text.size());
+		const auto first = std::clamp<Sci::Position>(buffer.GapPosition() - start, 0, length);
+		return (!first || std::memcmp(buffer.ElementPointer(start), expected, first) == 0) &&
+			(first == length || std::memcmp(buffer.ElementPointer(start + first), expected + first, length - first) == 0);
+	};
+	if (!matches(substance, text.data())) return false;
+	return hasStyles ? matches(style, reinterpret_cast<const char *>(styles)) :
+		styles[0] == 0 && std::memcmp(styles, styles + 1, text.size() - 1) == 0;
 }
 
 const char *CellBuffer::BufferPointer() {
@@ -882,7 +1011,12 @@ bool CellBuffer::SetStyleStorage(bool enabled, bool optional) {
 		if (enabled) CheckStyleAllocationForTesting(1);
 #endif
 		if (enabled) {
+			// Re-enabling optional syntax after a streamed swap must not
+			// discard the gap reserved for the next small growing edit.
+			const size_t length = static_cast<size_t>(Length());
+			const size_t reserve = std::min(substance.Capacity(), length + 128 * 1024);
 			if (inlineCapacity) replacement.ReAllocate(inlineCapacity);
+			else if (reserve > length + replacement.GetGrowSize()) replacement.ReAllocate(reserve);
 			replacement.InsertValue(0, Length(), 0);
 		}
 	} catch (const std::bad_alloc &) {
@@ -1056,25 +1190,41 @@ void CellBuffer::ReserveInlineCapacity(Sci::Position extra) {
 }
 
 void CellBuffer::PrepareInlineHistory(InlineEdits &plan, const std::function<void()> &check) const {
-	// Only a branch edit can overwrite existing redo data. Keep the original
-	// available in that case. Appends normally need no history copy at all.
-	if (CanRedo()) {
+	// Branches need an independent stack for rollback. Also prepare large
+	// stack growth here, so publication never copies a large undo payload.
+	if (InlineHistoryBytes(plan)) {
 		size_t added = 0;
 		for (const auto &edit : plan.edits) added += edit.removed.size() + plan.replacement.size();
-		plan.history = uh->Clone(check, added);
+		// Leave headroom for subsequent small edits after a large clone.
+		plan.history = uh->Clone(check, added + (uh->MemoryUsage(true) > 256 * 1024 ? 128 * 1024 : 0));
+		AppendInlineHistory(*plan.history, plan);
 	}
 	plan.prepared = true;
 }
 
-void CellBuffer::AppendInlineHistory(const InlineEdits &plan) {
-	uh->BeginUndoAction();
+size_t CellBuffer::InlineHistoryBytes(const InlineEdits &plan) const noexcept {
+	if (plan.edits.empty()) return 0;
+	size_t total = 0, longest = plan.replacement.size();
+	for (const auto &edit : plan.edits) {
+		total += edit.removed.size() + plan.replacement.size();
+		longest = std::max(longest, edit.removed.size());
+	}
+	const auto count = plan.edits.size() * (plan.replacement.empty() ? 1 : 2);
+	if (!uh->PrepareAppendOffThread(total, count, plan.edits.back().position, longest)) return 0;
+	// A branch at action zero also needs a private stack. Include room
+	// for action vectors growing or widening while building the clone.
+	return uh->MemoryUsage(true) + static_cast<size_t>(uh->Current()) * 12 + 1;
+}
+
+void CellBuffer::AppendInlineHistory(UndoHistory &history, const InlineEdits &plan) {
+	history.BeginUndoAction();
 	bool startSequence = false;
 	for (const auto &edit : plan.edits) {
-		uh->AppendAction(ActionType::remove, edit.position, edit.removed.data(), edit.removed.size(), startSequence);
+		history.AppendAction(ActionType::remove, edit.position, edit.removed.data(), edit.removed.size(), startSequence);
 		if (!plan.replacement.empty())
-			uh->AppendAction(ActionType::insert, edit.position, plan.replacement.data(), plan.replacement.size(), startSequence);
+			history.AppendAction(ActionType::insert, edit.position, plan.replacement.data(), plan.replacement.size(), startSequence);
 	}
-	uh->EndUndoAction();
+	history.EndUndoAction();
 }
 
 // Publication has reserved the maximum length (including rollback). These
@@ -1139,18 +1289,8 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 	const Sci::Line linePosition = plv->LineFromPosition(position);
 	Sci::Line lineInsert = linePosition + 1;
 
-	// A simple insertion is one that inserts valid text on a single line at a character boundary
-	bool simpleInsertion = false;
-
 	const bool maintainingIndex = MaintainingLineCharacterIndex();
-
-	// Check for breaking apart a UTF-8 sequence and inserting invalid UTF-8
-	if (maintainingIndex) {
-		// Actually, don't need to check that whole insertion is valid just that there
-		// are no potential fragments at ends.
-		simpleInsertion = UTF8IsCharacterBoundary(position) &&
-			UTF8IsValid(std::string_view(s, insertLength));
-	}
+	const bool atCharacterBoundary = maintainingIndex && UTF8IsCharacterBoundary(position);
 
 	substance.InsertFromArray(position, s, 0, insertLength);
 	if (hasStyles) {
@@ -1182,18 +1322,32 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 	constexpr size_t PositionBlockSize = 128;
 	Sci::Position positions[PositionBlockSize]{};
 	size_t nPositions = 0;
-	const Sci::Line lineStart = lineInsert;
+	Sci::Line firstChanged = linePosition;
 
 	// s may not NULL-terminated, ensure *ptr == '\n' or *next == '\n' is valid.
 	const char *const end = s + insertLength - 1;
 	const char *ptr = s;
 	unsigned char ch = 0;
 
+	// A bulk ASCII append contributes one UTF-16 and UTF-32 unit per
+	// byte. Install the measured boundaries directly instead of creating
+	// placeholders and recounting every line. A split CRLF moves the
+	// previous boundary and must use the general path.
+	const bool asciiAppend = atCharacterBoundary && insertLength >= 128 &&
+		position + insertLength == Length() && utf8LineEnds == LineEndType::Default &&
+		!(chPrev == '\r' && *ptr == '\n') &&
+		ASCIIPrefixLength({s, static_cast<size_t>(insertLength)}) == static_cast<size_t>(insertLength);
+	const auto flushLines = [&]() {
+		plv->InsertLines(lineInsert, positions, nPositions, atLineStart, asciiAppend ? position : -1);
+		lineInsert += nPositions;
+		nPositions = 0;
+	};
+
 	if (chPrev == '\r' && *ptr == '\n') {
 		++ptr;
 		// Patch up what was end of line
 		plv->SetLineStart(lineInsert - 1, (position + ptr - s));
-		simpleInsertion = false;
+		firstChanged = lineInsert - 2;
 	}
 
 	if (ptr < end) {
@@ -1208,8 +1362,28 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 			eolTable[lastPS] = 3;
 		}
 
+		// Dense short rows can cost more to probe than to scan directly.
+		// Sample one word per block. This only decides how to scan it.
+		const bool scanWords = utf8LineEnds != LineEndType::Unicode && insertLength >= 16 &&
+			!std::memchr(s, '\r', 8) && !std::memchr(s, '\n', 8);
 		do {
 			// skip to line end
+			if (scanWords) {
+				// Bulk loads and replacement candidates arrive in large blocks.
+				// Skip words containing neither CR nor LF. Leave the last byte
+				// to the existing CRLF boundary logic, including across blocks.
+				constexpr uint64_t ones = 0x0101010101010101ULL;
+				while (end - ptr >= 8) {
+					uint64_t word;
+					std::memcpy(&word, ptr, sizeof(word));
+					const uint64_t cr = word ^ (ones * '\r');
+					const uint64_t lf = word ^ (ones * '\n');
+					if ((((cr - ones) & ~cr) | ((lf - ones) & ~lf)) & (ones * 0x80))
+						break;
+					ptr += 8;
+				}
+				if (ptr == end) break;
+			}
 			ch = *ptr++;
 			uint8_t type;
 			while ((type = eolTable[ch]) == 0 && ptr < end) {
@@ -1225,22 +1399,14 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 				[[fallthrough]];
 			case 1: // '\n'
 				positions[nPositions++] = position + ptr - s;
-				if (nPositions == PositionBlockSize) {
-					plv->InsertLines(lineInsert, positions, nPositions, atLineStart);
-					lineInsert += nPositions;
-					nPositions = 0;
-				}
+				if (nPositions == PositionBlockSize) flushLines();
 				break;
 			case 3:
 			case 4:
 				// LS, PS and NEL
 				if ((type == 3 && chPrev == midLSPS && chBeforePrev == firstLSPS) || (type == 4 && chPrev == firstNEL)) {
 					positions[nPositions++] = position + ptr - s;
-					if (nPositions == PositionBlockSize) {
-						plv->InsertLines(lineInsert, positions, nPositions, atLineStart);
-						lineInsert += nPositions;
-						nPositions = 0;
-					}
+					if (nPositions == PositionBlockSize) flushLines();
 				}
 				break;
 			default:
@@ -1252,10 +1418,14 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 		} while (ptr < end);
 	}
 
-	if (nPositions != 0) {
-		plv->InsertLines(lineInsert, positions, nPositions, atLineStart);
-		lineInsert += nPositions;
+	if (asciiAppend) {
+		if (ptr == end && (*end == '\r' || *end == '\n'))
+			positions[nPositions++] = position + insertLength;
+		if (nPositions) flushLines();
+		plv->InsertCharacters(lineInsert - 1, CountWidths(insertLength));
+		return;
 	}
+	if (nPositions) flushLines();
 
 	ch = *end;
 	if (ptr == end) {
@@ -1275,8 +1445,7 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 	if (chAfter == '\n') {
 		if (ch == '\r') {
 			// End of line already in buffer so drop the newly created one
-			RemoveLine(lineInsert - 1);
-			simpleInsertion = false;
+			RemoveLine(--lineInsert);
 		}
 	} else if (utf8LineEnds == LineEndType::Unicode && !UTF8IsAscii(chAfter)) {
 		chBeforePrev = chPrev;
@@ -1298,11 +1467,38 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 		}
 	}
 	if (maintainingIndex) {
-		if (simpleInsertion && (lineInsert == lineStart)) {
-			const CountWidths cw = CountCharacterWidthsUTF8(std::string_view(s, insertLength));
-			plv->InsertCharacters(linePosition, cw);
-		} else {
-			RecalculateIndexLineStarts(linePosition, lineInsert - 1);
+		const Sci::Line last = lineInsert - 1;
+		// A multiline append usually needs a recount anyway. Only validate
+		// the insertion separately when we can update the index by delta.
+		if (!atCharacterBoundary ||
+			(last > firstChanged && LineStart(lineInsert) - LineStart(firstChanged) - insertLength <= insertLength) ||
+			!UTF8IsValid(std::string_view(s, insertLength))) {
+			RecalculateIndexLineStarts(firstChanged, last);
+			return;
+		}
+		// Only the inserted characters change the total width. Set the
+		// interior boundaries from the nearer end, so repeatedly splitting
+		// a long line during Undo never recounts the growing remainder.
+		plv->InsertCharacters(last, CountCharacterWidthsUTF8({s, static_cast<size_t>(insertLength)}));
+		if (firstChanged == last) return;
+		const auto source = AllView();
+		const bool forward = position - LineStart(firstChanged) <= LineStart(lineInsert) - position - insertLength;
+		for (Sci::Line i = 0; i < last - firstChanged; ++i) {
+			const Sci::Line line = forward ? firstChanged + i : last - i;
+			const size_t start = LineStart(line);
+			const size_t endLine = LineStart(line + 1);
+			// InsertFromArray leaves the gap at a known character boundary.
+			CountWidths width;
+			if (start < source.length1)
+				width = CountCharacterWidthsUTF8({source.segment1 + start, std::min(endLine, source.length1) - start});
+			if (endLine > source.length1) {
+				const size_t tail = std::max(start, source.length1);
+				const auto suffix = CountCharacterWidthsUTF8({source.segment2 + tail, endLine - tail});
+				width.countBasePlane += suffix.countBasePlane;
+				width.countOtherPlanes += suffix.countOtherPlanes;
+			}
+			if (forward) plv->SetIndexBoundary(line + 1, line, width);
+			else plv->SetIndexBoundary(line, line + 1, -width);
 		}
 	}
 }
@@ -1312,6 +1508,7 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 		return;
 
 	Sci::Line lineRecalculateStart = Sci::invalidPosition;
+	Sci::Line lineRecalculateEnd = Sci::invalidPosition;
 
 	if ((position == 0) && (deleteLength == substance.Length())) {
 		// If whole buffer is being deleted, faster to reinitialise lines data
@@ -1324,36 +1521,57 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 		const Sci::Line linePosition = plv->LineFromPosition(position);
 		Sci::Line lineRemove = linePosition + 1;
 
+		const auto posEnd = position + deleteLength;
+		const bool indexed = MaintainingLineCharacterIndex();
+		// For large multi-line deletions it is cheaper to recount the short
+		// joined line than validate and decode every discarded scalar. Measure
+		// both surviving fragments before moving the line partitions.
+		Sci::Line knownBreaks = Sci::invalidPosition;
+		if (indexed && deleteLength >= 4096 && utf8LineEnds == LineEndType::Default &&
+			!(substance.ValueAt(position - 1) == '\r' &&
+				(substance.ValueAt(position) == '\n' || substance.ValueAt(posEnd) == '\n'))) {
+			const auto last = plv->LineFromPosition(posEnd);
+			// Within one line we still subtract the character widths, but
+			// the index already proves no line boundary needs removing.
+			if (last == linePosition || position - LineStart(linePosition) + (LineStart(last + 1) - posEnd) < deleteLength)
+				knownBreaks = last - linePosition;
+		}
+		const bool recount = knownBreaks > 0;
 		plv->InsertText(lineRemove-1, -deleteLength);
 		const unsigned char chPrev = substance.ValueAt(position - 1);
 		const unsigned char chBefore = chPrev;
 		unsigned char chNext = substance.ValueAt(position);
 
-		// Check for breaking apart a UTF-8 sequence
-		// Needs further checks that text is UTF-8 or that some other break apart is occurring
-		if (MaintainingLineCharacterIndex()) {
-			const Sci::Position posEnd = position + deleteLength;
-			const Sci::Line lineEndRemove = plv->LineFromPosition(posEnd);
-			const bool simpleDeletion =
-				(linePosition == lineEndRemove) &&
-				UTF8IsCharacterBoundary(position) && UTF8IsCharacterBoundary(posEnd);
-			if (simpleDeletion) {
-				std::string text(deleteLength, '\0');
-				GetCharRange(text.data(), position, deleteLength);
+		const bool splitCRLF = chPrev == '\r' && chNext == '\n';
+		if (indexed) {
+			bool counted = false;
+			if (!recount && UTF8IsCharacterBoundary(position) && UTF8IsCharacterBoundary(posEnd)) {
+				// DeleteRange moves the gap here anyway. Count directly in the
+				// soon-to-be-removed bytes, even for a very large suffix.
+				const std::string_view text(substance.RangePointer(position, deleteLength),
+					static_cast<size_t>(deleteLength));
 				if (UTF8IsValid(text)) {
-					// Everything is good
-					const CountWidths cw = CountCharacterWidthsUTF8(text);
-					plv->InsertCharacters(linePosition, -cw);
-				} else {
-					lineRecalculateStart = linePosition;
+					// Removing interior partitions joins their widths. Subtract
+					// only the deleted characters, even across many lines.
+					auto cw = CountCharacterWidthsUTF8(text);
+					if (splitCRLF) {
+						// The CR keeps its boundary. Only LF belonged to its line.
+						plv->InsertCharacters(linePosition, CountWidths(-1));
+						--cw.countBasePlane;
+					}
+					plv->InsertCharacters(linePosition + splitCRLF, -cw);
+					counted = true;
 				}
-			} else {
-				lineRecalculateStart = linePosition;
+			}
+			if (!counted) {
+				// A standalone CR before a recounted line stays untouched.
+				lineRecalculateStart = linePosition - (!recount && chPrev == '\r' && !splitCRLF);
+				lineRecalculateEnd = linePosition + splitCRLF;
 			}
 		}
 
 		bool ignoreNL = false;
-		if (chPrev == '\r' && chNext == '\n') {
+		if (splitCRLF) {
 			// Move back one
 			plv->SetLineStart(lineRemove, position);
 			lineRemove++;
@@ -1365,8 +1583,14 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 			}
 		}
 
+		// For the recounted case the partitions already tell us exactly
+		// how many complete CR, LF or CRLF endings were deleted. Preserve
+		// each per-line callback without scanning the discarded bytes.
+		for (Sci::Line i = 0; i < knownBreaks; ++i)
+			RemoveLine(lineRemove);
 		unsigned char ch = chNext;
-		for (Sci::Position i = 0; i < deleteLength; i++) {
+		const auto scanLength = knownBreaks == Sci::invalidPosition ? deleteLength : 0;
+		for (Sci::Position i = 0; i < scanLength; i++) {
 			chNext = substance.ValueAt(position + i + 1);
 			if (ch == '\r') {
 				if (chNext != '\n') {
@@ -1401,7 +1625,7 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 	}
 	substance.DeleteRange(position, deleteLength);
 	if (lineRecalculateStart >= 0) {
-		RecalculateIndexLineStarts(lineRecalculateStart, lineRecalculateStart);
+		RecalculateIndexLineStarts(lineRecalculateStart, std::min(lineRecalculateEnd, Lines() - 1));
 	}
 	if (hasStyles) {
 		style.DeleteRange(position, deleteLength);

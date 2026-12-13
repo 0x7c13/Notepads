@@ -29,6 +29,20 @@ enum class UndoRedo { undo, redo };
 struct SelectionWithScroll {
 	std::string selection;
 	Sci::Line topLine = 0;
+	Sci::Line documentLine = -1;
+	Sci::Line subLine = 0;
+	Sci::Position replacementAnchor = Sci::invalidPosition;
+	// A replacement can move just one row of a rectangle. Its two
+	// corners no longer describe all the selected text.
+	std::shared_ptr<const Selection> replacementRectangle{};
+	void RememberRectangle(const Selection &ranges) {
+		if (!ranges.IsRectangular()) return;
+		// Preserve each row and virtual space without restarting a gesture.
+		auto rectangle = std::make_shared<Selection>(ranges);
+		rectangle->CommitTentative();
+		rectangle->SetMoveExtends(false);
+		replacementRectangle = std::move(rectangle);
+	}
 };
 
 using SelectionStack = std::map<int, SelectionWithScroll>;

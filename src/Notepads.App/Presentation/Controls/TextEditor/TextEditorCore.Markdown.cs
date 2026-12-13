@@ -173,14 +173,14 @@ public sealed partial class TextEditorCore
         else Native.ScrollRange(position, position);
     }
 
-    private void NotifyMarkdownModification(ModifiedEventArgs args)
+    private void NotifyMarkdownModification(int type, long position, long length)
     {
         if (_settingText || MarkdownModified == null) return;
-        var inserted = (args.ModificationType & (int)ModificationFlags.InsertText) != 0;
-        var deleted = (args.ModificationType & (int)ModificationFlags.DeleteText) != 0;
+        var inserted = (type & (int)ModificationFlags.InsertText) != 0;
+        var deleted = (type & (int)ModificationFlags.DeleteText) != 0;
         // Never retain WinRT notification arguments or their borrowed text pointer.
-        var modification = new MarkdownTextModification(args.Position,
-            deleted ? args.Length : 0, inserted ? args.Length : 0);
+        var modification = new MarkdownTextModification(position,
+            deleted ? length : 0, inserted ? length : 0);
         foreach (EventHandler<MarkdownTextModification> subscriber in MarkdownModified.GetInvocationList())
         {
             try { subscriber(this, modification); }

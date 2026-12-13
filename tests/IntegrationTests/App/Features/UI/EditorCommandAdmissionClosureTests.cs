@@ -354,8 +354,12 @@ internal static partial class EditorCommandAdmissionClosureTests
             {
                 release.TrySetResult();
                 await holder.WaitAsync(Deadline);
-                Check(!await search.WaitAsync(Deadline) && editor.GetText() == Source && native.SelectionRevision == selection && notices.Count == 0,
-                    "Every queued Find/Replace sibling rechecks current ownership before touching the native document or global notices.");
+                if (hidden && mode == FindAndReplaceMode.ReplaceAll)
+                    Check(await search.WaitAsync(Deadline) && editor.GetText() == Source.Replace("needle", "changed") && notices.Count == 0,
+                        "An admitted whole-document edit can finish while cached without publishing UI.");
+                else
+                    Check(!await search.WaitAsync(Deadline) && editor.GetText() == Source && native.SelectionRevision == selection && notices.Count == 0,
+                        "View-dependent commands and disabled editors reject queued edits and notices.");
             }
             finally
             {

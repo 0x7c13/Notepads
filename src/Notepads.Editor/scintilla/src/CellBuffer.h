@@ -36,6 +36,8 @@ public:
 
 class UndoHistory;
 class ChangeHistory;
+class LiteralSearch;
+class Selection;
 
 // Coordinates in the leased source and the candidate. Both buffers are
 // available when preparing undo and recovery, so ranges need no text copies.
@@ -45,8 +47,19 @@ struct ReplacementBounds {
 	};
 	std::vector<Span> spans;
 	bool sameLength{};
+	bool preservesIndexes{};
 	Sci::Position originalTop{}, mappedTop{};
+	Sci::Line originalSubLine = -1;
+	// Undo spans merge arbitrarily long dense runs. Keep separate, bounded
+	// replay ranges for viewport and late selection changes.
+	static constexpr uint32_t viewportBytes = 8192;
+	std::vector<Span> viewport;
+	std::shared_ptr<LiteralSearch> viewportSearch;
+	// Installed on the owner thread for the synchronous publication only.
+	std::function<void(Selection &)> mapPeerSelection;
+	Sci::Position insertedBytes{};
 	void Add(Span span);
+	void LimitActions(size_t available);
 	size_t Payload() const noexcept;
 };
 
@@ -59,6 +72,8 @@ struct InlineEdits {
 	};
 	std::vector<Edit> edits;
 	std::string replacement;
+	// The UI owns optional style storage. Snapshot its limit before leaving it.
+	size_t capacityLimit{SIZE_MAX};
 	Sci::Position peakLength{};
 	Sci::Position finalLength{};
 	bool prepared{};
@@ -171,9 +186,11 @@ private:
 	void BasicDeleteChars(Sci::Position position, Sci::Position deleteLength);
 	void DropOptionalStyles() noexcept;
 	friend class Document;
+	void CopyReplacementIndexes(const CellBuffer &source);
 	void ReserveInlineCapacity(Sci::Position extra);
 	void PrepareInlineHistory(InlineEdits &plan, const std::function<void()> &check) const;
-	void AppendInlineHistory(const InlineEdits &plan);
+	static void AppendInlineHistory(UndoHistory &history, const InlineEdits &plan);
+	[[nodiscard]] size_t InlineHistoryBytes(const InlineEdits &plan) const noexcept;
 	void ApplyInlineBytes(Sci::Position position, std::string_view bytes, bool insert) noexcept;
 
 public:
@@ -195,6 +212,7 @@ public:
 	void GetCharRange(char *buffer, Sci::Position position, Sci::Position lengthRetrieve) const;
 	[[nodiscard]] char StyleAt(Sci::Position position) const noexcept;
 	void GetStyleRange(unsigned char *buffer, Sci::Position position, Sci::Position lengthRetrieve) const;
+	[[nodiscard]] bool MatchesTextAndStyle(Sci::Position start, std::string_view text, const unsigned char *styles) const noexcept;
 	[[nodiscard]] const char *BufferPointer();
 	[[nodiscard]] const char *RangePointer(Sci::Position position, Sci::Position rangeLength) noexcept;
 	[[nodiscard]] Sci::Position GapPosition() const noexcept;

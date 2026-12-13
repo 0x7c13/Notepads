@@ -9,6 +9,8 @@
 #ifndef SPLITVECTOR_H
 #define SPLITVECTOR_H
 
+#include <stdexcept>
+
 namespace Scintilla::Internal {
 
 template <typename T>
@@ -83,6 +85,8 @@ public:
 	void SetGrowSize(size_t growSize_) noexcept {
 		growSize = growSize_;
 	}
+
+	size_t Capacity() const noexcept { return body.size(); }
 
 	void ReserveInsertion(ptrdiff_t additional) { RoomFor(additional); }
 
@@ -198,6 +202,16 @@ public:
 			part1Length += insertLength;
 			gapLength -= insertLength;
 		}
+	}
+
+	// A private builder will overwrite every element of this reserved
+	// range before exposing the vector. Reuse the already live objects.
+	T *ClaimForOverwrite(ptrdiff_t count) {
+		if (lengthBody || count <= 0 || count > gapLength)
+			throw std::runtime_error("SplitVector: invalid overwrite reservation");
+		lengthBody = part1Length = count;
+		gapLength -= count;
+		return body.data();
 	}
 
 	/// Add some new empty elements.

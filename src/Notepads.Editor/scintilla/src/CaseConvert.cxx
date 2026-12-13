@@ -778,12 +778,19 @@ void CaseConverter::SetupConversions(CaseConversion conversion) {
 CaseConverter *ConverterForConversion(CaseConversion conversion) {
 	// A background replacement and the UI may perform the first fold
 	// concurrently. Publish only fully initialized, immutable tables.
-	static CaseConverter converters[] = {
-		CaseConverter(CaseConversion::fold), CaseConverter(CaseConversion::upper), CaseConverter(CaseConversion::lower)
-	};
-	const unsigned index = static_cast<unsigned>(conversion);
-	assert(index < std::size(converters));
-	return &converters[index];
+	// A search only needs the fold table. Defer the two casing tables
+	// until the corresponding edit command is invoked.
+	if (conversion == CaseConversion::upper) {
+		static CaseConverter upper(CaseConversion::upper);
+		return &upper;
+	}
+	if (conversion == CaseConversion::lower) {
+		static CaseConverter lower(CaseConversion::lower);
+		return &lower;
+	}
+	assert(conversion == CaseConversion::fold);
+	static CaseConverter fold(CaseConversion::fold);
+	return &fold;
 }
 
 }

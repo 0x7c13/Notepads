@@ -36,7 +36,7 @@ struct LiteralPattern {
 	FindOption flags;
 	std::string folded;
 	size_t probe{};
-	LiteralPattern(std::string text, FindOption options, CaseFolder &folder);
+	LiteralPattern(std::string text, FindOption options, CaseFolder &folder, bool streaming = false);
 };
 
 // One instance per operation, on a stable document. A continuation cursor
@@ -407,6 +407,12 @@ private:
 	int styleClock;
 	int enteredModification;
 	bool atomicReplacement{};
+	struct ReplacementPublication {
+		int undoStart = -1;
+		const DocWatcher *owner = nullptr;
+		const ReplacementBounds *bounds = nullptr;
+		const InlineEdits *edits = nullptr;
+	} publication;
 	int enteredStyling;
 	int enteredReadOnlyCount;
 
@@ -414,6 +420,28 @@ private:
 	std::string insertion;
 
 	std::vector<WatcherWithUserData> watchers;
+	// Callbacks may detach any view or journal, including during nested
+	// notifications. Keep only indices across calls, even on low-memory rollback.
+	struct WatcherCursor {
+		WatcherCursor *previous;
+		size_t next;
+		size_t end;
+	};
+	WatcherCursor *activeCursor = nullptr;
+	template <typename Callback>
+	void ForEachWatcher(Callback callback) {
+		WatcherCursor cursor{activeCursor, 0, watchers.size()};
+		activeCursor = &cursor;
+		try {
+			while (cursor.next < cursor.end)
+				callback(watchers[cursor.next++]);
+		} catch (...) {
+			activeCursor = cursor.previous;
+			throw;
+		}
+		activeCursor = cursor.previous;
+	}
+	void NotifyTransactionAborted() noexcept;
 	std::vector<std::weak_ptr<SnapshotObserver>> snapshotObservers;
 
 	// ldSize is not real data - it is for dimensions and loops
@@ -521,7 +549,13 @@ public:
 	bool CanRedo() const noexcept { return cb.CanRedo(); }
 	// StartUndo/StartRedo only count steps, without advancing the history.
 	int HistorySteps(bool redo) noexcept { return redo ? cb.StartRedo() : cb.StartUndo(); }
-	void DeleteUndoHistory() noexcept { cb.DeleteUndoHistory(); }
+	void DeleteUndoHistory() noexcept {
+		if (cb.IsReadLeaseActive()) return;
+		cb.DeleteUndoHistory();
+		// Undo indices are one-based. Release saved rectangles in every
+		// attached view before new actions can reuse the same indices.
+		TruncateUndoComments(0);
+	}
 	bool SetUndoCollection(bool collectUndo) noexcept {
 		return cb.SetUndoCollection(collectUndo);
 	}
@@ -556,6 +590,7 @@ public:
 	void PushUndoActionType(int type, Sci::Position position);
 	void ChangeLastUndoActionText(size_t length, const char *text);
 
+	bool HasChangeHistory() const noexcept { return cb.changeHistory != nullptr; }
 	void ChangeHistorySet(bool set) { cb.ChangeHistorySet(set); }
 	[[nodiscard]] int EditionAt(Sci::Position pos) const noexcept { return cb.EditionAt(pos); }
 	[[nodiscard]] Sci::Position EditionEndRun(Sci::Position pos) const noexcept { return cb.EditionEndRun(pos); }
@@ -596,6 +631,9 @@ public:
 	void GetStyleRange(unsigned char *buffer, Sci::Position position, Sci::Position lengthRetrieve) const {
 		cb.GetStyleRange(buffer, position, lengthRetrieve);
 	}
+	[[nodiscard]] bool MatchesTextAndStyle(Sci::Position start, std::string_view text, const unsigned char *styles) const noexcept {
+		return cb.MatchesTextAndStyle(start, text, styles);
+	}
 	int GetMark(Sci::Line line, bool includeChangeHistory) const;
 	Sci::Line MarkerNext(Sci::Line lineStart, int mask) const noexcept;
 	int AddMark(Sci::Line line, int markerNum);
@@ -627,11 +665,15 @@ public:
 	Sci::Line GetFoldParent(Sci::Line line) const noexcept;
 	void GetHighlightDelimiters(HighlightDelimiter &highlightDelimiter, Sci::Line line, Sci::Line lastLine);
 
-	Sci::Position ExtendWordSelect(Sci::Position pos, int delta, bool onlyWordCharacters=false) const;
+	Sci::Position ExtendWordSelect(Sci::Position pos, int delta, bool onlyWordCharacters=false,
+		Sci::Position byteLimit=-1) const;
 	Sci::Position NextWordStart(Sci::Position pos, int delta) const;
 	Sci::Position NextWordEnd(Sci::Position pos, int delta) const;
 	Sci_Position SCI_METHOD Length() const override { return cb.Length(); }
 	Sci::Position LengthNoExcept() const noexcept { return cb.Length(); }
+	size_t TextCapacity() const noexcept {
+		return cb.hasStyles ? std::min(cb.substance.Capacity(), cb.style.Capacity()) : cb.substance.Capacity();
+	}
 	void Allocate(Sci::Position newSize) { cb.Allocate(newSize); }
 	void SetStyleStorage(bool enabled, bool optional = true);
 	bool HasStyleStorage() const noexcept { return cb.HasStyles(); }
@@ -652,14 +694,21 @@ public:
 		return token;
 	}
 	bool LexerPolicyHeld() const noexcept { return !lexerPolicyLease.expired(); }
+	size_t InlineHistoryBytes(const InlineEdits &plan) const noexcept { return cb.InlineHistoryBytes(plan); }
 	bool PrepareInlineEdits(InlineEdits &plan, const std::function<void()> &check) const;
-	void PublishInlineEdits(InlineEdits &plan);
+	void PublishInlineEdits(InlineEdits &plan, const DocWatcher *owner = nullptr);
+	char *AllocateIndexedReplacement(Document &replacement) const;
 	void PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check, const ReplacementBounds *bounds = nullptr) const;
 	SplitView AllView() const noexcept { return cb.AllView(); }
 	size_t UndoMemoryUsage(bool forAppend = false) const noexcept { return cb.UndoMemoryUsage(forAppend); }
 	void SwapPreparedContents(Document &replacement) noexcept;
-	void ReplaceWithPreparedDocument(Document &replacement, const char *preparedPreviousText = nullptr);
+	void ReplaceWithPreparedDocument(Document &replacement, const char *preparedPreviousText = nullptr, const DocWatcher *owner = nullptr,
+		const ReplacementBounds *bounds = nullptr);
+	const ReplacementBounds *PublishingBounds() const noexcept { return publication.bounds; }
+	const InlineEdits *PublishingEdits() const noexcept { return publication.edits; }
 	bool InAtomicReplacement() const noexcept { return atomicReplacement; }
+	int ReplacementUndoStart() const noexcept { return publication.undoStart; }
+	bool IsReplacementOwner(const DocWatcher *view) const noexcept { return publication.owner == view; }
 	bool ModificationInProgress() const noexcept { return enteredModification != 0; }
 
 	CharacterExtracted ExtractCharacter(Sci::Position position) const noexcept;

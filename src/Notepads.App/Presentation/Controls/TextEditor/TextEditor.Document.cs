@@ -75,9 +75,13 @@ public sealed partial class TextEditor
         ArgumentNullException.ThrowIfNull(commitRemovalIntent);
         ArgumentNullException.ThrowIfNull(removeLogicalSource);
 
+        // A replacement may start after drag capture. Keep the source just
+        // as for a changed document, before queue entry can cancel the edit.
+        if (HasPendingReplacement) return false;
         var committed = false;
         await RunDocumentOperationAsync(async cancellation =>
         {
+            if (HasPendingReplacement) return;
             var inputDisable = TextEditorCore.AcquireInputDisable();
             try
             {
@@ -104,7 +108,13 @@ public sealed partial class TextEditor
 
     public Task RenameAsync(string newFileName, StorageFile expectedFile)
     {
-        return RunDocumentOperationAsync(async cancellation =>
+        // Recheck the binding after the dialog. A storage rename must not
+        // interrupt an admitted edit or its Save. A draft title is metadata
+        // only and may queue behind the edit without canceling its search.
+        if ((expectedFile != null || EditingFile != null) && ReplacementBusy())
+            return Task.FromCanceled(new CancellationToken(canceled: true));
+        if (!HasPendingReplacement) CancelSearch();
+        return _documentOperations.RunAsync(async cancellation =>
         {
             var file = EditingFile;
             if (!await DocumentSaveTarget.IsSameFileAsync(file, expectedFile, cancellation))

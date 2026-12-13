@@ -69,6 +69,8 @@ namespace winrt::WinUIEditor::implementation
 		void FinalizeAfterApartmentClosed() noexcept;
 		void AcquireReadLease();
 		void ReleaseReadLease() noexcept;
+		std::atomic<bool> &InlinePaintHint() noexcept { return _scintilla->InlinePaintHint(); }
+		void ResumeInlinePaint() noexcept { _scintilla->ResumeInlinePaint(); }
 		[[nodiscard]] auto AcquireLexerChangeLease() { return _scintilla->AcquireLexerChangeLease(); }
 		void ReleaseLexerChangeLease() noexcept { _scintilla->ReleaseLexerChangeLease(); }
 		std::unique_ptr<::WinUIEditor::EditorStateWriter> CaptureEditorState() { return _scintilla->CaptureEditorState(); }
@@ -78,11 +80,13 @@ namespace winrt::WinUIEditor::implementation
 		void SetDisplayLineMap(std::vector<Scintilla::Internal::DisplayGap> gaps, std::vector<Scintilla::Internal::TintedLineRange> tints);
 		void SetDisplayColours(unsigned int line, unsigned int gap, unsigned int hatch);
 		void SetDisplayHighlight(int64_t row, int64_t count, unsigned int colour);
-		Sci::Position TopDocumentPosition() const { return _scintilla->TopDocumentPosition(); }
-		void PublishInlineEdits(Scintilla::Internal::InlineEdits &edits, const Scintilla::Internal::Selection &mappedSelection)
+		void CaptureReplacementViewport(Scintilla::Internal::ReplacementBounds &bounds) const
+		{ _scintilla->CaptureReplacementViewport(bounds); }
+		void PublishInlineEdits(Scintilla::Internal::InlineEdits &edits, const Scintilla::Internal::Selection &mappedSelection,
+			const Scintilla::Internal::ReplacementBounds &bounds)
 		{
 			RequireLiveControl();
-			_scintilla->PublishInlineEdits(edits, mappedSelection);
+			_scintilla->PublishInlineEdits(edits, mappedSelection, bounds);
 		}
 		void PublishPreparedReplacement(Scintilla::Internal::Document &replacement, const char *previousText,
 			std::unique_ptr<Scintilla::Internal::IContractionState> contraction, bool leased = false,
@@ -109,14 +113,11 @@ namespace winrt::WinUIEditor::implementation
 		{ return _scintilla->AutomationFindText(static_cast<Sci::Position>(start), static_cast<Sci::Position>(end), text, backward, ignoreCase); }
 		std::pair<Scintilla::Internal::Range, Sci::Position> FindLiteralSlice(int64_t start, const Scintilla::Internal::LiteralPattern &pattern, int64_t reverseOrigin, bool singleSlice, Scintilla::Internal::LiteralSearch *stream = nullptr)
 		{ return _scintilla->FindLiteralSlice(static_cast<Sci::Position>(start), pattern, static_cast<Sci::Position>(reverseOrigin), singleSlice, stream); }
-		com_array<WinUIEditor::EditorCopyRange> GetSelectionCopyRanges()
-		{
-			std::vector<WinUIEditor::EditorCopyRange> ranges;
-			_scintilla->ForEachCopyRange([&](Sci::Position start, Sci::Position end, bool separator) {
-				ranges.push_back({start, end, separator});
-			});
-			return com_array<WinUIEditor::EditorCopyRange>(ranges.begin(), ranges.end());
-		}
+		const Scintilla::Internal::Selection &SelectionForCopy() const noexcept { return _scintilla->sel; }
+		std::wstring GetSearchWord(int32_t maxBytes) const { return _scintilla->GetSearchWord(maxBytes); }
+		bool AppendCopySeparator(const Scintilla::Internal::SelectionRange &range,
+			const Scintilla::Internal::SelectionRange *next)
+		{ return _scintilla->AppendCopySeparator(range, next); }
 		std::pair<int64_t, int64_t> AutomationVisibleDisplayRows()
 		{
 			if (!IsDrawingVisible()) return {};
@@ -172,6 +173,9 @@ namespace winrt::WinUIEditor::implementation
 
 		event_token DpiChanged(Windows::Foundation::EventHandler<double> const &handler);
 		void DpiChanged(event_token const &token) noexcept;
+
+		event_token ModificationSummary(WinUIEditor::ModificationSummaryHandler const &handler);
+		void ModificationSummary(event_token const &token) noexcept;
 
 		event_token NotifyMessageReceived(Windows::Foundation::EventHandler<int64_t> const &handler);
 		void NotifyMessageReceived(event_token const &token) noexcept;
@@ -233,6 +237,7 @@ namespace winrt::WinUIEditor::implementation
 		float _dpiScale{ 0 };
 		event<Windows::Foundation::EventHandler<double>> _dpiChangedEvent;
 		event<Windows::Foundation::EventHandler<int64_t>> _notifyMessageReceived;
+		event<WinUIEditor::ModificationSummaryHandler> _modificationSummary;
 		DUX::FrameworkElement::SizeChanged_revoker _imageTargetSizeChangedRevoker{};
 		void ImageTarget_SizeChanged(Windows::Foundation::IInspectable const &sender, DUX::SizeChangedEventArgs const &args);
 		DUX::UIElement::PointerMoved_revoker _imageTargetPointerMovedRevoker{};

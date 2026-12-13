@@ -50,6 +50,8 @@ namespace WinUIEditor
 		bool literal{};
 		bool wholeWord{};
 	};
+	void RemapLiteralSelection(Scintilla::Internal::Document const &document, Scintilla::Internal::Selection &selection,
+		Scintilla::Internal::ReplacementBounds const &bounds, RegexJob const &job);
 	winrt::WinUIEditor::EditorSearchResult ReplaceAllLiteral(Scintilla::Internal::Document const &document, SplitText source,
 		Scintilla::Internal::Selection &selection, Scintilla::Internal::InlineEdits &plan,
 		Scintilla::Internal::ReplacementBounds &bounds, RegexRequest const &request, RegexJob const &job, std::function<void(std::string_view)> const &emit);

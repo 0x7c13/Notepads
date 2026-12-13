@@ -44,7 +44,9 @@ public sealed partial class NotepadsMainPage
     internal bool TestStartupAdmissionSettled => _activationReady.Task.IsCompleted;
     internal bool TestRoutingReady => _context.IsRoutingReady;
     internal Task TestDisposeWindowAsync() => DisposeWindowAsync();
+    internal Task TestPendingWriteBeforeClose() => PendingWriteBeforeClose();
     internal Task TestCloseTabAsync(WorkspaceTab tab) => RequestTabCloseAsync(tab);
+    internal Task TestQueueActivationAsync(System.Func<Task> operation) => QueueActivationAsync(operation);
     internal Task<bool> TestCloseWindowAsync() => RequestWindowCloseAsync();
     internal Task TestSnapshotSettingAsync(bool enabled)
     {

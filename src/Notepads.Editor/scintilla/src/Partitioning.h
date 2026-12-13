@@ -91,6 +91,19 @@ public:
 		return PositionFromPartition(Partitions());
 	}
 
+	// Copy only live boundaries, preserving the deferred offset even when
+	// the source gap is in the middle of the partition table.
+	void CopyFrom(const Partitioning &source) {
+		const auto count = source.body.Length();
+		if (this == &source) return;
+		// Leave a small gap so the next few line breaks do not copy the table again.
+		body.ReAllocate(count + 256);
+		body.DeleteRange(0, body.Length(), true);
+		source.body.GetRange(body.ClaimForOverwrite(count), 0, count);
+		stepPartition = source.stepPartition;
+		stepLength = source.stepLength;
+	}
+
 	void InsertPartition(T partition, T pos) {
 		if (stepPartition < partition) {
 			ApplyStep(partition);
@@ -107,23 +120,27 @@ public:
 		stepPartition += static_cast<T>(length);
 	}
 
-	void InsertPartitionsWithCast(T partition, const ptrdiff_t *positions, size_t length) {
-		// Used for 64-bit builds when T is 32-bits
+	void InsertPartitionsWithCast(T partition, const ptrdiff_t *positions, size_t length, T offset = 0) {
+		// Also used to translate byte boundaries to character boundaries
+		// within an ASCII append following a non-ASCII prefix.
 		if (stepPartition < partition) {
 			ApplyStep(partition);
 		}
 		T *pInsertion = body.InsertEmpty(partition, length);
 		for (size_t i = 0; i < length; i++) {
-			pInsertion[i] = static_cast<T>(positions[i]);
+			pInsertion[i] = static_cast<T>(positions[i] + offset);
 		}
 		stepPartition += static_cast<T>(length);
 	}
 
 	void SetPartitionStartPosition(T partition, T pos) noexcept {
-		ApplyStep(partition+1);
 		if ((partition < 0) || (partition >= body.Length())) {
 			return;
 		}
+		// Earlier entries already include the step. Moving it backwards
+		// without undoing the delta would apply it twice to later entries.
+		if (partition > stepPartition)
+			ApplyStep(partition);
 		body.SetValueAt(partition, pos);
 	}
 
@@ -181,6 +198,18 @@ public:
 			return Partitions() - 1;
 		T lower = 0;
 		T upper = Partitions();
+		// A modification and its notifications repeatedly query the edited
+		// line. Even when an equal-length replacement cancels the step
+		// delta, the partition remains a valid pivot for both neighbours.
+		if (upper > 64 && stepPartition > 0 && stepPartition < upper) {
+			if (pos < body[stepPartition]) {
+				upper = stepPartition - 1;
+			} else if (pos < body[stepPartition + 1] + stepLength) {
+				return stepPartition;
+			} else {
+				lower = stepPartition + 1;
+			}
+		}
 		do {
 			const T middle = (upper + lower + 1) / 2; 	// Round high
 			T posMiddle = body[middle];

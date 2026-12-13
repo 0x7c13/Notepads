@@ -218,10 +218,11 @@ void LineLayout::ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_) {
 	Invalidate(ValidLevel::invalid);
 }
 
-void LineLayout::EnsureBidiData() const {
+void LineLayout::EnsureBidiData(bool plainASCII) const {
 	if (!bidiData) {
 		auto data = std::make_unique<BidiData>();
-		data->Resize(maxLineLength);
+		data->plainASCII = plainASCII;
+		if (!plainASCII) data->Resize(maxLineLength);
 		bidiData = std::move(data);
 	}
 }
@@ -558,7 +559,19 @@ void LineLayout::SetParagraphLines(const IParagraphLayout &candidate) {
 	wrapIndent = 0;
 }
 
-void LineLayout::CalculatePositions(Sci::Line line, const TabStopProvider &tsp, const ViewStyle &vstyle, bool hasTabRepresentation) noexcept {
+XWidth LineLayout::CalculatePositions(Sci::Line line, const TabStopProvider &tsp, const ViewStyle &vstyle, bool hasTabRepresentation) noexcept {
+	// Compare measured advances, not the font's nominal pitch. Summing up to
+	// 2^29 identical binary32 values is exact in binary64, so the mean is
+	// the advance itself and every position has a zero residual.
+	if (numCharsInLine == numCharsBeforeEOL && numCharsInLine >= 64 * 1024 && numCharsInLine <= (1 << 29) &&
+		!vstyle.styles[styles[numCharsInLine - 1]].italic &&
+		std::memcmp(PositionsFor(0), PositionsFor(1), (numCharsInLine - 1) * sizeof(XWidth)) == 0 &&
+		(!hasTabRepresentation || !std::memchr(chars.get(), '\t', numCharsInLine))) {
+		const XWidth advance = GetValue(0);
+		SetWidthMean(advance);
+		Clear(numCharsInLine + 1);
+		return advance;
+	}
 	// Preserve the segment-measurement contract: hidden tabs, or tabs whose
 	// representation was cleared, keep their measured width instead of expanding.
 	const bool expandTabs = hasTabRepresentation && vstyle.tabDrawMode != TabDrawMode::ControlChar;
@@ -592,7 +605,7 @@ void LineLayout::CalculatePositions(Sci::Line line, const TabStopProvider &tsp, 
 	if (lastSegItalics) {
 		SetPosition(numCharsInLine, xPosition + vstyle.lastSegItalicsOffset);
 	}
-
+	return 0;
 }
 
 ScreenLine::ScreenLine(
@@ -634,6 +647,7 @@ size_t ScreenLine::Length() const {
 }
 
 size_t ScreenLine::RepresentationCount() const {
+	if (ll->bidiData->plainASCII) return 0;
 	return std::count_if(&ll->bidiData->widthReprs[start],
 		&ll->bidiData->widthReprs[start + len],
 		[](XYPOSITION w) noexcept { return w > 0.0f; });
@@ -660,6 +674,7 @@ const Font *ScreenLine::FontOfPosition(size_t position) const {
 }
 
 XYPOSITION ScreenLine::RepresentationWidth(size_t position) const {
+	if (ll->bidiData->plainASCII) return 0;
 	return ll->bidiData->widthReprs[start + position];
 }
 
@@ -829,13 +844,63 @@ bool LineLayoutCache::TakeDiscardedLeadingLayouts() noexcept {
 	return std::exchange(leadingLayoutsDiscarded, false);
 }
 
-void LineLayout::PrimePlainPaintSegments(std::vector<TextSegment> segments) {
+void LineLayout::PrimePlainPaintSegments(std::vector<TextSegment> segments, XWidth uniformAdvance) {
 	auto cache = std::make_unique<PaintSegmentCache>();
+	cache->uniformAdvance = uniformAdvance;
 	cache->breaks = {numCharsBeforeEOL};
 	cache->braceOffsets = {-1, -1};
 	cache->braceStyle = 0;
 	cache->segments = std::move(segments);
 	paintSegments[0] = std::move(cache);
+}
+
+void IPositionCache::MeasureTextSegment(Surface *surface, const ViewStyle &vs, unsigned int style,
+	bool unicode, std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking) {
+	if (text == " ") {
+		widths[0] = static_cast<XWidth>(vs.styles[style].spaceWidth);
+		return;
+	}
+	MeasureWidths(surface, vs, style, unicode, text, scratch, needsLocking);
+	widths[0] = static_cast<XWidth>(scratch[0]);
+	for (size_t i = 1; i < text.size(); ++i)
+		widths[i] = static_cast<XWidth>(scratch[i] - scratch[i - 1]);
+}
+
+// Only the foreground plain run has canonical, single-style measurement
+// segments. Retain its exact accumulated positions if every advance agrees.
+bool LineLayout::TryUpdatePlainTail(std::string_view tail, IPositionCache &cache, Surface *surface, const ViewStyle &vs) {
+	constexpr size_t window = BreakFinder::lengthEachSubdivision;
+	const size_t slot = paintSegments[0] && paintSegments[0]->uniformAdvance > 0 ? 0 : 1;
+	const auto &plain = paintSegments[slot];
+	if (!plain || plain->uniformAdvance <= 0 || tail.size() <= window ||
+		tail.size() > static_cast<size_t>(numCharsInLine) || vs.styles[styles[0]].italic)
+		return false;
+	const int start = numCharsInLine - static_cast<int>(tail.size());
+	// A previous segment may use any of its 100 lookahead bytes when
+	// choosing a word break, including bytes beyond its actual end.
+	if (std::memcmp(chars.get() + start, tail.data(), window) != 0 ||
+		!std::all_of(tail.begin(), tail.end(), [](char ch) { return ch >= ' ' && ch <= '~'; }))
+		return false;
+	std::array<XWidth, window> advances;
+	for (auto it = plain->segments.rbegin(); it != plain->segments.rend() && it->start >= start; ++it) {
+		const auto remaining = tail.substr(it->start - start);
+		const auto length = remaining.size() <= window ? remaining.size() : SafeSegmentUtf8(remaining.substr(0, window));
+		if (length != static_cast<size_t>(it->length)) return false;
+		const std::string_view original(chars.get() + it->start, length);
+		const auto replacement = remaining.substr(0, length);
+		if (original == replacement) continue;
+		std::array<XYPOSITION, window> scratch{};
+		cache.MeasureTextSegment(surface, vs, styles[0], true, replacement, advances.data(), scratch.data(), false);
+		if (!std::all_of(advances.begin(), advances.begin() + length,
+			[&](XWidth advance) { return advance == plain->uniformAdvance; })) return false;
+	}
+	ClearScreenLayouts();
+	// A selection paint may have displaced the canonical run. Keep it
+	// first so the next paint cache miss moves it to the second slot.
+	if (slot) std::swap(paintSegments[0], paintSegments[1]);
+	paintSegments[1].reset();
+	std::memcpy(chars.get() + start, tail.data(), tail.size());
+	return true;
 }
 
 void LineLayoutCache::Invalidate(LineLayout::ValidLevel validity_) noexcept {
@@ -879,8 +944,25 @@ void LineLayoutCache::InvalidateRange(Sci::Line first, Sci::Line last, std::opti
 			layout->Invalidate(LineLayout::ValidLevel::checkTextAndStyle);
 		}
 	};
-	for (const auto &layout : cache) invalidate(layout);
-	for (const auto &entry : visible) invalidate(entry.second);
+	// Most edits affect at most three physical lines. Use the same slots
+	// as Retrieve, including the independent caret slot in page mode.
+	first = std::max<Sci::Line>(0, first);
+	if (last < first) return;
+	if (level == LineCache::Document) {
+		const auto end = std::min<Sci::Line>(last, static_cast<Sci::Line>(cache.size()) - 1);
+		for (auto line = first; line <= end; ++line) invalidate(cache[line]);
+	} else if (level == LineCache::Page && cache.size() > 1 &&
+		static_cast<size_t>(last - first) < cache.size() - 1) {
+		invalidate(cache[0]);
+		for (auto line = first; ; ++line) {
+			invalidate(cache[EntryForLine(line)]);
+			if (line == last) break;
+		}
+	} else {
+		for (const auto &layout : cache) invalidate(layout);
+	}
+	for (auto it = visible.lower_bound(first); it != visible.end() && it->first <= last; ++it)
+		invalidate(it->second);
 }
 
 void LineLayoutCache::MakeRoomForPageLayout(size_t requestedSlot, uint64_t requestedCapacity,

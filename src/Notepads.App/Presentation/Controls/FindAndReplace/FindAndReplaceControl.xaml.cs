@@ -22,6 +22,9 @@ public sealed partial class FindAndReplaceControl : UserControl
     public event EventHandler<RoutedEventArgs> OnDismissKeyDown;
     public event EventHandler<SearchContext> SearchQueryChanged;
 
+    // Only a command from an open menu may return focus to its opener.
+    internal Button FindAllFocusReturnTarget => FindAllButton.IsLoaded ? OptionButton : null;
+
     private void FindAllButton_Click(object sender, RoutedEventArgs args)
     {
         if (!CanSubmitSearch(FindAllButton)) return;

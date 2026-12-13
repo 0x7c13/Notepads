@@ -198,8 +198,9 @@ extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorCompareBa
 {
 	if (!editor) return ERROR_INVALID_PARAMETER;
 	try {
-		return reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->CompareBackgroundGeometry(line) ?
-			ERROR_SUCCESS : ERROR_INVALID_DATA;
+		bool pending = false;
+		const bool equal = reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->CompareBackgroundGeometry(line, pending);
+		return equal ? ERROR_SUCCESS : pending ? ERROR_IO_PENDING : ERROR_INVALID_DATA;
 	} catch (...) { return ERROR_GEN_FAILURE; }
 }
 extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint32_t __cdecl NotepadsEditorLeadingPaintState(
@@ -294,11 +295,14 @@ namespace Scintilla::Internal {
 			if (entry.second && entry.second->leadingLayout) ++pending;
 		return pending;
 	}
-	bool ScintillaWinUI::CompareBackgroundGeometry(int64_t line) {
+	bool ScintillaWinUI::CompareBackgroundGeometry(int64_t line, bool &pending) {
 		if (line < 0 || line >= pdoc->LinesTotal()) return false;
 		RefreshStyleData();
 		auto current = view.RetrieveLineLayout(line, *this);
-		if (!current || current->leadingLayout || current->validity != LineLayout::ValidLevel::lines) return false;
+		if (!current || current->leadingLayout || current->validity != LineLayout::ValidLevel::lines) {
+			pending = true;
+			return false;
+		}
 		if (current->PositionsCapacity() < static_cast<size_t>(current->maxLineLength) + 2) return false;
 		AutoSurface surface(this);
 		LineLayout reference(line, static_cast<int>(pdoc->LineStart(line + 1) - pdoc->LineStart(line)));
@@ -1104,7 +1108,8 @@ namespace Scintilla::Internal {
 		// text-store change after success, never a prefix which can roll back.
 		// The maintained UTF-16 sentinel bounds this even on a giant line.
 		std::array<LONG, 2> *outside{};
-		bool batch{}, selectionPending{};
+		bool batch{}, deferSelection{}, selectionPending{};
+		bool rectangularPreeditRanges{};
 		void BeginBatch()
 		{
 			batch = true;
@@ -1153,6 +1158,7 @@ namespace Scintilla::Internal {
 			owner._shouldNotifyTsf = previousNotify;
 			if (!publish || !previousNotify || !changed || !valid || owner._idleFinalized ||
 				document != owner.pdoc || attachment != owner._documentAttachmentGeneration) return;
+			NOTEPADS_EDITOR_TRACE(notify, InputNotify);
 			if (context && owner._tsfCore && context == owner._editContext)
 			{
 				const auto start = owner.SelectionStart().Position();
@@ -1160,8 +1166,10 @@ namespace Scintilla::Internal {
 				LONG first = lastAcp, last = lastAcp;
 				// Ordinary typing ends at the last actual insertion endpoint. Reuse
 				// its counted ACP instead of rescanning a long line for the caret.
-				if ((start != lastPosition || end != lastPosition) &&
-					!TextStoreConversions::TryAcpRange(owner.DocPositionToAcp(start), owner.DocPositionToAcp(end), first, last)) return;
+				if (start != lastPosition || end != lastPosition) {
+					const auto startAcp = owner.DocPositionToAcp(start);
+					if (!TextStoreConversions::TryAcpRange(startAcp, start == end ? startAcp : owner.DocPositionToAcp(end), first, last)) return;
+				}
 				context.NotifyTextChanged({change.acpStart, change.acpOldEnd}, change.acpNewEnd - change.acpStart, {first, last});
 			}
 			else if (!context && owner._lock == NONE && sink && sink == owner._tfTextStoreACPSink &&
@@ -1189,11 +1197,18 @@ namespace Scintilla::Internal {
 		};
 		if (!_shouldNotifyTsf || _textInputNotification || _lock != NONE ||
 			!(_tsfCore || (_tfTextStoreACPSink && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))) ||
-			!IsUnicodeMode() || pdoc->HistorySteps(redo) <= 8)
+			!IsUnicodeMode())
 			return replay();
+		const bool large = pdoc->HistorySteps(redo) > 8;
 
-		const auto revision = _documentRevision;
 		TextInputNotification notification(*this);
+		// Short groups need ordered selection delivery, but can still
+		// compose the exact affected ACP span from the individual edits.
+		if (!large) {
+			notification.deferSelection = true;
+			return replay();
+		}
+		const auto revision = _documentRevision;
 		notification.BeginBatch();
 		try { replay(); }
 		catch (...) {
@@ -1250,8 +1265,41 @@ namespace Scintilla::Internal {
 	}
 
 	// Todo: wParam might not make sense here
+	void ScintillaWinUI::NotifyGroupCompleted(Document *document, void *userData) noexcept
+	{
+		// Peers have no publication call site of their own. Retire their
+		// previous anchor here, once the replacement actually commits.
+		if (document == pdoc && pendingReplacementHistory && document->ReplacementUndoStart() < 0)
+			CancelReplacementRestore();
+		__super::NotifyGroupCompleted(document, userData);
+		if (_peerReplacementNotification && document->ReplacementUndoStart() < 0) {
+			auto notification = std::move(_peerReplacementNotification);
+			notification->selectionPending = true;
+			notification->CommitBatch();
+		}
+	}
+
+	void ScintillaWinUI::NotifyTransactionAborted(Document *document, void *userData) noexcept
+	{
+		const bool peer = document == pdoc && pendingReplacementHistory && !document->IsReplacementOwner(this);
+		const auto attachment = _documentAttachmentGeneration;
+		_peerReplacementNotification.reset(); // Never publish tentative deletions to TSF.
+		__super::NotifyTransactionAborted(document, userData);
+		// Save-point callbacks can detach this view. The publisher refreshes
+		// only after its own catch block has restored the original line map.
+		if (peer && !_idleFinalized && document == pdoc && attachment == _documentAttachmentGeneration)
+			RefreshAfterReplacementRollback();
+	}
+
 	void ScintillaWinUI::NotifyModified(Document *document, DocModification modification, void *userData)
 	{
+		if (document == pdoc && document->ReplacementUndoStart() >= 0 && !document->IsReplacementOwner(this) &&
+			!_peerReplacementNotification && FlagSet(modification.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete)) {
+			// The publisher batches its own input notifications. Each other
+			// view must likewise wait until commit, including on rollback.
+			_peerReplacementNotification = std::make_unique<TextInputNotification>(*this);
+			_peerReplacementNotification->BeginBatch();
+		}
 		const bool captureChange = (_textInputNotification && !_textInputNotification->batch) ||
 			(_shouldNotifyTsf && (_tsfCore || (_tfTextStoreACPSink && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))) &&
 				(_lock == NONE || _fromNotifyQueue));
@@ -1289,7 +1337,8 @@ namespace Scintilla::Internal {
 		if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText))
 		{
 			CancelSmoothScroll();
-			if (_viewportRestore && _viewportRestore->fromReplacement) _viewportRestore.reset();
+			// An aborted edit must not discard a pending first-paint anchor.
+			if (document->ReplacementUndoStart() < 0) CancelReplacementRestore();
 			++_documentRevision;
 			// Both synthetic events see the same final document. Scan on
 			// insert, or on delete alone when the replacement is empty.
@@ -1317,17 +1366,33 @@ namespace Scintilla::Internal {
 			}
 		}
 		__super::NotifyModified(document, modification, userData);
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_failReplacementAfterDelete && document->ReplacementUndoStart() >= 0 &&
+			FlagSet(modification.modificationType, ModificationFlags::DeleteText)) {
+			_failReplacementAfterDelete = false;
+			// A reentrant edit can open and close an empty group under the
+			// read lease. Its completion must not commit the tentative delete.
+			{ UndoGroup nested(document); }
+			winrt::throw_hresult(E_FAIL);
+		}
+#endif
 	}
 
 	void ScintillaWinUI::ProcessNotifyMessage(uptr_t /*wParam*/, NotificationData const &notificationData, bool notifyTsf, TextStoreConversions::DocumentTextChange textChange)
 	{
 		if (_idleFinalized) return;
+		// Batched history still delivers every public notification. The
+		// outer transaction owns the TSF references and the combined change.
+		if (!notifyTsf) {
+			SendMessage(WM_NOTIFY, GetCtrlID(), reinterpret_cast<LPARAM>(&notificationData));
+			return;
+		}
 		const auto sink = _tfTextStoreACPSink;
 		const auto sinkGeneration = _textStoreSinkGeneration;
 		const auto document = pdoc;
 		const auto attachment = _documentAttachmentGeneration;
 		const auto context = _tsfCore ? _editContext : nullptr;
-		if (notifyTsf && notificationData.nmhdr.code == Scintilla::Notification::UpdateUI && FlagSet(notificationData.updated, Update::Selection))
+		if (notificationData.nmhdr.code == Scintilla::Notification::UpdateUI && FlagSet(notificationData.updated, Update::Selection))
 			ClaimSelection();
 
 		const bool modified = notificationData.nmhdr.code == Notification::Modified;
@@ -1337,7 +1402,7 @@ namespace Scintilla::Internal {
 		LONG selectionStart = 0;
 		LONG selectionEnd = 0;
 		bool validTextChange = false;
-		if (notifyTsf && (_tsfCore || _tfTextStoreACPSink) && textChanged)
+		if ((_tsfCore || _tfTextStoreACPSink) && textChanged)
 		{
 			// This value was resolved at mutation time, before app callbacks or
 			// later queued edits can change neighboring character boundaries.
@@ -1367,7 +1432,7 @@ namespace Scintilla::Internal {
 
 		SendMessage(WM_NOTIFY, GetCtrlID(), reinterpret_cast<LPARAM>(&notificationData));
 
-		if (!notifyTsf || _idleFinalized || pdoc != document || attachment != _documentAttachmentGeneration ||
+		if (_idleFinalized || pdoc != document || attachment != _documentAttachmentGeneration ||
 			(context ? (!_tsfCore || context != _editContext) : _tsfCore)) return;
 		if (textChanged)
 		{
@@ -1478,6 +1543,8 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::ProcessKeyDownMessage(winrt::Windows::System::VirtualKey key, winrt::Windows::System::VirtualKeyModifiers modifiers, bool const isExtendedKey, bool *handled)
 	{
 		CancelSmoothScroll();
+		using Key = winrt::Windows::System::VirtualKey;
+		if (key >= Key::PageUp && key <= Key::Down) CancelReplacementRestore();
 		lastKeyDownConsumed = false;
 		if (handled
 			&& (static_cast<int>(modifiers) & static_cast<int>(winrt::Windows::System::VirtualKeyModifiers::Menu))
@@ -1665,7 +1732,9 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::QueueIdleWork(WorkItems items, Sci::Position upTo)
 	{
 		ScintillaBase::QueueIdleWork(items, upTo);
-		SetIdle(true);
+		// Preserve every requested work item and high-water mark. Inline
+		// publication schedules the timer once when leaving the batch.
+		if (!batchSingleLineRedraw) SetIdle(true);
 	}
 
 	void ScintillaWinUI::IdleWork()
@@ -1786,6 +1855,7 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::StopTimers()
 	{
 		CancelSmoothScroll();
+		RememberHiddenLeaseAnchor();
 		view.CancelLeadingLayouts();
 		view.llc.ClearVisibleLines();
 		view.repaintLeadingLayouts = false;
@@ -1810,12 +1880,23 @@ namespace Scintilla::Internal {
 		}
 	}
 
+	void ScintillaWinUI::RememberHiddenLeaseAnchor() noexcept
+	{
+		if (!_readLeases || !Wrapping()) return;
+		const auto anchor = TopDocumentPosition({});
+		if (anchor > pdoc->LineStart(pcs->DocFromDisplay(topLine))) {
+			_hiddenLeaseAnchor = anchor;
+			_hiddenLeaseTop = topLine;
+		}
+	}
+
 	bool ScintillaWinUI::SetVisibleLayoutRetention(bool enabled) noexcept
 	{
 		if (!enabled && (view.HasPendingLeadingLayouts() || view.repaintLeadingLayouts ||
 			!view.completedLeadingLines.empty() || pendingWidthMeasure != WidthMeasure::none))
 			_redrawPendingLeadingLayouts = true;
 		if (!enabled) {
+			RememberHiddenLeaseAnchor();
 			try { _layoutTimer.Stop(); } catch (winrt::hresult_error const &) {}
 		}
 		view.SetVisibleLayoutRetention(enabled);
@@ -1981,6 +2062,47 @@ namespace Scintilla::Internal {
 		SetFocusState(false);
 	}
 
+	bool ScintillaWinUI::HasRectangularPreeditRanges() const noexcept
+	{
+		return _textInputNotification && _textInputNotification->rectangularPreeditRanges;
+	}
+
+	bool ScintillaWinUI::InRectangularPreedit(LONG start, LONG end) const noexcept
+	{
+		return _tsfCore && _coreTextComposition && sel.IsRectangular() &&
+			_coreTextComposition->inputEnd > _coreTextComposition->inputStart &&
+			start >= _coreTextComposition->inputStart && end <= _coreTextComposition->inputEnd &&
+			_coreTextComposition->documentRevision == DocumentRevision() &&
+			_coreTextComposition->inputSelectionRevision == SelectionRevision();
+	}
+
+	// Project a verified part of the preedit relative to each row caret.
+	// Rebuilding from display columns loses preedit ranges on thin rectangles.
+	bool ScintillaWinUI::SelectRectangularInput(Sci::Position begin, Sci::Position finish)
+	{
+		const auto mainPosition = sel.MainCaret();
+		const auto source = pdoc->AllView();
+		if (begin < 0 || finish < begin || finish > pdoc->Length()) return false;
+		for (size_t i = 0; i < sel.Count(); ++i) {
+			const auto delta = sel.Range(i).caret.Position() - mainPosition;
+			if (delta < -begin || delta > pdoc->Length() - finish) return false;
+			for (auto j = begin; j < finish; ++j)
+				if (source.CharAt(j + delta) != source.CharAt(j)) return false;
+		}
+		InvalidateWholeSelection();
+		for (size_t i = 0; i < sel.Count(); ++i) {
+			auto &row = sel.Range(i);
+			const auto delta = row.caret.Position() - mainPosition;
+			row = SelectionRange(finish + delta, begin + delta);
+		}
+		sel.selType = begin == finish ? Selection::SelTypes::thin : Selection::SelTypes::rectangle;
+		sel.Rectangular() = SelectionRange(sel.RangeMain().caret, sel.Range(sel.Main() == 0 ? sel.Count() - 1 : 0).anchor);
+		SelectionWritten(SelectionOrigin::Ordinary);
+		ContainerNeedsUpdate(Update::Selection);
+		InvalidateWholeSelection();
+		return true;
+	}
+
 	void ScintillaWinUI::OnTextUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextTextUpdatingEventArgs const &args)
 	{
 		args.Result(winrt::Windows::UI::Text::Core::CoreTextTextUpdatingResult::Failed);
@@ -2022,6 +2144,7 @@ namespace Scintilla::Internal {
 		};
 		std::array<LONG, 2> outside{original(start), original(end)};
 		const bool track = sel.Count() > 1 && (outside[0] >= 0 || outside[1] >= 0);
+		const bool rectangle = sel.IsRectangular() && !SelectionContainsProtected();
 		TextStoreConversions::TextChangeResult result{};
 		const auto hr = TextStoreBoundary([&]() -> HRESULT {
 			return SetTextWithResult(range.StartCaretPosition, range.EndCaretPosition, input.data(),
@@ -2037,9 +2160,20 @@ namespace Scintilla::Internal {
 		const bool validDocument = TextStoreConversions::TryAcp(DocPositionToAcp(pdoc->Length()), documentEnd);
 		const auto map = [&](LONG &point, LONG tracked) {
 			if (track && tracked != -1) {
-				point = tracked;
-				return tracked >= 0;
+				if (tracked < 0) return false;
+				// A right edge collapsed by overtype stays left of a secondary
+				// insertion at that edge. If it followed the primary input it
+				// must still include that input, in the final caret coordinates.
+				point = inOverstrike && point > primaryEnd ? std::max(tracked, result.insertionEnd) : tracked;
+				return true;
 			}
+			// With a single overtype caret the requested selection can
+			// extend into or past the scalar actually removed. Its far edge
+			// follows the primary insertion even when the deletion collapsed
+			// it to the insertion point (unlike a secondary caret).
+			if (inOverstrike && tracked >= 0 && point > primaryEnd)
+				return TextStoreConversions::TryAcpAdd(result.insertionEnd,
+					std::max<LONG>(0, tracked - chg.acpOldEnd), point);
 			return point < range.StartCaretPosition ||
 				TextStoreConversions::TryAcpAdd(point, result.insertionEnd - primaryEnd, point);
 		};
@@ -2050,8 +2184,17 @@ namespace Scintilla::Internal {
 		const bool resynchronize = normalized || chg.acpStart != range.StartCaretPosition || chg.acpOldEnd != range.EndCaretPosition ||
 			chg.acpNewEnd != replacement.end;
 		validSelection = validSelection && TextStoreConversions::ValidRange(start, end, documentEnd);
-		if (validSelection) SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
-		else {
+		const auto rowStart = _coreTextComposition ? _coreTextComposition->inputStart : result.insertionStart;
+		const auto rowEnd = _coreTextComposition ? _coreTextComposition->inputEnd : result.insertionEnd;
+		if (validSelection && sel.selType == Selection::SelTypes::thin &&
+			(start != result.insertionEnd || end != result.insertionEnd)) {
+			validSelection = rectangle && sel.Empty() && rowEnd > rowStart && start >= rowStart && end <= rowEnd &&
+				sel.MainCaret() == AcpToDocPosition(result.insertionEnd) &&
+				SelectRectangularInput(AcpToDocPosition(start), AcpToDocPosition(end));
+		} else if (validSelection) {
+			SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
+		}
+		if (!validSelection) {
 			// The text was already accepted. Keep the native edit's selection
 			// and resynchronize it instead of reporting the whole edit as failed.
 			TS_SELECTION_ACP current{};
@@ -2062,6 +2205,11 @@ namespace Scintilla::Internal {
 				validSelection = true;
 				if (!resynchronize) sender.NotifySelectionChanged({ start, end });
 			}
+		}
+		if (_coreTextComposition) {
+			auto &composition = *_coreTextComposition;
+			composition.documentRevision = DocumentRevision();
+			composition.inputSelectionRevision = SelectionRevision();
 		}
 		if (resynchronize && validDocument && validSelection)
 			sender.NotifyTextChanged({ 0, replacement.length }, documentEnd, { start, end });
@@ -2113,19 +2261,24 @@ namespace Scintilla::Internal {
 			return;
 		}
 
-		RECT textRect;
+		// Both rectangles describe one layout. Discard the screen origin after this
+		// request, since moving the window need not change the editor layout.
+		const auto request = args.Request();
+		const auto range = request.Range();
+		WinUIEditor::Wrapper::WindowBounds windowBounds;
+		RECT textRect{}, screenRect{};
 		BOOL clipped;
-		// Normally get cookie by GetActiveView, but it is hardcoded to 0 anyway
-		if (SUCCEEDED(GetTextExt(0, args.Request().Range().StartCaretPosition, args.Request().Range().EndCaretPosition, &textRect, &clipped)))
+		const auto textStatus = QueryTextExtent(0, range.StartCaretPosition, range.EndCaretPosition, &textRect, &clipped, windowBounds);
+		const auto screenStatus = QueryScreenExtent(0, &screenRect, windowBounds);
+		if (SUCCEEDED(textStatus))
 		{
 			// LayoutBoundsVisualPixels on Windows 1809+ should be useful but causes a crash
-			args.Request().LayoutBounds().TextBounds(winrt::Windows::Foundation::Rect{ static_cast<float>(textRect.left), static_cast<float>(textRect.top), static_cast<float>(textRect.right - textRect.left), static_cast<float>(textRect.bottom - textRect.top) });
+			request.LayoutBounds().TextBounds(winrt::Windows::Foundation::Rect{ static_cast<float>(textRect.left), static_cast<float>(textRect.top), static_cast<float>(textRect.right - textRect.left), static_cast<float>(textRect.bottom - textRect.top) });
 		}
 
-		RECT screenRect;
-		if (SUCCEEDED(GetScreenExt(0, &screenRect)))
+		if (SUCCEEDED(screenStatus))
 		{
-			args.Request().LayoutBounds().ControlBounds(winrt::Windows::Foundation::Rect{ static_cast<float>(screenRect.left), static_cast<float>(screenRect.top), static_cast<float>(screenRect.right - screenRect.left), static_cast<float>(screenRect.bottom - screenRect.top) });
+			request.LayoutBounds().ControlBounds(winrt::Windows::Foundation::Rect{ static_cast<float>(screenRect.left), static_cast<float>(screenRect.top), static_cast<float>(screenRect.right - screenRect.left), static_cast<float>(screenRect.bottom - screenRect.top) });
 		}
 
 		// Todo: Make a helper method for converting RECT to Windows.Foundation.Rect
@@ -2730,6 +2883,7 @@ namespace Scintilla::Internal {
 		if (caretPosition == current.caret.Position() && anchorPosition == current.anchor.Position())
 			return;
 		CancelSmoothScroll();
+		CancelReplacementRestore();
 		if (caretPosition == current.caret.Position())
 			nextCaret.SetTrailingEdge(current.caret.TrailingEdge());
 		if (anchorPosition == current.anchor.Position())
@@ -2790,6 +2944,17 @@ namespace Scintilla::Internal {
 				//DropCaret();
 				//[[fallthrough]];
 			case TsActiveSelEnd::TS_AE_END:
+				// CoreText can send its selection separately from TextUpdating.
+				// Keep the same logical row ranges for the next composition edit.
+				if (InRectangularPreedit(start, end) && !SelectionContainsProtected()) {
+					const auto begin = AcpToDocPosition(start);
+					const auto finish = AcpToDocPosition(end);
+					if (begin != sel.MainAnchor() || finish != sel.MainCaret()) {
+						if (!SelectRectangularInput(begin, finish)) return TS_E_INVALIDPOS;
+						_coreTextComposition->inputSelectionRevision = SelectionRevision();
+					}
+					break;
+				}
 				SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
 				break;
 			}
@@ -3429,6 +3594,8 @@ namespace Scintilla::Internal {
 		++scenarios;
 
 		{
+			const auto history = undoSelectionHistoryOption;
+			ChangeUndoSelectionHistory(UndoSelectionHistoryOption::Enabled);
 			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("a"));
 			WndProc(Message::BeginUndoAction, 0, 0);
 			for (int i = 0; i < 16; ++i)
@@ -3448,6 +3615,22 @@ namespace Scintilla::Internal {
 			sink->changed = {};
 			sink->selected = {};
 			require(ordered && selections == 2, "TSF must receive each grouped text change before its restored selection.");
+			for (const auto option : {UndoSelectionHistoryOption::Enabled, UndoSelectionHistoryOption::Disabled}) {
+				ChangeUndoSelectionHistory(option);
+				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("prefix_abcd"));
+				WndProc(Message::SetSel, 7, 11);
+				WndProc(Message::Clear, 0, 0);
+				updates = selections = 0;
+				sink->changed = [&](const TS_TEXTCHANGE &value) { ++updates; change = value; };
+				sink->selected = [&] { ordered &= updates == ++selections; };
+				WndProc(Message::Undo, 0, 0);
+				sink->changed = {};
+				sink->selected = {};
+				require(ordered && updates == 1 && selections == 1 && sel.MainCaret() == 11 &&
+					change.acpStart == 7 && change.acpOldEnd == 7 && change.acpNewEnd == 11,
+					"Short history replay must notify the exact text span before its restored range.");
+			}
+			ChangeUndoSelectionHistory(history);
 		}
 		++scenarios;
 
@@ -3473,6 +3656,23 @@ namespace Scintilla::Internal {
 			require(change.acpStart == 0 && change.acpOldEnd == fixture.units && change.acpNewEnd == 0,
 				"UTF-8 insertion/deletion notifications disagree on ACP units.");
 			sink->changed = {};
+		}
+		{
+			// The mixed tail forces indexed reverse lookup. A midpoint is
+			// rounded forward, but CR and LF still occupy separate ACPs.
+			const std::string prefix = "a\r" + std::string(8192, 'x');
+			const auto raw = prefix + "\xf0\x9f\x98\x80\xe4\xb8\xad\x80\r\nz";
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(raw.c_str()));
+			const auto base = static_cast<Sci::Position>(prefix.size());
+			constexpr std::array<int, 8> expected{0, 4, 4, 7, 8, 9, 10, 11};
+			for (size_t i = 0; i < expected.size(); ++i) {
+				bool midpoint = i != 1;
+				const auto acp = base + static_cast<Sci::Position>(i);
+				const auto pos = AcpToDocPosition(acp, &midpoint);
+				require(pos == base + expected[i] && midpoint == (i == 1) && DocPositionToAcp(pos) == acp + midpoint,
+					"Indexed tail lookup must agree on scalar boundaries and surrogate midpoints.");
+			}
+			WndProc(Message::ClearAll, 0, 0);
 		}
 		++scenarios;
 		struct LegacyChange { int codePage; CharacterSet characterSet; std::string_view raw; LONG units; };
@@ -4156,7 +4356,8 @@ namespace Scintilla::Internal {
 			_tsfCore = false;
 			++scenarios;
 		}
-		// A fallback selection still accompanies the mandatory text resync.
+		// A proposed caret at the requested EOF follows the surviving suffix
+		// to the corrected EOF, even when overtype removed a character.
 		{
 			_tsfCore = false;
 			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("ab"));
@@ -4168,14 +4369,15 @@ namespace Scintilla::Internal {
 			context->changed = [&](CoreTextRange range, int32_t length, CoreTextRange selection) {
 				++notices;
 				require(range.StartCaretPosition == 0 && range.EndCaretPosition == 3 && length == 2 &&
-					selection.StartCaretPosition == 1 && selection.EndCaretPosition == 1,
-					"CoreText fallback selection omitted its corrected document length.");
+					selection.StartCaretPosition == 2 && selection.EndCaretPosition == 2,
+					"CoreText overtype did not notify the corrected document length and EOF caret.");
 			};
 			auto args = winrt::make_self<TextUpdate>();
 			args->range = {0, 0}; args->selection = {3, 3}; args->text = L"x";
 			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
-			require(notices == 1 && args->result == CoreTextTextUpdatingResult::Succeeded && AutomationText(0, pdoc->Length()) == L"xb" && settled(),
-				"CoreText accepted an overtype edit without reconciling its out-of-range proposed selection.");
+			require(notices == 1 && args->result == CoreTextTextUpdatingResult::Succeeded && AutomationText(0, pdoc->Length()) == L"xb" &&
+				sel.MainCaret() == 2 && sel.MainAnchor() == 2 && settled(),
+				"CoreText overtype did not preserve the requested EOF selection.");
 			inOverstrike = false;
 			++scenarios;
 		}
@@ -4227,13 +4429,34 @@ namespace Scintilla::Internal {
 			require(AutomationText(0, pdoc->Length()) == L"ab", "Multiline CoreText input must undo in one step.");
 			++scenarios;
 		}
-		struct MultiInput { std::wstring_view text; LONG start, end, anchor, caret; bool mainFirst = false; };
+		for (const bool pair : {false, true}) {
+			for (const bool partial : {false, true}) {
+				_tsfCore = false;
+				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(pair ? "a\xf0\x9f\x98\x80" "cd" : "abcd"));
+				SetEmptySelection(1);
+				inOverstrike = true;
+				auto context = winrt::make_self<EditContext>();
+				_editContext = context.as<CoreTextEditContext>();
+				_tsfCore = true;
+				auto args = winrt::make_self<TextUpdate>();
+				const LONG afterC = pair ? 8 : 7;
+				args->range = {1, 1}; args->selection = {partial ? 2L : afterC, partial ? afterC - 1 : afterC}; args->text = L"x\r\ny";
+				OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+				inOverstrike = false;
+				require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+					AutomationText(0, pdoc->Length()) == L"ax\rycd" && sel.MainCaret() == (partial ? 4 : 5) && sel.MainAnchor() == (partial ? 2 : 5),
+					"Overtype must map an external CoreText selection through the actual deleted scalar.");
+			}
+		}
+		struct MultiInput { std::wstring_view text; LONG start, end, anchor, caret; bool mainFirst = false, overtype = false; };
 		for (const auto &fixture : std::array{
 			MultiInput{L"x\r\ny", 3, 7, 6, 9}, MultiInput{L"x\ry", 3, 6, 6, 9},
 			MultiInput{L"x\ny", 3, 6, 6, 9}, MultiInput{L"x\r\ny", 3, 8, 6, 10},
 			MultiInput{L"x\r\ny", 8, 8, 10, 10}, MultiInput{L"x\r\ny", 1, 7, 4, 9},
 			MultiInput{L"x\r\ny", 1, 8, 1, 10, true}, MultiInput{L"x\ry", 4, 7, 4, 10, true},
-			MultiInput{L"x\ry", 4, 6, 4, 6, true}, MultiInput{L"x\ry", 6, 7, 9, 10, true}})
+			MultiInput{L"x\ry", 4, 6, 4, 6, true}, MultiInput{L"x\ry", 6, 7, 9, 10, true},
+			MultiInput{L"x\r\ny", 0, 5, 0, 3, true, true}, MultiInput{L"x\r\ny", 3, 8, 5, 8, false, true},
+			MultiInput{L"x\r\ny", 0, 7, 0, 5, true, true}})
 		{
 			_tsfCore = false;
 			resetDocument(true);
@@ -4244,10 +4467,111 @@ namespace Scintilla::Internal {
 			if (fixture.mainFirst) WndProc(Message::SetMainSelection, 1, 0);
 			const LONG at = fixture.mainFirst ? 0 : 3;
 			args->range = {at, at}; args->selection = {fixture.start, fixture.end}; args->text = winrt::hstring{fixture.text};
+			inOverstrike = fixture.overtype;
 			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			inOverstrike = false;
+			const auto expectedText = fixture.overtype ? L"x\rya\rx\ryb" : L"x\ryaa\rx\rybb";
 			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
-				AutomationText(0, pdoc->Length()) == L"x\ryaa\rx\rybb" && sel.MainAnchor() == fixture.anchor && sel.MainCaret() == fixture.caret,
+				AutomationText(0, pdoc->Length()) == expectedText && sel.MainAnchor() == fixture.anchor && sel.MainCaret() == fixture.caret,
 				"CoreText did not shift a normalized selection past the secondary insertion.");
+			++scenarios;
+		}
+		for (const int steps : {0, 1, 2})
+		for (const bool erase : {false, true}) {
+			const bool collapsed = steps != 0;
+			_tsfCore = false;
+			resetDocument(true);
+			additionalSelectionTyping = false;
+			WndProc(Message::SetRectangularSelectionAnchor, 0, 0);
+			WndProc(Message::SetRectangularSelectionCaret, 3, 0);
+			require(sel.Count() == 2 && sel.MainCaret() == 3, "The IME fixture needs two rectangular row carets.");
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			auto args = winrt::make_self<TextUpdate>();
+			BOOL accepted{};
+			require(OnStartComposition(nullptr, &accepted) == S_OK && accepted, "Start rectangular preedit.");
+			args->range = {3, 3}; args->selection = {collapsed ? 4 : 3, 4}; args->text = L"x";
+			inOverstrike = true;
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			inOverstrike = false;
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				AutomationText(0, pdoc->Length()) == L"xa\rxb" && sel.Count() == 2 &&
+				sel.MainAnchor() == (collapsed ? 4 : 3) && sel.MainCaret() == 4,
+				"CoreText must see the primary overtype selection while retaining the other row caret.");
+			if (steps == 2) {
+				args->range = {4, 4}; args->selection = {5, 5}; args->text = L"p";
+				OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+				require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+					AutomationText(0, pdoc->Length()) == L"xpa\rxpb" && sel.MainCaret() == 6,
+					"Each row must keep the appended preedit.");
+			}
+			const int nextStart = steps == 2 ? 4 : 3;
+			const int nextPosition = erase ? nextStart : nextStart + 1;
+			args->range = {nextStart, steps == 2 ? 6 : 4}; args->selection = {nextPosition, nextPosition};
+			args->text = winrt::hstring{erase ? L"" : L"y"};
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			require(OnEndComposition(nullptr) == S_OK && !IsComposing(), "Complete rectangular preedit.");
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				AutomationText(0, pdoc->Length()) == (erase ? L"a\rb" : L"ya\ryb") &&
+				sel.Count() == 2 && sel.MainCaret() == (erase ? 2 : 4),
+				"The next preedit must replace the previous text on both rows.");
+			++scenarios;
+		}
+		// A trailing CR puts the end of each preedit at column zero on
+		// another row. The next edit still belongs before the original '!'.
+		for (const bool mainFirst : {false, true})
+		for (const bool selectSeparately : {false, true})
+		for (const bool erase : {false, true}) {
+			_tsfCore = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("aa!\raa!"));
+			// Seed the logical row carets directly. This text-store probe runs
+			// before the control has a measured viewport for column hit testing.
+			const int at = mainFirst ? 2 : 6;
+			const int other = mainFirst ? 6 : 2;
+			sel.Clear();
+			sel.SetSelection(SelectionRange(other));
+			sel.AddSelectionWithoutTrim(SelectionRange(at));
+			sel.selType = Selection::SelTypes::thin;
+			sel.Rectangular() = SelectionRange(at, other);
+			require(sel.Count() == 2 && sel.Empty() && sel.MainCaret() == at && sel.Range(0).caret.Position() == other,
+				"Start with two row carets before '!'.");
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			auto args = winrt::make_self<TextUpdate>();
+			BOOL accepted{};
+			require(OnStartComposition(nullptr, &accepted) == S_OK && accepted, "Start multiline rectangular preedit.");
+			args->range = {at, at};
+			args->selection = {mainFirst && !selectSeparately ? at : at + 3, at + 3};
+			args->text = L"x\r\n";
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			const int start = mainFirst ? 2 : 8;
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				AutomationText(0, pdoc->Length()) == L"aax\r!\raax\r!" && sel.MainCaret() == start + 2 &&
+				sel.MainAnchor() == (mainFirst && !selectSeparately ? start : start + 2), "Normalize the preedit and retain its main row.");
+			if (selectSeparately) {
+				auto selection = winrt::make_self<SelectionUpdate>();
+				selection->selection = {start, start + 2};
+				OnSelectionUpdating(context.as<CoreTextEditContext>(), selection.as<CoreTextSelectionUpdatingEventArgs>());
+				require(selection->result == CoreTextSelectionUpdatingResult::Succeeded && settled() &&
+					sel.Count() == 2 && sel.MainAnchor() == start && sel.MainCaret() == start + 2,
+					"A separate preedit selection must preserve both logical row ranges.");
+			}
+			args->range = {start, start + 2};
+			const int endpoint = erase ? start : start + 1;
+			args->selection = {endpoint, endpoint};
+			args->text = winrt::hstring{erase ? L"" : L"z"};
+			inOverstrike = true;
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			inOverstrike = false;
+			require(OnEndComposition(nullptr) == S_OK && !IsComposing(), "End multiline rectangular preedit.");
+			const int first = erase ? 2 : 3, second = erase ? 6 : 8;
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				AutomationText(0, pdoc->Length()) == (erase ? L"aa!\raa!" : L"aaz!\raaz!") &&
+				sel.Count() == 2 && sel.Empty() && sel.selType == Selection::SelTypes::thin &&
+				sel.MainCaret() == (mainFirst ? first : second) && sel.Range(0).caret.Position() == (mainFirst ? second : first),
+				"Replacing or clearing a multiline preedit must preserve the logical start and main caret on both rows.");
 			++scenarios;
 		}
 		struct CoreSelectionCase { std::wstring_view text, expected; LONG end; Sci::Position caret; };
@@ -4935,6 +5259,12 @@ namespace Scintilla::Internal {
 		RECT rectangle{1, 2, 3, 4}; BOOL clipped = TRUE;
 		require(store->GetTextExt(0, 0, 1, &rectangle, &clipped) == S_OK && !clipped &&
 			rectangle.right > rectangle.left && rectangle.bottom > rectangle.top, "Visible raw text geometry must first return a real unclipped rectangle.");
+		WinUIEditor::Wrapper::WindowBounds origin;
+		require(QueryTextExtent(0, 0, 1, &rectangle, &clipped, origin) == S_OK && origin &&
+			QueryScreenExtent(0, &rectangle, origin) == S_OK, "Paired layout extents need one screen origin.");
+		origin.reset();
+		require(QueryTextExtent(0, end - 1, end, &rectangle, &clipped, origin) == TS_E_NOLAYOUT && !origin &&
+			QueryScreenExtent(0, &rectangle, origin) == S_OK && origin, "Control geometry must still work for offscreen text.");
 		rectangle = {1, 2, 3, 4}; clipped = FALSE;
 		require(store->GetTextExt(0, 0, end, &rectangle, &clipped) == S_OK && clipped &&
 			rectangle.right > rectangle.left && rectangle.bottom > rectangle.top, "A visible prefix with an offscreen suffix must preserve successful clipped output.");
@@ -5531,15 +5861,33 @@ namespace Scintilla::Internal {
 		const auto endPos{ AcpToDocPosition(acpEnd) };
 
 		const auto utf16Len{ pdoc->CountUTF16(startPos, endPos) + replacement.overwritten };
+		// An IME may leave the caret at the end, then replace or clear the
+		// preceding preedit. Never extend this to unrelated document text.
+		const bool rowInput = _tsfCore && _coreTextComposition && sel.IsRectangular() && !SelectionContainsProtected();
+		const bool continuing = rowInput && InRectangularPreedit(acpStart, acpEnd);
+		// An empty overtype range can consume one scalar of the old suffix.
+		const auto consumed = continuing && inOverstrike && acpStart == acpEnd && cch &&
+			startPos < pdoc->Length() && !pdoc->IsPositionInLineEnd(startPos) ?
+			pdoc->CountUTF16(startPos, startPos + pdoc->LenChar(startPos)) : 0;
+		if (continuing &&
+			(startPos != sel.RangeMain().Start().Position() || endPos != sel.RangeMain().End().Position()) &&
+			!SelectRectangularInput(startPos, endPos)) return TS_E_INVALIDPOS;
 		TextInputNotification mutation(*this, false);
 		mutation.outside = outside;
+		mutation.rectangularPreeditRanges = continuing;
 		Sci::Position actualEnd{ replacement.end };
 		LONG canonicalEnd = replacement.end;
 		std::int64_t insertedUnits = cch;
 		if (cch == 0)
 		{
-			pdoc->DeleteChars(startPos, endPos - startPos);
-			if (mutation.changed && mutation.valid) actualEnd = mutation.lastAcp;
+			if (_tsfCore && sel.IsRectangular() && startPos < endPos && !SelectionContainsProtected() &&
+				startPos == sel.RangeMain().Start().Position() && endPos == sel.RangeMain().End().Position()) {
+				if (!ClearSelection(true)) return E_FAIL;
+				actualEnd = DocPositionToAcp(sel.MainCaret());
+			} else {
+				pdoc->DeleteChars(startPos, endPos - startPos);
+				if (mutation.changed && mutation.valid) actualEnd = mutation.lastAcp;
+			}
 		}
 		else
 		{
@@ -5591,6 +5939,22 @@ namespace Scintilla::Internal {
 			result.insertionStart = result.insertionEnd;
 		}
 		mutation.Finish();
+		if (_tsfCore && _coreTextComposition) {
+			auto &composition = *_coreTextComposition;
+			// Preserve the untouched prefix and suffix of a multi-step preedit.
+			// The main row may have shifted because earlier rows also changed.
+			LONG first = result.insertionStart, last = result.insertionEnd;
+			if (continuing) {
+				LONG prefix{}, suffix{};
+				if (TextStoreConversions::TryAcpAdd(first, composition.inputStart - acpStart, prefix) &&
+					TextStoreConversions::TryAcpAdd(last, std::max<int64_t>(0, composition.inputEnd - acpEnd - consumed), suffix)) {
+					first = prefix;
+					last = suffix;
+				}
+			}
+			composition.inputStart = first;
+			composition.inputEnd = rowInput && sel.selType == Selection::SelTypes::thin && sel.Empty() ? last : first;
+		}
 		// InsertTextAtSelection publishes shifted endpoints itself. Only the
 		// SetText protocol needs a later unadjusted selection echo corrected.
 		// When CRLF folding alone shortened the insertion, its raw endpoint
@@ -5810,6 +6174,12 @@ namespace Scintilla::Internal {
 
 	IFACEMETHODIMP ScintillaWinUI::GetTextExt(TsViewCookie vcView, LONG acpStart, LONG acpEnd, RECT *prc, BOOL *pfClipped)
 	{
+		WinUIEditor::Wrapper::WindowBounds windowBounds;
+		return QueryTextExtent(vcView, acpStart, acpEnd, prc, pfClipped, windowBounds);
+	}
+
+	HRESULT ScintillaWinUI::QueryTextExtent(TsViewCookie vcView, LONG acpStart, LONG acpEnd, RECT *prc, BOOL *pfClipped, WinUIEditor::Wrapper::WindowBounds &windowBounds)
+	{
 		return TextStoreBoundary([&]() -> HRESULT
 		{
 			if (prc) *prc = {};
@@ -5843,7 +6213,7 @@ namespace Scintilla::Internal {
 				bounds.right = std::max(bounds.right, rectangle.right);
 				bounds.bottom = std::max(bounds.bottom, rectangle.bottom);
 			}
-			if (!_mainWrapper->TransformToScreen(bounds)) return TS_E_NOLAYOUT;
+			if (!_mainWrapper->TransformToScreen(bounds, windowBounds)) return TS_E_NOLAYOUT;
 			RECT result{};
 			if (!TextStoreConversions::EnclosingRect(bounds.left, bounds.top, bounds.right, bounds.bottom, result)) return TS_E_NOLAYOUT;
 			*prc = result;
@@ -5853,6 +6223,12 @@ namespace Scintilla::Internal {
 	}
 
 	IFACEMETHODIMP ScintillaWinUI::GetScreenExt(TsViewCookie vcView, RECT *prc)
+	{
+		WinUIEditor::Wrapper::WindowBounds windowBounds;
+		return QueryScreenExtent(vcView, prc, windowBounds);
+	}
+
+	HRESULT ScintillaWinUI::QueryScreenExtent(TsViewCookie vcView, RECT *prc, WinUIEditor::Wrapper::WindowBounds &windowBounds)
 	{
 		return TextStoreBoundary([&]() -> HRESULT
 		{
@@ -5873,7 +6249,7 @@ namespace Scintilla::Internal {
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 			if (_textStoreFault == 13) winrt::throw_hresult(E_ABORT);
 #endif
-			if (!_mainWrapper->TransformToScreen(pr)) return TS_E_NOLAYOUT;
+			if (!_mainWrapper->TransformToScreen(pr, windowBounds)) return TS_E_NOLAYOUT;
 			if (!TextStoreConversions::EnclosingRect(pr.left, pr.top, pr.right, pr.bottom, *prc)) return TS_E_NOLAYOUT;
 
 			return S_OK;
@@ -5933,6 +6309,25 @@ namespace Scintilla::Internal {
 		Sci::Position c{ pdoc->IndexLineStart(line, Scintilla::LineCharacterIndexType::Utf16) };
 		Sci::Position p{ pdoc->LineStart(line) };
 
+		if (acp - c >= 4096 && FlagSet(pdoc->LineCharacterIndex(), LineCharacterIndexType::Utf16)) {
+			const auto endAcp = pdoc->IndexLineStart(line + 1, LineCharacterIndexType::Utf16);
+			const auto endByte = pdoc->LineStart(line + 1);
+			if (acp <= endAcp && endByte - p == endAcp - c) {
+				if (acpWithinSurrogatePair) *acpWithinSurrogatePair = false;
+				return p + (acp - c);
+			}
+			if (acp <= endAcp && endAcp - acp < 4096) {
+				// GetRelativePositionUTF16 represents a surrogate midpoint
+				// inside its scalar. TSF wants the next boundary and a flag.
+				const auto raw = pdoc->GetRelativePositionUTF16(endByte, acp - endAcp);
+				if (raw >= p) {
+					const auto rounded = pdoc->MovePositionOutsideChar(raw, 1, false);
+					if (acpWithinSurrogatePair) *acpWithinSurrogatePair = raw != rounded;
+					return rounded;
+				}
+			}
+		}
+
 		while (c < acp)
 		{
 			Sci::Position lp{ p };
@@ -5983,6 +6378,7 @@ namespace Scintilla::Internal {
 
 	bool ScintillaWinUI::FineTickerRunning(TickReason reason)
 	{
+		if (reason == TickReason::widen) return _widenTimer.IsEnabled();
 		return GetTimerForReason(reason).IsEnabled();
 	}
 
@@ -6476,7 +6872,7 @@ namespace Scintilla::Internal {
 		// RestoreSelection can run inside Undo/Redo. A caret in newly
 		// inserted text is invalid to TSF until it knows the new length.
 		// CoreText receives the final range with NotifyTextChanged.
-		if (_textInputNotification && _textInputNotification->batch) {
+		if (_textInputNotification && (_textInputNotification->batch || _textInputNotification->deferSelection)) {
 			_textInputNotification->selectionPending = true;
 			return;
 		}
@@ -6484,6 +6880,7 @@ namespace Scintilla::Internal {
 		// during TextUpdating can invalidate the next queued keyboard update.
 		if (_lock != NONE) return;
 		// Windows does not have a primary selection
+		NOTEPADS_EDITOR_TRACE(notifySelection, SelectionNotify);
 		if (_tsfCore)
 		{
 			LONG start = 0, end = 0;
@@ -6582,11 +6979,20 @@ namespace Scintilla::Internal {
 
 	void ScintillaWinUI::SetMouseCapture(bool on)
 	{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_probeSelectionCapture && !on) {
+			_probeSelectionCapture = false;
+			return;
+		}
+#endif
 		_mainWrapper->SetMouseCapture(on);
 	}
 
 	bool ScintillaWinUI::HaveMouseCapture()
 	{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (_probeSelectionCapture) return true;
+#endif
 		return _mainWrapper->HaveMouseCapture();
 	}
 
@@ -6682,6 +7088,7 @@ namespace Scintilla::Internal {
 	{
 		if (_idleFinalized) return;
 		CancelSmoothScroll();
+		CancelReplacementRestore();
 		if (_lock != NONE)
 		{
 			msgq.push(std::make_unique<PointerMessage>(PointerMessage::PointerEventType::PointerPressed, point, timestamp, modifiers));
@@ -6696,6 +7103,7 @@ namespace Scintilla::Internal {
 	{
 		if (_idleFinalized) return;
 		CancelSmoothScroll();
+		CancelReplacementRestore();
 		if (_lock != NONE)
 		{
 			msgq.push(std::make_unique<PointerMessage>(PointerMessage::PointerEventType::RightPointerPressed, point, timestamp, modifiers));
@@ -6771,6 +7179,20 @@ namespace Scintilla::Internal {
 	namespace {
 		double ScrollTime() noexcept {
 			return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
+	}
+
+	void ScintillaWinUI::CancelReplacementRestore() noexcept
+	{
+		if (_viewportRestore && _viewportRestore->fromReplacement) _viewportRestore.reset();
+	}
+
+	void ScintillaWinUI::RestoreWrappedAnchor(Sci::Position anchor, double offset)
+	{
+		RestoreViewport(0, pdoc->SciLineFromPosition(anchor), 0, offset, true);
+		if (_viewportRestore) {
+			_viewportRestore->fromReplacement = true;
+			_viewportRestore->replacementAnchor = anchor;
 		}
 	}
 
@@ -7061,6 +7483,42 @@ namespace Scintilla::Internal {
 			(rc.top >= rect.top) && (rc.bottom <= rect.bottom);
 	}
 
+	void ScintillaWinUI::ResumeInlinePaint() noexcept
+	{
+		// Only a ready job calls this. A consumed hint owes a full redraw
+		// even if a partial tile has already cleared the deferral cooldown.
+		// Reissue before any TSF wait or early exit, including cancellation.
+		const bool consumed = !_inlinePaintHint.exchange(false, std::memory_order_relaxed);
+		if (consumed && !_idleFinalized) {
+			try { Redraw(); } catch (...) { errorStatus = Status::Failure; }
+		}
+	}
+
+	void ScintillaWinUI::NoteInlinePaintReload() noexcept
+	{
+		if (_inlinePaintState == InlinePaintState::deferred)
+			_inlinePaintState = InlinePaintState::reloaded;
+	}
+
+	bool ScintillaWinUI::TryDeferInlinePaint() noexcept
+	{
+		// Give a ready inline edit one turn ahead of a pending full redraw.
+		// Never wait here or publish from inside a surface callback.
+		if (!redrawPendingText || !_inlinePaintHint.load(std::memory_order_relaxed)) return false;
+		const bool reloaded = _inlinePaintState == InlinePaintState::reloaded;
+		if ((!reloaded && _inlinePaintState != InlinePaintState::available) ||
+			paintState != PaintState::notPainting || _readLeases != 1 || HasTextStoreLock() ||
+			Wrapping() || _viewportRestore || _horizontalViewport || _displayViewport || IsScrollAnimating()) return false;
+
+		// Invalidate only on owner resumption. Calling Invalidate here
+		// can immediately queue another callback ahead of the edit.
+		_inlinePaintHint.store(false, std::memory_order_relaxed);
+		_inlinePaintState = reloaded ? InlinePaintState::mustPaint : InlinePaintState::deferred;
+		redrawPendingText = redrawPendingMargin = false;
+		NOTEPADS_EDITOR_TRACE(deferred, InlinePaintDeferred);
+		return true;
+	}
+
 	IFACEMETHODIMP ScintillaWinUI::UpdatesNeeded()
 	{
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
@@ -7068,6 +7526,7 @@ namespace Scintilla::Internal {
 #endif
 		try {
 			if (_idleFinalized || !_mainWrapper->IsDrawingVisible()) return S_OK;
+			if (TryDeferInlinePaint()) return S_OK;
 			// This callback consumes the prior coalesced invalidation even when
 			// viewport preparation must wait before Editor::Paint can run.
 			redrawPendingText = redrawPendingMargin = false;
@@ -7302,7 +7761,16 @@ namespace Scintilla::Internal {
 			AutoSurface surface(this);
 			if (!surface) return false;
 			pdoc->EnsureStyledTo(pdoc->LineStart(line + 1));
-			WrapOneLine(surface, line);
+			// Resolve a replacement anchor in the already required layout.
+			// A second lookup can allocate another copy of an uncached long line.
+			if (request.replacementAnchor >= 0) {
+				std::shared_ptr<LineLayout> wrapped;
+				WrapOneLine(surface, line, &wrapped);
+				if (wrapped)
+					subLine = wrapped->SubLineFromPosition(static_cast<int>(request.replacementAnchor - pdoc->LineStart(line)), PointEnd::start);
+			} else {
+				WrapOneLine(surface, line);
+			}
 			if (request.documentLine < 0) {
 				SetTopLine(pcs->DisplayFromDoc(line), 0);
 				subLine = static_cast<Sci::Line>(PointMainCaret().y / vs.lineHeight);
@@ -7439,7 +7907,11 @@ namespace Scintilla::Internal {
 		//
 		//This method returns the point (x,y) offset of the updated target rectangle in the offset
 		//parameter. You use this offset to determine where to draw into inside the IDXGISurface.
-		HRESULT beginDrawHR = sisNativeWithD2D->BeginDraw(drawingBounds, __uuidof(::IDXGISurface), surface.put_void(), &surfaceOffset);
+		HRESULT beginDrawHR;
+		{
+			NOTEPADS_EDITOR_TRACE(beginTile, SurfaceBegin);
+			beginDrawHR = sisNativeWithD2D->BeginDraw(drawingBounds, __uuidof(::IDXGISurface), surface.put_void(), &surfaceOffset);
+		}
 		if (FAILED(beginDrawHR) && !deviceLost(beginDrawHR))
 		{
 			// A failed BeginDraw provides no surface and has no matching EndDraw.
@@ -7493,7 +7965,10 @@ namespace Scintilla::Internal {
 			//surf->SetDBCSMode(0);  // Todo: Figure out what to make this
 			surf->SetMode(SurfaceMode{ 65001, false }); // Todo: Ensure these values are good
 			rcPaint = Scintilla::Internal::PRectangle(drawingBounds.left, drawingBounds.top, drawingBounds.right, drawingBounds.bottom);
-			Paint(surf.get(), rcPaint);
+			{
+				NOTEPADS_EDITOR_TRACE(paintTile, SurfacePaint);
+				Paint(surf.get(), rcPaint);
+			}
 			if (!_textPrefetchInPaint && !Wrapping() && !view.bufferedDraw && vs.lineHeight > 0 && CanPrefetchSourceText()) {
 				_textPrefetchInPaint = true;
 				// Collect the same immutable text fragments before they enter the
@@ -7537,7 +8012,11 @@ namespace Scintilla::Internal {
 			// Destroy the local Surface before the session removes its outer clip.
 		}
 
-		const HRESULT result = draw.Finish();
+		HRESULT result;
+		{
+			NOTEPADS_EDITOR_TRACE(finishTile, SurfaceFinish);
+			result = draw.Finish();
+		}
 		if (deviceLost(result))
 		{
 			_mainWrapper->CreateGraphicsDevices(true);
@@ -7545,6 +8024,7 @@ namespace Scintilla::Internal {
 			return;
 		}
 		winrt::check_hresult(result);
+		_inlinePaintState = InlinePaintState::available;
 	}
 
 	Sci::Position ScintillaWinUI::AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept
@@ -7969,6 +8449,7 @@ namespace Scintilla::Internal {
 			_syntaxState.reset();
 			_syntaxMemoryPaused = false;
 			++_documentRevision;
+			NoteInlinePaintReload();
 			_documentSequence = 0;
 			if (!pdoc->IsCollectingUndo()) pdoc->SetUndoCollection(true);
 		};
@@ -8029,6 +8510,16 @@ namespace Scintilla::Internal {
 		case Message::ScrollToEnd:
 		case Message::GotoPos:
 		case Message::GotoLine:
+		case Message::SetSel:
+		case Message::SetEmptySelection:
+		case Message::SetSelectionStart:
+		case Message::SetSelectionEnd:
+		case Message::SetCurrentPos:
+		case Message::SetAnchor:
+			// A replacement's deferred first paint must not undo navigation
+			// issued after publication. Preserve independent session restores.
+			CancelReplacementRestore();
+			[[fallthrough]];
 		case Message::SetDocPointer:
 		case Message::SetZoom:
 		case Message::ZoomIn:
@@ -8038,12 +8529,6 @@ namespace Scintilla::Internal {
 		case Message::StyleSetSize:
 		case Message::StyleSetSizeFractional:
 		case Message::StyleSetFont:
-		case Message::SetSel:
-		case Message::SetEmptySelection:
-		case Message::SetSelectionStart:
-		case Message::SetSelectionEnd:
-		case Message::SetCurrentPos:
-		case Message::SetAnchor:
 			CancelSmoothScroll();
 			break;
 		case Message::LineScrollUp:
@@ -8160,6 +8645,60 @@ namespace Scintilla::Internal {
 				if (lParam == 3) return ProbeTextStoreGeometry();
 				if (lParam == 4) return ProbeTextStoreOutputs();
 				if (lParam >= 5 && lParam <= 13) return ProbeTextStorePostReview(lParam);
+				if (lParam == 21 || lParam == 22) {
+					// Arm a one-shot observer failure, or disarm and report
+					// whether the failure was consumed by a publication.
+					return !std::exchange(_failReplacementAfterDelete, lParam == 21);
+				}
+				if (lParam == 20) {
+					// Exercise eligibility without asking the compositor for
+					// tiles outside its callback when a deferral is denied.
+					if (_readLeases || _inlinePaintHint) return 0;
+					Redraw();
+					AcquireReadLease();
+					_inlinePaintHint = true;
+					const bool skipped = TryDeferInlinePaint();
+					ResumeInlinePaint();
+					ReleaseReadLease();
+					return redrawPendingText ? (skipped ? 1 : 2) : 0;
+				}
+				if (lParam == 14) {
+					// Simulate a completed partial tile between a deferred full
+					// redraw and cancellation on the owner, without publishing.
+					if (_readLeases || _inlinePaintState != InlinePaintState::available || _inlinePaintHint) return 0;
+					Redraw();
+					AcquireReadLease();
+					_inlinePaintHint = true;
+					const bool skipped = SUCCEEDED(UpdatesNeeded()) &&
+						_inlinePaintState == InlinePaintState::deferred && !redrawPendingText;
+					_inlinePaintState = InlinePaintState::available;
+					ResumeInlinePaint();
+					ReleaseReadLease();
+					return skipped && redrawPendingText;
+				}
+				if (lParam == 15 || lParam == 16 || lParam == 18 || lParam == 19) {
+					// Simulate pointer capture without an OS pointer. Keep the
+					// actual selection, replacement and move/up paths intact.
+					if (HaveMouseCapture() || sel.Empty()) return 0;
+					_probeSelectionCapture = true;
+					selectionGestureRetired = false;
+					selectionUnit = lParam == 15 ? TextUnit::word : lParam == 16 ? TextUnit::wholeLine : TextUnit::character;
+					inDragDrop = lParam == 18 ? DragDrop::initial : DragDrop::none;
+					originalAnchorPos = wordSelectAnchorStartPos = lineAnchorPos = sel.RangeMain().Start().Position();
+					wordSelectAnchorEndPos = sel.RangeMain().End().Position();
+					wordSelectInitialCaretPos = -1;
+					if (lParam == 19) hotSpotClickPos = originalAnchorPos;
+					return 1;
+				}
+				if (lParam == 17) {
+					if (!_probeSelectionCapture || inDragDrop != DragDrop::none) return 0;
+					const bool retired = selectionGestureRetired && hotSpotClickPos == Sci::invalidPosition;
+					const auto ranges = sel.RangesCopy();
+					autoScrollTimer.ticksToWait = 0;
+					ButtonMoveWithModifiers(Point{ 120, 32 }, 1000, KeyMod::Norm);
+					ButtonUpWithModifiers(Point{ 120, 32 }, 1010, KeyMod::Norm);
+					return retired && !HaveMouseCapture() && sel.RangesCopy() == ranges;
+				}
 				if (lParam >= 100 && lParam <= 107)
 				{
 					if (_pasteProbeOperation && _pasteProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
@@ -8307,6 +8846,7 @@ namespace Scintilla::Internal {
 		case Message::SetSelectionSerialized:
 		{
 			CancelSmoothScroll();
+			CancelReplacementRestore();
 			// These APIs change sel directly, bypassing Editor::SetSelection.
 			// Publish the completed main range before another key reaches TSF;
 			// waiting for UpdateUI lets it insert at the previous caret instead.
@@ -8351,6 +8891,10 @@ namespace Scintilla::Internal {
 					if (attachment != _documentAttachmentGeneration) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 				}
 				_horizontalViewport.reset();
+				const auto revision = _documentRevision;
+				const auto result = __super::WndProc(iMessage, wParam, lParam);
+				if (revision != _documentRevision && !pdoc->IsCollectingUndo()) NoteInlinePaintReload();
+				return result;
 			}
 			return __super::WndProc(iMessage, wParam, lParam);
 
@@ -8395,6 +8939,7 @@ namespace Scintilla::Internal {
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		pdoc->SetReadLease(true);
 		if (_readLeases.fetch_add(1, std::memory_order_relaxed) == 0)
+			_hiddenLeaseAnchor = Sci::invalidPosition;
 	}
 
 	std::unique_ptr<WinUIEditor::EditorStateWriter> ScintillaWinUI::CaptureEditorState()
@@ -8550,14 +9095,27 @@ namespace Scintilla::Internal {
 			if (line < first || line > last) continue;
 			if (line > previousLine + 1) markClipped(); // Folded document rows.
 			previousLine = line;
+			const Sci::Position lineStart = pdoc->LineStart(line);
+			const XYPOSITION originX = vs.TextStart(BidirectionalR2L()) - xOffset;
+			const XYPOSITION originY = DisplayRowY(pcs->DisplayFromDoc(line), vs.lineHeight);
+			// TSF can query the caret synchronously while publishing an edit.
+			// A single-byte UTF-8 line has no directional runs. Its unwrapped
+			// LTR origin is exact without promoting a pending multi-MiB layout.
+			if (start == end && start == lineStart && !Wrapping() && !BidirectionalR2L() &&
+				wrapWidth == LineLayout::wrapWidthInfinite && pdoc->dbcsCodePage == CpUtf8 &&
+				FlagSet(pdoc->LineCharacterIndex(), LineCharacterIndexType::Utf16)) {
+				const auto bytes = pdoc->LineStart(line + 1) - lineStart;
+				if (bytes >= 64 * 1024 && bytes == pdoc->IndexLineStart(line + 1, LineCharacterIndexType::Utf16) -
+					pdoc->IndexLineStart(line, LineCharacterIndexType::Utf16)) {
+					appendCaret(Point{originX, originY});
+					continue;
+				}
+			}
 			const auto ll = view.RetrieveLineLayout(line, *this);
 			if (!ll) { markClipped(); continue; }
 			view.LayoutLine(*this, surface, vs, ll.get(), wrapWidth);
-			const Sci::Position lineStart = pdoc->LineStart(line);
 			const auto localStart = static_cast<int>(std::clamp<Sci::Position>(start - lineStart, 0, ll->numCharsBeforeEOL));
 			const auto localEnd = static_cast<int>(std::clamp<Sci::Position>(end - lineStart, 0, ll->numCharsBeforeEOL));
-			const XYPOSITION originX = vs.TextStart(BidirectionalR2L()) - xOffset;
-			const XYPOSITION originY = DisplayRowY(pcs->DisplayFromDoc(line), vs.lineHeight);
 			if (ll->paragraph) {
 				if (localStart == localEnd) {
 					const auto displayCaret = sel.CaretForDisplay();
@@ -8632,6 +9190,7 @@ namespace Scintilla::Internal {
 
 	std::pair<Range, Sci::Position> ScintillaWinUI::FindLiteralSlice(Sci::Position start,
 		const LiteralPattern &pattern, Sci::Position reverseOrigin, bool singleSlice, LiteralSearch *stream) {
+		NOTEPADS_EDITOR_TRACE(slice, SearchSlice);
 		CaseFolderUnicode folder;
 		const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
 		const bool previous = reverseOrigin >= 0;
@@ -8645,6 +9204,16 @@ namespace Scintilla::Internal {
 			cursor = next;
 		} while (!singleSlice && cursor != end && std::abs(cursor - start) < 512 * 1024 && std::chrono::steady_clock::now() < until);
 		return {Range(-1, -1), cursor};
+	}
+
+	std::wstring ScintillaWinUI::GetSearchWord(Sci::Position maxBytes) const {
+		if (maxBytes <= 0) return {};
+		const auto caret = sel.MainCaret();
+		const auto start = pdoc->ExtendWordSelect(caret, -1, true, maxBytes);
+		if (caret - start > maxBytes) return {};
+		const auto end = pdoc->ExtendWordSelect(caret, 1, true, maxBytes - (caret - start));
+		if (end - start > maxBytes) return {};
+		return AutomationText(start, end);
 	}
 
 	Range ScintillaWinUI::AutomationUnitRange(Sci::Position position, bool word) {
@@ -8793,9 +9362,53 @@ namespace Scintilla::Internal {
 		return _journal;
 	}
 
-	Sci::Position ScintillaWinUI::TopDocumentPosition() const noexcept
+	void ScintillaWinUI::CaptureReplacementViewport(ReplacementBounds &bounds) const noexcept
 	{
-		return pdoc->LineStart(pcs->DocFromDisplay(topLine));
+		bounds.originalTop = TopDocumentPosition(bounds);
+		bounds.originalSubLine = topLine - pcs->DisplayFromDoc(pcs->DocFromDisplay(topLine));
+	}
+
+	Sci::Position ScintillaWinUI::TopDocumentPosition(const ReplacementBounds &bounds) const noexcept
+	{
+		if (_viewportRestore && _viewportRestore->replacementAnchor >= 0)
+			return _viewportRestore->replacementAnchor;
+		const auto line = pcs->DocFromDisplay(topLine);
+		const auto start = pdoc->LineStart(line);
+		if (!Wrapping()) return start;
+		const auto sub = topLine - pcs->DisplayFromDoc(line);
+		if (sub <= 0) return start;
+		// Only trust a row already laid out for this viewport. Never measure
+		// an unpainted paragraph synchronously while taking the read lease.
+		const auto &layouts = view.llc.VisibleLayouts();
+		const auto it = layouts.find(line);
+		if (it == layouts.end() || !it->second || it->second->validity != LineLayout::ValidLevel::lines ||
+			sub >= it->second->lines) {
+			// Hiding a tab releases its visible layouts while the read lease
+			// keeps the original byte valid. Never reuse it for a different row.
+			if (_readLeases && _hiddenLeaseTop == topLine && _hiddenLeaseAnchor >= 0 &&
+				pdoc->SciLineFromPosition(_hiddenLeaseAnchor) == line)
+				return _hiddenLeaseAnchor;
+			if (bounds.originalSubLine == sub && pdoc->SciLineFromPosition(bounds.originalTop) == line)
+				return bounds.originalTop;
+			return start;
+		}
+		return start + it->second->LineStart(static_cast<int>(sub));
+	}
+
+	void ScintillaWinUI::RefreshAfterReplacementRollback() noexcept
+	{
+		// Refresh restored layout without replacing the publication failure
+		// with a secondary dispatcher/allocation error during cleanup.
+		view.llc.Deallocate();
+		RestoreSyntaxAfterRollback();
+		try {
+			if (_syntaxState) ResetSyntaxStyles();
+			InvalidateTrackedScrollWidth();
+			NeedWrapping();
+			SetScrollBars();
+			SetVerticalScrollPos();
+			Redraw();
+		} catch (...) {}
 	}
 
 	void ScintillaWinUI::RestoreSyntaxAfterRollback() noexcept
@@ -8813,22 +9426,99 @@ namespace Scintilla::Internal {
 		}
 	}
 
-	void ScintillaWinUI::PublishInlineEdits(InlineEdits &edits, const Selection &mappedSelection)
+	struct ReplacementViewport {
+		Sci::Line topLine;
+		Sci::Line documentLine = -1;
+		Sci::Line subLine = 0;
+		Sci::Position anchor = Sci::invalidPosition;
+	};
+
+	// Batch publication appends the entire undo group before observers see
+	// its first text change. The normal per-action hook cannot capture the
+	// group's initial selection, and the final projection arrives later.
+	static void RememberReplacementSelections(EditModel &model, int start, const Selection &before,
+		ReplacementViewport beforeView, ReplacementViewport afterView)
+	{
+		if (!FlagSet(model.undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled) ||
+			!model.pdoc->IsCollectingUndo() || model.pdoc->UndoCurrent() <= start) return;
+		model.EnsureModelState();
+		if (!model.modelState) return;
+		model.modelState->TruncateUndo(start);
+		model.modelState->RememberSelectionForUndo(start, before);
+		model.modelState->RememberSelectionOntoStack(start + 1, beforeView.topLine);
+		model.modelState->RememberSelectionForRedoOntoStack(model.pdoc->UndoCurrent(), model.sel, afterView.topLine);
+		model.needRedoRemembered = false;
+		const bool scroll = FlagSet(model.undoSelectionHistoryOption, UndoSelectionHistoryOption::Scroll);
+		if (!scroll && !before.IsRectangular() && !model.sel.IsRectangular()) return;
+		const auto remember = [scroll](SelectionStack &stack, int index, ReplacementViewport viewport, const Selection &selection) {
+			if (const auto entry = stack.find(index); entry != stack.end()) {
+				entry->second.RememberRectangle(selection);
+				if (!scroll) return;
+				entry->second.documentLine = viewport.documentLine;
+				entry->second.subLine = viewport.subLine;
+				entry->second.replacementAnchor = viewport.anchor;
+			}
+		};
+		remember(model.modelState->historyForUndo.stack, start + 1, beforeView, before);
+		remember(model.modelState->historyForRedo.stack, model.pdoc->UndoCurrent(), afterView, model.sel);
+	}
+
+	static Sci::Position MapReplacementTop(const Document &source, const ReplacementBounds &bounds, Sci::Position top);
+
+	void ScintillaWinUI::PublishInlineEdits(InlineEdits &edits, const Selection &mappedSelection, const ReplacementBounds &bounds)
 	{
 		if (_readLeases != 1 || pdoc->ReadLeaseCount() != 1 || pdoc->ConfiguredReadOnly()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		auto previous = sel;
+		const auto undoStart = pdoc->UndoCurrent();
 		const auto top = topLine;
 		const auto offset = verticalOffset;
+		const auto requestedOffset = DisplayVerticalOffset();
+		ReplacementViewport beforeView{top}, afterView{top};
+		// Inline edits preserve hard lines but can reflow the top paragraph.
+		// Leave unrelated edits and independent session restores alone.
+		if (Wrapping() && !_displayViewport && (!_viewportRestore || _viewportRestore->fromReplacement) && !bounds.viewport.empty()) {
+			const auto anchor = TopDocumentPosition(bounds);
+			const auto line = pdoc->SciLineFromPosition(anchor);
+			const auto start = pdoc->LineStart(line);
+			const auto sub = topLine - pcs->DisplayFromDoc(line);
+			if ((_viewportRestore && _viewportRestore->replacementAnchor >= 0) ||
+				((anchor > start || sub == 0) &&
+				static_cast<Sci::Position>(bounds.viewport.front().oldStart) < pdoc->LineStart(line + 1))) {
+				beforeView = {top, line, 0, anchor};
+				afterView = {top, line, 0, MapReplacementTop(*pdoc, bounds, anchor)};
+			}
+		}
 		TextInputNotification notification(*this);
 		notification.BeginBatch();
+		// Individual notifications must still invalidate measurements and
+		// collect idle work. Avoid querying WinRT timers for every mutation.
+		const auto finishBatch = [this]() noexcept {
+			if (!std::exchange(batchSingleLineRedraw, false) || _idleFinalized) return false;
+			NOTEPADS_EDITOR_TRACE(timers, InlineTimers);
+			if (trackLineWidth && pendingWidthMeasure != WidthMeasure::none) EnsureWidthTicker();
+			try { if (view.repaintLeadingLayouts) QueueLeadingLayoutWork(); }
+			catch (...) { errorStatus = Status::Failure; }
+			return true;
+		};
 		try {
-			pdoc->PublishInlineEdits(edits);
+			{
+				NOTEPADS_EDITOR_TRACE(changes, InlineChanges);
+				// Every edit invalidates the same row. Keep individual change
+				// notifications, but submit the row to the surface only once.
+				batchSingleLineRedraw = edits.edits.size() > 1 && paintState == PaintState::notPainting &&
+					!Wrapping() && pdoc->LinesTotal() == 1;
+				pdoc->PublishInlineEdits(edits, this);
+				CancelReplacementRestore();
+			}
 			// The ordinary edit notifications moved the row carets but
 			// deliberately retained the original thin rectangle corners.
 			if (sel.selType == Selection::SelTypes::thin)
 				sel.Rectangular() = mappedSelection.RectangularCopy();
 			notification.CommitBatch();
 		} catch (...) {
+			if (finishBatch() && workNeeded.items != WorkItems::none) {
+				try { SetIdle(true); } catch (...) { errorStatus = Status::Failure; }
+			}
 			sel = std::move(previous);
 			SetTopLine(top, offset);
 			view.llc.Deallocate();
@@ -8836,28 +9526,84 @@ namespace Scintilla::Internal {
 			try { ResetSyntaxStyles(); NeedWrapping(); Redraw(); } catch (...) {}
 			throw;
 		}
+		RetireReplacementGesture();
+		const bool redrawLine = finishBatch();
 		if (_idleFinalized) return;
+		NOTEPADS_EDITOR_TRACE(finalize, InlineFinalize);
+		if (redrawLine && !redrawPendingText) {
+			NOTEPADS_EDITOR_TRACE(redraw, InlineRedraw);
+			try { InvalidateRange(0, pdoc->Length()); } catch (...) { errorStatus = Status::Failure; }
+		}
 		// A line-stable edit outside the viewport may not invalidate any
 		// pixels. Keep the byte anchor current and deliver the pending UI
 		// update even when no paint occurs. An earlier edit can also change
 		// multiline syntax on screen. Never invalidate the committed edit
 		// if scheduling presentation work fails.
-		posTopLine = TopDocumentPosition();
+		posTopLine = pdoc->LineStart(pcs->DocFromDisplay(topLine));
 		bool moved = previous.Count() != sel.Count() || previous.Main() != sel.Main() ||
 			!(previous.RectangularCopy() == sel.RectangularCopy());
 		for (size_t i = 0; !moved && i < sel.Count(); ++i)
 			moved = !(previous.Range(i) == sel.Range(i));
+		// The same byte position can have a different UTF-16 ACP after
+		// replacement. Classic TSF needs a fresh selection after the batch.
+		notification.selectionPending = true;
 		if (moved) {
-			notification.selectionPending = true;
 			SelectionWritten(SelectionOrigin::Ordinary);
 			ContainerNeedsUpdate(Update::Selection);
 		}
 		try {
 			const bool restyle = _syntaxState && _syntaxState->PauseReason() == EditorSyntaxPauseReason::None &&
 				!edits.edits.empty() && edits.edits.front().position < posTopLine;
-			QueueIdleWork(restyle ? WorkItems::style : WorkItems::updateUI);
-			if (restyle) Redraw();
+			{
+				NOTEPADS_EDITOR_TRACE(idle, InlineIdle);
+				QueueIdleWork(restyle ? WorkItems::style : WorkItems::updateUI);
+				if (restyle) Redraw();
+			}
+			{
+				NOTEPADS_EDITOR_TRACE(history, InlineHistory);
+				afterView.topLine = topLine;
+				RememberReplacementSelections(*this, undoStart, previous, beforeView, afterView);
+			}
+			if (afterView.anchor >= 0) {
+				NOTEPADS_EDITOR_TRACE(restore, InlineRestore);
+				RestoreWrappedAnchor(afterView.anchor, requestedOffset);
+			}
 		} catch (...) { errorStatus = Status::Failure; }
+	}
+
+	// Resolve a newer top-line anchor in the leased source before swapping
+	// documents. Only the containing range can require replay, using the
+	// worker's already-prepared matcher and at most 8 KiB of source matches.
+	static Sci::Position MapReplacementTop(const Document &source, const ReplacementBounds &bounds, Sci::Position top)
+	{
+		if (top == bounds.originalTop) return bounds.mappedTop;
+		const auto &ranges = bounds.viewport;
+		const auto next = std::upper_bound(ranges.begin(), ranges.end(), static_cast<uint32_t>(top),
+			[](uint32_t pos, const ReplacementBounds::Span &range) { return pos < range.oldStart; });
+		if (next == ranges.begin()) return top;
+		const auto &range = *std::prev(next);
+		const auto end = static_cast<Sci::Position>(range.oldEnd);
+		if (top >= end) return static_cast<Sci::Position>(range.newEnd) + (top - end);
+		if (top == static_cast<Sci::Position>(range.oldStart) || !bounds.viewportSearch || range.oldEnd - range.oldStart > bounds.viewportBytes)
+			return range.newStart;
+		CaseFolderUnicode folder;
+		Sci::Position cursor = range.oldStart, mapped = range.newStart;
+		while (cursor < top) {
+			Sci::Position length{};
+			const auto [found, resume] = bounds.viewportSearch->Next(source, cursor, 0, length, folder);
+			if (found < 0) {
+				if (resume >= top || resume <= cursor) break;
+				mapped += resume - cursor;
+				cursor = resume;
+				continue;
+			}
+			if (found >= top) break;
+			mapped += found - cursor;
+			if (found + length > top) return mapped;
+			mapped += bounds.insertedBytes;
+			cursor = found + length;
+		}
+		return mapped + (top - cursor);
 	}
 
 	void ScintillaWinUI::PublishPreparedReplacement(Document &replacement, const char *previousText,
@@ -8867,12 +9613,25 @@ namespace Scintilla::Internal {
 		if (leased ? _readLeases != 1 || pdoc->ReadLeaseCount() != 1 || pdoc->ConfiguredReadOnly() : _readLeases || pdoc->IsReadOnly())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		auto previousSelection = sel;
+		const auto undoStart = pdoc->UndoCurrent();
 		const auto previousTopLine = topLine;
 		const auto previousVerticalOffset = verticalOffset;
 		const auto previousTopPosition = posTopLine;
-		const auto previousLine = pcs->DocFromDisplay(topLine);
-		const auto anchorUnchanged = TopDocumentPosition() == bounds.originalTop;
-		const auto previousSubLine = topLine - pcs->DisplayFromDoc(previousLine);
+		// A restore requested during the worker lease may not have painted
+		// yet. Map its document row and offset together. Keep the applied
+		// coordinates above exclusively for rollback.
+		const auto requestedOffset = DisplayVerticalOffset();
+		const bool pendingAnchor = _viewportRestore && _viewportRestore->replacementAnchor >= 0;
+		const bool pendingRow = mappedSelection && !pendingAnchor && _viewportRestore && _viewportRestore->documentLine >= 0;
+		const auto top = pendingRow ? pdoc->LineStart(static_cast<Sci::Line>(
+			std::min<int64_t>(_viewportRestore->documentLine, pdoc->LinesTotal() - 1))) : TopDocumentPosition(bounds);
+		const auto previousLine = pendingAnchor || pendingRow ? pdoc->SciLineFromPosition(top) : pcs->DocFromDisplay(topLine);
+		const auto mappedTop = mappedSelection && (top == bounds.originalTop || !bounds.viewport.empty()) ?
+			MapReplacementTop(*pdoc, bounds, top) : Sci::invalidPosition;
+		const auto mappedLine = mappedTop >= 0 ? replacement.SciLineFromPosition(mappedTop) : previousLine;
+		const auto previousSubLine = pendingAnchor ? 0 : pendingRow ?
+			static_cast<Sci::Line>(std::min<int64_t>(_viewportRestore->subLine, INT_MAX)) : topLine - pcs->DisplayFromDoc(previousLine);
+		const bool anchored = Wrapping() && (previousSubLine == 0 || top != pdoc->LineStart(previousLine));
 		const auto previousLeading = mappedSelection ? DisplayHorizontalOffset() : 0;
 		const auto previousXOffset = xOffset;
 		const auto previousHorizontalViewport = _horizontalViewport;
@@ -8882,13 +9641,13 @@ namespace Scintilla::Internal {
 		const auto previousScrollAfterWrap = scrollToAfterWrap;
 		const bool optionalStyleStorage = pdoc->StyleStorageIsOptional();
 		const bool previousStyleStorage = pdoc->HasStyleStorage();
-		std::optional<TextInputNotification> notification;
-		if (mappedSelection) notification.emplace(*this).BeginBatch();
+		TextInputNotification notification(*this);
+		notification.BeginBatch();
 		pcs.swap(preparedContraction);
 		try
 		{
-			pdoc->ReplaceWithPreparedDocument(replacement, previousText);
-			if (notification) notification->CommitBatch();
+			pdoc->ReplaceWithPreparedDocument(replacement, previousText, this, &bounds);
+			notification.CommitBatch();
 		}
 		catch (...)
 		{
@@ -8904,17 +9663,7 @@ namespace Scintilla::Internal {
 			view.lineWidthMaxSeen = previousMaximumLineWidth;
 			wrapPending = previousWrapPending;
 			scrollToAfterWrap = previousScrollAfterWrap;
-			view.llc.Deallocate();
-			RestoreSyntaxAfterRollback();
-			// Refresh restored layout without replacing the publication failure
-			// with a secondary dispatcher/allocation error during cleanup.
-			try {
-				if (_syntaxState) ResetSyntaxStyles();
-				InvalidateTrackedScrollWidth();
-				NeedWrapping();
-				SetScrollBars();
-				Redraw();
-			} catch (...) {}
+			RefreshAfterReplacementRollback();
 			throw;
 		}
 		// Logical publication has completed. Presentation failures cannot turn
@@ -8945,28 +9694,39 @@ namespace Scintilla::Internal {
 		try {
 			if (mappedSelection) {
 				sel = std::move(*mappedSelection);
+				RetireReplacementGesture();
 				SelectionWritten(SelectionOrigin::Ordinary);
 				ContainerNeedsUpdate(Update::Selection);
 				// Deliver text and selection together after the viewport is installed.
-				notification->selectionPending = true;
+				notification.selectionPending = true;
 				QueueIdleWork(WorkItems::updateUI);
 			} else {
+				RetireReplacementGesture();
 				SetEmptySelection(0);
 			}
 			NeedWrapping();
 			ResetTrackedScrollWidth();
 			SetScrollBars();
+			const auto restoredLine = std::min(mappedLine, pdoc->LinesTotal() - 1);
 			if (mappedSelection) {
 				// Scrolling can continue during preparation. Preserve a newer UI
 				// anchor instead of overwriting it with the worker's old one.
-				const auto line = anchorUnchanged ?
-					pdoc->LineFromPosition(bounds.mappedTop) : std::min(previousLine, pdoc->LinesTotal() - 1);
-				SetTopLine(std::min(pcs->DisplayFromDoc(line), MaxScrollPos()), previousVerticalOffset);
+				SetTopLine(std::min(pcs->DisplayFromDoc(restoredLine), MaxScrollPos()), requestedOffset);
 				SetVerticalScrollPos();
-				RestoreViewport(previousLeading, line, previousSubLine, previousVerticalOffset, true);
-				if (_viewportRestore) _viewportRestore->fromReplacement = true;
+				RestoreViewport(previousLeading, restoredLine, previousSubLine, requestedOffset, true);
+				if (_viewportRestore) {
+					_viewportRestore->fromReplacement = true;
+					if (anchored) _viewportRestore->replacementAnchor = mappedTop;
+				}
 			}
 			Redraw();
+			if (leased) {
+				RememberReplacementSelections(*this, undoStart, previousSelection,
+					{previousTopLine, mappedSelection ? previousLine : -1, previousSubLine,
+						mappedSelection && anchored ? top : Sci::invalidPosition},
+					{topLine, mappedSelection ? restoredLine : -1, previousSubLine,
+						anchored ? mappedTop : Sci::invalidPosition});
+			}
 		}
 		catch (...) { errorStatus = Status::Failure; }
 	}

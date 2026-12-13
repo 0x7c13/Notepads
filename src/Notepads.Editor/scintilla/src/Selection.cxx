@@ -455,12 +455,12 @@ void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Po
 	}
 }
 
-ReplacementSelection::ReplacementSelection(Selection &selection_) : selection(selection_) {
+ReplacementSelection::ReplacementSelection(Selection &selection_, bool indexEndpoints) : selection(selection_) {
 	// Keep ordinary searches allocation-free. For many ranges, visit
 	// each endpoint once instead of visiting every range at every hit.
 	// Ordinary typing intentionally retains thin rectangle corners.
 	// Replacement must map them too, even with only a few rows.
-	if (selection.Count() <= 8 && selection.selType != Selection::SelTypes::thin) return;
+	if (!indexEndpoints && selection.Count() <= 8 && selection.selType != Selection::SelTypes::thin) return;
 	endpoints.reserve(2 * (selection.Count() + selection.IsRectangular()));
 	const auto add = [this](SelectionRange &range) {
 		endpoints.push_back({&range.caret, &range.anchor, range.caret.Position(), range.anchor.Position()});

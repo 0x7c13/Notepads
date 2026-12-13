@@ -61,7 +61,9 @@ namespace winrt::WinUIEditor::implementation
 			HRESULT STDMETHODCALLTYPE EndDraw() override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE SuspendDraw() override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE ResumeDraw() override { return S_OK; }
-			HRESULT STDMETHODCALLTYPE Invalidate(RECT) override { return S_OK; }
+			unsigned int invalidations{};
+			unsigned int failThrough{};
+			HRESULT STDMETHODCALLTYPE Invalidate(RECT) override { return ++invalidations <= failThrough ? E_FAIL : S_OK; }
 			HRESULT STDMETHODCALLTYPE GetUpdateRectCount(DWORD *value) override { *value = 0; return S_OK; }
 			HRESULT STDMETHODCALLTYPE GetUpdateRects(RECT *, DWORD) override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE GetVisibleBounds(RECT *value) override { *value = {}; return S_OK; }
@@ -732,6 +734,17 @@ namespace winrt::WinUIEditor::implementation
 			} restore{_wrapper, previous, _scintilla.as<::IVirtualSurfaceUpdatesCallbackNative>(), first};
 			first->RegisterForUpdatesNeeded(restore.callback.get());
 			_wrapper->VsisNative(first.as<::IVirtualSurfaceImageSourceNative>());
+			Scintilla::Internal::Window probeWindow;
+			probeWindow = static_cast<::WinUIEditor::Wrapper *>(_wrapper.get());
+			const Scintilla::Internal::PRectangle dirty{0, 0, 1, 1};
+			first->failThrough = 1;
+			require(probeWindow.InvalidateRectangle(dirty) && first->invalidations == 2,
+				"A transient dirty rectangle failure needs a retry.");
+			first->failThrough = 4;
+			require(!probeWindow.InvalidateRectangle(dirty) && first->invalidations == 4,
+				"Two failed attempts must not report a pending redraw.");
+			require(probeWindow.InvalidateRectangle(dirty) && first->invalidations == 5,
+				"Successful invalidations must be submitted once.");
 			const auto generation = _wrapper->SurfaceGeneration();
 			first->detachResult = E_ABORT;
 			HRESULT failure = S_OK;
@@ -1799,7 +1812,14 @@ namespace winrt::WinUIEditor::implementation
 			const auto sender{ tag.as<EditorBaseControl>() };
 			sender->InternalNotifyMessageReceived(*sender, lParam); // Internal subscribers receive notifications before public subscriptions
 			sender->_notifyMessageReceived(*sender, lParam);
-			sender->_editorWrapper.as<implementation::Editor>()->ProcessEvent(data);
+			const auto editor = sender->_editorWrapper.as<implementation::Editor>();
+			// The host only needs scalar metadata, including during large history
+			// replays. ProcessEvent still delivers the full borrowed-text event
+			// to any Editor.Modified listeners after the host observes each step.
+			if (data->nmhdr.code == Scintilla::Notification::Modified && sender->_modificationSummary)
+				sender->_modificationSummary(static_cast<int32_t>(data->modificationType), static_cast<int32_t>(data->position),
+					static_cast<int32_t>(data->length), static_cast<int32_t>(data->linesAdded), static_cast<int32_t>(data->token));
+			editor->ProcessEvent(data);
 		}
 
 		return 0;
@@ -1813,6 +1833,16 @@ namespace winrt::WinUIEditor::implementation
 	void EditorBaseControl::DpiChanged(event_token const &token) noexcept
 	{
 		_dpiChangedEvent.remove(token);
+	}
+
+	event_token EditorBaseControl::ModificationSummary(WinUIEditor::ModificationSummaryHandler const &handler)
+	{
+		return _modificationSummary.add(handler);
+	}
+
+	void EditorBaseControl::ModificationSummary(event_token const &token) noexcept
+	{
+		_modificationSummary.remove(token);
 	}
 
 	event_token EditorBaseControl::NotifyMessageReceived(EventHandler<int64_t> const &handler)

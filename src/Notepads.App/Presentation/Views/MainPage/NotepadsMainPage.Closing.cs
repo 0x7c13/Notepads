@@ -34,10 +34,53 @@ public sealed partial class NotepadsMainPage
         finally { deferral.Complete(); }
     }
 
+    // Closing disables every editor. Drain admitted writes while they can
+    // still finish, including Ctrl+S waiting for a previously clean document.
+    // Recheck on the UI thread after each await before taking the modal gate.
+    private Task _pendingCloseWrite;
+
+    private Task PendingWriteBeforeClose()
+    {
+        if (_closeDecisionCount != 0) return null;
+        // A bulk close submits one request per tab. Share both the scan and
+        // the cancellation registration until the blocking write completes.
+        if (_pendingCloseWrite is { IsCompleted: false }) return _pendingCloseWrite;
+        _pendingCloseWrite = null;
+        Task pending = _replacementSaveAdmissions?.Task;
+        if (pending == null)
+        {
+            foreach (var tab in NotepadsCore.GetTabs())
+            {
+                if (tab.ReadyEditor is not TextEditor { PendingReplacement: { } edit }) continue;
+                pending = edit;
+                break;
+            }
+        }
+        return _pendingCloseWrite = pending?.WaitAsync(_activationLifetime.Token);
+    }
+
     private async Task<bool> RequestWindowCloseAsync()
     {
-        if (_viewClosed || _isAppClosing || _isLastTabCloseInProgress || _closingTextEditors.Count > 0) return false;
+        if (_viewClosed || _isAppClosing || _windowCloseDecision is { Task.IsCompleted: false }) return false;
+        // Reserve the activation decision before yielding. Input stays enabled
+        // until admitted edits and saves no longer need the live editor.
         var closeDecision = _windowCloseDecision = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            while (true)
+            {
+                if (_viewClosed || _isAppClosing || _isLastTabCloseInProgress || _closingTextEditors.Count > 0) return false;
+                if (PendingWriteBeforeClose() is not { } pending) break;
+                try { await pending; }
+                catch (OperationCanceledException) when (_viewClosed) { return false; }
+            }
+            return await FinishWindowCloseAsync(closeDecision);
+        }
+        finally { closeDecision.TrySetResult(!_viewClosed && !_isAppClosing); }
+    }
+
+    private async Task<bool> FinishWindowCloseAsync(TaskCompletionSource<bool> closeDecision)
+    {
         var closeApproved = false;
         var retainSessionOnClose = false;
         var pausedRestoration = false;
@@ -321,7 +364,21 @@ public sealed partial class NotepadsMainPage
 
     private async Task RequestTabCloseAsync(WorkspaceTab tab)
     {
-        if (_viewClosed || _isAppClosing || tab == null || !_closingTextEditors.Add(tab.Id)) return;
+        // A window close already owns the decision while waiting for writes.
+        // A later tab close must not race it for the first continuation.
+        if (_viewClosed || _isAppClosing || tab == null || _windowCloseDecision is { Task.IsCompleted: false }) return;
+        // Register ownership only once earlier saves can enter the document
+        // queue. CanSaveEditor rejects even an admitted save of a closing tab.
+        while (PendingWriteBeforeClose() is { } pending)
+        {
+            try { await pending; }
+            catch (OperationCanceledException) when (_viewClosed) { return; }
+            // A window close can reserve the decision while these tab requests
+            // are awaiting the same write. Give it priority in either resume order.
+            if (_viewClosed || _isAppClosing || tab.State == WorkspaceTabState.Closed ||
+                _windowCloseDecision is { Task.IsCompleted: false }) return;
+        }
+        if (!_closingTextEditors.Add(tab.Id)) return;
         // Bulk close requests share one dialog owner through saving and errors,
         // rather than only serializing the initial reminder dialogs.
         var previous = _tabCloseTail;

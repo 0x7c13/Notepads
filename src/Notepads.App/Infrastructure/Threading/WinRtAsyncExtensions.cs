@@ -34,11 +34,13 @@ internal static class WinRtAsyncExtensions
     }
 
     internal static async Task<T> AsCompletionTask<T>(this IAsyncOperation<T> operation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool resumeOnOwner = false)
     {
         var completion = operation.AsTask();
         using var registration = RegisterCancellation(operation, completion, cancellationToken);
-        return await completion.ConfigureAwait(false);
+        // An operation that publishes on its caller's UI thread can complete
+        // there without bouncing to a pool thread and queuing back behind paint.
+        return await completion.ConfigureAwait(resumeOnOwner);
     }
 
     internal static async Task AsCompletionTask<TProgress>(this IAsyncActionWithProgress<TProgress> operation,

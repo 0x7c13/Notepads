@@ -24,6 +24,7 @@ namespace Notepads.Presentation.Controls.TextEditor
     public sealed partial class TextEditorCore
     {
         internal bool TestReadingTimerEnabled => _readingTimer?.IsEnabled == true;
+        internal void TestStartReadingTimer() => _readingTimer.Start();
         internal byte[] TestReadReadingRange(long start, long end) => ReadReadingBytes(start, end);
         internal void TestReadingTick() => ReadingTimer_Tick(this, null);
         // Successful canonical attachment requires an unjournaled core. A journaled

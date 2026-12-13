@@ -85,10 +85,9 @@ SelectionWithScroll ModelState::SelectionFromStack(int index, UndoRedo history) 
 }
 
 void ModelState::TruncateUndo(int index) {
-	const SelectionStack::const_iterator itUndo = historyForUndo.stack.find(index);
-	historyForUndo.stack.erase(itUndo, historyForUndo.stack.end());
-	const SelectionStack::const_iterator itRedo = historyForRedo.stack.find(index);
-	historyForRedo.stack.erase(itRedo, historyForRedo.stack.end());
+	// Entries are one-based and may be sparse for grouped actions.
+	historyForUndo.stack.erase(historyForUndo.stack.upper_bound(index), historyForUndo.stack.end());
+	historyForRedo.stack.erase(historyForRedo.stack.upper_bound(index), historyForRedo.stack.end());
 }
 
 EditModel::EditModel() : braces{} {

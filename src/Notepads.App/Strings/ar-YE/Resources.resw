@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>يحتوي نص الاستبدال على نص غير صالح.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>استغرق البحث وقتًا طويلًا. جرّب تعبيرًا أبسط.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>تجاوز البحث أو الاستبدال الموارد المتاحة.</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>انتظر حتى يكتمل الاستبدال ثم حاول مرة أخرى.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>تعذر إكمال البحث أو الاستبدال.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>كان فهرس الجلسة تالفًا. تمت استعادة نسخته الاحتياطية التي تم التحقق منها.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>تعذر استعادة أحدث جلسة. تم فتح نقطة استعادة أقدم؛ قد لا تتضمن التعديلات الأخيرة وعمليات إغلاق علامات التبويب.</value></data>

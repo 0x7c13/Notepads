@@ -394,12 +394,18 @@ void EditView::SetVisibleLayoutRetention(bool enabled) noexcept {
 void EditView::CancelPendingLeadingLayouts() noexcept {
 	// A modification outside the viewport may otherwise leave deferred pixels
 	// and provisional widths without any paint that can restart their jobs.
-	repaintLeadingLayouts |= HasPendingLeadingLayouts() || !completedLeadingLines.empty();
+	repaintLeadingLayouts |= llc.HasDiscardedLeadingLayouts() || !completedLeadingLines.empty();
 	++backgroundLayoutGeneration;
 	completedLeadingLines.clear();
+	// A group of edits may send thousands of notifications between paints.
+	// Only a new preview can repopulate the rows cleared by the first one.
+	if (!mayHaveLeadingLayouts) return;
+	mayHaveLeadingLayouts = false;
 	for (const auto &entry : llc.VisibleLayouts()) {
-		if (entry.second && entry.second->leadingLayout)
+		if (entry.second && entry.second->leadingLayout) {
+			repaintLeadingLayouts = true;
 			entry.second->Invalidate(LineLayout::ValidLevel::invalid);
+		}
 	}
 }
 
@@ -464,7 +470,8 @@ inline char CaseForce(Style::CaseForce caseForce, char chDoc, char chPrevious) n
 	}
 }
 
-void RevalidateLineLayout(const EditModel &model, const ViewStyle &vs, LineLayout &layout, int width) {
+void RevalidateLineLayout(const EditModel &model, const ViewStyle &vs, LineLayout &layout, int width,
+	Surface *surface, IPositionCache *cache) {
 	if (layout.StorageDeferred()) {
 		layout.validity = LineLayout::ValidLevel::invalid;
 		return;
@@ -477,18 +484,39 @@ void RevalidateLineLayout(const EditModel &model, const ViewStyle &vs, LineLayou
 	const auto end = std::min(model.pdoc->LineStart(line + 1), start + layout.maxLineLength);
 	const auto length = (vs.viewEOL ? end : model.pdoc->LineEnd(line)) - start;
 	bool allSame = length == layout.numCharsInLine;
-	if (allSame) {
+	if (allSame && !vs.someStylesForceCase) {
+		const std::string_view text(layout.chars.get(), static_cast<size_t>(length));
+		constexpr size_t tailSize = 1024;
+		const bool checkTail = cache && width == LineLayout::wrapWidthInfinite && layout.widthLine == width &&
+			length >= 64 * 1024 && layout.HasUniformPlainSegments() && layout.numCharsBeforeEOL == length && !vs.viewEOL &&
+			!layout.requiresParagraph && !layout.paragraph && !model.BidirectionalR2L() &&
+			model.pdoc->dbcsCodePage == CpUtf8 && vs.edgeState != EdgeVisualStyle::Background;
+		const size_t prefix = checkTail ? text.size() - tailSize : text.size();
+		allSame = model.pdoc->MatchesTextAndStyle(start, text.substr(0, prefix), layout.styles.get());
+		if (allSame && checkTail) {
+			std::array<char, tailSize> buffer;
+			const auto offset = start + static_cast<Sci::Position>(prefix);
+			model.pdoc->GetCharRange(buffer.data(), offset, tailSize);
+			const std::string_view tail(buffer.data(), tailSize);
+			allSame = model.pdoc->MatchesTextAndStyle(offset, tail, layout.styles.get() + prefix);
+			if (allSame && text.substr(prefix) != tail)
+				allSame = std::none_of(tail.begin(), tail.end(), [&](unsigned char ch) { return model.reprs->MayContain(ch); }) &&
+					layout.TryUpdatePlainTail(tail, *cache, surface, vs);
+		}
+	} else if (allSame) {
 		char previous = 0;
-		for (Sci::Position offset = 0; offset < length; ++offset) {
+		for (Sci::Position offset = 0; allSame && offset < length; ++offset) {
 			const auto position = start + offset;
 			const char ch = model.pdoc->CharAt(position);
 			const int style = model.pdoc->StyleIndexAt(position);
-			allSame = allSame && layout.styles[offset] == style &&
+			allSame = layout.styles[offset] == style &&
 				layout.chars[offset] == CaseForce(vs.styles[style].caseForce, ch, previous);
 			previous = ch;
 		}
+	}
+	if (allSame) {
 		const int lastStyle = end > start ? model.pdoc->StyleIndexAt(end - 1) : 0;
-		allSame = allSame && layout.styles[length] == lastStyle;
+		allSame = layout.styles[length] == lastStyle;
 	}
 	if (allSame)
 		layout.validity = layout.widthLine == width ? LineLayout::ValidLevel::lines : LineLayout::ValidLevel::positions;
@@ -496,16 +524,54 @@ void RevalidateLineLayout(const EditModel &model, const ViewStyle &vs, LineLayou
 		layout.Invalidate(LineLayout::ValidLevel::invalid);
 }
 
-void MeasureTextSegment(IPositionCache *cache, Surface *surface, const ViewStyle &vs, unsigned int style,
-	bool unicode, std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking) {
-	if (text == " ") {
-		widths[0] = static_cast<XWidth>(vs.styles[style].spaceWidth);
-		return;
+// A complete, single-style run can be subdivided directly. Prove this from
+// the new snapshot, never from the length or font of the preceding layout.
+bool PlainASCIIModel(const EditModel &model, const ViewStyle &vs, const LineLayout &layout, int length) noexcept {
+	if (length < 64 * 1024 || model.pdoc->dbcsCodePage != CpUtf8 || model.BidirectionalR2L() ||
+		!vs.styles[layout.styles[0]].visible)
+		return false;
+	for (unsigned char ch = ' '; ch <= '~'; ++ch) {
+		if (model.reprs->MayContain(ch)) return false;
 	}
-	cache->MeasureWidths(surface, vs, style, unicode, text, scratch, needsLocking);
-	widths[0] = static_cast<XWidth>(scratch[0]);
-	for (size_t i = 1; i < text.size(); ++i)
-		widths[i] = static_cast<XWidth>(scratch[i] - scratch[i - 1]);
+	if (std::memcmp(layout.styles.get(), layout.styles.get() + 1, length - 1) != 0)
+		return false;
+
+	const auto text = layout.chars.get();
+	int offset = 0;
+	// Reject bytes outside [0x20, 0x7e]. The least significant offending
+	// byte sets a high bit before any carry/borrow can affect later bytes.
+	for (; offset <= length - 8; offset += 8) {
+		uint64_t word;
+		std::memcpy(&word, text + offset, sizeof(word));
+		if ((word | (word - 0x2020202020202020ULL) | (word + 0x0101010101010101ULL)) & 0x8080808080808080ULL)
+			return false;
+	}
+	for (; offset < length; ++offset) {
+		if (text[offset] < ' ' || text[offset] > '~') return false;
+	}
+	return true;
+}
+
+// Match BreakFinder's subdivision of one long run. Repeated windows must
+// include the lookahead byte, even if the preceding segment ended earlier.
+void SubdividePlainRun(std::vector<TextSegment> &segments, std::string_view text) {
+	constexpr size_t window = BreakFinder::lengthEachSubdivision;
+	// Without a word boundary SafeSegmentUtf8 leaves one byte for the next run.
+	segments.reserve(text.size() / (window - 1) + 16);
+	std::string_view previous;
+	size_t count = 0;
+	size_t offset = 0;
+	while (text.size() > window) {
+		const auto next = text.substr(0, window);
+		if (next != previous) {
+			count = SafeSegmentUtf8(next);
+			previous = next;
+		}
+		segments.emplace_back(static_cast<int>(offset), static_cast<int>(count));
+		offset += count;
+		text.remove_prefix(count);
+	}
+	segments.emplace_back(static_cast<int>(offset), static_cast<int>(text.size()));
 }
 
 void LayoutSegments(IPositionCache *pCache,
@@ -563,7 +629,7 @@ void LayoutSegments(IPositionCache *pCache,
 				if (previousWidths && previousStyle == styleSegment && previousText == text) {
 					std::copy_n(previousWidths, text.size(), positions);
 				} else {
-					MeasureTextSegment(pCache, surface, vstyle, styleSegment, textUnicode,
+					pCache->MeasureTextSegment(surface, vstyle, styleSegment, textUnicode,
 						text, positions, positionsMeasured.data(), multiThreaded);
 					if (text.size() >= 32) {
 						previousText = text;
@@ -651,6 +717,7 @@ bool EditView::StartLeadingLayout(const EditModel &model, Surface *surface, cons
 	layout.xHighlightGuide = 0;
 	layout.requiresParagraph = false;
 	layout.leadingLayout = std::make_unique<LineLayout::LeadingLayout>();
+	mayHaveLeadingLayouts = true;
 	layout.leadingLayout->generation = backgroundLayoutGeneration;
 	layout.leadingLayout->styleClock = model.pdoc->GetStyleClock();
 	return true;
@@ -668,7 +735,7 @@ void EditView::MeasureLeadingSegments(const EditModel &model, Surface *surface, 
 		const auto length = remaining.size() <= BreakFinder::lengthEachSubdivision ? remaining.size() :
 			model.pdoc->SafeSegment(remaining.substr(0, BreakFinder::lengthEachSubdivision));
 		auto *widths = layout.PositionsFor(pending.measured);
-		MeasureTextSegment(posCache.get(), surface, vs, layout.styles[0], true, remaining.substr(0, length),
+		posCache->MeasureTextSegment(surface, vs, layout.styles[0], true, remaining.substr(0, length),
 			widths, scratch.data(), false);
 		for (size_t i = 0; i < length; ++i)
 			pending.width += widths[i];
@@ -745,7 +812,7 @@ std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &mod
 		return {};
 	// Preserve unchanged completed rows, but let a changed row reuse the
 	// preview/background path even when its retained allocation still fits.
-	RevalidateLineLayout(model, vs, layout, LineLayout::wrapWidthInfinite);
+	RevalidateLineLayout(model, vs, layout, LineLayout::wrapWidthInfinite, surface, posCache.get());
 	if (layout.validity != LineLayout::ValidLevel::invalid)
 		return {};
 	// Trailing captions are positioned and included in the scroll extent by
@@ -812,6 +879,7 @@ std::shared_ptr<LineLayout> EditView::LeadingLayoutForPaint(const EditModel &mod
 			layout.styles[0] = style;
 			layout.lines = 1;
 			layout.leadingLayout = std::move(pending);
+			mayHaveLeadingLayouts = true;
 		}
 		if (allowBackgroundAdoption && AdoptBackgroundLayout(model, vs, layout)) return {};
 		if (layout.leadingLayout && layout.leadingLayout->backgroundFailed) return {};
@@ -1154,7 +1222,7 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 	// the UI. Only a genuine exact request or rejected fast path materializes it.
 	ll->EnsureStorage();
 
-	RevalidateLineLayout(model, vstyle, *ll, width);
+	RevalidateLineLayout(model, vstyle, *ll, width, surface, callerMultiThreaded ? nullptr : posCache.get());
 	if (ll->validity == LineLayout::ValidLevel::invalid) {
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 		::Notepads::Editor::Diagnostics::UiTrace::Scope trace{
@@ -1204,16 +1272,15 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 		}
 
 		std::vector<TextSegment> segments;
-		BreakFinder bfLayout(ll, nullptr, ForwardRange(0, numCharsInLine), posLineStart, 0, BreakFinder::BreakFor::Text, model.pdoc, model.reprs.get(), nullptr);
-		if (singlesState == SinglesState::valid) {
-			while (bfLayout.More()) {
-				if (!bfLayout.SetNextSingleByteWidth(singles)) {
-					segments.push_back(bfLayout.Next());
-				}
-			}
+		const bool plain = width == LineLayout::wrapWidthInfinite && ll->edgeColumn < 0 &&
+			numCharsInLine == numCharsBeforeEOL && PlainASCIIModel(model, vstyle, *ll, numCharsInLine);
+		if (plain) {
+			SubdividePlainRun(segments, {ll->chars.get(), static_cast<size_t>(numCharsInLine)});
 		} else {
+			BreakFinder bfLayout(ll, nullptr, ForwardRange(0, numCharsInLine), posLineStart, 0, BreakFinder::BreakFor::Text, model.pdoc, model.reprs.get(), nullptr);
 			while (bfLayout.More()) {
-				segments.push_back(bfLayout.Next());
+				if (singlesState != SinglesState::valid || !bfLayout.SetNextSingleByteWidth(singles))
+					segments.push_back(bfLayout.Next());
 			}
 		}
 
@@ -1241,9 +1308,14 @@ void EditView::LayoutLine(const EditModel &model, Surface *surface, const ViewSt
 		ll->numCharsBeforeEOL = numCharsBeforeEOL;
 
 		// Accumulate absolute positions from relative positions within segments and expand tabs
-		ll->CalculatePositions(line, *this, vstyle, model.reprs->GetRepresentation("\t") != nullptr);
+		const auto uniformAdvance = ll->CalculatePositions(line, *this, vstyle, !plain && model.reprs->GetRepresentation("\t") != nullptr);
 
 		ll->requiresParagraph = surface->NeedsParagraphLayout(std::string_view(ll->chars.get(), numCharsBeforeEOL));
+		if (plain && !ll->requiresParagraph) {
+			ll->PrimePlainPaintSegments(std::move(segments), uniformAdvance);
+			if (model.BidirectionalEnabled())
+				ll->EnsureBidiData(true);
+		}
 		ll->validity = LineLayout::ValidLevel::positions;
 	}
 	const bool paragraphLayout = model.BidirectionalEnabled() && (model.BidirectionalR2L() || ll->requiresParagraph);
@@ -1343,11 +1415,20 @@ void EditView::UpdateBidiData(const EditModel &model, const ViewStyle &vstyle, c
 	if (model.BidirectionalEnabled() && (ll->numCharsInLine >= 0)) {
 		if (ll->bidiData)
 			return;
+		if (!ll->requiresParagraph && ll->numCharsInLine == ll->numCharsBeforeEOL &&
+			PlainASCIIModel(model, vstyle, *ll, ll->numCharsInLine)) {
+			ll->EnsureBidiData(true);
+			return;
+		}
 		ll->EnsureBidiData();
+		bool plain = ll->numCharsInLine >= 64 * 1024 && ll->numCharsInLine == ll->numCharsBeforeEOL &&
+			!ll->requiresParagraph && !model.BidirectionalR2L() && vstyle.styles[ll->styles[0]].visible;
 		for (int charsInLine = 0; charsInLine < ll->numCharsInLine; charsInLine++) {
 			const int charWidth = UTF8DrawBytes(&ll->chars[charsInLine], ll->numCharsInLine - charsInLine);
 			const Representation *repr = model.reprs->RepresentationFromCharacter(std::string_view(&ll->chars[charsInLine], charWidth));
 
+			plain = plain && !repr && ll->chars[charsInLine] >= ' ' && static_cast<unsigned char>(ll->chars[charsInLine]) < 127 &&
+				ll->styles[charsInLine] == ll->styles[0];
 			ll->bidiData->widthReprs[charsInLine] = 0.0f;
 			if (repr && (ll->chars[charsInLine] != '\t' || vstyle.tabDrawMode == TabDrawMode::ControlChar)) {
 				ll->bidiData->widthReprs[charsInLine] = ll->GetWidth(charsInLine + charWidth, charsInLine);
@@ -1360,9 +1441,90 @@ void EditView::UpdateBidiData(const EditModel &model, const ViewStyle &vstyle, c
 			}
 		}
 		ll->bidiData->widthReprs[ll->numCharsInLine] = 0.0f;
+		ll->bidiData->plainASCII = plain;
 	} else {
 		ll->bidiData.reset();
 	}
+}
+
+namespace {
+// A long unwrapped plain line is painted in bounded runs. Shape only the
+// run being queried, using the same subdivision and measured origin as
+// painting. Keep DirectWrite cluster hit testing inside that run. Only the
+// concrete run layout is cached, never this temporary view of the editor.
+class PlainLineHitTest final : public IScreenLineLayout {
+	Surface *surface;
+	const EditModel &model;
+	ScreenLine run;
+
+	XYPOSITION Locate(int position) {
+		const auto ll = run.ll;
+		const auto x = ll->GetPosition(position);
+		BreakFinder segments(ll, nullptr, ForwardRange(0, ll->numCharsBeforeEOL),
+			model.pdoc->LineStart(ll->LineNumber()), 0, BreakFinder::BreakFor::Text,
+			model.pdoc, model.reprs.get(), nullptr, Interval{x, x});
+		while (segments.More()) {
+			const auto segment = segments.Next();
+			if (segment.end() == position && segments.More()) continue;
+			if (segment.start <= position && position <= segment.end()) {
+				run.start = segment.start;
+				run.len = segment.length;
+				return ll->GetPosition(segment.start);
+			}
+		}
+		run.start = 0;
+		run.len = ll->numCharsBeforeEOL;
+		return 0;
+	}
+
+public:
+	PlainLineHitTest(Surface *surface_, const EditModel &model_, const ScreenLine &line) :
+		surface(surface_), model(model_), run(line.ll, 0, line.viewStyle, line.width, line.tabWidthMinimumPixels) {}
+
+	XYPOSITION XFromPosition(size_t position) override {
+		const auto end = static_cast<size_t>(run.ll->numCharsBeforeEOL);
+		position = std::min(position, end);
+		const auto origin = Locate(static_cast<int>(position));
+		return origin + run.Layout(surface)->XFromPosition(position - run.start);
+	}
+
+	size_t PositionFromX(XYPOSITION x, bool charPosition) override {
+		const int end = run.ll->numCharsBeforeEOL;
+		if (x <= 0) return 0;
+		if (x >= run.ll->GetPosition(end)) return end;
+		const auto origin = Locate(run.ll->FindBefore(x, Range(0, end)));
+		return run.start + run.Layout(surface)->PositionFromX(x - origin, charPosition);
+	}
+
+	std::vector<Interval> FindRangeIntervals(size_t start, size_t end) override {
+		end = std::min(end, static_cast<size_t>(run.ll->numCharsBeforeEOL));
+		if (end <= start) return {};
+		// Preserve DirectWrite's partial-cluster ranges (e.g. ligatures).
+		// A fully selected middle run needs no additional shaping.
+		const auto left = Locate(static_cast<int>(start));
+		const auto firstEnd = run.start + run.len;
+		auto intervals = run.Layout(surface)->FindRangeIntervals(start - run.start, std::min(end, firstEnd) - run.start);
+		for (auto &interval : intervals) interval = interval.Offset(left);
+		if (end > firstEnd) {
+			const auto right = Locate(static_cast<int>(end - 1));
+			// A continuous LTR box must not acquire vertical borders at
+			// the artificial run boundaries. Keep the two shaped edges.
+			const auto last = run.Layout(surface)->FindRangeIntervals(0, end - run.start);
+			if (!intervals.empty() && !last.empty())
+				return {{intervals.front().left, right + last.back().right}};
+		}
+		return intervals;
+	}
+};
+
+std::shared_ptr<IScreenLineLayout> HitTestLayout(Surface *surface, const EditModel &model, const ScreenLine &line) {
+	const auto ll = line.ll;
+	if (ll->bidiData && ll->bidiData->plainASCII && !ll->paragraph && !model.BidirectionalR2L() &&
+		ll->widthLine == LineLayout::wrapWidthInfinite && ll->lines == 1 && !ll->leadingLayout &&
+		line.start == 0 && line.len == static_cast<size_t>(ll->numCharsBeforeEOL))
+		return std::make_shared<PlainLineHitTest>(surface, model, line);
+	return line.Layout(surface);
+}
 }
 
 Point EditView::LocationFromPosition(Surface *surface, const EditModel &model, SelectionPosition pos, Sci::Line topLine,
@@ -1405,7 +1567,7 @@ Point EditView::LocationFromPosition(Surface *surface, const EditModel &model, S
 
 			// Get the point from current position
 			const ScreenLine screenLine(ll.get(), subLine, vs, rcClient.right, tabWidthMinimumPixels);
-			const auto slLayout = screenLine.Layout(surface);
+			const auto slLayout = HitTestLayout(surface, model, screenLine);
 			pt.x = slLayout->XFromPosition(caretPosition);
 
 			pt.x += vs.TextStart(model.BidirectionalR2L()) - model.xOffset;
@@ -1466,8 +1628,7 @@ SelectionPosition EditView::SPositionFromLocation(Surface *surface, const EditMo
 
 SelectionPosition EditView::SPositionFromTextLocation(Surface *surface, const EditModel &model, TextPositionX x, double y,
 	bool canReturnInvalid, bool charPosition, bool virtualSpace, const ViewStyle &vs, const PRectangle rcClient) {
-	PointDocument pt(0, y);
-	Sci::Line visibleLine = static_cast<int>(std::floor(pt.y / vs.lineHeight));
+	Sci::Line visibleLine = static_cast<int>(std::floor(y / vs.lineHeight));
 	if (!canReturnInvalid && (visibleLine < 0))
 		visibleLine = 0;
 	const Sci::Line lineDoc = model.pcs->DocFromDisplay(visibleLine);
@@ -1476,19 +1637,23 @@ SelectionPosition EditView::SPositionFromTextLocation(Surface *surface, const Ed
 	if (lineDoc >= model.pdoc->LinesTotal())
 		return SelectionPosition(canReturnInvalid ? Sci::invalidPosition :
 			model.pdoc->Length());
-	const Sci::Position posLineStart = model.pdoc->LineStart(lineDoc);
 	if (model.pcs->IsDisplayGap(visibleLine))
 		return SelectionPosition(canReturnInvalid ? Sci::invalidPosition :
 			model.pdoc->LineStart(model.pcs->GapBoundaryFromDisplay(visibleLine)));
+	const int subLine = static_cast<int>(visibleLine - model.pcs->DisplayFromDoc(lineDoc));
+	return SPositionFromTextRow(surface, model, x, lineDoc, subLine, canReturnInvalid, charPosition, virtualSpace, vs, rcClient);
+}
+
+SelectionPosition EditView::SPositionFromTextRow(Surface *surface, const EditModel &model, TextPositionX x, Sci::Line lineDoc,
+	int subLine, bool canReturnInvalid, bool charPosition, bool virtualSpace, const ViewStyle &vs, const PRectangle rcClient) {
+	const Sci::Position posLineStart = model.pdoc->LineStart(lineDoc);
 	std::shared_ptr<LineLayout> ll = RetrieveLineLayout(lineDoc, model);
 	if (surface && ll) {
 		LayoutLine(model, surface, vs, ll.get(), model.wrapWidth);
 		// Target layout can widen the shared canvas, while wrapped rows may still
 		// use the previous wrap width. Resolve against that actual layout only now;
 		// raw mouse coordinates use an absolute TextPositionX instead.
-		pt.x = x.Resolve(ll->paragraph ? ll->paragraphWidth : TextLayoutWidth(model));
-		const Sci::Line lineStartSet = model.pcs->DisplayFromDoc(lineDoc);
-		const int subLine = static_cast<int>(visibleLine - lineStartSet);
+		PointDocument pt(x.Resolve(ll->paragraph ? ll->paragraphWidth : TextLayoutWidth(model)), 0);
 		if (ll->paragraph && subLine >= 0 && subLine < ll->lines) {
 			const auto &row = ll->paragraph->Lines()[subLine];
 			const auto hit = ll->paragraph->HitTest(static_cast<float>(pt.x), row.top + row.height / 2, charPosition);
@@ -1528,7 +1693,7 @@ SelectionPosition EditView::SPositionFromTextLocation(Surface *surface, const Ed
 				UpdateBidiData(model, vs, ll.get());
 
 				const ScreenLine screenLine(ll.get(), subLine, vs, rcClient.right, tabWidthMinimumPixels);
-				const auto slLayout = screenLine.Layout(surface);
+				const auto slLayout = HitTestLayout(surface, model, screenLine);
 				positionInLine = slLayout->PositionFromX(pt.x, charPosition) +
 					rangeSubLine.start;
 			} else {
@@ -2367,7 +2532,7 @@ void EditView::DrawCarets(Surface *surface, const EditModel &model, const ViewSt
 
 				const int caretPosition = offset - ll->LineStart(subLine);
 
-				const auto slLayout = screenLine.Layout(surface);
+				const auto slLayout = HitTestLayout(surface, model, screenLine);
 				const XYPOSITION caretLeft = slLayout->XFromPosition(caretPosition);
 
 				// In case of start of line, the cursor should be at the right
@@ -2752,7 +2917,7 @@ void DrawTranslucentSelection(Surface *surface, const EditModel &model, const Vi
 
 					if (!ll->paragraph) EditView::UpdateBidiData(model, vsDraw, ll);
 					const ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right, tabWidthMinimumPixels);
-					const auto slLayout = screenLine.Layout(surface);
+					const auto slLayout = HitTestLayout(surface, model, screenLine);
 
 					if (slLayout) {
 						const std::vector<Interval> intervals = slLayout->FindRangeIntervals(
@@ -2913,7 +3078,7 @@ void DrawIndicator(int indicNum, Sci::Position startPos, Sci::Position endPos, S
 		if (!indicatorLayout) {
 			if (!ll->paragraph) EditView::UpdateBidiData(model, vsDraw, ll);
 			ScreenLine screenLine(ll, subLine, vsDraw, rcLine.right - xStart, tabWidthMinimumPixels);
-			indicatorLayout = screenLine.Layout(surface);
+			indicatorLayout = HitTestLayout(surface, model, screenLine);
 		}
 		const ForwardRange lineRange = ForwardRange(ll->SubLineRange(subLine, LineLayout::Scope::visibleOnly));
 

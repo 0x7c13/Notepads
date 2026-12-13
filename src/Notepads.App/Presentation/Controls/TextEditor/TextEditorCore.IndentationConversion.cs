@@ -31,13 +31,12 @@ public sealed partial class TextEditorCore
         else IndentationChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private void OnIndentationUndoNotification(ModifiedEventArgs args)
+    private void OnIndentationUndoNotification(ModificationFlags flags, int token)
     {
-        var flags = (ModificationFlags)args.ModificationType;
-        if ((flags & ModificationFlags.Container) != 0 && (args.Token & ~0xff) == IndentationUndoToken)
+        if ((flags & ModificationFlags.Container) != 0 && (token & ~0xff) == IndentationUndoToken)
         {
-            var before = ((args.Token >> 4) & 0xf) - 1;
-            var after = (args.Token & 0xf) - 1;
+            var before = ((token >> 4) & 0xf) - 1;
+            var after = (token & 0xf) - 1;
             if (IsIndentationOverride(before) && IsIndentationOverride(after))
             {
                 // A conversion that leaves the mode alone must not overwrite

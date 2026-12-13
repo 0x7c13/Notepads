@@ -144,7 +144,7 @@ namespace Scintilla::Internal {
 		uint32_t CompleteBetweenPaintPhases(int64_t line);
 		uint64_t LayoutActivityState() const noexcept;
 		void RunLayoutTickForTest() { OnLayoutTimerTick({}, {}); }
-		bool CompareBackgroundGeometry(int64_t line);
+		bool CompareBackgroundGeometry(int64_t line, bool &pending);
 		uint32_t ReferenceLineWidth(int64_t line);
 #endif
 		void SetSyntaxLexer(winrt::hstring const &name, winrt::array_view<winrt::hstring const> keywords,
@@ -154,14 +154,16 @@ namespace Scintilla::Internal {
 		void FinalizeAfterApartmentClosed() noexcept;
 		void AcquireReadLease();
 		void ReleaseReadLease() noexcept;
+		std::atomic<bool> &InlinePaintHint() noexcept { return _inlinePaintHint; }
+		void ResumeInlinePaint() noexcept;
 		[[nodiscard]] std::shared_ptr<const void> AcquireLexerChangeLease();
 		void ReleaseLexerChangeLease() noexcept { _lexerChangeLeases.fetch_sub(1, std::memory_order_acq_rel); }
 		void RequireLexerChange() const;
 		std::unique_ptr<WinUIEditor::EditorStateWriter> CaptureEditorState();
 		void PublishEditorState(WinUIEditor::EditorState state);
 		void ReplaceDocumentWithUndo(Document &replacement, int32_t undoToken);
-		Sci::Position TopDocumentPosition() const noexcept;
-		void PublishInlineEdits(InlineEdits &edits, const Selection &mappedSelection);
+		void CaptureReplacementViewport(ReplacementBounds &bounds) const noexcept;
+		void PublishInlineEdits(InlineEdits &edits, const Selection &mappedSelection, const ReplacementBounds &bounds);
 		void PublishPreparedReplacement(Document &replacement, const char *previousText, std::unique_ptr<IContractionState> contraction,
 			bool leased = false, Selection *mappedSelection = nullptr, ReplacementBounds const &bounds = {});
 		Selection CopySelectionState() const { return sel; }
@@ -177,6 +179,7 @@ namespace Scintilla::Internal {
 		uint64_t DocumentAttachmentGeneration() const noexcept { return _documentAttachmentGeneration; }
 		bool IsSelectionFromScroll() const noexcept;
 		Range AutomationUnitRange(Sci::Position position, bool word);
+		std::wstring GetSearchWord(Sci::Position maxBytes) const;
 		Range AutomationFindText(Sci::Position start, Sci::Position end, std::wstring_view text, bool backward, bool ignoreCase);
 		Sci::Position AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept;
 		std::wstring AutomationText(Sci::Position start, Sci::Position end) const;
@@ -242,6 +245,16 @@ namespace Scintilla::Internal {
 
 	private:
 		std::atomic<unsigned int> _readLeases{ 0 };
+		std::atomic<bool> _inlinePaintHint{};
+		// UI thread only. A complete reload supersedes the old pixels, but
+		// even repeated reloads may skip at most two callbacks per drawn tile.
+		enum class InlinePaintState { available, deferred, reloaded, mustPaint };
+		InlinePaintState _inlinePaintState = InlinePaintState::available;
+		void NoteInlinePaintReload() noexcept;
+		bool TryDeferInlinePaint() noexcept;
+		Sci::Position _hiddenLeaseAnchor = Sci::invalidPosition;
+		Sci::Line _hiddenLeaseTop = -1;
+		void RememberHiddenLeaseAnchor() noexcept;
 		std::atomic<unsigned int> _lexerChangeLeases{ 0 };
 		std::shared_ptr<WinUIEditor::CallTipWrapper> _callTipWrapper;
 		std::shared_ptr<WinUIEditor::NativeDocumentJournal> _journal;
@@ -279,6 +292,8 @@ namespace Scintilla::Internal {
 		void Undo() override { ReplayHistory(false); }
 		void Redo() override { ReplayHistory(true); }
 		void NotifyModified(Document *document, DocModification modification, void *userData) override;
+		void NotifyGroupCompleted(Document *document, void *userData) noexcept override;
+		void NotifyTransactionAborted(Document *document, void *userData) noexcept override;
 		TextStoreConversions::DocumentTextChangeWindow _beforeTextChange;
 		TextStoreConversions::DocumentTextChange _pendingTextChange;
 		Document *_beforeTextChangeDocument{};
@@ -302,6 +317,7 @@ namespace Scintilla::Internal {
 		bool _shouldNotifyTsf{ true };
 		struct TextInputNotification;
 		TextInputNotification *_textInputNotification{};
+		std::unique_ptr<TextInputNotification> _peerReplacementNotification;
 		bool _fromNotifyQueue{ false };
 		Sci::Position _multiInsert{ 0 };
 		Sci::Position _multiCorrect{ 0 };
@@ -314,6 +330,9 @@ namespace Scintilla::Internal {
 		winrt::DUX::Media::CompositionTarget::Rendering_revoker _scrollRenderingRevoker{};
 		winrt::Windows::UI::ViewManagement::UISettings _scrollSettings{nullptr};
 		void CancelSmoothScroll() noexcept;
+		void CancelReplacementRestore() noexcept;
+		Sci::Position TopDocumentPosition(const ReplacementBounds &bounds) const noexcept;
+		void RestoreWrappedAnchor(Sci::Position anchor, double offset) override;
 		bool BeginScrollInteraction(bool horizontal = false, bool vertical = true);
 		HorizontalScrollGeometry HorizontalGeometry() const;
 		void AdvanceSmoothScroll(bool finish = false);
@@ -335,6 +354,8 @@ namespace Scintilla::Internal {
 		void OnTextUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextTextUpdatingEventArgs const &args);
 		void OnSelectionUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextSelectionUpdatingEventArgs const &args);
 		void OnFormatUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextFormatUpdatingEventArgs const &args);
+		HRESULT QueryTextExtent(TsViewCookie, LONG, LONG, RECT *, BOOL *, WinUIEditor::Wrapper::WindowBounds &);
+		HRESULT QueryScreenExtent(TsViewCookie, RECT *, WinUIEditor::Wrapper::WindowBounds &);
 		void OnLayoutRequested(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextLayoutRequestedEventArgs const &args);
 		void OnCompositionStarted(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextCompositionStartedEventArgs const &args);
 		void OnCompositionCompleted(winrt::Windows::UI::Text::Core::CoreTextEditContext const &sender, winrt::Windows::UI::Text::Core::CoreTextCompositionCompletedEventArgs const &args);
@@ -381,6 +402,8 @@ namespace Scintilla::Internal {
 		std::shared_ptr<TextStoreDeferredProbe> _textStoreDeferredProbe;
 		std::shared_ptr<TextStoreReadonlyProbe> _textStoreReadonlyProbe;
 		uint8_t _textStoreFault{};
+		bool _probeSelectionCapture{};
+		bool _failReplacementAfterDelete{};
 #endif
 		void SetTextStoreSelection(Sci::Position caretPosition, Sci::Position anchorPosition);
 		bool TryTextStoreReplacement(Sci::Position documentLength, LONG start, LONG end, ULONG length,
@@ -388,6 +411,9 @@ namespace Scintilla::Internal {
 		HRESULT SetTextWithResult(LONG acpStart, LONG acpEnd, const WCHAR *text, ULONG length,
 			TextStoreConversions::TextChangeResult &result, bool trackMultiEcho, std::array<LONG, 2> *outside = nullptr);
 		bool FinishCoreTextComposition();
+		bool HasRectangularPreeditRanges() const noexcept override;
+		bool InRectangularPreedit(LONG start, LONG end) const noexcept;
+		bool SelectRectangularInput(Sci::Position begin, Sci::Position finish);
 
 		winrt::com_ptr<ITfThreadMgr2> _tfThreadManager{ nullptr };
 		winrt::com_ptr<ITfDocumentMgr> _tfDocumentManager{ nullptr };
@@ -405,6 +431,9 @@ namespace Scintilla::Internal {
 			Selection originalSelection;
 			int undoStart;
 			bool cancel{ false };
+			// Only an unchanged composition may reselect the last preedit.
+			LONG inputStart{}, inputEnd{};
+			uint64_t documentRevision{}, inputSelectionRevision{};
 			UndoGroup undo;
 			CoreTextComposition(Document *document, const Selection &selection) :
 				originalSelection(selection),
@@ -473,6 +502,7 @@ namespace Scintilla::Internal {
 			int64_t subLine;
 			double verticalOffset;
 			bool fromReplacement{};
+			Sci::Position replacementAnchor = Sci::invalidPosition;
 		};
 		std::optional<ViewportRestore> _viewportRestore;
 		// Ordinary RTL views retain their actual leading-edge distance across
@@ -513,6 +543,7 @@ namespace Scintilla::Internal {
 		void PauseSyntaxForMemory();
 		void ResetSyntaxStyles();
 		void RestoreSyntaxAfterRollback() noexcept;
+		void RefreshAfterReplacementRollback() noexcept;
 		void NotifyStylingCompleted(Document *document, void *userData) override;
 		bool SetIdle(bool enabled) override;
 		void QueueLeadingLayoutWork() override;

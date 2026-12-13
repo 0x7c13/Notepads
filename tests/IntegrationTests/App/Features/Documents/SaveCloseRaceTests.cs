@@ -52,6 +52,10 @@ internal static partial class SaveCloseRaceTests
         await RunCaseAsync("Confirmation / externally moved receipt", () => MovedReceiptAsync(log));
         await RunCaseAsync("Picked version / unexpected provider cancellation", () => UnexpectedPickedCancellationAsync(log));
         await RunCaseAsync("Opening a file / active placeholder save", () => ActivePlaceholderSaveAsync(log));
+        await RunCaseAsync("Replace All during tab changes", () => ReplacementTabTransitionsAsync(log));
+        await RunCaseAsync("Replacement save boundary", () => ReplacementSaveBoundaryAsync(log));
+        await RunCaseAsync("Replacement save versions", () => ReplacementSaveVersionsAsync(log));
+        await RunCaseAsync("Replacement navigation", () => ReplacementNavigationAsync(log));
         await RunCaseAsync("Pending replacement / Save and Undo", () => PendingReplacementAsync(log));
         await RunCaseAsync("Revert confirmation / window close", () => RevertConfirmationDuringCloseAsync(log));
         foreach (var saveAll in new[] { true, false })

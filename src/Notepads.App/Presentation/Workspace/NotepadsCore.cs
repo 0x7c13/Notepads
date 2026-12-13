@@ -427,9 +427,15 @@ public sealed partial class NotepadsCore : INotepadsCore
         return textEditor;
     }
 
-    public async Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(ITextEditor textEditor, StorageFile file, DocumentFileVersion? pickedFileVersion = null, CancellationToken cancellation = default, Guid? verificationId = null)
+    public Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(ITextEditor textEditor, StorageFile file, DocumentFileVersion? pickedFileVersion = null, CancellationToken cancellation = default, Guid? verificationId = null) =>
+        SaveContentToFileAndUpdateEditorStateAsync(textEditor, file, pickedFileVersion, cancellation, verificationId, null);
+
+    internal async Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(ITextEditor textEditor, StorageFile file,
+        DocumentFileVersion? pickedFileVersion, CancellationToken cancellation, Guid? verificationId, Func<bool> replacementCurrent)
     {
-        var committedFile = await textEditor.SaveContentToFileAndUpdateEditorStateAsync(file, pickedFileVersion, cancellation, verificationId);
+        var committedFile = textEditor is TextEditor editor
+            ? await editor.SaveContentToFileAndUpdateEditorStateAsync(file, pickedFileVersion, cancellation, verificationId, replacementCurrent)
+            : await textEditor.SaveContentToFileAndUpdateEditorStateAsync(file, pickedFileVersion, cancellation, verificationId);
         if (_disposed || GetTextEditorSetsViewItem(textEditor) == null) return committedFile;
         if (textEditor.IsModified) MarkTextEditorSetNotSaved(textEditor);
         else MarkTextEditorSetSaved(textEditor);
@@ -832,6 +838,9 @@ public sealed partial class NotepadsCore : INotepadsCore
         // A pending tab can still participate in native local reorder; it advertises no transfer.
         if (editor == null) return;
         if (_transfers.ContainsKey(editor.Id)) { args.Cancel = true; return; }
+        // Keep local reorder available, but do not advertise a cross-window
+        // snapshot that excludes an already admitted replacement.
+        if (editor is TextEditor { HasPendingReplacement: true }) return;
         TextEditorTransfer transfer = null;
         try
         {

@@ -532,10 +532,14 @@ bool DirectWriteParagraph::NeedsLayout(std::string_view text) {
 		});
 	};
 	for (size_t i = 0; i < text.size();) {
+		// No ASCII byte is a direction control or needs the Unicode query.
+		if (UTF8IsAscii(text[i])) {
+			i += ASCIIPrefixLength(text.substr(i));
+			continue;
+		}
 		const auto character = Decode(text, i);
 		i += character.length;
 		if (DirectionControl(character.value) || SupplementaryBidiBlock(character.value)) return true;
-		if (character.value < 0x80) continue;
 		if (count + 2 > buffer.size()) {
 			if (containsBidi()) return true;
 			count = 0;

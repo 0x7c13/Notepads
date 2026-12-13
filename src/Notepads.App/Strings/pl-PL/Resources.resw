@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>Tekst zastępujący zawiera nieprawidłowy tekst.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Wyszukiwanie trwało zbyt długo. Spróbuj prostszego wyrażenia.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Wyszukiwanie lub zastępowanie przekroczyło dostępne zasoby.</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Poczekaj na zakończenie zamiany i spróbuj ponownie.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Nie udało się ukończyć wyszukiwania lub zastępowania.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Indeks sesji był uszkodzony. Przywrócono jego zweryfikowaną kopię zapasową.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Nie można odzyskać ostatniej sesji. Otwarto starszy punkt odzyskiwania; może brakować ostatnich zmian i zamknięć kart.</value></data>

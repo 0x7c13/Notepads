@@ -152,7 +152,12 @@ public sealed partial class TextEditor
         if (_markdownSearchContext != null && !SameSearchContext(context, _markdownSearchContext))
         {
             ClearMarkdownSearch();
-            CancelSearch();
+            if (TextEditorCore.HasPendingReplacement)
+            {
+                ++_deferredNavigation;
+                TextEditorCore.SkipReplacementFollowUp();
+            }
+            else CancelSearch();
         }
         if (FindAllPanel?.Visibility != Visibility.Visible) return;
         // TextChanged can arrive after a command has already read the new text.

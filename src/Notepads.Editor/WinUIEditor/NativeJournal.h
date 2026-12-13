@@ -59,9 +59,7 @@ namespace WinUIEditor
 		static void Replay(Scintilla::Internal::Document &document, JournalPrefix const &prefix, std::function<bool()> const &canceled);
 		static void ValidateCanonicalDocument(Scintilla::Internal::Document const &document, std::function<bool()> const &canceled = {});
 		void RecordFailure(HRESULT error) noexcept;
-		void AppendCancellable(JournalFrameKind kind, uint64_t sequence, uint64_t position, uint64_t length,
-			uint64_t documentByteLength, std::string_view bytes, std::function<void()> const &check);
-		void WaitForQueueDrain(std::function<void()> const &check);
+		class FrameBatch;
 
 	  private:
 		struct Work
@@ -98,6 +96,7 @@ namespace WinUIEditor
 		std::string CurrentHash();
 		void Run() noexcept;
 		void Queue(Work work, std::function<void()> const &check = {});
+		void WaitForQueueDrain(std::function<void()> const &check);
 	};
 
 	class NativeDocumentJournal : public Scintilla::Internal::DocWatcher
@@ -148,6 +147,7 @@ namespace WinUIEditor
 		Scintilla::Internal::Document *_document;
 		std::shared_ptr<NativeJournalFile> _file;
 		uint64_t _sequence;
+		std::unique_ptr<NativeJournalFile::FrameBatch> _historyBatch;
 		bool _operation{};
 		bool _preparingReplacement{};
 		bool _replacementStaged{};

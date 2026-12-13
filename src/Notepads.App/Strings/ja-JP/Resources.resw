@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>置換文字列に無効なテキストが含まれています。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>検索に時間がかかりすぎました。より簡単な式を試してください。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>検索または置換が利用可能なリソースの上限を超えました。</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>置換が完了してから、もう一度お試しください。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>検索または置換を完了できませんでした。</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>セッションのインデックスが破損していました。検証済みのバックアップを復元しました。</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>最新のセッションを復元できませんでした。以前のチェックポイントを開きました。最近の編集やタブの終了が反映されていない可能性があります。</value></data>

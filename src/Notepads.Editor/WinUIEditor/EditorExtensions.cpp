@@ -10,6 +10,7 @@
 #include "EditorJournalCheckpoint.h"
 #include "NativeRegex.h"
 #include "UniConversion.h"
+#include <chrono>
 #include <cstring>
 #include <exception>
 
@@ -21,6 +22,13 @@ namespace winrt::WinUIEditor::implementation
 		if (!view || view->IsFinalized()) winrt::throw_hresult(RO_E_CLOSED);
 		return view;
 	}
+	hstring Editor::GetSearchWord(int32_t maxBytes)
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
+		return hstring(view->GetSearchWord(maxBytes));
+	}
+
 	int64_t Editor::AutomationCharacterBoundary(int64_t position, int direction)
 	{
 		auto view = _editor.get();
@@ -81,11 +89,103 @@ namespace winrt::WinUIEditor::implementation
 		return view->AutomationFindText(start, end, text, backward, ignoreCase);
 	}
 
-	com_array<WinUIEditor::EditorCopyRange> Editor::GetSelectionCopyRanges()
+	struct SelectionCopySession : implements<SelectionCopySession, WinUIEditor::IEditorSelectionCopy, Windows::Foundation::IClosable>
+	{
+		using Range = Scintilla::Internal::SelectionRange;
+		const DWORD thread = GetCurrentThreadId();
+		weak_ref<EditorBaseControl> owner;
+		const uint64_t revision, attachment, selection;
+		const size_t count;
+		const Scintilla::Internal::Selection::SelTypes mode;
+		size_t offset = 0;
+		bool reverse = false;
+		std::vector<Range> sorted;
+
+		explicit SelectionCopySession(com_ptr<EditorBaseControl> const &view) :
+			owner(view->get_weak()), revision(view->DocumentRevision()), attachment(view->DocumentAttachmentGeneration()),
+			selection(view->SelectionRevision()), count(view->SelectionForCopy().Count()),
+			mode(view->SelectionForCopy().selType) {}
+
+		bool Current(com_ptr<EditorBaseControl> const &view) const noexcept
+		{
+			return view && !view->IsFinalized() && view->DocumentRevision() == revision &&
+				view->DocumentAttachmentGeneration() == attachment && view->SelectionRevision() == selection &&
+				view->SelectionForCopy().Count() == count && view->SelectionForCopy().selType == mode;
+		}
+
+		com_array<WinUIEditor::EditorCopyRange> Next()
+		{
+			if (thread != GetCurrentThreadId()) throw_hresult(RPC_E_WRONG_THREAD);
+			auto view = owner.get();
+			if (!Current(view)) return {};
+			auto at = [&](size_t i) -> const Range & {
+				if (!sorted.empty()) return sorted[i];
+				return view->SelectionForCopy().Range(reverse ? count - i - 1 : i);
+			};
+			// Layout can be expensive. Only resolve the rows in the current page,
+			// looking one range ahead even across a page boundary for bidi islands.
+			WinUIEditor::EditorCopyRange page[32];
+			size_t used = 0;
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+			while (offset < count && used < std::size(page)) {
+				const auto &range = at(offset);
+				const bool separate = view->AppendCopySeparator(range, offset + 1 < count ? &at(offset + 1) : nullptr);
+				page[used++] = { range.Start().Position(), range.End().Position(), separate };
+				++offset;
+				if (std::chrono::steady_clock::now() >= deadline) break;
+			}
+			return com_array<WinUIEditor::EditorCopyRange>(page, page + used);
+		}
+
+		void Close()
+		{
+			if (thread != GetCurrentThreadId()) throw_hresult(RPC_E_WRONG_THREAD);
+			owner = nullptr;
+			std::vector<Range>().swap(sorted);
+		}
+	};
+
+	Windows::Foundation::IAsyncOperation<WinUIEditor::IEditorSelectionCopy> Editor::CreateSelectionCopyAsync()
 	{
 		auto view = GetLiveEditor();
 		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
-		return view->GetSelectionCopyRanges();
+		auto session = make_self<SelectionCopySession>(view);
+		const auto &ranges = view->SelectionForCopy();
+		if (ranges.selType == Scintilla::Internal::Selection::SelTypes::rectangle && session->count > 1) {
+			// Rectangles dragged in either direction normally need no allocation
+			// or sorting. Check order without computing any display positions.
+			session->reverse = ranges.Range(session->count - 1) < ranges.Range(0);
+			for (size_t i = 1; i < session->count; ++i) {
+				if (i % 32768 == 0) {
+					co_await resume_foreground(view->Dispatcher());
+					if (!session->Current(view)) co_return nullptr;
+				}
+				if (session->reverse ? ranges.Range(i - 1) < ranges.Range(i) : ranges.Range(i) < ranges.Range(i - 1)) {
+					// Disjoint bidi ranges can arrive out of logical order. Snapshot
+					// just this case in chunks, then match clipboard order off-thread.
+					session->sorted.reserve(session->count);
+					for (size_t j = 0; j < session->count; ++j) {
+						if (j && j % 8192 == 0) {
+							co_await resume_foreground(view->Dispatcher());
+							if (!session->Current(view)) co_return nullptr;
+						}
+						session->sorted.push_back(ranges.Range(j));
+					}
+					if (session->count > 256) {
+						auto dispatcher = view->Dispatcher();
+						view = nullptr;
+						co_await resume_background();
+						std::sort(session->sorted.begin(), session->sorted.end());
+						co_await resume_foreground(dispatcher);
+						if (!session->Current(session->owner.get())) co_return nullptr;
+					} else {
+						std::sort(session->sorted.begin(), session->sorted.end());
+					}
+					break;
+				}
+			}
+		}
+		co_return session.as<WinUIEditor::IEditorSelectionCopy>();
 	}
 
 	static WinUIEditor::EditorSearchResult LiteralResult(com_ptr<EditorBaseControl> const &view,
@@ -114,8 +214,10 @@ namespace winrt::WinUIEditor::implementation
 			owner(view->get_weak()), revision(view->DocumentRevision()), attachment(view->DocumentAttachmentGeneration()),
 			length(size), previous(reverse) {}
 
-		void Prepare(hstring const &pattern, Scintilla::FindOption flags)
+		void Prepare(hstring const &pattern, bool matchCase, bool wholeWord)
 		{
+			const auto flags = (matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
+				(wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
 			if (pattern.size() > ::WinUIEditor::MaximumLiteralInput) return;
 			Scintilla::Internal::CaseFolderUnicode folder;
 			try {
@@ -149,23 +251,37 @@ namespace winrt::WinUIEditor::implementation
 		}
 	};
 
+	static constexpr size_t MaxSynchronousLiteral = 32768;
+
+	static auto StartLiteralSearch(Editor &editor, bool previous)
+	{
+		auto view = editor.GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
+		if (editor.CodePage() != Scintilla::CpUtf8) throw hresult_invalid_argument();
+		return make_self<LiteralSearchSession>(view, editor.Length(), previous);
+	}
+
+	WinUIEditor::IEditorLiteralSearch Editor::CreateLiteralSearch(hstring const &pattern, bool matchCase, bool wholeWord, bool previous)
+	{
+		// Short patterns already prepare on the caller. Avoid projecting an
+		// immediately completed WinRT operation for every Find Next.
+		if (pattern.size() > MaxSynchronousLiteral) throw hresult_invalid_argument();
+		auto session = StartLiteralSearch(*this, previous);
+		session->Prepare(pattern, matchCase, wholeWord);
+		return session.as<WinUIEditor::IEditorLiteralSearch>();
+	}
+
 	Windows::Foundation::IAsyncOperation<WinUIEditor::IEditorLiteralSearch> Editor::CreateLiteralSearchAsync(hstring pattern, bool matchCase, bool wholeWord, bool previous)
 	{
-		auto view = GetLiveEditor();
-		if (!view->Dispatcher().HasThreadAccess()) throw_hresult(RPC_E_WRONG_THREAD);
-		if (CodePage() != Scintilla::CpUtf8) throw hresult_invalid_argument();
-		const auto flags = (matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
-			(wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
-		auto session = make_self<LiteralSearchSession>(view, Length(), previous);
-		view = nullptr;
+		auto session = StartLiteralSearch(*this, previous);
 		// Only immutable query data is prepared off-thread. The weak owner
 		// and document versions are checked on the UI thread in Next.
-		if (pattern.size() > 32768 && pattern.size() <= ::WinUIEditor::MaximumLiteralInput) {
+		if (pattern.size() > MaxSynchronousLiteral && pattern.size() <= ::WinUIEditor::MaximumLiteralInput) {
 			auto cancellation = co_await get_cancellation_token();
 			co_await resume_background();
 			if (cancellation()) throw hresult_canceled();
 		}
-		session->Prepare(pattern, flags);
+		session->Prepare(pattern, matchCase, wholeWord);
 		co_return session.as<WinUIEditor::IEditorLiteralSearch>();
 	}
 

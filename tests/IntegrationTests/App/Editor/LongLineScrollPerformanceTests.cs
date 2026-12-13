@@ -1230,9 +1230,20 @@ internal static partial class LongLineScrollPerformanceTests
             await AfterPaintAsync(editor, () => editor.DeleteRange(removeAt, 1));
             Check(core.GetText() == expected && editor.GetCharAt(end) == (keepCr ? '\r' : '\n'),
                 "Deleting half a CRLF must preserve the other ending byte and every surrounding character.");
+            // A paint notification can precede the exact layout for a different
+            // row. Wait only for unfinished caches. Never retry a mismatch.
+            const uint errorIoPending = 997;
+            var refresh = System.Diagnostics.Stopwatch.StartNew();
             for (var row = 64; row < 67; row++)
-                Check(NativeMethods.CompareGeometry(editor.DirectPointer, row) == 0,
-                    "A CRLF half deletion must refresh preceding/changed EOL geometry with ViewEOL enabled.");
+            {
+                uint status;
+                while ((status = NativeMethods.CompareGeometry(editor.DirectPointer, row)) == errorIoPending &&
+                    refresh.Elapsed < TimeSpan.FromSeconds(3))
+                    await Task.Delay(5);
+                Check(status == 0, $"CRLF half deletion (keepCr={keepCr}) failed ViewEOL geometry at row {row}, " +
+                    $"status={status}, leading={NativeMethods.LeadingPaintState(editor.DirectPointer, row)}, " +
+                    $"paint={NativeMethods.LastCorrectLinePaint(editor.DirectPointer, row)}.");
+            }
             Window.Current.Content = null;
             log.AppendLine($"PASS: CRLF -> {(keepCr ? "CR" : "LF")} refreshes the previous physical row and keeps exact visible-EOL geometry.");
         }

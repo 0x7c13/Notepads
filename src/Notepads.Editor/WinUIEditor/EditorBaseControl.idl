@@ -10,6 +10,9 @@ import "IEditorAccess.idl";
 
 namespace WinUIEditor
 {
+    // Scalar fields only. The ordinary Editor.Modified event retains access to text.
+    delegate void ModificationSummaryHandler(Int32 modificationType, Int32 position, Int32 length, Int32 linesAdded, Int32 token);
+
     // An immutable snapshot of the first actual display row and its next source boundary.
     // Byte positions are counted UTF-8; Fraction uses the source's painted physical row.
     struct SourceViewportSpan
@@ -81,5 +84,6 @@ namespace WinUIEditor
 		// Forward-only byte snapshot. Editing continues while the captured revision is read.
 		// During a native edit callback use ReadAsync to resume after the mutation.
 		EditorUtf8Reader AcquireSaveReader();
+		event ModificationSummaryHandler ModificationSummary;
 	}
 }

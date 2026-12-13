@@ -24,7 +24,7 @@ public sealed partial class NotepadsCore
     internal Func<Task> WindowMoveReceiptPublished { get; set; }
 
     public bool CanMoveTabToNewWindow(WorkspaceTab tab) => !_disposed && !IsClosing && tab != null && ContainsTab(tab) &&
-        tab.ReadyEditor is TextEditor { IsMovingToWindow: false } && !_transfers.ContainsKey(tab.Id);
+        tab.ReadyEditor is TextEditor { IsMovingToWindow: false, HasPendingReplacement: false } && !_transfers.ContainsKey(tab.Id);
 
     public Task<bool> MoveTabToNewWindowAsync(WorkspaceTab tab)
     {

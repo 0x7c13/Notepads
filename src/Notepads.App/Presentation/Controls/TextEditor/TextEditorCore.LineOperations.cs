@@ -17,7 +17,7 @@ public sealed partial class TextEditorCore
     private bool HasCurrentLineTransformation => _lineTransformation is { Cancellation.IsCancellationRequested: false } request &&
         request.DocumentRevision == Native.DocumentRevision && request.SelectionRevision == Native.SelectionRevision;
 
-    private bool CanPublishLineTransformation => CanEdit && !_movingToWindow && !_diffPreview &&
+    private bool CanPublishLineTransformation => CanEdit && !HasPendingReplacement && !_movingToWindow && !_diffPreview &&
         !_view.IsComposing && !_view.HasTextStoreLock;
 
     internal bool CanTransformSelectedLines => _lineTransformation == null && CanPublishLineTransformation &&

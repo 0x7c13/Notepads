@@ -6,6 +6,7 @@
 
 #include "pch.h"
 #include "Wrapper.h"
+#include "../scintilla/winui/NativeUiTrace.h"
 #include "EditorBaseControl.h"
 #include "CallTipWrapper.h"
 #include "AutocompletionWrapper.h"
@@ -290,16 +291,22 @@ namespace WinUIEditor
 		}
 	}
 
-	bool Wrapper::TransformToScreen(Scintilla::Internal::PRectangle &rectangle) const noexcept
+	bool Wrapper::TransformToScreen(Scintilla::Internal::PRectangle &rectangle, WindowBounds &windowBounds) const noexcept
 	{
 		try
 		{
-			const auto window{ winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread() };
-			if (!window || !TransformToRoot(rectangle)) return false;
+			if (!TransformToRoot(rectangle)) return false;
+			if (!windowBounds)
+			{
+				const auto window{ winrt::Windows::UI::Core::CoreWindow::GetForCurrentThread() };
+				if (!window) return false;
+				NOTEPADS_EDITOR_TRACE(boundsTrace, WindowBounds);
+				windowBounds = window.Bounds();
+			}
 
 			// TSF/CoreText require physical screen coordinates without XAML's UIA adapter.
 			const auto scale{ _logicalDpi / 96.f };
-			const auto bounds{ window.Bounds() };
+			const auto &bounds = *windowBounds;
 			rectangle = Scintilla::Internal::PRectangle{
 				std::floor(rectangle.left + bounds.X * scale),
 				std::floor(rectangle.top + bounds.Y * scale),

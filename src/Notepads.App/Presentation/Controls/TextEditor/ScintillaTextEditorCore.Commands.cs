@@ -13,6 +13,8 @@ using Notepads.Features.WebSearch;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Settings;
 using Notepads.Presentation.Input;
+using Notepads.Presentation.Workspace;
+using Windows.ApplicationModel.Resources;
 using Windows.System;
 using Windows.UI.Xaml;
 
@@ -41,7 +43,7 @@ public sealed partial class TextEditorCore
             new(VirtualKeyModifiers.Control, (VirtualKey)189, () => DecreaseFontSize(0.1)),
             new(VirtualKeyModifiers.Control, VirtualKey.Number0, () => ResetFontSizeToDefault()),
             new(VirtualKeyModifiers.Control, VirtualKey.NumberPad0, () => ResetFontSizeToDefault()),
-            new(VirtualKeyModifiers.None, VirtualKey.F5, () => TypeText(DateTime.Now.ToString(CultureInfo.CurrentCulture))),
+            new(VirtualKeyModifiers.None, VirtualKey.F5, InsertDateTime),
             new(VirtualKeyModifiers.Control, VirtualKey.E, async () => await SearchInWebAsync()),
             new(VirtualKeyModifiers.Control, VirtualKey.D, () => { if (CanEdit) Native.SelectionDuplicate(); }),
             new(VirtualKeyModifiers.Control, VirtualKey.J, () => JoinText()),
@@ -55,6 +57,13 @@ public sealed partial class TextEditorCore
             new(VirtualKeyModifiers.None, VirtualKey.Enter, () => EnterWithAutoIndentation()),
             new(VirtualKeyModifiers.Shift, VirtualKey.Enter, () => EnterWithAutoIndentation()),
         ]);
+    }
+
+    private void InsertDateTime()
+    {
+        if (CanEdit) TypeText(DateTime.Now.ToString(CultureInfo.CurrentCulture));
+        else if (CanSelect && HasPendingReplacement && Native.ReadOnly)
+            NotificationCenter.Instance.PostNotification(ResourceLoader.GetForCurrentView().GetString("EditorTools_ReplacementBusy"), 2000);
     }
 
     private void PasteFromKeyboardCommand()
@@ -149,17 +158,67 @@ public sealed partial class TextEditorCore
         if (CanSelect) TextWrapping = TextWrapping == TextWrapping.NoWrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
     }
 
+    private long _webSearchRequest;
+    private (Func<bool> Current, Task<string> Read) _webSearchRead;
+
     internal async Task<string> ReadWebSearchTextAsync()
     {
-        if (!CanSelect || !HasSelection) return null;
+        var request = ++_webSearchRequest;
+        if (!CanSelect) return null;
+        // Share the text, never the mutable native page cursor. An unordered
+        // rectangle may already be copying or sorting thousands of ranges.
+        var pending = _webSearchRead;
+        if (pending.Read is not { IsCompleted: false } || !pending.Current())
+        {
+            if (!HasSelection) return null;
+            pending = StartWebSearchRead();
+            if (pending.Read.IsCompleted) return await pending.Read;
+            _webSearchRead = pending;
+        }
+        try
+        {
+            var text = await pending.Read;
+            return request == _webSearchRequest && pending.Current() ? text : null;
+        }
+        finally
+        {
+            if (_webSearchRead.Read == pending.Read) _webSearchRead = default;
+        }
+    }
+
+    private (Func<bool> Current, Task<string> Read) StartWebSearchRead()
+    {
         // Direct core calls can target an existing, inactive editor. Keep their
         // synchronous admission, but never resume a deferred command on a stale surface.
         var admitted = CaptureSearchAdmission();
         var attachment = _view.DocumentAttachmentGeneration;
         var revision = Native.DocumentRevision;
         var selection = Native.SelectionRevision;
-        var ranges = Native.GetSelectionCopyRanges();
-        var separator = Native.SelectionMode == WinUIEditor.SelectionMode.Rectangle ? "\r" : Native.GetCopySeparator();
+        var count = Native.Selections;
+        var mode = Native.SelectionMode;
+        var rectangle = mode == WinUIEditor.SelectionMode.Rectangle;
+        var wrap = Native.WrapMode;
+        var width = _view.ActualWidth;
+        var font = FontSize;
+        var family = rectangle ? FontFamily?.Source : null;
+        var dpi = _dpiScale;
+        var margin = rectangle ? Native.GetMarginWidthN(0) : 0;
+        var tabWidth = rectangle ? Native.TabWidth : 0;
+        bool Current() => admitted() && count == Native.Selections && attachment == _view.DocumentAttachmentGeneration &&
+            revision == Native.DocumentRevision && selection == Native.SelectionRevision && mode == Native.SelectionMode &&
+            (!rectangle || (wrap == Native.WrapMode && width == _view.ActualWidth && font == FontSize &&
+                family == FontFamily?.Source && dpi == _dpiScale && margin == Native.GetMarginWidthN(0) && tabWidth == Native.TabWidth));
+        return (Current, ReadSelectionPrefixAsync(Current, count, rectangle));
+    }
+
+    private async Task<string> ReadSelectionPrefixAsync(Func<bool> Current, int count, bool rectangle)
+    {
+        var watch = Stopwatch.StartNew();
+        var preparation = Native.CreateSelectionCopyAsync().AsTask();
+        var yielded = !preparation.IsCompleted;
+        using var ranges = await preparation;
+        if (ranges == null || (yielded && !Current())) return null;
+        var separator = rectangle ? "\r" : Native.GetCopySeparator();
         const int limit = 2000;
         var prefix = new StringBuilder(limit);
         var retained = 0;
@@ -183,18 +242,31 @@ public sealed partial class TextEditorCore
             return false;
         }
 
-        var watch = Stopwatch.StartNew();
-        var yielded = false;
-        foreach (var range in ranges)
+        WinUIEditor.EditorCopyRange[] page = null;
+        var index = 0;
+        for (var i = 0; i < count; i++)
         {
+            if (page == null || index == page.Length)
+            {
+                if (i != 0 && (!yielded || watch.ElapsedMilliseconds >= 8))
+                {
+                    await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
+                    if (!Current()) return null;
+                    yielded = true;
+                    watch.Restart();
+                }
+                page = ranges.Next();
+                if (page.Length == 0) return null;
+                index = 0;
+            }
+            var range = page[index++];
             var start = range.Start;
             do
             {
                 if (watch.ElapsedMilliseconds >= 8 || (!yielded && start != range.Start))
                 {
                     await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Low, () => { });
-                    if (!admitted() || attachment != _view.DocumentAttachmentGeneration ||
-                        revision != Native.DocumentRevision || selection != Native.SelectionRevision) return null;
+                    if (!Current()) return null;
                     yielded = true;
                     watch.Restart();
                 }

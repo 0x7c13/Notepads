@@ -109,6 +109,14 @@ internal static partial class ManagedRegexSyntaxTests
                     "A permanently read-only document can still change language without a pending job or retry loop.");
             }
             finally { native.ReadOnly = false; }
+
+            core.SelectAll();
+            editor.TypeText("cat");
+            var edit = editor.TestSourceFindAsync(new SearchContext("cat"), mode: FindAndReplaceMode.ReplaceAll, replacement: "dog");
+            var title = editor.RenameAsync("renamed-draft.txt", expectedFile: null);
+            await Task.WhenAll(edit, title).WaitAsync(TimeSpan.FromSeconds(15));
+            Check(await edit && editor.GetText() == "dog" && editor.EditingFile == null && editor.FileNamePlaceholder == "renamed-draft.txt",
+                "A draft rename joins the document queue without canceling the admitted outer replacement.");
             log.AppendLine("PASS: actual managed regex Find/FindAll/Replace/ReplaceAll/cancel defer outer language/automatic/rename requests until native drain, install one latest JSONC lexer with matching token styles, retain the direct native busy guard and permit ordinary read-only styling.");
         }
         finally

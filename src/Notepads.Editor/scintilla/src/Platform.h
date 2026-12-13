@@ -404,7 +404,7 @@ public:
 	PRectangle GetClientPosition() const;
 	void Show(bool show=true);
 	void InvalidateAll();
-	void InvalidateRectangle(PRectangle rc);
+	bool InvalidateRectangle(PRectangle rc);
 	enum class Cursor { invalid, text, arrow, up, wait, horizontal, vertical, reverseArrow, hand };
 	void SetCursor(Cursor curs);
 	PRectangle GetMonitorRect(Point pt);

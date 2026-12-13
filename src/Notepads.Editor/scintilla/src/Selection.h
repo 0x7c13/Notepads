@@ -262,7 +262,10 @@ class ReplacementSelection {
 	void FinishRun() noexcept;
 	void ShiftBefore(Sci::Position limit) noexcept;
 public:
-	explicit ReplacementSelection(Selection &selection_);
+	explicit ReplacementSelection(Selection &selection_, bool indexEndpoints = false);
+	bool NeedsReplay(Sci::Position end) const noexcept {
+		return next < endpoints.size() && endpoints[next].original <= end;
+	}
 	void Replace(Sci::Position start, Sci::Position length, Sci::Position inserted) noexcept;
 	void Finish() noexcept;
 };

@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>替换内容包含无效文本。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>搜索用时过长，请尝试更简单的表达式。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>搜索或替换超出了可用资源。</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>请等替换完成后再试。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>无法完成搜索或替换。</value></data>
   <data name="TextEditor_Language_Select" xml:space="preserve"><value>选择文档语言</value></data>
   <data name="TextEditor_Language_Automatic" xml:space="preserve"><value>自动</value></data>

@@ -406,6 +406,40 @@ size_t CheckUtf16EndIndex() {
         checkLength(fixture.units);
         document.ReleaseLineCharacterIndex(LineCharacterIndexType::Utf16);
     }
+    // Compare the indexed prefix with the scalar walk for every byte in
+    // a mixed tail, including a split scalar and a CRLF midpoint.
+    for (const int suffix : {0, 4093, 4094}) { // Plus the two CRLF bytes.
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        const auto prefix = std::string("a\r") + std::string(8192, 'x');
+        const auto bytes = prefix + "\xf0\x9f\x98\x80\xe4\xb8\xad\x80" + std::string(suffix, 'z') + "\r\nb";
+        document.InsertString(0, bytes);
+        const auto at = static_cast<Sci::Position>(prefix.size());
+        std::array<Sci::Position, 9> lengths{};
+        for (size_t i = 0; i < lengths.size(); ++i)
+            lengths[i] = document.CountUTF16(2, at + static_cast<Sci::Position>(i));
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+        const auto verify = [&] {
+            for (size_t i = 0; i < lengths.size(); ++i)
+                require(document.CountUTF16(2, at + static_cast<Sci::Position>(i)) == lengths[i]);
+            require(document.CountUTF16(2, document.Length() - 2) == 8192 + 4 + suffix + 1);
+            require(document.CountUTF16(3, at + 8) == 8191 + 4);
+            const auto after = document.LineStart(2);
+            constexpr std::array<int, 5> expected{0, 2, 4, 7, 8};
+            for (int i = 0; i < 5; ++i) {
+                const auto raw = document.GetRelativePositionUTF16(after, i - 4 - suffix - 2);
+                require(raw == at + expected[i]);
+                require(document.MovePositionOutsideChar(raw, 1, false) == at + (i == 1 ? 4 : expected[i]));
+            }
+        };
+        verify();
+        document.InsertString(at, "\xe4\xb8\xad");
+        require(document.CountUTF16(2, at + 11) == 8192 + 5);
+        document.Undo();
+        verify();
+        document.Redo();
+        require(document.CountUTF16(2, at + 11) == 8192 + 5);
+    }
     return checks + CheckTextStoreAdjacentBoundaries();
 }
 
@@ -466,6 +500,38 @@ size_t CheckPreparedReplacementDecorations() {
             checkRuns(document);
         }
     }
+    // Sparse history preparation must poll in bounded batches. The callback
+    // includes a system memory query in the app.
+    {
+        Document document(DocumentOption::Default);
+        Document candidate(DocumentOption::Default);
+        ReplacementBounds bounds;
+        std::string before, after;
+        for (uint32_t i = 0; i < 4096; ++i) {
+            const auto start = i * 128;
+            bounds.spans.push_back({start, start + 3, start, start + 3});
+            before += "cat" + std::string(125, ' ');
+            after += "dog" + std::string(125, ' ');
+        }
+        document.SetUndoCollection(false);
+        document.InsertString(0, before);
+        document.SetUndoCollection(true);
+        candidate.SetUndoCollection(false);
+        candidate.InsertString(0, after);
+        int polls = 0;
+        ReplacementBounds whole;
+        whole.spans.push_back({0, 4096 * 128, 0, 4096 * 128});
+        document.PrepareLeasedReplacement(candidate, [&] { ++polls; }, &whole);
+        require(polls >= 16 && polls < 32);
+        polls = 0;
+        document.PrepareLeasedReplacement(candidate, [&] { ++polls; }, &bounds);
+        require(polls >= 32 && polls < 128);
+        document.ReplaceWithPreparedDocument(candidate);
+        document.Undo();
+        require(text(document) == before);
+        document.Redo();
+        require(text(document) == after);
+    }
     return checks;
 }
 
@@ -486,6 +552,52 @@ size_t CheckDocumentSearchBounds() {
         for (auto &ch : result) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
         return result;
     };
+
+    for (const auto options : {DocumentOption::Default, DocumentOption::StylesNone}) {
+        Document document(options);
+        document.InsertString(0, text);
+        std::array<unsigned char, text.size()> styles{};
+        if (options == DocumentOption::Default) {
+            document.StartStyling(2);
+            document.SetStyleFor(2, static_cast<char>(137));
+            styles[2] = styles[3] = 137;
+        }
+        for (size_t gap = 0; gap <= text.size(); ++gap) {
+            document.InsertString(static_cast<Sci::Position>(gap), "!");
+            document.DeleteChars(static_cast<Sci::Position>(gap), 1);
+            for (size_t first = 0; first <= text.size(); ++first) {
+                const auto suffix = text.substr(first);
+                auto *expected = styles.data() + first;
+                require(document.MatchesTextAndStyle(first, suffix, expected), "Layout comparison handles both sides of a gap");
+                if (suffix.empty()) continue;
+                std::string different(suffix);
+                different.back() ^= 1;
+                require(!document.MatchesTextAndStyle(first, different, expected), "Detect text changes beyond NUL");
+                styles.back() ^= 1;
+                require(!document.MatchesTextAndStyle(first, suffix, expected), "Detect stale styles including disabled storage");
+                styles.back() ^= 1;
+            }
+            require(document.GapPosition() == static_cast<Sci::Position>(gap), "Layout comparison never moves the text gap");
+            if (gap > 0 && gap < text.size()) {
+                require(!document.MatchesTextAndStyle(0, "xbcabcd\0c"sv, styles.data()), "Detect changes before the gap");
+                // Requesting contiguous text moves only the text gap. Styles
+                // still straddle the old position, including nonzero bytes.
+                document.RangePointer(0, text.size());
+                require(document.GapPosition() == 0 && document.MatchesTextAndStyle(0, text, styles.data()),
+                    "Text and style gaps can be at different positions");
+                styles[0] ^= 1;
+                require(!document.MatchesTextAndStyle(0, text.substr(0, gap), styles.data()),
+                    "Detect stale styles before a separate style gap on a partial line");
+                styles[0] ^= 1;
+                styles[gap] ^= 1;
+                require(!document.MatchesTextAndStyle(0, text, styles.data()), "Detect a stale style immediately after the gap");
+                styles[gap] ^= 1;
+            }
+        }
+        require(!document.MatchesTextAndStyle(-1, text, styles.data()) &&
+            !document.MatchesTextAndStyle(1, text, styles.data()) &&
+            !document.MatchesTextAndStyle(document.Length() + 1, {}, styles.data()), "Reject ranges outside document storage");
+    }
 
     for (const int codePage : {0, CpUtf8}) {
         for (size_t gap = 0; gap <= text.size(); ++gap) {
@@ -534,6 +646,21 @@ size_t CheckDocumentSearchBounds() {
         Sci::Position length = 2;
         require(document.FindText(1, 0, "ab", FindOption::MatchCase, &length) < 0,
             "Reverse endpoints aligned to the same scalar leave no candidates.");
+    }
+    // Reverse block probes may cut a scalar or cross the physical gap.
+    // The candidate immediately before that block is still eligible.
+    for (int suffix = 8189; suffix < 8205; ++suffix) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        const std::string key = "\xf0\x9f\x98\x80" "cat";
+        document.InsertString(0, "x" + key + std::string(suffix, 'x'));
+        document.InsertString(3, "!");
+        document.DeleteChars(3, 1);
+        auto length = static_cast<Sci::Position>(key.size());
+        require(document.FindText(document.Length(), 0, key.data(), FindOption::MatchCase, &length) == 1,
+            "A reverse block probe must keep matches across its left edge.");
+        require(document.FindText(document.Length(), 5, key.data(), FindOption::MatchCase, &length) < 0,
+            "A reverse block probe must respect the lower search bound.");
     }
     // Both directions must advance past cheap mismatches even for long
     // patterns, while a comparison crossing a slice stays eligible.
@@ -618,6 +745,44 @@ size_t CheckDocumentSearchBounds() {
             require(hit.first == 48 && length == 18, "ASCII fast rejection skipped a Unicode match.");
         }
     }
+    {
+        CaseFolderUnicode folder;
+        std::string query;
+        for (int i = 0; i < 32768; ++i) query += "ab";
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, query + query);
+        query[32766] = 'c';
+        const LiteralPattern pattern(query, FindOption::MatchCase, folder);
+        Sci::Position length{};
+        const auto [hit, next] = document.FindLiteralSlice(0, 0, pattern, length, folder, false);
+        require(hit < 0 && next == 32768, "A break inside the sample must not hide the periodic prefix.");
+    }
+    // Rotate the period and include a unit with its own repeated prefix.
+    for (const auto &unit : { "a" + std::string(64, 'b'), std::string(64, 'a') + "b", std::string("abcdefghabcdefghX") }) {
+        CaseFolderUnicode folder;
+        std::string query;
+        while (query.size() < 66560) query += unit;
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, query + query + query + query);
+        query[query.size() - 2] = 'c';
+        for (const auto flags : {FindOption::None, FindOption::MatchCase}) {
+            const LiteralPattern pattern(query, flags, folder);
+            for (const bool previous : {false, true}) {
+                const auto origin = previous ? document.Length() : 0;
+                auto cursor = origin;
+                while (cursor != (previous ? 0 : document.Length())) {
+                    Sci::Position length = 0;
+                    const auto [hit, next] = document.FindLiteralSlice(cursor, origin, pattern, length, folder, previous);
+                    const auto left = previous ? cursor : document.Length() - cursor;
+                    require(hit < 0 && (previous ? cursor - next : next - cursor) == std::min<Sci::Position>(32768, left),
+                        "A periodic miss must advance one full position-based slice.");
+                    cursor = next;
+                }
+            }
+        }
+    }
     // Exhaust all forward, reversed and collapsed endpoints around
     // adjacent hits. Compare with individual Scintilla notifications.
     for (const auto inserted : {0, 1, 4}) {
@@ -645,6 +810,7 @@ size_t CheckDocumentSearchBounds() {
             shift += inserted - 2;
         }
         mapping.Finish();
+        require(actual.Count() == expected.Count() && actual.Main() == expected.Main(), "Preserve every row and the main selection.");
         for (size_t i = 0; i < actual.Count(); ++i) {
             const auto &a = actual.Range(i);
             const auto &b = expected.Range(i);
@@ -672,6 +838,46 @@ size_t CheckDocumentSearchBounds() {
         }
         require(bounds.Payload() == count * 6 && bounds.spans.size() == count,
             "A large sparse edit must not turn its tail into a whole-document undo record.");
+    }
+    {
+        ReplacementBounds bounds;
+        constexpr uint32_t count = 400000;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t offset = i * 350;
+            bounds.Add({offset, offset + 250, offset, offset + 250});
+        }
+        require(bounds.spans.size() == count && bounds.Payload() == count * 500,
+            "Charging unchanged gaps twice must not push a transferable tab over 256 MiB.");
+        for (uint32_t i = count; i <= 500000; ++i) {
+            const uint32_t offset = i * 350;
+            bounds.Add({offset, offset + 250, offset, offset + 250});
+        }
+        bounds.LimitActions(999999);
+        require(bounds.spans.size() == 499999 && bounds.spans.front().oldEnd == 250 &&
+            bounds.spans.back().oldStart == 500000 * 350,
+            "Account for retained undo actions without coalescing all the equally spaced gaps.");
+    }
+    {
+        ReplacementBounds bounds;
+        for (uint32_t i = 0; i < 5; ++i) {
+            const uint32_t offset = i * 67533;
+            bounds.Add({offset, offset + 65533, offset, offset + 65533});
+        }
+        bounds.LimitActions(9);
+        require(bounds.spans.size() == 5, "Combining distant multi-block actions does not save transfer headers.");
+    }
+    {
+        ReplacementBounds dense, sparse;
+        for (uint32_t i = 0; i < 1000; ++i) {
+            dense.Add({i * 256, i * 256 + 250, i * 6, i * 6});
+            const uint32_t offset = i * 901 - (i % 2) * 200;
+            sparse.Add({offset, offset + 1, offset - i, offset - i});
+        }
+        require(dense.spans.size() == 3 && dense.Payload() < 262000,
+            "A long run of deletions repays the extra insert header.");
+        sparse.LimitActions(999);
+        require(sparse.spans.size() == 998 && sparse.Payload() == 4600,
+            "Free one action by coalescing three deletes, not every pair in the document.");
     }
     {
         CaseFolderUnicode folder;
@@ -709,12 +915,12 @@ size_t CheckDocumentSearchBounds() {
             return text;
         };
         const auto scan = [&](const std::string &text, const std::string &query, Sci::Position expected,
-            Sci::Position width, FindOption flags) {
+            Sci::Position width, FindOption flags, Sci::Position gap = 32768) {
             Document document(DocumentOption::Default);
             document.SetDBCSCodePage(CpUtf8);
             document.InsertString(0, text);
-            document.InsertString(32768, "!"sv);
-            document.DeleteChars(32768, 1);
+            document.InsertString(gap, "!"sv);
+            document.DeleteChars(gap, 1);
             for (const bool previous : {false, true}) {
                 LiteralSearch search(query, flags, folder, previous);
                 const auto origin = previous ? document.Length() : 0;
@@ -754,6 +960,114 @@ size_t CheckDocumentSearchBounds() {
             scan(padding + "aZ!" + padding, "az!", start, 3, FindOption::None);
             scan(padding + "a\xc3\x9f!" + padding, "ass!", start, 4, FindOption::None);
         }
+        // Reverse short searches keep the inclusive start at the left of
+        // each block, even when a scalar or the needle straddles the gap.
+        for (const int gap : {32767, 32768, 32769}) {
+            const auto fill = std::string(32768, 'x');
+            scan(fill + "cat" + std::string(32765, 'x'), "cat", 32768, 3, FindOption::MatchCase, gap);
+            scan(fill + "\xe4\xb8\xad" + fill, "\xe4\xb8\xad", 32768, 3, FindOption::MatchCase, gap);
+            scan(fill + fill, "cat", -1, 0, FindOption::MatchCase, gap);
+            scan(fill + fill, "xyz", -1, 0, FindOption::MatchCase, gap);
+            scan(fill + "z" + std::string(32767, 'x'), "xxz", 32766, 3, FindOption::MatchCase, gap);
+            // The eighth candidate in the second reverse slice ends in
+            // the first slice. Probe through the original search limit.
+            scan(fill + std::string(6, 'x') + "z" + std::string(32761, 'x'),
+                std::string(14, 'x') + "z", 32760, 15, FindOption::MatchCase, gap);
+        }
+        // A search from inside the document may end exactly at the
+        // caret. The adjacent match to its right must remain excluded.
+        {
+            const auto key = std::string(14, 'x') + "z";
+            Document document(DocumentOption::Default);
+            document.SetDBCSCodePage(CpUtf8);
+            document.InsertString(0, std::string(32768, 'x') + key + key);
+            for (const int origin : {32782, 32783}) {
+                LiteralSearch search(key, FindOption::MatchCase, folder, true);
+                Sci::Position length = 0;
+                const auto [hit, next] = search.Next(document, origin, origin, length, folder);
+                require(origin == 32782 ? (hit < 0 && next == 14) : (hit == 32768 && length == 15),
+                    "Reverse probes must respect the original caret and include the last valid start.");
+            }
+        }
+        for (const int distance : {63, 64, 65}) {
+            std::string key(32, 'b');
+            key.back() = 'z';
+            scan(std::string(32768, 'x') + key + std::string(distance, 'x'), key, 32768, 32, FindOption::MatchCase);
+        }
+        // Reverse exact search can skip a block with no rare byte, but
+        // must keep the partial match that extends into the next block.
+        for (const int marker : {0, 7, 31}) {
+            std::string key(32, 'a');
+            key[marker] = 'b';
+            for (int before = 1; before < 32; ++before) {
+                std::string haystack(3 * 32768, 'a');
+                const int start = 32768 - before;
+                haystack.replace(start, key.size(), key);
+                scan(haystack, key, start, key.size(), FindOption::MatchCase);
+                haystack.assign(3 * 32768, 'x');
+                // No incoming partial match. For an interior probe the
+                // suffix after the missing byte must still seed the next block.
+                haystack.replace(start, key.size(), key);
+                scan(haystack, key, start, key.size(), FindOption::MatchCase);
+                haystack.assign(3 * 32768, 'x');
+                haystack.replace(start + 32768, key.size(), key);
+                scan(haystack, key, start + 32768, key.size(), FindOption::MatchCase);
+            }
+        }
+        // Reusing a matcher after a hit must discard prefix state, even
+        // for adjacent matches with long self-overlapping prefixes.
+        for (const auto flags : {FindOption::MatchCase, FindOption::None}) {
+            const std::string key(32, 'a');
+            const std::string haystack = key + key + std::string(131072, 'x') + key + key;
+            Document document(DocumentOption::Default);
+            document.SetDBCSCodePage(CpUtf8);
+            document.InsertString(0, haystack);
+            for (const bool previous : {false, true}) {
+                LiteralSearch search(key, flags, folder, previous);
+                const auto origin = previous ? document.Length() : 0;
+                auto cursor = origin;
+                int hits = 0;
+                while (previous ? cursor > 0 : cursor < document.Length()) {
+                    Sci::Position length = 0;
+                    const auto [found, next] = search.Next(document, cursor, origin, length, folder);
+                    if (found < 0) {
+                        require(previous ? next < cursor : next > cursor, "A miss must advance the stream.");
+                        cursor = next;
+                    } else {
+                        const auto expected = hits * 32 + (hits >= 2 ? 131072 : 0);
+                        require(length == 32 && found == (previous ? origin - expected - 32 : expected),
+                            "Adjacent matches must survive a seek across many skipped blocks.");
+                        cursor = previous ? found : found + length;
+                        ++hits;
+                    }
+                }
+                require(hits == 4, "Both directions must enumerate every non-overlapping match.");
+            }
+        }
+        // Exercise every alignment on both sides of the physical gap
+        // and the forward/reverse 32 KiB slice boundary. The first source
+        // scalar can expand into two folded bytes right after a skipped run.
+        for (int start = 32736; start < 32800; ++start) {
+            const std::string before(start, 'x'), after(65536 - start - 3, 'x');
+            scan(before + "CaT" + after, "cat", start, 3, FindOption::None);
+            scan(before + "\xc3\x9f" "A" + after, "ssa", start, 3, FindOption::None);
+            scan(before + "[a]" + after, "[A]", start, 3, FindOption::None);
+            scan(before + "{a}" + after, "[A]", -1, 0, FindOption::None);
+            scan(before + "\xe2\x84\xaa" + after, "k", start, 3, FindOption::None);
+        }
+        // An unaligned gap inside a slice must bound the bulk loads, even
+        // when it splits a UTF-8 scalar that expands during case folding.
+        for (const int gap : {16385, 32751}) {
+            for (const int offset : {-33, -31, -1, 0, 1, 31, 33}) {
+                const int start = gap + offset;
+                const std::string before(start, 'x'), after(65536 - start - 3, 'x');
+                scan(before + "CaT" + after, "cat", start, 3, FindOption::None, gap);
+                scan(before + "\xc3\x9f" "A" + after, "ssa", start, 3, FindOption::None, gap);
+            }
+        }
+        scan(std::string(65536, 'x'), "cat", -1, 0, FindOption::None);
+        scan("CAT" + std::string(65533, 'x'), "cat", 0, 3, FindOption::None);
+        scan(std::string(65533, 'x') + "CaT", "cat", 65533, 3, FindOption::None);
         // The second ASCII block has no possible match end. Its tail
         // must survive the skip in either direction, including mixed case.
         const std::string ascii(65536, 'x'), tail(16, 'x');
@@ -776,6 +1090,26 @@ size_t CheckDocumentSearchBounds() {
         scan(left + "xxxxxZ", left + "Z", 5, 32768, FindOption::None);
         scan(left + "xxx", std::string(16, 'x'), -1, 0, FindOption::WholeWord);
         scan(left + sharpS + right, left + "SS" + right, 0, 65536, FindOption::None);
+        // U+212A folds from three UTF-8 bytes to one. The reported interval
+        // must still cover the source, including a scalar split by the gap.
+        const auto kelvin = left + "\xe2\x84\xaa" + right;
+        scan(kelvin, left + "k" + right, 0, 65537, FindOption::None);
+        Document split(DocumentOption::Default);
+        split.SetDBCSCodePage(CpUtf8);
+        split.InsertString(0, kelvin);
+        LiteralPattern folded("k", FindOption::None, folder);
+        for (const auto gap : {32768, 32769}) {
+            split.InsertString(gap, "!"sv);
+            split.DeleteChars(gap, 1);
+            for (const bool previous : {false, true}) {
+                require(split.GapPosition() == gap, "Split the three-byte scalar at each interior byte boundary");
+                const auto origin = previous ? split.Length() : 0;
+                Sci::Position length = 0;
+                auto hit = split.FindLiteralSlice(origin, origin, folded, length, folder, previous);
+                if (hit.first < 0) hit = split.FindLiteralSlice(hit.second, origin, folded, length, folder, previous);
+                require(hit.first == 32767 && length == 3, "Both slice directions preserve a folded scalar's original byte width.");
+            }
+        }
         for (const bool previous : {false, true}) {
             Document document(DocumentOption::Default);
             document.SetDBCSCodePage(CpUtf8);
@@ -796,6 +1130,28 @@ size_t CheckDocumentSearchBounds() {
         scan(left + "\xf0\x9f\x98\x80" + right, left + "\xf0\x9f\x98\x80" + right, 0, 65538, FindOption::None);
         scan(left + " a a a a a a a a a a", "a a a a a a a a a a", 32768, 19, FindOption::WholeWord);
     }
+    // The two document ends would form a second match if a wrap kept the
+    // partial prefix from the first pass. Only the match across the caret is real.
+    for (const std::string query : {"abcd", "abcdefghijklmnop"}) {
+        CaseFolderUnicode folder;
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        const auto half = query.size() / 2;
+        document.InsertString(0, query.substr(half) + "|" + query + "|" + query.substr(0, half));
+        const auto start = static_cast<Sci::Position>(half + 1);
+        const auto caret = start + static_cast<Sci::Position>(half);
+        for (const bool previous : {false, true}) {
+            LiteralSearch search(query, FindOption::None, folder, previous);
+            Sci::Position length = 0;
+            const auto [hit, next] = search.Next(document, caret, caret, length, folder);
+            require(hit < 0 && next == (previous ? 0 : document.Length()),
+                "The first pass must stop at the boundary without crossing the caret.");
+            const auto boundary = previous ? document.Length() : 0;
+            const auto wrapped = search.Next(document, boundary, boundary, length, folder);
+            require(wrapped.first == start && length == static_cast<Sci::Position>(query.size()),
+                "Wrapping must discard the partial prefix and find the match spanning the caret.");
+        }
+    }
     {
         Document document(DocumentOption::Default);
         document.InsertString(0, std::string(65536, 'q'));
@@ -806,6 +1162,209 @@ size_t CheckDocumentSearchBounds() {
             "An empty replacement on an empty document must budget and retain the redo history.");
         empty.Redo();
         require(empty.Length() == 65536 && empty.CharAt(65535) == 'q', "Empty replacement lost the retained payload.");
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        document.InsertString(0, "a\r\nx" + std::string(4095, 'a') + "\xc3\xa9Z");
+        document.SetSavePoint();
+        const auto verify = [&](bool deleted) {
+            const int units = deleted ? 4099 : 4101;
+            require(document.LinesTotal() == 2 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf16) == (deleted ? 2 : 3) &&
+                document.IndexLineStart(2, LineCharacterIndexType::Utf16) == units &&
+                document.IndexLineStart(2, LineCharacterIndexType::Utf32) == units &&
+                document.CountUTF16(0, document.Length()) == units,
+                "Deleting LF and the next scalar must debit the two affected lines separately.");
+        };
+        document.DeleteChars(2, 2);
+        verify(true);
+        document.Undo();
+        verify(false);
+        document.Redo();
+        verify(true);
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        const std::string row = std::string(124, 'a') + "\xf0\x9f\x98\x80\r";
+        constexpr int rows = 2048;
+        std::string joinedFixture;
+        for (int i = 0; i < rows; ++i) joinedFixture += row;
+        document.InsertString(0, joinedFixture);
+        document.SetSavePoint();
+        document.BeginUndoAction();
+        for (int i = 1; i <= rows; ++i) document.DeleteChars(i * 128, 1);
+        document.EndUndoAction();
+        const auto joined = [&] {
+            require(document.LinesTotal() == 1 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf16) == rows * 126 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf32) == rows * 125,
+                "Joining many lines must preserve both index widths.");
+        };
+        joined();
+        document.Undo();
+        require(document.LinesTotal() == rows + 1 && document.IsSavePoint(), "Split replay lost the save point.");
+        for (int i = 0; i <= rows; ++i)
+            require(document.IndexLineStart(i, LineCharacterIndexType::Utf16) == i * 127 &&
+                document.IndexLineStart(i, LineCharacterIndexType::Utf32) == i * 126,
+                "A split near the end of a long line must restore every interior boundary.");
+        document.Redo();
+        joined();
+    }
+    for (const auto ending : {"\r"sv, "\r\n"sv, "\n"sv}) {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+        const auto indexedText = std::string(4096, 'a') + "\xf0\x9f\x98\x80" + std::string(65536, 'b') + std::string(ending) + "z";
+        document.InsertString(0, indexedText);
+        document.SetSavePoint();
+        const auto verify = [&](Sci::Position units) {
+            require(document.LinesTotal() == 2 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf16) == units - 1 &&
+                document.IndexLineStart(2, LineCharacterIndexType::Utf16) == units &&
+                document.CountUTF16(0, document.Length()) == units,
+                "Indexed suffix edits must preserve line starts and surrogate widths.");
+        };
+        const auto total = static_cast<Sci::Position>(indexedText.size()) - 2;
+        verify(total);
+        document.DeleteChars(4100, 65536);
+        verify(total - 65536);
+        document.Undo();
+        verify(total);
+        document.Redo();
+        verify(total - 65536);
+        document.DeleteChars(4096, 4 + static_cast<Sci::Position>(ending.size()));
+        require(document.LinesTotal() == 1 && document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 4097 &&
+            document.CountUTF16(0, 4097) == 4097, "Deleting across a line ending must still recalculate the index.");
+        document.Undo();
+        verify(total - 65536);
+    }
+    {
+        struct SavedSelections final : ViewState {
+            int lastIndex = -1;
+            void TruncateUndo(int index) noexcept override { lastIndex = index; }
+        };
+        Document document(DocumentOption::Default);
+        document.InsertString(0, "cat");
+        auto first = std::make_shared<SavedSelections>();
+        auto second = std::make_shared<SavedSelections>();
+        document.SetViewState(first.get(), first);
+        document.SetViewState(second.get(), second);
+        document.SetReadLease(true);
+        document.DeleteUndoHistory();
+        require(document.CanUndo() && first->lastIndex == -1 && second->lastIndex == -1,
+            "A read lease preserves both text and selection history.");
+        document.SetReadLease(false);
+        document.DeleteUndoHistory();
+        require(!document.CanUndo() && first->lastIndex == 0 && second->lastIndex == 0,
+            "Clearing undo history must discard saved selections from every attached view.");
+    }
+    for (const auto options : {DocumentOption::Default, DocumentOption::StylesNone, DocumentOption::TextLarge}) {
+        Document source(options);
+        Document candidate(options);
+        candidate.SetUndoCollection(false);
+        constexpr auto indexType = LineCharacterIndexType::Utf16;
+        source.AllocateLineCharacterIndex(indexType);
+        candidate.AllocateLineCharacterIndex(indexType);
+        std::string original = "cat\r\n";
+        for (int i = 0; i < 300; ++i)
+            original += "\xe4\xb8\xad\xf0\x9f\x98\x80\r";
+        source.InsertString(0, original);
+        // Leave gaps and deferred steps partway through both line tables.
+        source.InsertString(5, "z\r");
+        source.InsertString(5, "!");
+        original.insert(5, "!z\r");
+        source.DeleteUndoHistory();
+        candidate.Allocate(source.Length() + 1);
+        require(!source.AllocateIndexedReplacement(candidate), "Only a leased source can lend its indexes.");
+        source.AllocateLineCharacterIndex(LineCharacterIndexType::Utf32);
+        source.SetReadLease(true);
+        require(!source.AllocateIndexedReplacement(candidate), "Additional indexes require the general streaming path.");
+        source.SetReadLease(false);
+        source.ReleaseLineCharacterIndex(LineCharacterIndexType::Utf32);
+        source.SetReadLease(true);
+        auto *output = source.AllocateIndexedReplacement(candidate);
+        require(output != nullptr, "An indexed candidate must support a mixed UTF-8 source.");
+        source.GetCharRange(output, 0, source.Length());
+        std::memcpy(output, "dog", 3);
+        require(candidate.LinesTotal() == source.LinesTotal(), "Cloned line count.");
+        for (Sci::Line row = 0; row <= source.LinesTotal(); ++row) {
+            require(candidate.LineStart(row) == source.LineStart(row) &&
+                candidate.IndexLineStart(row, indexType) == source.IndexLineStart(row, indexType),
+                "Cloned byte and UTF-16 boundaries include the sentinel.");
+        }
+        ReplacementBounds bounds;
+        bounds.Add({0, 3, 0, 3});
+        source.PrepareLeasedReplacement(candidate, [] {}, &bounds);
+        source.ReplaceWithPreparedDocument(candidate);
+        source.SetReadLease(false);
+        source.Undo();
+        std::string restored(original.size(), '\0');
+        source.GetCharRange(restored.data(), 0, source.Length());
+        require(restored == original, "Indexed publication preserves undo bytes.");
+        source.Redo();
+        source.InsertString(0, "\r");
+        require(source.CharAt(1) == 'd' && source.LinesTotal() == candidate.LinesTotal() + 1 &&
+            source.IndexLineStart(source.LinesTotal(), indexType) == 9 + 300 * 4,
+            "Redo and new edits update the independent cloned indexes.");
+    }
+    for (const bool packed : {true, false}) {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        constexpr int bytes = 1024 * 1024;
+        document.Allocate(bytes + (packed ? 1 : 32));
+        document.InsertString(0, "cat" + std::string(bytes - 3, 'x'));
+        document.SetSavePoint();
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.replacement = "horse";
+        plan.edits = {{0, "cat"}};
+        const auto capacity = document.TextCapacity();
+        require(document.PrepareInlineEdits(plan, [] {}) == !packed,
+            "A growing edit must leave the inline path when it would reallocate a large buffer.");
+        if (!packed) {
+            document.PublishInlineEdits(plan);
+            require(document.Length() == bytes + 2, "Reserved growth must remain incremental.");
+        }
+        require(document.TextCapacity() == capacity, "No UI buffer reallocation.");
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        if (!packed) document.Undo();
+        require(document.IsSavePoint() && document.Length() == bytes && document.CharAt(0) == 'c',
+            "Rejected and undone growth leave the source intact.");
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        constexpr int bytes = 1024 * 1024;
+        document.SetDBCSCodePage(CpUtf8);
+        document.Allocate(bytes + 256 * 1024);
+        document.InsertString(0, "cat" + std::string(bytes - 3, 'x'));
+        document.SetStyleStorage(true);
+        const auto capacity = document.TextCapacity();
+        require(document.HasStyleStorage() && capacity == bytes + 128 * 1024,
+            "Re-enabled optional syntax must retain a bounded growth reserve.");
+        document.SetSavePoint();
+        for (int i = 1; i <= 2; ++i) {
+            document.SetReadOnly(true);
+            document.SetReadLease(true);
+            InlineEdits plan;
+            plan.capacityLimit = document.TextCapacity();
+            plan.edits = {{0, "cat"}};
+            plan.replacement = "cat" + std::string(16, 'y');
+            require(document.PrepareInlineEdits(plan, [] {}), "Repeated styled growth must stay incremental.");
+            document.PublishInlineEdits(plan);
+            document.SetReadLease(false);
+            document.SetReadOnly(false);
+            require(document.Length() == bytes + 16 * i && document.TextCapacity() == capacity &&
+                document.HasStyleStorage(), "Repeated growth must not reallocate or drop syntax.");
+        }
+        document.Undo();
+        document.Undo();
+        require(document.IsSavePoint() && document.Length() == bytes, "Styled edits must undo independently.");
     }
     for (const bool saveOnBranch : {false, true}) {
         Document document(DocumentOption::Default);
@@ -838,12 +1397,102 @@ size_t CheckDocumentSearchBounds() {
         document.Redo();
         require(document.Length() == 4 && document.CharAt(0) == 'd', "Redo must replay just the new branch.");
     }
+    {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.ChangeHistorySet(true);
+        document.InsertString(0, "cat!"sv);
+        document.DeleteUndoHistory();
+        const auto marker = document.EditionAt(3);
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.edits = {{0, "cat"}};
+        plan.replacement = "dog";
+        require(marker != 0 && !document.PrepareInlineEdits(plan, [] {}),
+            "Inline publication cannot represent change history.");
+        Document replacement(DocumentOption::Default);
+        replacement.InsertString(0, "dog!"sv);
+        bool rejected = false;
+        try { document.PrepareLeasedReplacement(replacement, [] {}); }
+        catch (const Failure &) { rejected = true; }
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        document.InsertString(4, "?"sv);
+        require(rejected && document.CharAt(0) == 'c' && document.EditionAt(3) == marker && document.EditionAt(4) != 0,
+            "Refusing unsupported batch edits must retain old markers and keep change tracking active.");
+    }
+    // A nested host callback can stop a journal, detach views and attach a
+    // replacement while an outer notification is still walking the same list.
+    for (bool incremental : {false, true}) {
+        struct Peer final : DocWatcher {
+            Peer *earlier{}, *later{}, *added{};
+            bool fail{};
+            int aborted{}, errors{};
+            void NotifyModified(Document *, DocModification change, void *) override {
+                if (fail && FlagSet(change.modificationType, ModificationFlags::DeleteText))
+                    throw std::bad_alloc();
+            }
+            void NotifyTransactionAborted(Document *document, void *) noexcept override {
+                ++aborted;
+                if (earlier) document->SetErrorStatus(0);
+            }
+            void NotifyErrorOccurred(Document *document, void *, Scintilla::Status) override {
+                ++errors;
+                if (!earlier) return;
+                document->RemoveWatcher(earlier, nullptr);
+                document->RemoveWatcher(this, nullptr);
+                document->RemoveWatcher(later, nullptr);
+                document->AddWatcher(added, nullptr, true);
+                document->AddWatcher(later, nullptr);
+            }
+            void NotifyModifyAttempt(Document *, void *) override {}
+            void NotifySavePoint(Document *, void *, bool) override {}
+            void NotifyDeleted(Document *, void *) noexcept override {}
+            void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
+            void NotifyGroupCompleted(Document *, void *) noexcept override {}
+        } journal, first, second, detached, fault, added;
+        Document document(DocumentOption::Default), candidate(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.InsertString(0, "cat"sv);
+        candidate.InsertString(0, "dog"sv);
+        first.earlier = &journal;
+        first.later = &detached;
+        first.added = &added;
+        fault.fail = true;
+        for (auto *peer : {&first, &second, &detached, &fault}) document.AddWatcher(peer, nullptr);
+        document.AddWatcher(&journal, nullptr, true);
+        document.SetReadLease(true);
+        bool failed = false;
+        try {
+            if (incremental) {
+                InlineEdits plan;
+                plan.replacement = "dog";
+                plan.edits = {{0, "cat"}};
+                require(document.PrepareInlineEdits(plan, [] {}), "Prepare incremental rollback.");
+                document.PublishInlineEdits(plan, &first);
+            } else {
+                document.PrepareLeasedReplacement(candidate, [] {});
+                document.ReplaceWithPreparedDocument(candidate, nullptr, &first);
+            }
+        } catch (const std::bad_alloc &) { failed = true; }
+        document.SetReadLease(false);
+        require(failed && document.Length() == 3 && document.CharAt(0) == 'c' &&
+            journal.aborted == 1 && first.aborted == 1 && second.aborted == 1 && fault.aborted == 1 &&
+            added.aborted == 0 && detached.aborted == 0, "Rollback must reach each remaining original watcher once.");
+        require(journal.errors == 1 && first.errors == 1 && second.errors == 1 && fault.errors == 1 &&
+            added.errors == 0 && detached.errors == 0, "The nested callback must retain its own iteration bounds.");
+        document.SetErrorStatus(0);
+        require(journal.errors == 1 && first.errors == 1 && second.errors == 2 && fault.errors == 2 &&
+            added.errors == 1 && detached.errors == 1, "New registrations must join subsequent notifications.");
+    }
     // Simulate failure both at the history tip and while replacing a redo branch.
     for (bool branch : {false, true}) {
         struct Fault final : DocWatcher {
             int remaining = 3;
             bool aborted = false;
             char observed[8]{};
+            Sci::Position abortedLength = -1;
             void NotifyModified(Document *document, DocModification change, void *) override {
                 if (FlagSet(change.modificationType, ModificationFlags::DeleteText | ModificationFlags::InsertText)) {
                     document->GetCharRange(observed, 0, std::min<Sci::Position>(8, document->Length()));
@@ -852,7 +1501,8 @@ size_t CheckDocumentSearchBounds() {
             }
             void NotifyTransactionAborted(Document *document, void *) noexcept override {
                 aborted = true;
-                document->GetCharRange(observed, 0, 8);
+                abortedLength = document->Length();
+                document->GetCharRange(observed, 0, std::min<Sci::Position>(8, abortedLength));
             }
             void NotifyModifyAttempt(Document *, void *) override {}
             void NotifySavePoint(Document *, void *, bool) override {}
@@ -872,7 +1522,7 @@ size_t CheckDocumentSearchBounds() {
             document.InsertString(8, "z"sv);
             document.Undo();
         }
-        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
         document.DecorationSetCurrentIndicator(8);
         document.DecorationFillRange(0, 5, 3);
         const auto originalUndo = document.UndoCurrent();
@@ -880,8 +1530,8 @@ size_t CheckDocumentSearchBounds() {
         document.SetReadOnly(true);
         document.SetReadLease(true);
         InlineEdits plan;
-        plan.replacement = "foxes";
-        plan.edits = {{0, "cat"}, {6, "cat"}};
+        plan.replacement = "\xf0\x9f\x98\x80";
+        plan.edits = {{0, "cat"}, {5, "cat"}};
         require(document.PrepareInlineEdits(plan, [] {}), "Two simple edits should be incremental.");
         bool failed = false;
         try { document.PublishInlineEdits(plan); }
@@ -891,19 +1541,94 @@ size_t CheckDocumentSearchBounds() {
         document.SetReadOnly(false);
         std::string restored(document.Length(), '\0');
         document.GetCharRange(restored.data(), 0, document.Length());
-        require(failed && watcher.aborted && std::string_view(watcher.observed, 8) == restored && restored == "cat\rcat!" && document.LineStart(1) == 4 &&
+        require(failed && watcher.aborted && watcher.abortedLength == 8 && std::string_view(watcher.observed, 8) == restored &&
+            restored == "cat\rcat!" && document.LineStart(1) == 4 && document.CountUTF16(0, document.Length()) == 8 &&
             document.UndoCurrent() == originalUndo && document.IsSavePoint() && document.CanRedo() == branch &&
             document.decorations->ValueAt(8, 0) == 5 && document.decorations->End(8, 0) == 3,
             "Failed sparse publication changed text, decoration, line, save point or history.");
+        for (const auto index : {LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32})
+            require(document.IndexLineStart(1, index) == 4 && document.IndexLineStart(2, index) == 8,
+                "Rollback must restore both the interior character boundary and the end sentinel.");
         if (branch) {
             document.Redo();
             require(document.Length() == 9 && document.CharAt(8) == 'z', "Rollback lost the redo tail.");
+            document.Undo();
+
+            // A detached view has saved state but no watcher to receive group completion.
+            struct Detached final : ViewState {
+                int truncatedAt = -1;
+                void TruncateUndo(int index) noexcept override { truncatedAt = index; }
+            };
+            auto detached = std::make_shared<Detached>();
+            document.SetViewState(detached.get(), detached);
+            Document candidate(DocumentOption::Default);
+            candidate.InsertString(0, "a\r"sv);
+            document.PrepareWholeDocumentReplacement(candidate);
+            watcher.remaining = 2;
+            document.AddWatcher(&watcher, nullptr);
+            failed = false;
+            try { document.ReplaceWithPreparedDocument(candidate); }
+            catch (const std::bad_alloc &) { failed = true; }
+            document.RemoveWatcher(&watcher, nullptr);
+            require(failed && document.CanRedo() && detached->truncatedAt == -1,
+                "A failed whole replacement must retain detached views' redo history.");
+            document.ReplaceWithPreparedDocument(candidate);
+            require(originalUndo > 0 && detached->truncatedAt == originalUndo && !document.CanRedo(),
+                "A successful whole replacement must discard detached selections past the fork.");
+            document.Undo();
+            document.Redo();
+            require(document.Length() == 2 && document.CharAt(1) == '\r', "The new branch must replay independently.");
         } else {
             document.Undo();
             document.Redo();
             require(document.Length() == 8 && document.CharAt(0) == 'c' && document.CharAt(7) == '!',
                 "Rollback must restore the active scrap cursor after abandoned tentative input.");
         }
+    }
+    {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        const std::string cat = "\xe7\x8c\xab";
+        const std::string replacement = "\xf0\x9f\x98\x80x";
+        const auto rows = [](const std::string &word) { return word + "!\r\n" + word + "?\rZ"; };
+        document.InsertString(0, rows(cat));
+        document.DeleteUndoHistory();
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        document.DecorationSetCurrentIndicator(8);
+        document.DecorationFillRange(3, 5, 1);
+        document.DecorationFillRange(9, 7, 1);
+        const auto verify = [&](bool changed) {
+            std::string actual(static_cast<size_t>(document.Length()), '\0');
+            document.GetCharRange(actual.data(), 0, document.Length());
+            require(actual == rows(changed ? replacement : cat) && document.LinesTotal() == 3 &&
+                document.LineStart(1) == (changed ? 8 : 6) && document.LineStart(2) == (changed ? 15 : 11),
+                "A grouped edit must use successive byte offsets and preserve CRLF and CR boundaries.");
+            const auto utf16 = LineCharacterIndexType::Utf16, utf32 = LineCharacterIndexType::Utf32;
+            require(document.IndexLineStart(1, utf16) == (changed ? 6 : 4) &&
+                document.IndexLineStart(2, utf16) == (changed ? 11 : 7) &&
+                document.IndexLineStart(3, utf16) == (changed ? 12 : 8) &&
+                document.IndexLineStart(1, utf32) == (changed ? 5 : 4) &&
+                document.IndexLineStart(2, utf32) == (changed ? 9 : 7) &&
+                document.IndexLineStart(3, utf32) == (changed ? 10 : 8),
+                "Grouped edits must maintain both character indexes through undo and redo.");
+            require(document.decorations->ValueAt(8, changed ? 5 : 3) == 5 &&
+                document.decorations->ValueAt(8, changed ? 13 : 9) == 7,
+                "Both the intervening and trailing indicators must follow their text.");
+        };
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        InlineEdits plan;
+        plan.replacement = replacement;
+        plan.edits = {{0, cat}, {8, cat}};
+        require(document.PrepareInlineEdits(plan, [] {}), "Both scalar-aligned edits should publish inline.");
+        document.PublishInlineEdits(plan);
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        verify(true);
+        document.Undo();
+        verify(false);
+        document.Redo();
+        verify(true);
     }
     for (const auto replacement : {"foxes"sv, "x"sv}) {
         Document document(DocumentOption::Default);
@@ -984,6 +1709,29 @@ size_t CheckCharacterIndexLifecycle() {
     };
     const auto indexes = LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32;
     for (const bool large : {false, true}) {
+        // Joining CR and LF can change the preceding line. Compare the
+        // indexed result of deleting many entire rows with a fresh buffer.
+        for (const auto prefix : {"abc\r", "abc\r\n", "abc", "\xf0\x9f\x98\x80\r"}) {
+            for (const auto suffix : {"\nend", "\rend", "end", ""}) {
+                const std::string removed = "\n" + std::string(4096, '\r') + "Z";
+                const std::string text = prefix + removed + suffix;
+                const auto finalText = std::string(prefix) + suffix;
+                CellBuffer edited(false, large), reference(false, large);
+                bool sequence = false;
+                for (auto buffer : {&edited, &reference}) {
+                    buffer->SetUTF8Substance(true);
+                    buffer->AllocateLineCharacterIndex(indexes);
+                }
+                edited.InsertString(0, text.data(), text.size(), sequence);
+                edited.DeleteChars(std::string_view(prefix).size(), removed.size(), sequence);
+                reference.InsertString(0, finalText.data(), finalText.size(), sequence);
+                require(edited.Lines() == reference.Lines(), "Large delete line count.");
+                for (Sci::Line row = 0; row <= reference.Lines(); ++row)
+                    for (const auto type : {LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32})
+                        require(edited.IndexLineStart(row, type) == reference.IndexLineStart(row, type),
+                            "Large delete must retain the joined line's character boundaries.");
+            }
+        }
         for (const bool bornUtf8 : {false, true}) {
             CellBuffer buffer(false, large);
             buffer.SetUTF8Substance(bornUtf8);

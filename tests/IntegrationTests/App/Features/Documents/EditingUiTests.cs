@@ -347,25 +347,71 @@ internal static class EditingUiTests
             find.TestWholeWord.IsChecked = true;
             find.TestOptionsChanged();
             find.TestFindInput.Text = "cat";
-            var resumeFindAll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            editor.TestBeforeFindControlContinuation = () => resumeFindAll.Task;
+            // Keep the submitted query consistent with delayed TextChanged notifications.
+            var query = new SearchContext("cat", matchCase: true, matchWholeWord: true);
+            await editor.Dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
+            foreach (var destination in new[] { "input", "row", "source" })
+            {
+                // The preceding Find selected the second "cat". Navigating to it
+                // must change the source selection to exercise the revision guard.
+                if (destination == "source") editor.TestNativeCore.SetTextSelectionPosition(0, 0);
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var resumeFindAll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                editor.TestBeforeFindControlContinuation = () => { ready.TrySetResult(); return resumeFindAll.Task; };
+                var pending = HandleFindButtonAsync(editor, find,
+                    new FindAndReplaceEventArgs(query, null, FindAndReplaceMode.FindAll));
+                object target = find.TestFindInput;
+                try
+                {
+                    await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    var list = editor.TestFindAllList;
+                    Check(editor.TestFindAllVisible && !pending.IsCompleted && list.Items.Count == 2,
+                        $"Find All published both whole-word matches before focus transfer to {destination} (rows={list.Items.Count}).");
+                    if (destination != "input")
+                    {
+                        // The production continuation normally realizes the first
+                        // row. It is held here, so realize our chosen row explicitly.
+                        list.ScrollIntoView(list.Items[1]);
+                        list.UpdateLayout();
+                        await UntilUiAsync(() => list.ContainerFromIndex(1) is ListViewItem,
+                            "The second result is available for keyboard navigation.",
+                            () => $"rows={list.Items.Count}, height={list.ActualHeight}, visible={editor.TestFindAllVisible}");
+                        target = list.ContainerFromIndex(1);
+                    }
+                    Check(((Control)target).Focus(FocusState.Pointer), "Transfer focus before the Find All continuation.");
+                    if (destination == "source")
+                    {
+                        editor.TestFindAllList.SelectedIndex = 1;
+                        editor.TestClosureFindAllRow(1);
+                        target = FocusManager.GetFocusedElement();
+                        // Validate XAML focus directly. The native focus flag may
+                        // still be pending while the continuation is held.
+                        var owner = target as DependencyObject;
+                        while (owner != null && !ReferenceEquals(owner, editor.TestNativeCore))
+                            owner = Windows.UI.Xaml.Media.VisualTreeHelper.GetParent(owner);
+                        Check(owner != null && Selected(editor, 16, 19),
+                            $"Activating the second result selects the second whole word and returns focus to the source. Focus={target?.GetType().Name}");
+                    }
+                }
+                finally
+                {
+                    resumeFindAll.TrySetResult();
+                    editor.TestBeforeFindControlContinuation = null;
+                    await pending.WaitAsync(TimeSpan.FromSeconds(15));
+                }
+                Check(ReferenceEquals(FocusManager.GetFocusedElement(), target) &&
+                    (destination != "source" || editor.TestFindAllList.SelectedIndex == 1),
+                    "Delayed Find All must preserve the newer focus and navigation to " + destination);
+            }
+            var options = FeatureUI.Named<Button>(find, "OptionButton");
+            var findAll = FeatureUI.Named<MenuFlyoutItem>(find, "FindAllButton");
+            options.Flyout.ShowAt(options);
             try
             {
-                var pending = HandleFindButtonAsync(editor, find,
-                    new FindAndReplaceEventArgs(new SearchContext("cat"), null, FindAndReplaceMode.FindAll));
-                await UntilAsync(() => editor.TestFindAllVisible && !pending.IsCompleted, "Find All results are ready before focus transfer.");
-                Check(find.TestFindInput.Focus(FocusState.Pointer), "Return focus to the search input.");
-                resumeFindAll.TrySetResult();
-                await pending.WaitAsync(TimeSpan.FromSeconds(15));
-                Check(ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
-                    "Delayed Find All must not take focus back from the search input.");
+                await UntilAsync(() => findAll.IsLoaded, "The real Find All flyout has opened.");
+                FeatureUI.Invoke(findAll);
             }
-            finally
-            {
-                resumeFindAll.TrySetResult();
-                editor.TestBeforeFindControlContinuation = null;
-            }
-            NotepadsIntegrationTests.FeatureUI.Invoke(NotepadsIntegrationTests.FeatureUI.Named<MenuFlyoutItem>(find, "FindAllButton"));
+            finally { options.Flyout.Hide(); }
             await UntilAsync(() => editor.TestFindAllVisible && editor.TestFindAllList.Items.Count == 2 &&
                 editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem item && item.FocusState == FocusState.Pointer,
                 "The production Find All menu must publish and focus its actual populated results before switching panels.");

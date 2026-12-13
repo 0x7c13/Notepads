@@ -11,6 +11,10 @@ namespace Notepads.Presentation.Controls.TextEditor;
 
 public sealed partial class TextEditorCore
 {
+    internal Task<string> TestWebSelectionRead => _webSearchRead.Read;
+    internal System.Action<string> SearchStageObserver { get; set; }
+    partial void TraceSearchStage(string stage) => SearchStageObserver?.Invoke(stage);
+
     internal bool TestHandleCoreCommand(Windows.System.VirtualKey key, Windows.System.VirtualKeyModifiers modifiers) =>
         _keyboardCommandHandler.Handle(key, modifiers);
     internal void TestIndentation(bool remove) => ChangeIndentation(remove);

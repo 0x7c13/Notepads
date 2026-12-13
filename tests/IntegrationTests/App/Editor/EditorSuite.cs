@@ -1219,6 +1219,29 @@ internal static partial class EditorSuite
         var fixture = new WinUIEditor.EditorBaseControl();
         var editor = fixture.Editor;
         editor.CodePage = (int)WinUIEditor.EditorConstants.ScCpUtf8;
+        var summaries = new System.Collections.Generic.Queue<(int, int, int, int, int)>();
+        WinUIEditor.ModificationSummaryHandler summary = (type, position, length, lines, token) =>
+            summaries.Enqueue((type, position, length, lines, token));
+        var compared = 0;
+        var matched = true;
+        WinUIEditor.ModifiedHandler detail = (_, change) =>
+        {
+            matched &= summaries.Count == 1 && summaries.Dequeue() ==
+                (change.ModificationType, change.Position, change.Length, change.LinesAdded, change.Token);
+            compared++;
+        };
+        fixture.ModificationSummary += summary;
+        editor.Modified += detail;
+        editor.PasteText("a\r中😀");
+        editor.Undo();
+        editor.Redo();
+        editor.SelectAll();
+        editor.PasteText("");
+        editor.Modified -= detail;
+        fixture.ModificationSummary -= summary;
+        Check(matched && compared >= 3 && summaries.Count == 0,
+            "Every modification summary precedes and agrees with the public notification.");
+        editor.SelectAll();
         WinUIEditor.ModifiedEventArgs borrowed = null, owned = null;
         WinUIEditor.ModifiedHandler borrowHandler = (sender, modification) =>
         {
@@ -1592,6 +1615,31 @@ internal static partial class EditorSuite
             Equal("protected", await FileIO.ReadTextAsync(nonempty), "failed journal rotation never truncates existing bytes");
             using (var unchanged = restored.AcquireJournalCheckpoint())
                 Check(unchanged.BaseSequence == 2 && unchanged.CommittedSequence == 3, "failed rotation retains the prior active writer");
+            // Replay both sides of a grouped replacement across the 64 KiB
+            // batch boundary. Pin the undo prefix while redo is still queued.
+            var rotatedBaseline = Encoding.UTF8.GetBytes(edited + appended);
+            var changed = appended + "after";
+            restored.SetSel(0, restored.Length);
+            restored.PasteText(changed);
+            restored.Undo();
+            using (var undone = restored.AcquireJournalCheckpoint())
+            {
+                restored.Redo();
+                using var redone = restored.AcquireJournalCheckpoint();
+                Check(undone.CommittedSequence == 5 && redone.CommittedSequence == 6,
+                    "Grouped history commits once per operation.");
+                foreach (var prefix in new[] { undone, redone })
+                {
+                    await prefix.FlushAsync();
+                    using var verified = await WinUIEditor.EditorJournalCheckpoint.OpenAsync(prefix.FilePath, prefix.BaseSequence,
+                        prefix.CommittedSequence, prefix.CommittedByteLength, prefix.PrefixSha256);
+                    using var stream = await CreateUtf8StreamAsync(rotatedBaseline);
+                    using var input = stream.GetInputStreamAt(0);
+                    await editor.RestoreUtf8Async(input, (ulong)rotatedBaseline.Length, verified);
+                    Equal(prefix == undone ? edited + appended + "!" : changed, editor.GetText(editor.Length + 1),
+                        "A retained history checkpoint restores complete UTF-8 frames across batches.");
+                }
+            }
             await CheckContainerJournalContractsAsync(folder);
             await CheckFaultedJournalRecoveryAsync(folder);
             await CheckJournalFlushFormatAndImportAsync(folder);
@@ -2151,9 +2199,173 @@ internal static partial class EditorSuite
         finally { ApplicationPreferences.EditorDefaultTabIndents = previousIndent; }
     }
 
+    private static async Task CheckReplacementTransferLimitAsync(TextEditorCore core)
+    {
+        // A gap of 24 bytes keeps the first batch sparse. Four adjacent
+        // substitutions would add eight actions inline, but only six compacted.
+        const int matches = 499_997;
+        var text = new StringBuilder(matches * 25 + 4);
+        for (var i = 0; i < matches; i++)
+            text.Append('x').Append(' ', 23).Append(i % 128 == 127 ? '\r' : ' ');
+        core.SetText(text.Append("yyyy").ToString());
+        var native = ((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        native.EmptyUndoBuffer();
+        Check((await core.ReplaceAllAsync(new SearchContext("x", matchCase: true), "z")).MatchCount == matches &&
+            native.UndoCurrent == 999_994, "The first batch must leave six transfer actions available.");
+        Check((await core.ReplaceAllAsync(new SearchContext("y", matchCase: true), "w")).MatchCount == 4 &&
+            native.UndoActions == 1_000_000, "A small batch must also respect the remaining transfer budget.");
+        using (var reader = native.AcquireStateReader())
+            Check(reader.Length > 0, "The compacted history must still be exportable.");
+        core.Undo();
+        Check(native.UndoCurrent == 999_994 && native.GetLine(native.LineCount - 1).EndsWith("yyyy", StringComparison.Ordinal),
+            "Compact undo must leave the sparse prefix intact.");
+        core.Redo();
+        Check(native.GetLine(native.LineCount - 1).EndsWith("wwww", StringComparison.Ordinal), "Compact redo must restore the suffix.");
+    }
+
+    private static async Task CheckCompactHistoryJournalAsync(TextEditorCore core)
+    {
+        // Both directions cross a large untouched gap. The left-hand edits shift
+        // the still pending right-hand bytes when undo runs in reverse order.
+        const int hits = 40_000;
+        var cluster = string.Concat(System.Linq.Enumerable.Repeat("x" + new string(' ', 23) + "\r", hits / 2));
+        var original = cluster + new string('g', 256 * 1024) + cluster;
+        var expected = original.Replace("x", "猫");
+        core.SetText(original);
+        var native = ((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        native.EmptyUndoBuffer();
+        var file = await ApplicationData.Current.LocalFolder.CreateFileAsync("history-" + Guid.NewGuid().ToString("N") + ".npj");
+        try
+        {
+            native.StartJournal(file.Path, 0);
+            var result = await core.ReplaceAllAsync(new SearchContext("x", matchCase: true), "猫");
+            Check(result.MatchCount == hits && native.UndoActions == hits * 2, "Retain the individual history actions.");
+            using var changed = native.AcquireJournalCheckpoint();
+            core.Undo();
+            using var undone = native.AcquireJournalCheckpoint();
+            core.Redo();
+            using var redone = native.AcquireJournalCheckpoint();
+            Check(undone.CommittedSequence == 2 && redone.CommittedSequence == 3 &&
+                undone.CommittedByteLength - changed.CommittedByteLength < hits * 26 &&
+                redone.CommittedByteLength - undone.CommittedByteLength < hits * 28,
+                "Undo and redo must coalesce nearby journal records without copying the distant gap.");
+            var recovered = new WinUIEditor.EditorBaseControl();
+            var baseline = Encoding.UTF8.GetBytes(original);
+            foreach (var prefix in new[] { undone, redone })
+            {
+                await prefix.FlushAsync();
+                using var stream = await CreateUtf8StreamAsync(baseline);
+                using var input = stream.GetInputStreamAt(0);
+                await recovered.Editor.RestoreUtf8Async(input, (ulong)baseline.Length, prefix);
+                Equal(prefix == undone ? original : expected, recovered.Editor.GetText(recovered.Editor.Length + 1),
+                    "Retained compact history prefixes replay exact UTF-8 bytes in both directions.");
+            }
+            GC.KeepAlive(recovered);
+        }
+        finally
+        {
+            await native.StopJournalAsync();
+            await file.DeleteAsync();
+        }
+    }
+
+    private static async Task CheckBatchedReplacementJournalAsync(TextEditorCore core)
+    {
+        // Distant edits keep separate Delete/Insert frames spanning multiple writes.
+        const int hits = 640;
+        var original = string.Concat(System.Linq.Enumerable.Repeat("cat" + new string('x', 125) + "\r", hits));
+        var native = ((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        core.SetText(original);
+        var file = await ApplicationData.Current.LocalFolder.CreateFileAsync("batch-" + Guid.NewGuid().ToString("N") + ".npj");
+        try
+        {
+            native.StartJournal(file.Path, 0);
+            using var before = native.AcquireJournalCheckpoint();
+            var result = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "猫");
+            using var after = native.AcquireJournalCheckpoint();
+            core.Undo();
+            using var undone = native.AcquireJournalCheckpoint();
+            await undone.FlushAsync();
+            await after.FlushAsync();
+            await before.FlushAsync();
+            Check(result.MatchCount == hits && before.CommittedByteLength == 48 && after.CommittedSequence == 1 &&
+                after.CommittedByteLength == 48 + 2 * 56 + hits * (2 * 56 + 3) && undone.CommittedSequence == 2,
+                "Batching preserves one journal transaction and every frame, including the final short write.");
+            Equal(original, core.GetText(), "Batched replacement undoes in one step.");
+            var baseline = Encoding.UTF8.GetBytes(original);
+            var recovered = new WinUIEditor.EditorBaseControl();
+            using (var stream = await CreateUtf8StreamAsync(baseline))
+            using (var input = stream.GetInputStreamAt(0))
+                await recovered.Editor.RestoreUtf8Async(input, (ulong)baseline.Length, after);
+            Equal(original.Replace("cat", "猫"), recovered.Editor.GetText(recovered.Editor.Length + 1),
+                "The hashed replacement prefix replays across batch boundaries without the later undo.");
+            using (var stream = await CreateUtf8StreamAsync(baseline))
+            using (var input = stream.GetInputStreamAt(0))
+                await recovered.Editor.RestoreUtf8Async(input, (ulong)baseline.Length, undone);
+            Equal(original, recovered.Editor.GetText(recovered.Editor.Length + 1),
+                "The retained undo prefix replays all 640 delete/insert pairs across journal batches.");
+            GC.KeepAlive(recovered);
+        }
+        finally
+        {
+            await native.StopJournalAsync();
+            await file.DeleteAsync();
+        }
+    }
+
+    private static async Task AbortReplacementAsync(TextEditorCore core, WinUIEditor.Editor observer,
+        string match, string replacement)
+    {
+        // Fail only after the actual delete notification has moved the endpoints.
+        var undoIndex = observer.UndoCurrent;
+        Check(observer.PrivateLexerCall(0x4e50000e, 21) == 1, "Arm replacement rollback.");
+        try
+        {
+            var failed = await core.ReplaceAllAsync(new SearchContext(match), replacement);
+            Check(failed.Status == WinUIEditor.EditorSearchStatus.Failed && !observer.ReadOnly &&
+                observer.UndoCurrent == undoIndex, "A failing observer must roll back the history cursor.");
+        }
+        finally
+        {
+            Check(observer.PrivateLexerCall(0x4e50000e, 22) == 1, "The delete observer consumed the fault.");
+        }
+    }
+
     private static async Task CheckLiteralSearchSlicesAsync(TextEditorCore core)
     {
         var native = ((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        // Exercise the native miss filter on the host architecture, including
+        // unaligned gaps and candidates straddling a 32 KiB slice boundary.
+        foreach (var offset in new[] { -65, -9, -1, 0, 1, 63, 64 })
+        foreach (var (source, key, hit) in new[] {
+            ("CaT", "cat", true), ("ßA", "ssa", true), ("K", "k", true),
+            ("[a]", "[A]", true), ("{a}", "[A]", false), ("\ta!", "\tA!", true) })
+        {
+            var at = 32768 + offset;
+            // Each source above occupies exactly three UTF-8 bytes.
+            core.SetText(new string('x', at) + source + new string('x', 65536 - at - 3));
+            native.InsertText(16385, "!");
+            native.DeleteRange(16385, 1);
+            foreach (var reverse in new[] { false, true })
+            {
+                using var scan = native.CreateLiteralSearch(key, false, false, reverse);
+                var cursor = reverse ? native.Length : 0;
+                var boundary = reverse ? 0 : native.Length;
+                WinUIEditor.EditorSearchResult found;
+                do
+                {
+                    found = scan.Next(cursor, true);
+                    if (found.Status != WinUIEditor.EditorSearchStatus.NotFound) break;
+                    Check(reverse ? found.Start >= 0 && found.Start < cursor : found.Start > cursor && found.Start <= boundary,
+                        "Each folded slice advances toward the document boundary.");
+                    cursor = found.Start;
+                } while (cursor != boundary);
+                Check(hit ? found.Status == WinUIEditor.EditorSearchStatus.Found &&
+                    found.Start == at && found.End == at + 3 : found.Status == WinUIEditor.EditorSearchStatus.NotFound,
+                    $"Folded search at {at}, reverse={reverse}, key={key} preserves byte ranges and punctuation.");
+            }
+        }
+
         var query = new SearchContext("abcd", matchCase: true);
         foreach (var previous in new[] { false, true })
         {
@@ -2212,6 +2424,193 @@ internal static partial class EditorSuite
         core.Redo();
         Check(native.CurrentPos == 6 && core.GetText() == "kitten foo", "Redo ends at the last replacement.");
 
+        foreach (var replacement in new[] { "kitten", "kit\rten" })
+        {
+            core.SetText("cat foo");
+            var history = native.UndoSelectionHistory;
+            try
+            {
+                native.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Enabled;
+                native.SetSel(7, 4);
+                var result = await core.ReplaceAllAsync(new SearchContext("cat"), replacement);
+                Check(result.MatchCount == 1 && native.Anchor == replacement.Length + 4 &&
+                    native.CurrentPos == replacement.Length + 1, "Batch edits project a reversed selection.");
+                // Abort a second publication after its first delete notification.
+                // A later SetSel must not overwrite the previous group's redo entry.
+                native.SetSel(1, 1);
+                await AbortReplacementAsync(core, native, "foo", replacement);
+                Check(core.GetText() == replacement + " foo" && native.Anchor == 1 && native.CurrentPos == 1,
+                    "A failing observer rolls back the text and selection.");
+                native.SetSel(0, 0);
+                core.Undo();
+                Check(native.Anchor == 7 && native.CurrentPos == 4 && core.GetText() == "cat foo",
+                    "Optional selection history restores the original range after inline and prepared edits.");
+                core.Redo();
+                Check(native.Anchor == replacement.Length + 4 && native.CurrentPos == replacement.Length + 1 &&
+                    core.GetText() == replacement + " foo", "Redo restores the projected range.");
+            }
+            finally { native.UndoSelectionHistory = history; }
+        }
+
+        // A shared view also sees the tentative notifications. It has its own
+        // redo snapshot even though another view owns the replacement.
+        const string otherRows = "\rrow\rend";
+        core.SetText("cat foo" + otherRows);
+        var peerView = new WinUIEditor.EditorBaseControl();
+        var peer = peerView.Editor;
+        try
+        {
+            var sharedDocument = native.DocPointer;
+            using (native.AcquireUtf8Reader())
+            {
+                var rejected = false;
+                try { peer.DocPointer = sharedDocument; }
+                catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { rejected = true; }
+                Check(rejected && peer.DocPointer != sharedDocument, "A saved pointer cannot attach a view to leased bytes.");
+            }
+            peer.DocPointer = sharedDocument;
+            var finding = native.FindRegexAsync("absent", true, 0, false, false, -1).AsTask();
+            var lexerBlocked = false;
+            var wordsBlocked = false;
+            try { peer.SetLexerLanguage(string.Empty, [], [], []); }
+            catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { lexerBlocked = true; }
+            try { peer.SetWordChars("x"); }
+            catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { wordsBlocked = true; }
+            Check((await finding).Status == WinUIEditor.EditorSearchStatus.NotFound && lexerBlocked && wordsBlocked,
+                "A peer cannot change the lexer or word classification while a search is reading.");
+            foreach (var readOnly in new[] { false, true })
+            {
+                native.ReadOnly = readOnly;
+                using var firstReader = native.AcquireUtf8Reader();
+                using (var secondReader = peer.AcquireUtf8Reader())
+                {
+                    firstReader.Dispose();
+                    Check(peer.ReadOnly && native.ReadOnly, "A second view still owns a read lease.");
+                    var refused = false;
+                    try { native.ReadOnly = false; }
+                    catch (Exception error) when (error.HResult == unchecked((int)0x8000000e)) { refused = true; }
+                    Check(refused && native.ReadOnly, "A peer cannot unlock leased bytes.");
+                }
+                Check(native.ReadOnly == readOnly && peer.ReadOnly == readOnly,
+                    "The last reader restores the document's configured read-only state.");
+            }
+            native.ReadOnly = false;
+            peer.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Enabled;
+            peer.SetSel(7, 4);
+            var structural = await core.ReplaceAllAsync(new SearchContext("cat"), "kit\rten");
+            Check(structural.MatchCount == 1 && peer.Anchor == 11 && peer.CurrentPos == 8,
+                "A prepared replacement preserves a second view's reversed range.");
+            peer.Undo();
+            Check(peer.Anchor == 7 && peer.CurrentPos == 4 && core.GetText() == "cat foo" + otherRows,
+                "Undo restores the second view's original range.");
+            peer.Redo();
+            Check(peer.Anchor == 11 && peer.CurrentPos == 8 && core.GetText() == "kit\rten foo" + otherRows,
+                "Redo remembers the projection rather than the synthetic whole-document deletion.");
+            peer.Undo();
+            peer.SetSel(7, 4);
+            var firstEdit = await core.ReplaceAllAsync(new SearchContext("cat"), "kitten");
+            Check(firstEdit.MatchCount == 1 && peer.Anchor == 10 && peer.CurrentPos == 7,
+                "A second view tracks successful edits.");
+            async Task CheckPeerRollbackAsync()
+            {
+                peer.SetSel(9, 8);
+                foreach (var replacement in new[] { "bar", "b\rar" })
+                {
+                    var sequence = peer.DocumentSequence;
+                    await AbortReplacementAsync(core, peer, "foo", replacement);
+                    Check(peer.DocumentSequence == sequence, "A nested undo group cannot commit an aborted peer replacement.");
+                    Check(peer.Anchor == 9 && peer.CurrentPos == 8 && core.GetText() == "kitten foo" + otherRows,
+                        "A peer recovers both endpoints inside the rolled-back deletion.");
+                    Check(peer.VisibleFromDocLine(2) == 2, "Rollback keeps the peer's last row reachable.");
+                }
+            }
+            await CheckPeerRollbackAsync();
+            peer.SetSel(0, 0);
+            peer.Undo();
+            Check(peer.Anchor == 7 && peer.CurrentPos == 4 && core.GetText() == "cat foo" + otherRows,
+                "The shared view retains its original undo selection.");
+            peer.Redo();
+            Check(peer.Anchor == 10 && peer.CurrentPos == 7 && core.GetText() == "kitten foo" + otherRows,
+                "An aborted publication cannot replace the shared view's redo selection.");
+            peer.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Disabled;
+            var journal = await ApplicationData.Current.LocalFolder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".npj");
+            try
+            {
+                peer.StartJournal(journal.Path, 0);
+                await CheckPeerRollbackAsync();
+                Check(peer.DocumentSequence == 0, "No partial delete commits to the observing journal on rollback.");
+                var retry = await core.ReplaceAllAsync(new SearchContext("foo"), "bar");
+                using var checkpoint = peer.AcquireJournalCheckpoint();
+                await checkpoint.FlushAsync();
+                Check(retry.MatchCount == 1 && checkpoint.CommittedSequence == 1, "The retry commits exactly once.");
+                var restored = new WinUIEditor.EditorBaseControl();
+                var bytes = Encoding.UTF8.GetBytes("kitten foo" + otherRows);
+                using (var stream = await CreateUtf8StreamAsync(bytes))
+                using (var input = stream.GetInputStreamAt(0))
+                    await restored.Editor.RestoreUtf8Async(input, (ulong)bytes.Length, checkpoint);
+                Equal("kitten bar" + otherRows, restored.Editor.GetText(restored.Editor.Length + 1),
+                    "The observing journal replays only the successful replacement.");
+                GC.KeepAlive(restored);
+            }
+            finally
+            {
+                await peer.StopJournalAsync();
+                await journal.DeleteAsync();
+            }
+
+            foreach (var count in new[] { 1, 64 })
+            {
+                var prefix = string.Concat(System.Linq.Enumerable.Repeat("cat", count));
+                core.SetText(prefix + "\rzzz");
+                peer.RectangularSelectionAnchor = prefix.Length;
+                peer.RectangularSelectionCaret = prefix.Length + 4;
+                peer.SelectionMode = WinUIEditor.SelectionMode.Thin;
+                var removed = await core.ReplaceAllAsync(new SearchContext("cat"), "");
+                Check(removed.MatchCount == (ulong)count && peer.RectangularSelectionAnchor == 0 &&
+                    peer.RectangularSelectionCaret == 4, "Both publishing paths map a peer's thin corners.");
+                peer.SelectionMode = WinUIEditor.SelectionMode.Stream;
+            }
+
+            peer.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Enabled;
+            foreach (var extra in new[] { 0, 256 })
+            {
+                core.SetText("abX\rzzY" + string.Concat(System.Linq.Enumerable.Repeat("\rab", extra)));
+                peer.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                peer.RectangularSelectionAnchor = 2;
+                peer.RectangularSelectionCaret = 7;
+                peer.SetSelectionNCaretVirtualSpace(1, 2);
+                bool Rows(int shift) => peer.SelectionIsRectangle && peer.Selections == 2 &&
+                    peer.GetSelectionNAnchor(0) == 2 + shift && peer.GetSelectionNCaret(0) == 3 + shift &&
+                    peer.GetSelectionNAnchor(1) == 6 + shift && peer.GetSelectionNCaret(1) == 7 + shift &&
+                    peer.GetSelectionNCaretVirtualSpace(1) == 2;
+                var changed = await core.ReplaceAllAsync(new SearchContext("ab", matchCase: true), "abc");
+                Check(changed.MatchCount == (ulong)(extra + 1) && Rows(1), "The peer keeps both selected rows.");
+                peer.SelectionMode = WinUIEditor.SelectionMode.Stream;
+                peer.Undo();
+                Check(Rows(0), "Undo restores each peer row and its virtual space.");
+                peer.Redo();
+                Check(Rows(1), "Redo preserves rows even when the mapped corners share a column.");
+                peer.SelectionMode = WinUIEditor.SelectionMode.Stream;
+            }
+            peer.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Disabled;
+            const int rows = 17000;
+            core.SetText(string.Concat(System.Linq.Enumerable.Repeat("x\r", rows)) +
+                string.Concat(System.Linq.Enumerable.Repeat("cat ", 32)));
+            peer.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            peer.RectangularSelectionAnchor = 0;
+            peer.RectangularSelectionCaret = rows * 2 - 1;
+            var bulk = await core.ReplaceAllAsync(new SearchContext("cat"), "dog");
+            Check(bulk.MatchCount == 32 && peer.Selections == rows && peer.GetSelectionNCaret(rows - 1) == rows * 2 - 1,
+                "A large peer rectangle survives an inline batch.");
+            peer.SelectionMode = WinUIEditor.SelectionMode.Stream;
+        }
+        finally
+        {
+            peer.DocPointer = 0;
+            peer.PrivateLexerCall(0x4e50000b, 0);
+            GC.KeepAlive(peerView);
+        }
+
         foreach (var count in new[] { 1, 64 })
         {
             var prefix = string.Concat(System.Linq.Enumerable.Repeat("cat", count));
@@ -2227,6 +2626,10 @@ internal static partial class EditorSuite
         }
 
         var longPattern = new string('x', 32769);
+        var rejectedLongPattern = false;
+        try { using var oversized = native.CreateLiteralSearch(longPattern, true, false, false); }
+        catch (ArgumentException) { rejectedLongPattern = true; }
+        Check(rejectedLongPattern, "Long literals must use background preparation.");
         core.SetText(longPattern + " tail");
         native.SetSel(0, 0);
         Check((await core.FindAsync(new SearchContext(longPattern), false, true)).Status == WinUIEditor.EditorSearchStatus.Found,
@@ -2283,9 +2686,22 @@ internal static partial class EditorSuite
         core.SetText(large + "cat");
         var fenced = core.ReplaceAllAsync(new SearchContext("cat"), "dog");
         using (core.AcquireInputDisable()) { }
-        try { Check((await fenced).Status != WinUIEditor.EditorSearchStatus.Found, "Transient disables cancel staged edits."); }
+        try
+        {
+            Check((await fenced).Status is WinUIEditor.EditorSearchStatus.Stale or WinUIEditor.EditorSearchStatus.Canceled,
+                "Transient disables cancel staged edits.");
+        }
         catch (OperationCanceledException) { }
         Equal(large + "cat", core.GetText(), "No stale replacement published after re-enable.");
+
+        // Completion may run on the publishing apartment. Its very first
+        // continuation must already be able to acquire a fresh write lease.
+        var direct = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "dog");
+        Check(direct.MatchCount == 1 && !native.ReadOnly && !core.HasPendingReplacement,
+            "Literal completion drains the native read lease and managed command.");
+        var followUp = await core.ReplaceAllAsync(new SearchContext("dog", matchCase: true), "cat");
+        Check(followUp.MatchCount == 1 && !native.ReadOnly && core.GetText() == large + "cat",
+            "A consecutive literal command must not observe the prior active job.");
 
         var oldWrap = core.TextWrapping;
         core.TextWrapping = TextWrapping.NoWrap;
@@ -2375,6 +2791,9 @@ internal static partial class EditorSuite
             native.UndoActions - countBefore == 258, "Sparse shadow publication retains individual changes for undo.");
         core.Undo();
         Equal(scattered, core.GetText(), "Sparse shadow undo restores distant matches.");
+        await CheckBatchedReplacementJournalAsync(core);
+        await CheckCompactHistoryJournalAsync(core);
+        await CheckReplacementTransferLimitAsync(core);
         // Two dense clusters must not pull a distant, unchanged gap into
         // either undo or recovery. Exercise case-insensitive growth and pure deletion.
         var cluster = string.Concat(System.Linq.Enumerable.Repeat("cat x\r", 2500));
@@ -2439,7 +2858,13 @@ internal static partial class EditorSuite
         {
             core.SetText(selected);
             core.SelectAll();
+            native.SetTargetRange(native.Length, 0);
+            native.TargetStartVirtualSpace = 2;
+            native.TargetEndVirtualSpace = 3;
             Equal(expected, await core.ReadWebSearchTextAsync(), "Bounded web selection follows Trim, NUL and Unicode boundaries.");
+            Check(native.TargetStart == native.Length && native.TargetEnd == 0 &&
+                native.TargetStartVirtualSpace == 2 && native.TargetEndVirtualSpace == 3,
+                "Web search preserves a reversed target and both virtual offsets across pages.");
         }
         core.SetText(new string(' ', 65536) + "late");
         core.SelectAll();
@@ -2454,6 +2879,12 @@ internal static partial class EditorSuite
             Check(await deferred == null, "A revoked web command does not dispatch a stale selection.");
         }
         finally { core.CaptureOwnerCommandAdmission = capture; }
+        var superseded = core.ReadWebSearchTextAsync();
+        var shared = core.TestWebSelectionRead;
+        var latest = core.ReadWebSearchTextAsync();
+        Check(shared != null && ReferenceEquals(shared, core.TestWebSelectionRead), "Concurrent web searches share the deferred read.");
+        Check(await superseded == null && await latest == "late" && core.TestWebSelectionRead == null,
+            "Only the latest request receives the text, and the completed read is released.");
         var acrossFence = core.ReadWebSearchTextAsync();
         using (core.AcquireInputDisable()) { }
         Check(await acrossFence == null, "A transient core input fence revokes a deferred web search.");
@@ -2482,11 +2913,195 @@ internal static partial class EditorSuite
         Equal(core.GetSelectedText().Trim(), await core.ReadWebSearchTextAsync(), "Web search keeps rectangular row separators.");
         native.SelectionMode = WinUIEditor.SelectionMode.Stream;
         native.SetSel(0, 0);
+        // Swap two ranges in a rectangle large enough to sort off-thread.
+        var webRows = "a\rb\rc" + string.Concat(System.Linq.Enumerable.Repeat("\rx", 297));
+        core.SetText(webRows);
+        native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+        native.RectangularSelectionAnchor = 0;
+        native.RectangularSelectionCaret = native.Length;
+        Check(native.Selections == 300, "Build a rectangle with one range per row.");
+        native.SetSelectionNAnchor(1, 4);
+        native.SetSelectionNCaret(1, 5);
+        native.SetSelectionNAnchor(2, 2);
+        native.SetSelectionNCaret(2, 3);
+        var sorting = core.ReadWebSearchTextAsync();
+        var sortedRead = core.TestWebSelectionRead;
+        var repeated = core.ReadWebSearchTextAsync();
+        Check(sortedRead != null && ReferenceEquals(sortedRead, core.TestWebSelectionRead) &&
+            await sorting == null && await repeated == webRows && core.TestWebSelectionRead == null,
+            "An unordered rectangle is sorted once and delivered in document order to the latest command.");
+        native.SelectionMode = WinUIEditor.SelectionMode.Stream;
+        native.SetSel(0, 0);
+    }
+
+    private static async Task CheckReplacementViewportAsync(TextEditorCore core)
+    {
+        var view = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
+        var native = view.Editor;
+        var wrapping = core.TextWrapping;
+        try
+        {
+            await EditorTestLayout.EnsureWindowVisibleAsync(core);
+            // The first row moves one column to the right. The two corners
+            // then share a column, but X and Y must both stay selected.
+            foreach (var extraHits in new[] { 0, 256 })
+            {
+                var history = native.UndoSelectionHistory;
+                try
+                {
+                    core.TextWrapping = TextWrapping.NoWrap;
+                    core.SetText("abX\rzzY" + string.Concat(System.Linq.Enumerable.Repeat("\rab", extraHits)));
+                    native.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Enabled;
+                    native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                    native.RectangularSelectionAnchor = 2;
+                    native.RectangularSelectionCaret = 7;
+                    if (extraHits != 0) native.SetSelectionNCaretVirtualSpace(1, 2);
+                    var main = native.MainSelection;
+                    bool HasRows(int shift) => native.SelectionIsRectangle && native.Selections == 2 &&
+                        native.MainSelection == main &&
+                        native.GetSelectionNAnchor(0) == 2 + shift && native.GetSelectionNCaret(0) == 3 + shift &&
+                        native.GetSelectionNAnchor(1) == 6 + shift && native.GetSelectionNCaret(1) == 7 + shift &&
+                        native.GetSelectionNCaretVirtualSpace(1) == (extraHits == 0 ? 0 : 2);
+                    Check(HasRows(0), "Select X and Y on separate rows.");
+                    var result = await core.ReplaceAllAsync(new SearchContext("ab", matchCase: true), "abc");
+                    Check(result.MatchCount == (ulong)(extraHits + 1) && HasRows(1), "Map each row through replacement.");
+                    await AbortReplacementAsync(core, native, "X", extraHits == 0 ? "xx" : "x\rx");
+                    Check(HasRows(1), "Rollback restores the shifted rectangle and virtual space.");
+                    native.SelectionMode = WinUIEditor.SelectionMode.Stream;
+                    native.SetSel(0, 0);
+                    core.Undo();
+                    Check(HasRows(0), "Undo restores the original rectangular ranges.");
+                    core.Redo();
+                    Check(HasRows(1), "Redo restores each shifted row even when the corners align.");
+                }
+                finally
+                {
+                    native.SelectionMode = WinUIEditor.SelectionMode.Stream;
+                    native.UndoSelectionHistory = history;
+                }
+            }
+            var text = new StringBuilder();
+            for (var row = 0; row < 8000; ++row)
+                text.Append("cat").Append(row.ToString("D5", System.Globalization.CultureInfo.InvariantCulture)).Append('\r');
+            var input = text.ToString();
+            foreach (var action in new[] { "stationary", "during", "after", "pending" })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () =>
+                {
+                    core.TextWrapping = TextWrapping.NoWrap;
+                    core.SetText(input);
+                    native.SetSel(0, 0);
+                    native.FirstVisibleLine = 100;
+                });
+                Check(native.FirstVisibleLine == 100, "A nonzero viewport must be established before replacing.");
+                var work = core.ReplaceAllAsync(new SearchContext("cat", matchCase: true),
+                    action == "after" ? "dog" : "dog\rextra");
+                if (action == "during")
+                {
+                    native.SetSel(16, 14);
+                    native.FirstVisibleLine = 1800;
+                }
+                // Prevent a paint between publication and the user scroll.
+                var hide = action is "after" or "pending";
+                if (hide) view.Visibility = Visibility.Collapsed;
+                WinUIEditor.EditorSearchResult result;
+                try
+                {
+                    if (action == "pending") view.RestoreViewport(0, 400, 0, 0.375, false);
+                    result = await work;
+                    if (action == "pending")
+                        Check(view.IsViewportRestorePending && view.DisplayVerticalOffset == 0.375,
+                            "Publication must retain the unpainted fractional offset.");
+                    if (action == "after")
+                    {
+                        Check(view.IsViewportRestorePending, "The test must supersede an outstanding restore.");
+                        native.FirstVisibleLine = 800;
+                    }
+                }
+                finally { if (hide) view.Visibility = Visibility.Visible; }
+                if (action == "during")
+                    Check(native.Anchor == 28 && native.CurrentPos == 26, "Streamed replacement maps the latest backward selection.");
+                Check(result.MatchCount == 8000 && result.Status == WinUIEditor.EditorSearchStatus.Found,
+                    "A viewport-only move must not cancel the replacement.");
+                var expected = action == "during" ? 3600 : hide ? 800 : 200;
+                if (hide || view.IsViewportRestorePending)
+                    await EditorTestLayout.AfterPaintAsync(native, core.UpdateLayout, acceptsPaint: () => !view.IsViewportRestorePending);
+                Check(native.FirstVisibleLine == expected,
+                    $"A {action} viewport must preserve its content after paint. Expected {expected}, got {native.FirstVisibleLine}.");
+            }
+
+            // Change a paragraph well above its visible row. Exercise both the
+            // streamed split and an inline edit that only changes soft breaks.
+            var paragraph = new string('a', 6000) + "#" + new string('b', 30000);
+            foreach (var action in new[] { "split", "inline", "unpainted redo", "rollback redo" })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () =>
+                {
+                    core.TextWrapping = TextWrapping.Wrap;
+                    core.SetText(paragraph);
+                    native.SetSel(0, 0);
+                });
+                var middle = native.WrapCount(0) / 2;
+                await EditorTestLayout.AfterPaintAsync(native, () => native.FirstVisibleLine = middle);
+                var anchor = native.PositionFromPoint(0, 1);
+                Check(native.FirstVisibleLine == middle && anchor > 6001,
+                    "The viewport must start below the replacement in the same paragraph.");
+                var replacement = action == "inline" ? new string('x', 3000) : "\r";
+                var history = native.UndoSelectionHistory;
+                var redo = action is "unpainted redo" or "rollback redo";
+                try
+                {
+                    if (redo) native.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Enabled |
+                        WinUIEditor.UndoSelectionHistoryOption.Scroll;
+                    var work = core.ReplaceAllAsync(new SearchContext("#", matchCase: true), replacement);
+                    if (redo) view.Visibility = Visibility.Collapsed;
+                    var result = await work;
+                    Check(result.Status == WinUIEditor.EditorSearchStatus.Found, $"The {action} replacement must commit.");
+                    if (redo)
+                    {
+                        Check(view.IsViewportRestorePending, "Undo must precede the first replacement paint.");
+                        if (action == "rollback redo")
+                        {
+                            foreach (var change in new[] { "a", "a\ra" })
+                            {
+                                await AbortReplacementAsync(core, native, new string('a', 6000), change);
+                                Check(view.IsViewportRestorePending, "Rollback must retain the first-paint anchor.");
+                            }
+                            native.SetSel(1, 1);
+                        }
+                        native.Undo();
+                        Equal(paragraph, core.GetText(), "Undo restores the hidden paragraph.");
+                        native.Redo();
+                        await EditorTestLayout.AfterPaintAsync(native, () => view.Visibility = Visibility.Visible,
+                            acceptsPaint: () => !view.IsViewportRestorePending);
+                    }
+                    else if (view.IsViewportRestorePending)
+                        await EditorTestLayout.AfterPaintAsync(native, core.UpdateLayout, acceptsPaint: () => !view.IsViewportRestorePending);
+                    Equal(paragraph.Replace("#", replacement), core.GetText(), $"The {action} text must be present.");
+                    var mapped = anchor + replacement.Length - 1;
+                    var top = native.PositionFromPoint(0, 1);
+                    var next = native.PositionFromPoint(0, native.TextHeight(0) + 1);
+                    Check(native.DocLineFromVisible(native.FirstVisibleLine) == (action == "inline" ? 0 : 1) &&
+                        top <= mapped && mapped < next,
+                        $"The {action} must retain byte {mapped} in the first visible row. Got [{top}, {next}).");
+                }
+                finally
+                {
+                    if (redo)
+                    {
+                        view.Visibility = Visibility.Visible;
+                        native.UndoSelectionHistory = history;
+                    }
+                }
+            }
+        }
+        finally { core.TextWrapping = wrapping; }
     }
 
     private static async Task CheckSearchBehaviorAsync(TextEditorCore core)
     {
         await CheckLiteralSearchSlicesAsync(core);
+        await CheckReplacementViewportAsync(core);
         WriteDiagnostic("Search behavior: preparing case-sensitive text");
         var caseSensitive = new SearchContext("TEST", matchCase: true);
         core.SetText("test TEST tester test_value");
@@ -2651,6 +3266,36 @@ internal static partial class EditorSuite
         Equal("seed", core.GetSearchString(), "the caret word seeds Find");
         core.SetTextSelectionPosition(10, 10);
         Equal(string.Empty, core.GetSearchString(), "a caret word over the pattern cap does not seed Find");
+        var atLimit = longWord[..^1];
+        core.SetText(atLimit + " 中文é " + longWord);
+        native.SetSel(1, 1);
+        Equal(atLimit, core.GetSearchString(), "a word at the exact byte limit still seeds Find");
+        native.SetSel(atLimit.Length + 1, atLimit.Length + 1);
+        Equal("中文é", core.GetSearchString(), "Unicode on a long line keeps Scintilla word boundaries");
+        core.SetText("xx" + new string('a', 4 * 1024 * 1024));
+        foreach (var caret in new[] { 0L, native.Length / 2, native.Length })
+        {
+            native.SetSel(caret, caret);
+            native.SetTargetRange(5, 2);
+            native.TargetStartVirtualSpace = 3;
+            using (native.AcquireUtf8Reader())
+                Equal(string.Empty, core.GetSearchString(), "a multi-MiB word never seeds Find");
+            Check(native.CurrentPos == caret && native.TargetStart == 5 && native.TargetEnd == 2 &&
+                native.TargetStartVirtualSpace == 3, "A bounded seed probe preserves the caret and target.");
+        }
+        try
+        {
+            native.SetWordChars("x");
+            native.SetSel(1, 1);
+            Equal("xx", core.GetSearchString(), "the seed probe honors custom ASCII word characters");
+        }
+        finally { native.SetCharsDefault(); }
+        core.SetText(new string('中', 128 * 1024));
+        foreach (var caret in new[] { 0L, native.Length / 2, native.Length })
+        {
+            native.SetSel(caret, caret);
+            Equal(string.Empty, core.GetSearchString(), "a long Unicode word never seeds Find");
+        }
         await CheckNativeRegexBehaviorAsync(core);
     }
 
@@ -2791,16 +3436,25 @@ internal static partial class EditorSuite
             Check(!((WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0]).Editor.ReadOnly,
                 "managed cancellation awaits native cleanup before releasing admission");
         }
-        using (var cancellation = new System.Threading.CancellationTokenSource())
+        foreach (var literal in new[] { false, true })
         {
+            using var cancellation = new System.Threading.CancellationTokenSource();
             var retiringCore = new TextEditorCore();
             await retiringCore.LoadTextAsync(new string('a', 4096) + "!");
             var retiringEditor = ((WinUIEditor.EditorBaseControl)((Grid)retiringCore.Content).Children[0]).Editor;
-            var retiringSearch = retiringCore.FindAsync(new SearchContext("(a+)+$", useRegex: true),
-                cancellationToken: cancellation.Token);
+            var retiringSearch = literal
+                ? retiringCore.ReplaceAllAsync(new SearchContext("!", matchCase: true), "?", cancellation.Token)
+                : retiringCore.FindAsync(new SearchContext("(a+)+$", useRegex: true), cancellationToken: cancellation.Token);
+            if (literal) Check(!retiringSearch.IsCompleted && retiringEditor.ReadOnly,
+                "Literal replacement must yield with the native read lease held.");
             retiringCore.Dispose();
             cancellation.Cancel();
-            try { await retiringSearch; }
+            try
+            {
+                var outcome = await retiringSearch;
+                if (literal) Check(outcome.Status != WinUIEditor.EditorSearchStatus.Found,
+                    "A disposed editor cannot publish a pending literal replacement.");
+            }
             catch (OperationCanceledException) { }
             Check(!retiringEditor.ReadOnly, "disposing the managed adapter during search retains and drains its native owner");
         }

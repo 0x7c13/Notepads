@@ -24,6 +24,10 @@ namespace WinUIEditor
 		Int64 End;
 		Boolean AppendSeparator;
 	};
+	interface IEditorSelectionCopy requires Windows.Foundation.IClosable
+	{
+		EditorCopyRange[] Next();
+	};
 	struct EditorSearchResult
 	{
 		EditorSearchStatus Status;
@@ -33,6 +37,7 @@ namespace WinUIEditor
 		UInt64 Revision;
 		Int32 ErrorOffset;
 		UInt64 SelectionRevision;
+		UInt64 SelectionBeforeEdit;
 	};
 	interface IEditorLiteralSearch requires Windows.Foundation.IClosable
 	{

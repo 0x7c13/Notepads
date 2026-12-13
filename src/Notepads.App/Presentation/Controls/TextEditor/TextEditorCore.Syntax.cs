@@ -94,27 +94,34 @@ public sealed partial class TextEditorCore
     partial void SyntaxProfileInstalled();
 
     private Task<EditorSearchResult> RunNativeRegexAsync(Func<IAsyncOperation<EditorSearchResult>> start,
-        CancellationToken cancellation) =>
-        RunNativeLexerOperationAsync(() => start().AsCompletionTask(cancellation));
+        CancellationToken cancellation, bool resumeOnOwner = false, Replacement replacement = null) =>
+        RunNativeLexerOperationAsync(() => start().AsCompletionTask(cancellation, resumeOnOwner), replacement);
 
     private Task RunNativeLexerOperationAsync(Func<Task> start) =>
-        RunNativeLexerOperationAsync(async () => { await start(); return true; });
+        RunNativeLexerOperationAsync(async () => { await start(); return default; }, replacement: null);
 
-    private async Task<T> RunNativeLexerOperationAsync<T>(Func<Task<T>> start)
+    private async Task<EditorSearchResult> RunNativeLexerOperationAsync(Func<Task<EditorSearchResult>> start, Replacement replacement)
     {
         ++_nativeLexerOperations; // Admit before the native factory can publish callbacks.
         Exception failure = null;
-        try { return await start(); }
+        try
+        {
+            var result = await start();
+            if (replacement != null) RecordNativePublication(replacement, result);
+            return result;
+        }
         catch (Exception error) { failure = error; throw; }
         finally
         {
             // The supplied task must drain actual native completion, including
             // cancellation, before deferred style storage can be changed.
-            if (--_nativeLexerOperations == 0) DrainDeferredNativePresentation(failure);
+            if (--_nativeLexerOperations == 0)
+                DrainDeferredNativePresentation(failure, preserveResult: replacement != null);
         }
     }
 
-    private void DrainDeferredNativePresentation(Exception operationFailure = null, bool installPendingSyntax = true)
+    private void DrainDeferredNativePresentation(Exception operationFailure = null, bool installPendingSyntax = true,
+        bool preserveResult = false)
     {
         if (_disposed || _settingText || _nativeLexerOperations != 0) return;
         try
@@ -122,13 +129,20 @@ public sealed partial class TextEditorCore
             if (installPendingSyntax && _syntaxInstallPending) InstallSyntaxProfile();
             else UpdateSyntaxStatus();
         }
-        catch (Exception error) when (operationFailure != null)
+        catch (Exception error) when (operationFailure != null || preserveResult)
         {
-            // Keep the original load/search failure. InstallSyntaxProfile retains
-            // the desired request if its independent installation also fails.
-            LoggingService.LogError($"[{nameof(TextEditorCore)}] Deferred syntax installation failed after native work failed: {error.Message}");
+            // Preserve a native error or completed replacement. A failed lexer
+            // installation leaves its request pending for a later explicit retry.
+            LoggingService.LogError($"[{nameof(TextEditorCore)}] Deferred syntax installation failed: {error.Message}");
         }
-        finally { QueueReadingAids(); }
+        finally
+        {
+            try { QueueReadingAids(); }
+            catch (Exception error) when (operationFailure != null || preserveResult)
+            {
+                LoggingService.LogError($"[{nameof(TextEditorCore)}] Deferred reading aids failed: {error.Message}");
+            }
+        }
     }
 
     internal void RetrySyntaxHighlighting()

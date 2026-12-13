@@ -89,6 +89,9 @@ public sealed partial class TextEditor
     private async Task OpenSideBySideDiffViewerAsync(bool requireSourceAdmission)
     {
         if (_disposed || _windowMoveActive || (requireSourceAdmission && !CanExecuteSourceCommand)) return;
+        // Preview uses the document queue, which cancels searches on entry.
+        // Leave an admitted replacement and any save waiting for it intact.
+        if (ReplacementBusy()) return;
         try { await PrepareDiffPreviewAsync(requireSourceAdmission); }
         catch (OperationCanceledException) when (_disposed) { }
         catch (ObjectDisposedException) when (_disposed) { }
@@ -103,6 +106,9 @@ public sealed partial class TextEditor
     {
         if (_disposed || _windowMoveActive || _diffGeneration != null || LastSavedSnapshot == null ||
             (requireSourceAdmission && !CanExecuteSourceCommand)) return;
+        // A replacement can be admitted behind this queued preview. Its input
+        // fence would cancel that edit before a waiting save reaches the queue.
+        if (TextEditorCore.HasPendingReplacement) return;
         if (!TextEditorCore.IsDocumentModified)
         {
             NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("DiffViewer_NoChanges"), 2500);

@@ -18,6 +18,7 @@
 #include <limits>
 
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <string>
 #include <string_view>
@@ -283,12 +284,16 @@ void Editor::InvalidateTrackedScrollWidth(bool metrics) noexcept {
 		view.lineWidthMaxSeen = 0;
 		if (metrics || pendingWidthMeasure == WidthMeasure::none)
 			pendingWidthMeasure = metrics ? WidthMeasure::metrics : WidthMeasure::content;
-		try {
-			if (!FineTickerRunning(TickReason::widen))
-				FineTickerStart(TickReason::widen, 50, 5);
-		} catch (...) {
-			// A later paint that widens starts the tick instead.
-		}
+		if (!batchSingleLineRedraw) EnsureWidthTicker();
+	}
+}
+
+void Editor::EnsureWidthTicker() noexcept {
+	try {
+		if (!FineTickerRunning(TickReason::widen))
+			FineTickerStart(TickReason::widen, 50, 5);
+	} catch (...) {
+		// A later paint that widens starts the tick instead.
 	}
 }
 
@@ -667,10 +672,10 @@ void Editor::Redraw() {
 	}
 	//Platform::DebugPrintf("Redraw all\n");
 	const PRectangle rcClient = GetClientRectangle();
-	wMain.InvalidateRectangle(rcClient);
+	const bool accepted = wMain.InvalidateRectangle(rcClient);
 	if (HasMarginWindow()) {
 		wMargin.InvalidateAll();
-	} else if (paintState == PaintState::notPainting) {
+	} else if (accepted && paintState == PaintState::notPainting) {
 		redrawPendingText = true;
 	}
 }
@@ -720,8 +725,7 @@ void Editor::RedrawSelMargin(Sci::Line line, bool allAfter) {
 		rcMarkers.Move(-ptOrigin.x, -ptOrigin.y);
 		wMargin.InvalidateRectangle(rcMarkers);
 	} else {
-		wMain.InvalidateRectangle(rcMarkers);
-		if (rcMarkers == rcMarkersFull) {
+		if (wMain.InvalidateRectangle(rcMarkers) && rcMarkers == rcMarkersFull) {
 			redrawPendingMargin = true;
 		}
 	}
@@ -844,6 +848,10 @@ Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector
 	if (replacedSelections) replacedSelections->clear();
 	if (!sel.IsRectangular() || sel.Empty() || pdoc->IsReadOnly() || SelectionContainsProtected())
 		return RectangularReplacement::unchanged;
+	// A continuing IME edit already has one logical range per original
+	// caret. Its end can be on a different row. Let InsertCharacter and
+	// ClearSelection edit these ranges directly, without projecting columns.
+	if (HasRectangularPreeditRanges()) return RectangularReplacement::unchanged;
 	AutoSurface surface(this);
 	if (!surface) {
 		errorStatus = Status::Failure;
@@ -852,25 +860,55 @@ Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector
 	const TextPositionX xAnchor = TextXFromPosition(sel.Rectangular().anchor);
 	const TextPositionX xCaret = TextXFromPosition(sel.Rectangular().caret);
 	const TextPositionX xInsert = ((xAnchor.offset > xCaret.offset) == BidirectionalR2L()) ? xAnchor : xCaret;
-	const Sci::Line mainRow = DisplayFromPosition(sel.Rectangular().caret);
+	// Publication can precede the first paint. The display heights may
+	// still describe the old document, so identify rows by actual layout.
+	using Row = std::pair<Sci::Line, Sci::Line>;
+	Row mainRow{};
 	struct RowInsertion {
 		SelectionPosition position;
 		std::optional<TextPositionX> selectedEdge;
 		bool hadSelection = false;
+		bool useRangeStart = false;
 	};
-	std::map<Sci::Line, RowInsertion> insertions;
+	std::map<Row, RowInsertion> insertions;
 	std::vector<SelectionRange> ranges = sel.RangesCopy();
-	for (const auto &range : ranges) {
-		const Sci::Line row = DisplayFromPosition(range.Start());
-		auto &insertion = insertions[row];
-		insertion.hadSelection |= !range.Empty();
-		if (range.Length()) {
-			const Sci::Line line = pcs->DocFromDisplay(row);
-			auto layout = view.RetrieveLineLayout(line, *this);
+	for (size_t i = 0; i < ranges.size(); ++i) {
+		const auto &range = ranges[i];
+		const auto start = range.Start();
+		const Sci::Line line = pdoc->SciLineFromPosition(start.Position());
+		const auto lineStart = pdoc->LineStart(line);
+		// A replacement can consume a single row's entire span. Preserve
+		// that caret inside the text, but project short rows and virtual
+		// space from the rectangle's visual edge.
+		const bool interiorCaret = range.Empty() && !start.VirtualSpace() &&
+			!BidirectionalR2L() && !pdoc->IsPositionInLineEnd(start.Position());
+		const bool inspectEdge = range.Length() || interiorCaret;
+		std::shared_ptr<LineLayout> layout;
+		Sci::Line subLine = 0;
+		// A wrap-mode change can precede the corresponding width update.
+		if (wrapWidth != LineLayout::wrapWidthInfinite || inspectEdge) {
+			layout = view.RetrieveLineLayout(line, *this);
 			view.LayoutLine(*this, surface, vs, layout.get(), wrapWidth);
-			const Sci::Line subLine = row - pcs->DisplayFromDoc(line);
-			if (layout->paragraph && subLine >= 0 && subLine < layout->lines) {
-				const Sci::Position lineStart = pdoc->LineStart(line);
+			const auto offset = start.Position() - lineStart;
+			subLine = layout->paragraph ? static_cast<Sci::Line>(layout->paragraph->CaretLine(
+				{static_cast<size_t>(offset), start.TrailingEdge()})) :
+				layout->SubLineFromPosition(static_cast<int>(offset), PointEnd::start);
+		}
+		const Row row{line, subLine};
+		if (i == sel.Main()) mainRow = row;
+		auto [entry, firstRange] = insertions.try_emplace(row);
+		auto &insertion = entry->second;
+		if (!firstRange) insertion.useRangeStart = false;
+		insertion.hadSelection |= !range.Empty();
+		if (inspectEdge) {
+			// A prefix edit can shift this span across a soft wrap. The
+			// original logical start still owns the insertion in plain LTR.
+			if (firstRange && !layout->paragraph && !layout->requiresParagraph && !BidirectionalR2L() &&
+				!range.anchor.VirtualSpace() && !range.caret.VirtualSpace() &&
+				range.End().Position() <= pdoc->LineEnd(line)) {
+				insertion.position = range.Start();
+				insertion.useRangeStart = true;
+			} else if (range.Length() && layout->paragraph && subLine >= 0 && subLine < layout->lines) {
 				const auto edge = ParagraphSelectionEdge(*layout->paragraph,
 					static_cast<size_t>(range.Start().Position() - lineStart),
 					static_cast<size_t>(range.End().Position() - lineStart), static_cast<size_t>(subLine), BidirectionalR2L());
@@ -887,10 +925,10 @@ Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector
 		}
 	}
 	for (auto &[row, insertion] : insertions) {
-		if (!insertion.selectedEdge) {
-			const double y = static_cast<double>(row) * vs.lineHeight + vs.lineHeight / 2.0;
-			insertion.position = view.SPositionFromTextLocation(surface, *this,
-				xInsert, y, false, false, FlagSet(virtualSpaceOptions, VirtualSpace::RectangularSelection), vs, GetTextRectangle());
+		if (!insertion.selectedEdge && !insertion.useRangeStart) {
+			insertion.position = view.SPositionFromTextRow(surface, *this, xInsert, row.first,
+				static_cast<int>(row.second), false, false, FlagSet(virtualSpaceOptions, VirtualSpace::RectangularSelection),
+				vs, GetTextRectangle());
 		}
 	}
 	// Delete only the selected logical islands, before inserting once per row.
@@ -1314,7 +1352,7 @@ void Editor::RememberSelectionOntoStack(int index) {
 }
 
 void Editor::RememberCurrentSelectionForRedoOntoStack() {
-	if (needRedoRemembered && (pdoc->UndoSequenceDepth() == 0)) {
+	if (needRedoRemembered && pdoc->ReplacementUndoStart() < 0 && (pdoc->UndoSequenceDepth() == 0)) {
 		EnsureModelState();
 		if (modelState) {
 			modelState->RememberSelectionForRedoOntoStack(pdoc->UndoCurrent(), sel, topLine);
@@ -1893,7 +1931,7 @@ void Editor::NeedWrapping(Sci::Line docLineStart, Sci::Line docLineEnd) {
 	}
 }
 
-bool Editor::WrapOneLine(Surface *surface, Sci::Line lineToWrap) {
+bool Editor::WrapOneLine(Surface *surface, Sci::Line lineToWrap, std::shared_ptr<LineLayout> *wrapped) {
 	std::shared_ptr<LineLayout> ll = view.RetrieveLineLayout(lineToWrap, *this);
 	int linesWrapped = 1;
 	if (ll) {
@@ -1903,6 +1941,7 @@ bool Editor::WrapOneLine(Surface *surface, Sci::Line lineToWrap) {
 	if (vs.annotationVisible != AnnotationVisible::Hidden) {
 		linesWrapped += pdoc->AnnotationLines(lineToWrap);
 	}
+	if (wrapped) *wrapped = std::move(ll);
 	return pcs->SetHeight(lineToWrap, linesWrapped);
 }
 
@@ -2887,10 +2926,25 @@ void Editor::RestoreSelection(SelectionPosition newPos, UndoRedo history) {
 		const SelectionWithScroll selAndLine = modelState->SelectionFromStack(index, history);
 		if (!selAndLine.selection.empty()) {
 			if (FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Scroll)) {
-				ScrollTo(selAndLine.topLine);
+				// A replacement swaps in a fresh contraction state. Wrapped
+				// heights before its anchor may have settled since publication.
+				if (Wrapping() && selAndLine.replacementAnchor >= 0) {
+					// A replacement can be undone before its first paint, or the
+					// width can change before redo. Resolve the byte in the new layout.
+					RestoreWrappedAnchor(selAndLine.replacementAnchor, 0);
+				} else if (selAndLine.documentLine >= 0 && selAndLine.documentLine < pdoc->LinesTotal()) {
+					const auto line = selAndLine.documentLine;
+					ScrollTo(pcs->DisplayFromDocSub(line, selAndLine.subLine));
+					// DisplayFromDocSub clamps to the current height. Retain
+					// the requested subline until the real height is known.
+					if (Wrapping() && wrapPending.NeedsWrap() && wrapPending.start <= line)
+						scrollToAfterWrap = {line, selAndLine.subLine};
+				} else {
+					ScrollTo(selAndLine.topLine);
+				}
 			}
-			sel = Selection(selAndLine.selection);
-			if (sel.IsRectangular()) {
+			sel = selAndLine.replacementRectangle ? *selAndLine.replacementRectangle : Selection(selAndLine.selection);
+			if (sel.IsRectangular() && !selAndLine.replacementRectangle) {
 				const size_t mainForRectangular = sel.Main();
 				// Reconstitute ranges from rectangular range
 				SetRectangularRange();
@@ -2899,6 +2953,10 @@ void Editor::RestoreSelection(SelectionPosition newPos, UndoRedo history) {
 					sel.SetMain(mainForRectangular);
 				}
 			}
+			SelectionWritten(SelectionOrigin::Ordinary);
+			ClaimSelection();
+			ContainerNeedsUpdate(Update::Selection);
+			QueueIdleWork(WorkItems::updateUI);
 			newPos = SelectionPosition(); // Used selection from stack so don't use position returned from undo/redo.
 			Redraw();
 		}
@@ -2995,6 +3053,23 @@ void Editor::NotifyErrorOccurred(Document *, void *, Status status) {
 
 void Editor::NotifyTransactionAborted(Document *document, void *) noexcept {
 	if (document != pdoc) return;
+	// Every attached view may have moved its endpoints in response to a
+	// tentative deletion. Restoring the full selection must not allocate.
+	if (pendingReplacementHistory) {
+		static_assert(std::is_nothrow_move_assignable_v<Selection>);
+		auto &before = *pendingReplacementHistory;
+		sel = std::move(before.selection);
+		if (before.originalLines) {
+			pcs.swap(before.originalLines);
+			topLine = before.topLine;
+			posTopLine = before.topPosition;
+			verticalOffset = before.offset;
+			wrapPending = before.wrapping;
+			scrollToAfterWrap = before.scroll;
+			view.llc.Deallocate();
+		}
+		pendingReplacementHistory.reset();
+	}
 	ContainerNeedsUpdate(Update::Content | Update::Selection);
 	try {
 		NotifySavePoint(document->IsSavePoint());
@@ -3003,11 +3078,35 @@ void Editor::NotifyTransactionAborted(Document *document, void *) noexcept {
 	}
 }
 
-void Editor::NotifyGroupCompleted(Document *, void *) noexcept {
-	// RememberCurrentSelectionForRedoOntoStack may throw (for memory exhaustion)
-	// but this method may not as it is called in UndoGroup destructor so ignore
-	// exception.
+void Editor::NotifyGroupCompleted(Document *document, void *) noexcept {
+	if (document != pdoc || document->ReplacementUndoStart() >= 0) return;
+	// Group completion is noexcept. Consume the temporary state before
+	// allocating so a failed history update cannot leak into the next edit.
 	try {
+		if (pendingReplacementHistory) {
+			auto before = std::move(*pendingReplacementHistory);
+			pendingReplacementHistory.reset();
+			if (before.mapped) sel = std::move(*before.mapped);
+			if (before.peer) {
+				RetireReplacementGesture();
+				SelectionWritten(SelectionOrigin::Ordinary);
+				ContainerNeedsUpdate(Update::Selection);
+			}
+			const int end = document->UndoCurrent();
+			if (!FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled) ||
+				!document->IsCollectingUndo() || end <= before.start) return;
+			EnsureModelState();
+			if (!modelState) return;
+			needRedoRemembered = false;
+			modelState->TruncateUndo(before.start);
+			modelState->historyForUndo.stack[before.start + 1] = {before.selection.ToString(), before.topLine};
+			modelState->RememberSelectionForRedoOntoStack(end, sel, topLine);
+			if (before.peer) {
+				modelState->historyForUndo.stack.at(before.start + 1).RememberRectangle(before.selection);
+				modelState->historyForRedo.stack.at(end).RememberRectangle(sel);
+			}
+			return;
+		}
 		RememberCurrentSelectionForRedoOntoStack();
 	} catch (...) {
 		// Ignore any exception
@@ -3256,7 +3355,7 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 		// Cancel snapshots without discarding unrelated completed geometry or
 		// the worker's format-and-text keyed measurements.
 		view.CancelPendingLeadingLayouts();
-		if (view.repaintLeadingLayouts) QueueLeadingLayoutWork();
+		if (!batchSingleLineRedraw && view.repaintLeadingLayouts) QueueLeadingLayoutWork();
 	}
 	const bool inserted = FlagSet(mh.modificationType, ModificationFlags::InsertText);
 	if (inserted) bidiVisibleDirty = true;
@@ -3314,13 +3413,56 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 				pdoc->SciLineFromPosition(std::min(pdoc->Length(), mh.position + mh.length)), pdoc->GetStyleClock());
 		}
 	} else {
-		if (FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled) &&
-			FlagSet(mh.modificationType, ModificationFlags::User)) {
-			if (FlagSet(mh.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete)) {
-				RememberSelectionForUndo(pdoc->UndoCurrent());
-			}
-			if (FlagSet(mh.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) {
-				RememberSelectionOntoStack(pdoc->UndoCurrent());
+		if (FlagSet(mh.modificationType, ModificationFlags::User)) {
+			const bool history = FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled);
+			if (const int start = pdoc->ReplacementUndoStart(); start >= 0) {
+				// The publisher already backs up its selection. Other views
+				// need a rollback snapshot even with undo history disabled.
+				const bool peer = !pdoc->IsReplacementOwner(this);
+				const auto edits = pdoc->PublishingEdits();
+				// A peer or a new selection made during the search may exceed
+				// the worker's budget. Map these rows once, keeping only the
+				// main range live for intermediate notifications.
+				const bool bulk = edits && edits->edits.size() > InlineEdits::selectionBudget / std::max<size_t>(1, sel.Count());
+				if ((history || peer || bulk) && !pendingReplacementHistory &&
+					FlagSet(mh.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete)) {
+					pendingReplacementHistory = PendingReplacementHistory{start, sel, topLine,
+						{}, posTopLine, verticalOffset, wrapPending, scrollToAfterWrap, {}, peer};
+					if (bulk || (peer && edits && sel.selType == Selection::SelTypes::thin)) {
+						ReplacementSelection mapped(pendingReplacementHistory->mapped.emplace(sel));
+						Sci::Position delta = 0;
+						const auto insertedLength = static_cast<Sci::Position>(edits->replacement.size());
+						for (const auto &edit : edits->edits) {
+							const auto removed = static_cast<Sci::Position>(edit.removed.size());
+							mapped.Replace(edit.position - delta, removed, insertedLength);
+							delta += insertedLength - removed;
+						}
+						mapped.Finish();
+						if (bulk) {
+							sel.SetSelection(sel.RangeMain());
+							sel.selType = Selection::SelTypes::stream;
+						}
+					}
+					if (pdoc->InAtomicReplacement() && peer) {
+						// Replay against the original bytes before the swap. Commit the
+						// mapped endpoints only if all synthetic notifications succeed.
+						if (const auto bounds = pdoc->PublishingBounds(); bounds && bounds->mapPeerSelection)
+							bounds->mapPeerSelection(pendingReplacementHistory->mapped.emplace(sel));
+						// The synthetic delete removes every old line. Keep the
+						// original mapping intact until the insert also succeeds.
+						auto lines = ContractionStateCreate(pdoc->IsLarge());
+						lines->InsertLines(0, pdoc->LinesTotal() - 1);
+						pcs.swap(lines);
+						pendingReplacementHistory->originalLines = std::move(lines);
+					}
+				}
+			} else if (history) {
+				if (FlagSet(mh.modificationType, ModificationFlags::BeforeInsert | ModificationFlags::BeforeDelete)) {
+					RememberSelectionForUndo(pdoc->UndoCurrent());
+				}
+				if (FlagSet(mh.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) {
+					RememberSelectionOntoStack(pdoc->UndoCurrent());
+				}
 			}
 		}
 		// Move selection and brace highlights
@@ -3404,7 +3546,8 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 				if (SynchronousStylingToVisible()) {
 					QueueIdleWork(WorkItems::style, mh.position + mh.length);
 				}
-				InvalidateRange(mh.position, mh.position + mh.length);
+				if (!batchSingleLineRedraw)
+					InvalidateRange(mh.position, mh.position + mh.length);
 				if (FlagSet(changeHistoryOption, ChangeHistoryOption::Markers)) {
 					RedrawSelMargin(pdoc->SciLineFromPosition(mh.position));
 				}
@@ -5175,17 +5318,20 @@ bool Editor::CopyLineRange(SelectionText *ss, bool allowProtected) {
 	return false;
 }
 
-void Editor::ForEachCopyRange(const std::function<void(Sci::Position, Sci::Position, bool)> &visit) {
-	const bool rectangular = sel.selType == Selection::SelTypes::rectangle;
-	std::vector<SelectionRange> ranges = sel.RangesCopy();
-	if (rectangular)
-		std::sort(ranges.begin(), ranges.end());
-	for (size_t part = 0; part < ranges.size(); ++part) {
-		const bool more = part + 1 < ranges.size();
-		const bool separator = rectangular ?
-			(!more || DisplayFromPosition(ranges[part].Start()) != DisplayFromPosition(ranges[part + 1].Start())) : more;
-		visit(ranges[part].Start().Position(), ranges[part].End().Position(), separator);
+bool Editor::AppendCopySeparator(const SelectionRange &range, const SelectionRange *next) {
+	if (sel.selType != Selection::SelTypes::rectangle)
+		return next != nullptr;
+	if (!next) return true;
+	if (!Wrapping()) {
+		// Without soft rows there is no glyph-dependent subline. Preserve
+		// folded and hidden row mapping without laying out megabytes of text.
+		const auto display = [this](SelectionPosition pos) {
+			const auto line = pdoc->SciLineFromPosition(pdoc->ClampPositionIntoDocument(pos.Position()));
+			return std::clamp<Sci::Line>(pcs->DisplayFromDoc(line), 0, std::max<Sci::Line>(0, pcs->LinesDisplayed() - 1));
+		};
+		return display(range.Start()) != display(next->Start());
 	}
+	return DisplayFromPosition(range.Start()) != DisplayFromPosition(next->Start());
 }
 
 void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {
@@ -5196,10 +5342,14 @@ void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {
 	} else {
 		std::string text;
 		const std::string_view separator = sel.selType == Selection::SelTypes::rectangle ? pdoc->EOLString() : copySeparator;
-		ForEachCopyRange([&](Sci::Position start, Sci::Position end, bool appendSeparator) {
-			text.append(RangeText(start, end));
-			if (appendSeparator) text.append(separator);
-		});
+		auto ranges = sel.RangesCopy();
+		if (sel.selType == Selection::SelTypes::rectangle)
+			std::sort(ranges.begin(), ranges.end());
+		for (size_t part = 0; part < ranges.size(); ++part) {
+			text.append(RangeText(ranges[part].Start().Position(), ranges[part].End().Position()));
+			if (AppendCopySeparator(ranges[part], part + 1 < ranges.size() ? &ranges[part + 1] : nullptr))
+				text.append(separator);
+		}
 		ss->Copy(text, pdoc->dbcsCodePage,
 			vs.styles[StyleDefault].characterSet, sel.IsRectangular(), sel.selType == Selection::SelTypes::lines);
 	}
@@ -5492,6 +5642,16 @@ void Editor::MouseLeave() {
 	}
 }
 
+void Editor::RetireReplacementGesture() noexcept {
+	// Word/line gestures and tentative selections retain source positions
+	// outside the remapped ranges. Keep the new selection until a fresh
+	// press. Let pointer-up release capture outside the publication stack.
+	selectionGestureRetired = true;
+	hotSpotClickPos = Sci::invalidPosition;
+	if (inDragDrop == DragDrop::initial) inDragDrop = DragDrop::none;
+	sel.CommitTentative();
+}
+
 void Editor::ButtonDownWithModifiers(Point pt, unsigned int curTime, KeyMod modifiers) {
 	SetHoverIndicatorPoint(pt);
 	//Platform::DebugPrintf("ButtonDown %d %d = %d alt=%d %d\n", curTime, lastClickTime, curTime - lastClickTime, alt, inDragDrop);
@@ -5511,7 +5671,8 @@ void Editor::ButtonDownWithModifiers(Point pt, unsigned int curTime, KeyMod modi
 
 	NotifyIndicatorClick(true, newPos.Position(), modifiers);
 
-	const bool multiClick = (curTime < (lastClickTime + Platform::DoubleClickTime())) && Close(pt, lastClick, doubleClickCloseThreshold);
+	const bool multiClick = !selectionGestureRetired && (curTime < (lastClickTime + Platform::DoubleClickTime())) && Close(pt, lastClick, doubleClickCloseThreshold);
+	selectionGestureRetired = false;
 	lastClickTime = curTime;
 	lastClick = pt;
 
@@ -5790,6 +5951,7 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 	//Platform::DebugPrintf("Move %d %d\n", pt.x, pt.y);
 	if (HaveMouseCapture()) {
 
+		if (selectionGestureRetired) return;
 		// Slow down autoscrolling/selection
 		autoScrollTimer.ticksToWait -= timer.tickSize;
 		if (autoScrollTimer.ticksToWait > 0)
@@ -5892,7 +6054,10 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 }
 
 void Editor::ButtonUpWithModifiers(Point pt, unsigned int curTime, KeyMod modifiers) {
-	//Platform::DebugPrintf("ButtonUp %d %d\n", HaveMouseCapture(), inDragDrop);
+	if (selectionGestureRetired && HaveMouseCapture()) {
+		ChangeMouseCapture(false);
+		return;
+	}
 	SelectionPosition newPos = SPositionFromLocation(pt, false, false,
 		AllowVirtualSpace(virtualSpaceOptions, sel.IsRectangular()));
 	if (hoverIndicatorPos != Sci::invalidPosition)
@@ -6310,6 +6475,7 @@ void Editor::SetDocPointer(Document *document) {
 	pdoc->RemoveWatcher(this, nullptr);
 	pdoc->Release();
 	pdoc = document;
+	pendingReplacementHistory.reset();
 	lastXChosen.reset();
 	modelState.reset();
 	pcs = std::move(preparedContraction);
@@ -7206,7 +7372,11 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			InvalidateSelection(SelectionRange(nStart, nEnd));
 			sel.Clear();
 			sel.selType = Selection::SelTypes::stream;
-			SetSelection(nEnd, nStart);
+			{
+				NOTEPADS_EDITOR_TRACE(selection, SetSelectionRange);
+				SetSelection(nEnd, nStart);
+			}
+			NOTEPADS_EDITOR_TRACE(scroll, EnsureVisible);
 			EnsureCaretVisible();
 		}
 		break;
@@ -9843,6 +10013,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		sel.selType = Selection::SelTypes::rectangle;
 		sel.Rectangular().caret.SetPosition(PositionFromUPtr(wParam));
 		SetRectangularRange();
+		ContainerNeedsUpdate(Update::Selection);
 		Redraw();
 		break;
 
@@ -9855,6 +10026,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		sel.selType = Selection::SelTypes::rectangle;
 		sel.Rectangular().anchor.SetPosition(PositionFromUPtr(wParam));
 		SetRectangularRange();
+		ContainerNeedsUpdate(Update::Selection);
 		Redraw();
 		break;
 
@@ -9867,6 +10039,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		sel.selType = Selection::SelTypes::rectangle;
 		sel.Rectangular().caret.SetVirtualSpace(PositionFromUPtr(wParam));
 		SetRectangularRange();
+		ContainerNeedsUpdate(Update::Selection);
 		Redraw();
 		break;
 
@@ -9879,6 +10052,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		sel.selType = Selection::SelTypes::rectangle;
 		sel.Rectangular().anchor.SetVirtualSpace(PositionFromUPtr(wParam));
 		SetRectangularRange();
+		ContainerNeedsUpdate(Update::Selection);
 		Redraw();
 		break;
 

@@ -33,7 +33,13 @@ namespace Notepads::Editor::Diagnostics::UiTrace
         PositionStorageClear = 28, LayoutRevalidate = 29, ScreenLineLayoutCreate = 30,
         TsfLayoutRequested = 31, AutomationRangeRectangles = 32,
         SnapshotChunkCopy = 33, WorkerValidatePreview = 34,
-        WorkerParagraph = 35, ForegroundParagraph = 36, ParagraphPaint = 37, ParagraphWhitespaceBackground = 38
+        WorkerParagraph = 35, ForegroundParagraph = 36, ParagraphPaint = 37, ParagraphWhitespaceBackground = 38,
+        SearchSlice = 39, SearchSubmit = 40, SearchWorker = 41, SearchResume = 42,
+        SearchPublish = 43, SearchReturn = 44, SearchComplete = 45, InlineChanges = 46, InputNotify = 47,
+        SurfaceBegin = 48, SurfacePaint = 49, SurfaceFinish = 50,
+        InlinePaintDeferred = 51, InlineRedraw = 52, InlineFinalize = 53, WindowBounds = 54,
+        SetSelectionRange = 55, EnsureVisible = 56, SelectionNotify = 57, InlineTimers = 58,
+        InlineIdle = 59, InlineHistory = 60, InlineRestore = 61
     };
 
     // One completed interval per record, in completion order:

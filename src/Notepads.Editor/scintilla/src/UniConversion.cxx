@@ -420,6 +420,12 @@ bool UTF8IsValid(std::string_view svu8) noexcept {
 	const char *s = svu8.data();
 	size_t remaining = svu8.length();
 	while (remaining > 0) {
+		if (remaining >= 8 && UTF8IsAscii(*s)) {
+			const auto ascii = ASCIIPrefixLength({s, remaining});
+			s += ascii;
+			remaining -= ascii;
+			continue;
+		}
 		const int utf8Status = UTF8Classify(s, remaining);
 		if (utf8Status & UTF8MaskInvalid) {
 			return false;

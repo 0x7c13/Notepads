@@ -321,6 +321,8 @@ internal static class ShellWorkflowTests
             Check(longEditor.GetText() == longQuery && !longEditor.IsModified,
                 "An outbound browser failure must preserve document content and clean state.");
             Selection(longEditor, 0, 2001, "An outbound browser failure must preserve selection");
+            TestLauncher.Reset();
+            await CheckRectangularWebSearchAsync(host);
         }
         finally
         {
@@ -328,6 +330,68 @@ internal static class ShellWorkflowTests
             ApplicationPreferences.SetSearchSelection(engine, template);
         }
         log.AppendLine("PASS: shell/web-search selection admission, direct URLs, bounded template/query expansion, query escaping and failure preservation use the outbound launcher boundary.");
+    }
+
+    private static async Task CheckRectangularWebSearchAsync(FeatureTestHost host)
+    {
+        var text = string.Join("\r", Enumerable.Range(0, 384).Select(i => $"row{i:D3}"));
+        var editor = await OpenAsync(host, "web-rectangle.txt", Encoding.UTF8.GetBytes(text));
+        var core = editor.TestNativeCore;
+        var native = core.TestFeatureNative;
+        native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+        native.RectangularSelectionAnchor = native.Length;
+        native.RectangularSelectionCaret = 0;
+        Check(native.Selections == 384, "The reverse rectangle must span all display rows.");
+        var expected = core.GetSelectedText().Trim();
+        Check(expected.Length > 2000 && await core.ReadWebSearchTextAsync() == expected[..2000],
+            "Paged web search preserves reverse rectangle order and separators across the query limit.");
+
+        // Multiple islands on a bidi row may arrive out of logical order.
+        // Swap two ranges explicitly so the fallback is independent of fonts.
+        var row = native.Selections - 3;
+        var anchor = native.GetSelectionNAnchor(row);
+        var caret = native.GetSelectionNCaret(row);
+        native.SetSelectionNAnchor(row, native.GetSelectionNAnchor(row + 1));
+        native.SetSelectionNCaret(row, native.GetSelectionNCaret(row + 1));
+        native.SetSelectionNAnchor(row + 1, anchor);
+        native.SetSelectionNCaret(row + 1, caret);
+        Check(await core.ReadWebSearchTextAsync() == expected[..2000],
+            "Out-of-order rectangle ranges use native clipboard order.");
+
+        native.RectangularSelectionCaret = 0;
+        var deadline = TimeSpan.FromSeconds(30);
+        var first = core.ReadWebSearchTextAsync();
+        Check(!first.IsCompleted, "A pending selection read can be superseded by another Ctrl+E.");
+        var latest = core.SearchInWebAsync();
+        await Task.WhenAll(first, latest).WaitAsync(deadline);
+        Check(await first == null && TestLauncher.Requests.Count == 1,
+            "The pending read yields no query and only the latest overlapping web search launches.");
+        TestLauncher.Reset();
+        var pending = core.SearchInWebAsync();
+        Check(!pending.IsCompleted, "A large rectangle yields before reading all the selected rows.");
+        native.RectangularSelectionCaret = 1;
+        await pending.WaitAsync(deadline);
+        Check(TestLauncher.Requests.Count == 0 && native.Selections == 384 && !editor.IsModified,
+            "Moving a rectangle corner without changing the row count revokes the outbound command.");
+        var prior = core.TextWrapping;
+        var read = core.ReadWebSearchTextAsync();
+        try
+        {
+            Check(!read.IsCompleted, "Reading the rectangle must cross page boundaries.");
+            core.TextWrapping = prior == Windows.UI.Xaml.TextWrapping.Wrap ?
+                Windows.UI.Xaml.TextWrapping.NoWrap : Windows.UI.Xaml.TextWrapping.Wrap;
+            Check(await read.WaitAsync(deadline) == null, "A wrap change cannot mix separators from two different layouts.");
+        }
+        finally { core.TextWrapping = prior; }
+        var margin = native.GetMarginWidthN(0);
+        var beforeResize = core.ReadWebSearchTextAsync();
+        try
+        {
+            Check(!beforeResize.IsCompleted, "The margin must change between pages.");
+            native.SetMarginWidthN(0, margin + 10);
+            Check(await beforeResize.WaitAsync(deadline) == null, "Changing the text area invalidates a rectangle read.");
+        }
+        finally { native.SetMarginWidthN(0, margin); }
     }
 
     internal static async Task RunPrintingAsync(StringBuilder log)

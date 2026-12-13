@@ -1082,6 +1082,12 @@ void CheckDetectionAndValidation(Environment &env) {
     for (const auto text : {u8"אבג", u8"مرحبا", u8"١٢٣", u8"x\u200fy", u8"\u2066abc\u2069", u8"\U0001e900", u8"\U0001ee00"})
         Require(DirectWriteParagraph::NeedsLayout(Bytes(text)), "RTL text and direction controls require paragraph layout: " + Bytes(text));
     Require(DirectWriteParagraph::NeedsLayout(std::string(513, 'x') + Bytes(u8"א")), "RTL detection scans beyond the first chunk");
+    for (size_t tail = 0; tail < 8; ++tail) {
+        const auto prefix = std::string(65536, 'x') + '\0' + Bytes(u8"中") + std::string(256 + tail, 'a');
+        Require(!DirectWriteParagraph::NeedsLayout(prefix), "ASCII runs around LTR scalars do not require shaping");
+        Require(DirectWriteParagraph::NeedsLayout(prefix + Bytes(u8"\u2067")), "Do not skip an isolate after an ASCII run");
+        Require(DirectWriteParagraph::NeedsLayout(Bytes(u8"א") + prefix), "Keep pending Unicode types across an ASCII run");
+    }
 
     for (const float width : {0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
         DirectWriteParagraph paragraph(env.factory.Get(), "abc", env.format.Get(), {}, {}, Options(false, ParagraphWrap::None, width));

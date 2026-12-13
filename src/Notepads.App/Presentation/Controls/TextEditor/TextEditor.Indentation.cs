@@ -28,10 +28,11 @@ public sealed partial class TextEditor
     public Task ConvertIndentationAsync(bool useTabs)
     {
         // Reject before RunDocumentOperationAsync can cancel an existing search.
-        if (!CanExecuteSourceCommand || !CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return Task.CompletedTask;
+        if (!CanExecuteSourceCommand || !CanChangeIndentation || useTabs && DocumentLanguage.Id == "yaml" ||
+            ReplacementBusy() || !CanConvertIndentation) return Task.CompletedTask;
         return RunDocumentOperationAsync(async cancellation =>
         {
-            if (!CanExecuteSourceCommand || !CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return;
+            if (!CanExecuteSourceCommand || ReplacementBusy() || !CanConvertIndentation || useTabs && DocumentLanguage.Id == "yaml") return;
             await TextEditorCore.ConvertIndentationAsync(useTabs, DocumentOwnerId, cancellation);
         });
     }

@@ -17,12 +17,14 @@ public sealed partial class TextEditor
     internal async Task TransformSelectedLinesAsync(SelectedLineOperation operation)
     {
         using var request = new CancellationTokenSource();
-        if (!CanExecuteSourceCommand || !CanChangeIndentation || !TextEditorCore.TryBeginLineTransformation(request)) return;
+        // A replacement may be queued before its native read lease starts.
+        if (!CanExecuteSourceCommand || !CanChangeIndentation || ReplacementBusy() ||
+            !TextEditorCore.TryBeginLineTransformation(request)) return;
         try
         {
             await RunDocumentOperationAsync(async cancellation =>
             {
-                if (!CanExecuteSourceCommand || !CanChangeIndentation) return;
+                if (!CanExecuteSourceCommand || !CanChangeIndentation || ReplacementBusy()) return;
                 if (!await TextEditorCore.TransformSelectedLinesAsync(operation, cancellation) && CanExecuteSourceCommand)
                     NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_LineLimit"), 3000);
             }, request.Token);

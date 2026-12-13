@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>El reemplazo contiene texto no válido.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>La búsqueda tardó demasiado. Prueba una expresión más sencilla.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>La búsqueda o el reemplazo superó los recursos disponibles.</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Espera a que termine el reemplazo y vuelve a intentarlo.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>No se pudo completar la búsqueda o el reemplazo.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>El índice de la sesión estaba dañado. Se restauró su copia de seguridad verificada.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>No se pudo recuperar la última sesión. Se abrió un punto de recuperación anterior; puede que falten cambios recientes y cierres de pestañas.</value></data>

@@ -5,6 +5,7 @@
 
 #include "pch.h"
 #include "NativeRegex.h"
+#include "NativeEditorState.h"
 #include "Helpers.h"
 #include "RegexReplacement.h"
 #include <list>
@@ -225,6 +226,38 @@ namespace WinUIEditor
 		auto status = Interruption();
 		if (status != Status::Found) throw RegexFailure{status};
 	}
+	// Skip entire blocks without an endpoint. A block continuing an
+	// adjacent run never contains a gap, so collapsing it to one edit also
+	// preserves the affinity of a selection starting in the previous block.
+	void RemapLiteralSelection(Scintilla::Internal::Document const &document, Scintilla::Internal::Selection &selection,
+		Scintilla::Internal::ReplacementBounds const &bounds, RegexJob const &job)
+	{
+		Scintilla::Internal::CaseFolderUnicode folder;
+		Scintilla::Internal::ReplacementSelection mapped(selection, true);
+		for (const auto &range : bounds.viewport) {
+			job.Check();
+			const auto width = range.oldEnd - range.oldStart;
+			if (!mapped.NeedsReplay(range.oldEnd) || width > bounds.viewportBytes) {
+				mapped.Replace(range.oldStart, width, range.newEnd - range.newStart);
+				continue;
+			}
+			Sci::Position cursor = range.oldStart, length = 0;
+			while (cursor < range.oldEnd) {
+				job.Check();
+				const auto [found, next] = bounds.viewportSearch->Next(document, cursor, 0, length, folder);
+				if (found < 0) {
+					if (next <= cursor || next >= range.oldEnd) throw RegexFailure{Status::Failed};
+					cursor = next;
+					continue;
+				}
+				if (length <= 0 || found + length > range.oldEnd) throw RegexFailure{Status::Failed};
+				mapped.Replace(found, length, bounds.insertedBytes);
+				cursor = found + length;
+			}
+		}
+		mapped.Finish();
+	}
+
 	// Keep original word boundaries. Delay construction of a second document
 	// until we know this is not a bounded incremental transaction.
 	winrt::WinUIEditor::EditorSearchResult ReplaceAllLiteral(Scintilla::Internal::Document const &document, SplitText source,
@@ -240,8 +273,17 @@ namespace WinUIEditor
 		const auto flags = (request.matchCase ? Scintilla::FindOption::MatchCase : Scintilla::FindOption::None) |
 			(request.wholeWord ? Scintilla::FindOption::WholeWord : Scintilla::FindOption::None);
 		Scintilla::Internal::CaseFolderUnicode folder;
-		Scintilla::Internal::LiteralSearch search(winrt::to_string(request.pattern), flags, folder, false);
-		bounds.sameLength = request.matchCase && replacement.size() == search.pattern.bytes.size();
+		auto search = std::make_shared<Scintilla::Internal::LiteralSearch>(winrt::to_string(request.pattern), flags, folder, false);
+		bounds.sameLength = request.matchCase && replacement.size() == search->pattern.bytes.size();
+		// Exact, equally sized ASCII runs cannot change UTF-8 decoding,
+		// even beside malformed bytes. Exclude CR and LF to preserve pairing.
+		const auto plain = [](std::string_view value) {
+			return std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+				return ch < 0x80 && ch != '\r' && ch != '\n';
+			});
+		};
+		bounds.preservesIndexes = bounds.sameLength && plain(search->pattern.bytes) && plain(replacement);
+		bounds.insertedBytes = static_cast<Sci::Position>(replacement.size());
 		Scintilla::Internal::SelectionPosition top(bounds.originalTop);
 		Scintilla::Internal::ReplacementSelection mapped(selection);
 		Sci::Position cursor = 0, length = 0;
@@ -257,6 +299,11 @@ namespace WinUIEditor
 		// just the edit count, for large rectangles and multi-caret edits.
 		const size_t callbacks = std::min<size_t>(32 + std::min<size_t>(96, bytes / 8192) + std::min<size_t>(128, bytes / 65536),
 			Scintilla::Internal::InlineEdits::selectionBudget / std::max<size_t>(1, selection.Count()));
+		// On large files a few more short, width-preserving edits are cheaper
+		// than a full second buffer. Keep a fixed ceiling even on giant inputs.
+		const size_t extra = bounds.preservesIndexes && selection.Count() == 1 && !selection.IsRectangular() &&
+			replacement.size() <= 16 && bytes > 8 * 1024 * 1024 ?
+			std::min<size_t>(256, (bytes - 8 * 1024 * 1024) / 32768) : 0;
 		constexpr size_t byteBudget = 128 * 1024;
 		auto stream = [&](int64_t start, int64_t end) {
 			EmitRange(source, emitted, start, job, emit);
@@ -275,7 +322,7 @@ namespace WinUIEditor
 		while (cursor < source.Length())
 		{
 			job.Check();
-			const auto [found, next] = search.Next(document, cursor, 0, length, folder);
+			const auto [found, next] = search->Next(document, cursor, 0, length, folder);
 			if (found < 0) {
 				cursor = next;
 				continue;
@@ -285,11 +332,23 @@ namespace WinUIEditor
 			delta += static_cast<int64_t>(replacement.size()) - length;
 			if (source.Length() + delta > INT32_MAX) throw RegexFailure{Status::ResourceLimit};
 			const auto inserted = static_cast<Sci::Position>(replacement.size());
-			bounds.Add({static_cast<uint32_t>(found), static_cast<uint32_t>(found + length),
-				static_cast<uint32_t>(position), static_cast<uint32_t>(position + inserted)});
+			const Scintilla::Internal::ReplacementBounds::Span span{static_cast<uint32_t>(found), static_cast<uint32_t>(found + length),
+				static_cast<uint32_t>(position), static_cast<uint32_t>(position + inserted)};
+			bounds.Add(span);
+			auto &ranges = bounds.viewport;
+			// Do not merge a gap into a continuation of a dense run. At most
+			// one such extra split can follow each size-based split.
+			const bool continuation = ranges.size() > 1 && ranges[ranges.size() - 2].oldEnd == ranges.back().oldStart;
+			if (ranges.empty() || span.oldEnd - ranges.back().oldStart > bounds.viewportBytes ||
+				(continuation && span.oldStart != ranges.back().oldEnd)) {
+				ranges.push_back(span);
+			} else {
+				ranges.back().oldEnd = span.oldEnd;
+				ranges.back().newEnd = span.newEnd;
+			}
 			if (!streaming) {
 				changed += static_cast<size_t>(length) + replacement.size();
-				if (changed > byteBudget || plan.edits.size() >= callbacks ||
+				if (changed > byteBudget || plan.edits.size() >= callbacks + extra ||
 					(plan.edits.size() >= 32 && changed > bytes / 8)) beginStream();
 			}
 			if (streaming) stream(found, found + length);
@@ -309,9 +368,22 @@ namespace WinUIEditor
 		}
 		if (!result.MatchCount) return result;
 		mapped.Finish();
+		// Retain the compiled matcher for a new selection made during preparation.
+		// It is also used to project a newer viewport before the swap.
+		bounds.viewportSearch = search;
 		bounds.mappedTop = top.Position();
+		const auto retained = static_cast<uint64_t>(document.UndoCurrent());
+		// Even a small inline batch can exhaust the remaining transfer budget.
+		// Only rebuild the document if compact history can merge some edits.
+		const auto inlineActions = plan.edits.size() * (replacement.empty() ? 1u : 2u);
+		const bool needsCompaction = !streaming && retained < MaximumEditorStateActions &&
+			inlineActions > MaximumEditorStateActions - retained;
+		if (needsCompaction)
+			bounds.LimitActions(static_cast<size_t>(MaximumEditorStateActions - retained));
+		if (!streaming && (plan.edits.size() > callbacks || needsCompaction) && bounds.spans.size() < plan.edits.size())
+			beginStream();
 		if (!streaming) {
-			const uint64_t branch = document.CanRedo() ? document.UndoMemoryUsage(true) : 0;
+			const uint64_t branch = document.InlineHistoryBytes(plan);
 			if (!HasMemoryHeadroom(branch + changed + 1024 * 1024)) throw RegexFailure{Status::ResourceLimit};
 			if (document.PrepareInlineEdits(plan, [&]() {
 				job.Check();
@@ -320,6 +392,8 @@ namespace WinUIEditor
 			beginStream();
 		}
 		EmitRange(source, emitted, source.Length(), job, emit);
+		if (!needsCompaction && retained < MaximumEditorStateActions)
+			bounds.LimitActions(static_cast<size_t>(MaximumEditorStateActions - retained));
 		return result;
 	}
 

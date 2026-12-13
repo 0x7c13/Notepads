@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Notepads.Infrastructure.Shell;
+using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Theming;
 using Notepads.Presentation.Workspace;
 using Windows.Graphics.Printing;
@@ -28,7 +29,8 @@ public sealed partial class NotepadsMainPage
         MenuCreateNewButton.Click += async (sender, args) => await CreateNewTextEditorAsync();
         MenuCreateNewWindowButton.Click += async (sender, args) => await OpenNewAppInstanceAsync();
         MenuOpenFileButton.Click += async (sender, args) => await OpenNewFilesAsync();
-        MenuSaveButton.Click += async (sender, args) => await SaveAsync(NotepadsCore.GetSelectedReadyEditor(), saveAs: false);
+        MenuSaveButton.Click += async (sender, args) => await SaveAsync(NotepadsCore.GetSelectedReadyEditor(),
+            saveAs: false, ignoreUnmodifiedDocument: true);
         MenuSaveAsButton.Click += async (sender, args) => await SaveAsync(NotepadsCore.GetSelectedReadyEditor(), saveAs: true);
         MenuSaveAllButton.Click += async (sender, args) => await SaveAllAsync(NotepadsCore.GetTabs());
         MenuFindButton.Click += (sender, args) => NotepadsCore.GetSelectedReadyEditor()?.ShowFindAndReplaceControl(showReplaceBar: false);
@@ -58,28 +60,12 @@ public sealed partial class NotepadsMainPage
     private void MainMenuButtonFlyout_Opening(object sender, object e)
     {
         var selectedTextEditor = NotepadsCore.GetSelectedReadyEditor();
-
-        if (selectedTextEditor == null)
-        {
-            MenuSaveButton.IsEnabled = false;
-            MenuSaveAsButton.IsEnabled = false;
-            MenuFindButton.IsEnabled = false;
-            MenuReplaceButton.IsEnabled = false;
-        }
-        else if (selectedTextEditor.IsEditorEnabled() == false)
-        {
-            MenuSaveButton.IsEnabled = selectedTextEditor.IsModified;
-            MenuSaveAsButton.IsEnabled = true;
-            MenuFindButton.IsEnabled = false;
-            MenuReplaceButton.IsEnabled = false;
-        }
-        else
-        {
-            MenuSaveButton.IsEnabled = selectedTextEditor.IsModified;
-            MenuSaveAsButton.IsEnabled = true;
-            MenuFindButton.IsEnabled = true;
-            MenuReplaceButton.IsEnabled = true;
-        }
+        // Match Ctrl+S while a clean editor has an admitted, unpublished edit.
+        // Menu projection must not allocate a waiter or mark the tab dirty.
+        static bool OffersSave(ITextEditor editor) => editor.IsModified || editor is TextEditor { HasPendingReplacement: true };
+        MenuSaveButton.IsEnabled = selectedTextEditor != null && OffersSave(selectedTextEditor);
+        MenuSaveAsButton.IsEnabled = selectedTextEditor != null;
+        MenuFindButton.IsEnabled = MenuReplaceButton.IsEnabled = selectedTextEditor?.IsEditorEnabled() == true;
 
         MenuFullScreenButton.Text = _resourceLoader.GetString(
             ApplicationView.GetForCurrentView().IsFullScreenMode
@@ -89,7 +75,7 @@ public sealed partial class NotepadsMainPage
             ApplicationView.GetForCurrentView().ViewMode == ApplicationViewMode.CompactOverlay
                 ? "App_ExitCompactOverlayMode_Text"
                 : "App_EnterCompactOverlayMode_Text");
-        MenuSaveAllButton.IsEnabled = NotepadsCore.HasTabsRequiringSave();
+        MenuSaveAllButton.IsEnabled = NotepadsCore.GetTabs().Any(tab => tab.ReadyEditor is not { } ready || OffersSave(ready));
         MenuPrintButton.IsEnabled = PrintManager.IsSupported() && selectedTextEditor != null && !selectedTextEditor.IsDocumentEmpty;
         MenuPrintAllButton.IsEnabled = PrintManager.IsSupported() && NotepadsCore.HasPrintableTabs();
     }

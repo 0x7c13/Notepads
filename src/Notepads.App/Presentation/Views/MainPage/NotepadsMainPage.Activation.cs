@@ -64,11 +64,10 @@ public sealed partial class NotepadsMainPage
 
     private async Task<bool> CanContinueAfterCloseAsync()
     {
-        while (!_viewClosed && _isAppClosing)
+        while (!_viewClosed && _windowCloseDecision is { Task.IsCompleted: false } decision)
         {
-            if (_windowCloseDecision == null ||
-                !await _windowCloseDecision.Task.WaitAsync(_activationLifetime.Token)) return false;
+            if (!await decision.Task.WaitAsync(_activationLifetime.Token)) return false;
         }
-        return !_viewClosed;
+        return !_viewClosed && !_isAppClosing;
     }
 }

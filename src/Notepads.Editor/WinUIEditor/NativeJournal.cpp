@@ -55,22 +55,22 @@ namespace WinUIEditor
 			Put(bytes, 24, length, 8);
 			return bytes;
 		}
-		std::vector<uint8_t> Frame(
+		void AppendFrame(std::vector<uint8_t> &bytes,
 			JournalFrameKind kind, uint64_t sequence, uint64_t position, uint64_t length, uint64_t documentLength, std::string_view text)
 		{
 			if (text.size() > ChunkLength)
 				winrt::throw_hresult(E_INVALIDARG);
-			std::vector<uint8_t> bytes(FrameLength + text.size());
-			Put(bytes, 0, FrameMagic, 4);
-			Put(bytes, 4, static_cast<uint32_t>(kind), 4);
-			Put(bytes, 8, sequence, 8);
-			Put(bytes, 16, text.size(), 4);
-			Put(bytes, 24, position, 8);
-			Put(bytes, 32, length, 8);
-			Put(bytes, 40, documentLength, 8);
+			const auto start = bytes.size();
+			bytes.resize(start + FrameLength + text.size());
+			Put(bytes, start, FrameMagic, 4);
+			Put(bytes, start + 4, static_cast<uint32_t>(kind), 4);
+			Put(bytes, start + 8, sequence, 8);
+			Put(bytes, start + 16, text.size(), 4);
+			Put(bytes, start + 24, position, 8);
+			Put(bytes, start + 32, length, 8);
+			Put(bytes, start + 40, documentLength, 8);
 			if (!text.empty())
-				memcpy(bytes.data() + FrameLength, text.data(), text.size());
-			return bytes;
+				memcpy(bytes.data() + start + FrameLength, text.data(), text.size());
 		}
 		void WriteAll(HANDLE file, std::vector<uint8_t> const &bytes)
 		{
@@ -402,7 +402,9 @@ namespace WinUIEditor
 	void NativeJournalFile::Append(
 		JournalFrameKind kind, uint64_t sequence, uint64_t position, uint64_t length, uint64_t documentLength, std::string_view bytes)
 	{
-		Queue({Frame(kind, sequence, position, length, documentLength, bytes), sequence, documentLength,
+		std::vector<uint8_t> frame;
+		AppendFrame(frame, kind, sequence, position, length, documentLength, bytes);
+		Queue({std::move(frame), sequence, documentLength,
 			kind == JournalFrameKind::Commit || kind == JournalFrameKind::Abort});
 	}
 
@@ -413,12 +415,97 @@ namespace WinUIEditor
 			_failure = error;
 		_changed.notify_all();
 	}
-	void NativeJournalFile::AppendCancellable(JournalFrameKind kind, uint64_t sequence, uint64_t position,
-		uint64_t length, uint64_t documentLength, std::string_view bytes, std::function<void()> const &check)
+	// Batch only the interior of one operation. Begin and each Commit/Abort
+	// keep separate queue entries and published prefixes keep their own hash.
+	class NativeJournalFile::FrameBatch
 	{
-		Queue({Frame(kind, sequence, position, length, documentLength, bytes), sequence, documentLength,
-			kind == JournalFrameKind::Commit || kind == JournalFrameKind::Abort}, check);
-	}
+		NativeJournalFile &file;
+		const uint64_t sequence;
+		const std::function<void()> check;
+		std::vector<uint8_t> pending;
+		size_t historyStart{}, historyRemoved{}, historyInserted{};
+		void Submit()
+		{
+			file.Queue({std::move(pending), sequence}, check);
+			pending.clear();
+		}
+	  public:
+		FrameBatch(NativeJournalFile &file_, uint64_t sequence_, const std::function<void()> &check_ = {}) :
+			file(file_), sequence(sequence_), check(check_)
+		{
+			// Once Begin is queued the caller can abort even if the next
+			// allocation fails or cancellation drops the remaining local frames.
+			AppendFrame(pending, JournalFrameKind::Begin, sequence, 0, 0, 0, {});
+			Submit();
+		}
+		void Append(JournalFrameKind kind, uint64_t position, uint64_t length, std::string_view bytes = {})
+		{
+			if (check) check();
+			// A batch, including its last header, never exceeds the largest
+			// existing single-frame write. Never split a frame across batches.
+			if (pending.size() + bytes.size() > ChunkLength) Submit();
+			AppendFrame(pending, kind, sequence, position, length, 0, bytes);
+		}
+		void AppendRange(Scintilla::Internal::SplitView text, size_t source, size_t start, uint64_t removed, size_t inserted)
+		{
+			if (removed)
+				Append(JournalFrameKind::Delete, start, removed);
+			while (inserted)
+			{
+				const auto available = source < text.length1 ? text.length1 - source : inserted;
+				const auto count = std::min({ChunkLength, available, inserted});
+				const char *bytes = source < text.length1 ? text.segment1 + source : text.segment2 + source;
+				Append(JournalFrameKind::Insert, start, count, {bytes, count});
+				inserted -= count;
+				source += count;
+				start += count;
+			}
+		}
+		// Keep one pending replacement in current document coordinates. Only
+		// read its bytes when emitting frames, never retain a view across edits.
+		void AddHistoryEdit(const Scintilla::Internal::Document &document, size_t position, size_t removed, size_t inserted)
+		{
+			if (historyRemoved || historyInserted)
+			{
+				const size_t end = historyStart + historyInserted;
+				const size_t editEnd = position + removed;
+				// A replacement already needs both frame types, so bridging a
+				// short gap costs less than another header. Keep sparse edits sparse.
+				const size_t gap = historyRemoved && historyInserted ? FrameLength - 1 : 0;
+				if (position <= end + gap && historyStart <= editEnd + gap)
+				{
+					const size_t start = std::min(historyStart, position);
+					const size_t covered = std::max(end, editEnd) - start;
+					historyRemoved += covered - historyInserted;
+					historyInserted = covered - removed + inserted;
+					historyStart = start;
+					return;
+				}
+				// This notification follows the edit. A disjoint edit to the
+				// left shifted the source bytes, but not their replay position.
+				const size_t source = position < historyStart ? historyStart - removed + inserted : historyStart;
+				AppendRange(document.AllView(), source, historyStart, historyRemoved, historyInserted);
+			}
+			historyStart = position;
+			historyRemoved = removed;
+			historyInserted = inserted;
+		}
+		void FinishHistory(const Scintilla::Internal::Document &document)
+		{
+			AppendRange(document.AllView(), historyStart, historyStart, historyRemoved, historyInserted);
+			Finish();
+		}
+		void Finish()
+		{
+			if (!pending.empty()) Submit();
+		}
+		void FinishPreparation()
+		{
+			// Only replacement preparation on the worker waits for disk I/O.
+			Finish();
+			file.WaitForQueueDrain(check);
+		}
+	};
 	void NativeJournalFile::WaitForQueueDrain(std::function<void()> const &check)
 	{
 		std::unique_lock guard(_mutex);
@@ -685,46 +772,63 @@ namespace WinUIEditor
 	void NativeDocumentJournal::StageInline(const Scintilla::Internal::InlineEdits &plan, std::function<void()> const &check)
 	{
 		_replacementNewLength = plan.finalLength;
-		_file->AppendCancellable(JournalFrameKind::Begin, _replacementSequence, 0, 0, 0, {}, check);
+		NativeJournalFile::FrameBatch batch(*_file, _replacementSequence, check);
 		_replacementStaged = true;
 		for (const auto &edit : plan.edits) {
-			check();
-			_file->AppendCancellable(JournalFrameKind::Delete, _replacementSequence, edit.position, edit.removed.size(), 0, {}, check);
+			batch.Append(JournalFrameKind::Delete, edit.position, edit.removed.size());
 			for (size_t offset = 0; offset < plan.replacement.size();) {
 				const auto count = std::min(size_t{ChunkLength}, plan.replacement.size() - offset);
-				_file->AppendCancellable(JournalFrameKind::Insert, _replacementSequence, edit.position + offset, count, 0,
-					{plan.replacement.data() + offset, count}, check);
+				batch.Append(JournalFrameKind::Insert, edit.position + offset, count, {plan.replacement.data() + offset, count});
 				offset += count;
 			}
 		}
-		_file->WaitForQueueDrain(check);
+		batch.FinishPreparation();
 	}
 	void NativeDocumentJournal::StageReplacement(Scintilla::Internal::SplitView text, std::function<void()> const &check,
 		const Scintilla::Internal::ReplacementBounds *bounds)
 	{
 		_replacementNewLength = text.length;
-		_file->AppendCancellable(JournalFrameKind::Begin, _replacementSequence, 0, 0, 0, {}, check);
+		NativeJournalFile::FrameBatch batch(*_file, _replacementSequence, check);
 		_replacementStaged = true;
 		auto stage = [&](size_t start, uint64_t removed, size_t end) {
-			check();
-			if (removed)
-				_file->AppendCancellable(JournalFrameKind::Delete, _replacementSequence, start, removed, 0, {}, check);
-			for (size_t offset = start; offset < end;)
-			{
-				const auto segmentEnd = offset < text.length1 ? std::min(end, text.length1) : end;
-				const auto count = std::min(size_t{ChunkLength}, segmentEnd - offset);
-				const char *bytes = offset < text.length1 ? text.segment1 + offset : text.segment2 + offset;
-				_file->AppendCancellable(JournalFrameKind::Insert, _replacementSequence, offset, count, 0, {bytes, count}, check);
-				offset += count;
-			}
+			batch.AppendRange(text, start, start, removed, end - start);
 		};
 		if (bounds) {
-			for (const auto &span : bounds->spans)
-				stage(span.newStart, span.oldEnd - span.oldStart, span.newEnd);
+			// Recovery stores only the new bytes. Coalesce nearby undo ranges
+			// here when the gap costs less than the saved journal headers.
+			for (size_t i = 0; i < bounds->spans.size();) {
+				auto run = bounds->spans[i++];
+				const auto bytes = [](const auto &range) {
+					const size_t inserted = range.newEnd - range.newStart;
+					const auto frames = (range.oldStart != range.oldEnd) + (inserted + ChunkLength - 1) / ChunkLength;
+					return inserted + frames * FrameLength;
+				};
+				// A group of deletes can pay for an insert frame even if
+				// the first two deletes alone cannot. Bound speculative work.
+				size_t separate = bytes(run);
+				size_t lastCheck = i;
+				for (size_t j = i; j < bounds->spans.size() && j - i < FrameLength; ++j) {
+					const auto &next = bounds->spans[j];
+					if (next.oldStart - bounds->spans[j - 1].oldEnd >= 2 * FrameLength) break;
+					separate += bytes(next);
+					const Scintilla::Internal::ReplacementBounds::Span merged{
+						run.oldStart, next.oldEnd, run.newStart, next.newEnd};
+					if (bytes(merged) > separate) continue;
+					run = merged;
+					i = j + 1;
+					separate = bytes(run);
+					// Coalescing can advance over an exact 4096-frame boundary.
+					if (i - lastCheck >= 4096) {
+						check();
+						lastCheck = i;
+					}
+				}
+				stage(run.newStart, run.oldEnd - run.oldStart, run.newEnd);
+			}
 		} else {
 			stage(0, _replacementOldLength, text.length);
 		}
-		_file->WaitForQueueDrain(check);
+		batch.FinishPreparation();
 	}
 	void NativeDocumentJournal::AbortReplacementOnWorker() noexcept
 	{
@@ -769,6 +873,7 @@ namespace WinUIEditor
 	{
 		if (!_operation || !_document || _preparingReplacement)
 			return;
+		auto batch = std::move(_historyBatch);
 		if (_sequence == UINT64_MAX)
 		{
 			_file->RecordFailure(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
@@ -778,6 +883,7 @@ namespace WinUIEditor
 		++_sequence;
 		try
 		{
+			if (batch) batch->FinishHistory(*_document);
 			_file->Append(JournalFrameKind::Commit, _sequence, 0, 0, _document->Length());
 		}
 		catch (...)
@@ -786,9 +892,11 @@ namespace WinUIEditor
 		}
 		_operation = false;
 	}
-	void NativeDocumentJournal::NotifyGroupCompleted(Scintilla::Internal::Document *, void *) noexcept
+	void NativeDocumentJournal::NotifyGroupCompleted(Scintilla::Internal::Document *document, void *) noexcept
 	{
-		if (_preparingReplacement) return;
+		// A peer can end an empty undo group during a tentative deletion.
+		// Only the outer publication can commit the observing journal.
+		if (_preparingReplacement || document->ReplacementUndoStart() >= 0) return;
 		CompleteEdit();
 	}
 	void NativeDocumentJournal::NotifyTransactionAborted(Scintilla::Internal::Document *, void *) noexcept
@@ -796,8 +904,10 @@ namespace WinUIEditor
 		if (_preparingReplacement) return;
 		if (!_operation)
 			return;
+		auto batch = std::move(_historyBatch);
 		try
 		{
+			if (batch) batch->Finish();
 			_file->Append(JournalFrameKind::Abort, _sequence, 0, 0, _document->Length());
 		}
 		catch (...)
@@ -824,10 +934,17 @@ namespace WinUIEditor
 		{
 			if (!_operation)
 			{
-				_file->Append(JournalFrameKind::Begin, _sequence + 1, 0, 0, 0);
+				if (FlagSet(modification.modificationType, ModificationFlags::MultiStepUndoRedo))
+					_historyBatch = std::make_unique<NativeJournalFile::FrameBatch>(*_file, _sequence + 1);
+				else
+					_file->Append(JournalFrameKind::Begin, _sequence + 1, 0, 0, 0);
 				_operation = true;
 			}
-			if (FlagSet(modification.modificationType, ModificationFlags::DeleteText))
+			const bool deleting = FlagSet(modification.modificationType, ModificationFlags::DeleteText);
+			if (_historyBatch)
+				_historyBatch->AddHistoryEdit(*document, modification.position,
+					deleting ? modification.length : 0, deleting ? 0 : modification.length);
+			else if (deleting)
 				_file->Append(JournalFrameKind::Delete, _sequence + 1, modification.position, modification.length, 0);
 			else
 			{
@@ -847,7 +964,7 @@ namespace WinUIEditor
 		}
 		const bool undoRedo = FlagSet(modification.modificationType, ModificationFlags::Undo | ModificationFlags::Redo);
 		if (undoRedo ? FlagSet(modification.modificationType, ModificationFlags::LastStepInUndoRedo)
-					 : document->UndoSequenceDepth() == 0 && !document->InAtomicReplacement())
+					 : document->UndoSequenceDepth() == 0 && document->ReplacementUndoStart() < 0)
 			CompleteEdit();
 	}
 } // namespace WinUIEditor

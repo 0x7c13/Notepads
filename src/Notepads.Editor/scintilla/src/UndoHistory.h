@@ -40,6 +40,9 @@ public:
 
 	// For testing
 	[[nodiscard]] size_t SizeInBytes() const noexcept;
+	[[nodiscard]] bool NeedsGrowth(size_t count, size_t value) const noexcept {
+		return value > element.maxValue || count > bytes.capacity() / element.size;
+	}
 	void CopyFrom(const ScaledVector &other, size_t count, const std::function<void()> &check);
 	[[nodiscard]] size_t PrefixBytes(size_t count) const noexcept { return count * element.size; }
 };
@@ -83,6 +86,7 @@ public:
 	[[nodiscard]] const char *TextAt(size_t position) const noexcept;
 	void CopyFrom(const ScrapStack &other, const std::function<void()> &check, size_t extraBytes);
 	[[nodiscard]] size_t MemoryUsage() const noexcept { return stack.size(); }
+	[[nodiscard]] bool NeedsGrowth(size_t extra) const noexcept { return extra > stack.capacity() - current; }
 };
 
 constexpr int coalesceFlag = 0x100;
@@ -113,6 +117,12 @@ public:
 		size_t payload;
 		bool coalesce;
 	};
+	[[nodiscard]] bool PrepareAppendOffThread(size_t extra, size_t addedActions, size_t position, size_t length) const noexcept {
+		const size_t count = currentAction + addedActions;
+		return CanRedo() || (scraps->CurrentOffset() > 256 * 1024 && scraps->NeedsGrowth(extra)) ||
+			(currentAction > 32768 && (count > actions.types.capacity() ||
+				actions.positions.NeedsGrowth(count, position) || actions.lengths.NeedsGrowth(count, length)));
+	}
 	[[nodiscard]] AppendMark MarkAppend() const noexcept;
 	void RollBackAppend(AppendMark mark) noexcept;
 

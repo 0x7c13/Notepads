@@ -195,9 +195,11 @@ public sealed partial class NotepadsMainPage
         return file;
     }
 
-    private async Task SaveInternalAsync(ITextEditor textEditor, StorageFile file, bool rebuildOpenRecentItems, DocumentFileVersion? pickedFileVersion, CancellationToken cancellation, Guid? verificationId)
+    private async Task SaveInternalAsync(ITextEditor textEditor, StorageFile file, bool rebuildOpenRecentItems,
+        DocumentFileVersion? pickedFileVersion, CancellationToken cancellation, Guid? verificationId, Func<bool> replacementCurrent)
     {
-        var committedFile = await NotepadsCore.SaveContentToFileAndUpdateEditorStateAsync(textEditor, file, pickedFileVersion, cancellation, verificationId);
+        var committedFile = await NotepadsCore.SaveContentToFileAndUpdateEditorStateAsync(textEditor, file, pickedFileVersion,
+            cancellation, verificationId, replacementCurrent);
         var success = MRUService.TryAdd(committedFile);
         if (success && rebuildOpenRecentItems)
         {
@@ -207,6 +209,9 @@ public sealed partial class NotepadsMainPage
 
     partial void OnPickedVersionCaptured(StorageFile file);
 
+    private TaskCompletionSource _replacementSaveAdmissions;
+    private int _waitingReplacementSaves;
+
     private async Task<bool> SaveAsync(ITextEditor textEditor, bool saveAs, bool ignoreUnmodifiedDocument = false,
         bool rebuildOpenRecentItems = true, bool allowWhileClosing = false, bool allowWhileTabClosing = false)
     {
@@ -214,13 +219,35 @@ public sealed partial class NotepadsMainPage
 
         StorageFile file = null;
         var cancellation = NotepadsCore.GetTab(textEditor).SaveToken;
+        var waitingForAdmission = false;
+        void ReleaseAdmission()
+        {
+            if (!waitingForAdmission) return;
+            waitingForAdmission = false;
+            if (--_waitingReplacementSaves == 0)
+            {
+                _replacementSaveAdmissions.SetResult();
+                _replacementSaveAdmissions = null;
+            }
+        }
 
         try
         {
             var binding = textEditor.EditingFile;
+            var replacementCurrent = (textEditor as TextEditor)?.CaptureReplacementSaveBoundary();
             if (ignoreUnmodifiedDocument && !textEditor.IsModified)
             {
-                if (textEditor is TextEditor editor) await editor.WaitForPendingReplacementAsync(cancellation);
+                if (textEditor is TextEditor { PendingReplacement: { } edit })
+                {
+                    // A tab close can be awaiting the very same edit. Keep the
+                    // modal gate open until this continuation can admit Save.
+                    _replacementSaveAdmissions ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _waitingReplacementSaves++;
+                    waitingForAdmission = true;
+                    // A failed replacement cannot turn this clean Ctrl+S into
+                    // permission to save an unrelated, later keystroke.
+                    if (!await edit.WaitAsync(cancellation)) return false;
+                }
                 if (cancellation.IsCancellationRequested || !CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
                 if (!textEditor.IsModified) return true;
             }
@@ -249,6 +276,9 @@ public sealed partial class NotepadsMainPage
             {
                 if (pickTarget)
                 {
+                    // A picker can remain open indefinitely. No file write has
+                    // been admitted yet. Revalidate the tab after it returns.
+                    ReleaseAdmission();
                     file = await OpenFileUsingFileSavePickerAsync(textEditor);
                     if (file == null || !await CanContinueAsync()) return false;
                     // The picker authorizes this destination, including an explicit replace.
@@ -268,8 +298,17 @@ public sealed partial class NotepadsMainPage
                         readPickedVersion = false;
                         if (!await CanContinueAsync()) return false;
                     }
-                    await SaveInternalAsync(textEditor, file, rebuildOpenRecentItems, pickedFileVersion, cancellation, verificationId);
+                    var saving = SaveInternalAsync(textEditor, file, rebuildOpenRecentItems, pickedFileVersion, cancellation,
+                        verificationId, replacementCurrent);
+                    ReleaseAdmission();
+                    await saving;
                     return true;
+                }
+                catch (DocumentSaveException failure) when (failure.Stage == DocumentSaveStage.ReplacementChanged)
+                {
+                    if (!cancellation.IsCancellationRequested && CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing))
+                        NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FileSaveErrorDialog_SnapshotFailed"), 3500);
+                    return false;
                 }
                 catch (DocumentSaveException failure)
                 {
@@ -328,6 +367,7 @@ public sealed partial class NotepadsMainPage
             }
             return false;
         }
+        finally { ReleaseAdmission(); }
     }
 
     private static Task<ContentDialogResult?> OpenSaveErrorDialogAsync(FileSaveErrorDialog dialog, CancellationToken cancellation) =>

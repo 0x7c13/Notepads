@@ -10,6 +10,11 @@
 #include "DrainingAsyncOperation.h"
 #include "NativeJournal.h"
 #include "Helpers.h"
+#include "../scintilla/winui/NativeUiTrace.h"
+
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+namespace SearchTrace = Notepads::Editor::Diagnostics::UiTrace;
+#endif
 
 namespace winrt::WinUIEditor::implementation
 {
@@ -20,12 +25,26 @@ namespace winrt::WinUIEditor::implementation
 		using SearchOperation = Windows::Foundation::IAsyncOperation<SearchResult>;
 		using RegexOperation = DrainingAsyncOperation<SearchResult, ::WinUIEditor::RegexJob>;
 
-		fire_and_forget CompleteRegexAsync(com_ptr<RegexOperation> operation, SearchOperation worker)
+		fire_and_forget CompleteRegexAsync(com_ptr<RegexOperation> operation, SearchOperation worker, bool literal = false)
 		{
 			try
 			{
-				co_await resume_background();
-				auto result = co_await worker;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				const auto generation = SearchTrace::activeGeneration.load();
+#endif
+				// Literal edits already return to the owning apartment to publish.
+				// Observe the completed operation (after its local guards drain)
+				// there, without another pool dispatch and UI round trip.
+				SearchResult result{};
+				if (literal) {
+					result = co_await winrt::resume_agile(worker);
+				} else {
+					co_await resume_background();
+					result = co_await worker;
+				}
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+				{ SearchTrace::BackgroundScope complete{generation, SearchTrace::Phase::SearchComplete}; }
+#endif
 				operation->Finish(result, result.Status == Status::Canceled ? hresult{HRESULT_FROM_WIN32(ERROR_CANCELLED)} : hresult{S_OK});
 			}
 			catch (...) { operation->Finish(::WinUIEditor::StatusResult(Status::Failed), to_hresult()); }
@@ -46,6 +65,18 @@ namespace winrt::WinUIEditor::implementation
 			if (!::WinUIEditor::HasMemoryHeadroom(required))
 				throw ::WinUIEditor::RegexFailure{Status::ResourceLimit};
 		}
+		// Allocate reserves both the text and any enabled style array. Their
+		// committed pages already count towards AppMemoryUsage, unlike future
+		// line-index growth. Keep the full gap-growth allowance beyond the reserve.
+		constexpr uint64_t LiteralGrowthBytes(uint64_t length, uint64_t reservedLength, uint64_t maxLines, bool styles = false) noexcept
+		{
+			return (length <= reservedLength ? 0 : (styles ? 4 : 2) * length) + maxLines * 16;
+		}
+		static_assert(LiteralGrowthBytes(300ULL << 20, 300ULL << 20, 65536) == 1ULL << 20);
+		static_assert(LiteralGrowthBytes(300ULL << 20, 0, 65536) == 601ULL << 20);
+		static_assert(LiteralGrowthBytes(1025, 1024, 1) == 2066);
+		static_assert(LiteralGrowthBytes(1025, 1024, 1, true) == 4116);
+
 		struct Candidate
 		{
 			static constexpr size_t BlockBytes = 65536;
@@ -53,27 +84,38 @@ namespace winrt::WinUIEditor::implementation
 			std::unique_ptr<Scintilla::Internal::IContractionState> contraction;
 			std::string previousText;
 			std::string pending;
+			char *indexedOutput{};
+			size_t written{};
 			uint64_t baselineBytes{};
 			uint64_t notificationBytes{};
 			uint64_t undoBytes{};
 			bool literal{};
 
-			Candidate(Scintilla::Internal::Document const &source, Scintilla::DocumentOption options, bool isLiteral, bool reserveSourceLength)
+			Candidate(Scintilla::Internal::Document const &source, Scintilla::DocumentOption options, bool isLiteral, uint64_t reserveLength)
 				: baselineBytes(source.LengthNoExcept()), undoBytes(source.UndoMemoryUsage(true)), literal(isLiteral)
 			{
 				// A contiguous source is already owned by the two documents
 				// throughout the swap. Only a split buffer needs flattening.
 				notificationBytes = source.AllView().length1 == baselineBytes ? 0 : baselineBytes;
 				const bool styles = !Scintilla::FlagSet(options, Scintilla::DocumentOption::StylesNone);
-				const auto reserveBytes = (baselineBytes + 1) * (literal && !styles ? 1 : 2);
+				const auto reserveBytes = (std::max(baselineBytes, reserveLength) + 1) * (literal && !styles ? 1 : 2);
 				CheckMemory(undoBytes + notificationBytes + reserveBytes + uint64_t{8 * 1024 * 1024});
 				document = std::make_unique<Scintilla::Internal::Document>(options);
 				document->SetUndoCollection(false);
-				if (reserveSourceLength && baselineBytes < INT32_MAX)
-					document->Allocate(static_cast<Sci::Position>(baselineBytes + 1));
+				if (reserveLength && reserveLength < INT32_MAX)
+					document->Allocate(static_cast<Sci::Position>(reserveLength + 1));
 				document->eolMode = Scintilla::EndOfLine::Cr;
 				document->AllocateLineCharacterIndex(Scintilla::LineCharacterIndexType::Utf16);
 				pending.reserve(BlockBytes + Scintilla::Internal::UTF8MaxBytes);
+			}
+			void TryReuseIndexes(Scintilla::Internal::Document const &source)
+			{
+				// Bound the two uninterruptible table copies. Denser documents
+				// retain the streaming builder and its incremental memory checks.
+				const auto tables = (static_cast<uint64_t>(source.LinesTotal()) + 257) * (source.IsLarge() ? 16 : 8);
+				if (tables <= 16 * 1024 * 1024 &&
+					::WinUIEditor::HasMemoryHeadroom(undoBytes + notificationBytes + tables + 8 * 1024 * 1024))
+					indexedOutput = source.AllocateIndexedReplacement(*document);
 			}
 			void Flush(bool final, ::WinUIEditor::RegexJob const &job)
 			{
@@ -96,11 +138,9 @@ namespace winrt::WinUIEditor::implementation
 				if (!count) return;
 				if (static_cast<uint64_t>(document->LengthNoExcept()) + count > INT32_MAX)
 					throw ::WinUIEditor::RegexFailure{Status::ResourceLimit};
-				// Already committed candidate bytes count towards AppMemoryUsage.
-				// Allow for gap growth and the largest line-index reallocation.
 				// The exact sparse payload becomes known at the end of the scan.
 				const auto length = static_cast<uint64_t>(document->LengthNoExcept()) + count;
-				const auto growth = std::max(2 * length, (static_cast<uint64_t>(document->LinesTotal()) + count) * 16);
+				const auto growth = LiteralGrowthBytes(length, document->TextCapacity(), static_cast<uint64_t>(document->LinesTotal()) + count, document->HasStyleStorage());
 				CheckMemory(undoBytes + (literal ? notificationBytes + growth : baselineBytes * 2 + length * 6) + 8 * 1024 * 1024);
 				auto status = document->AddData(pending.data(), static_cast<Sci_Position>(count));
 				if (status != static_cast<int>(Scintilla::Status::Ok))
@@ -109,6 +149,14 @@ namespace winrt::WinUIEditor::implementation
 			}
 			void Emit(std::string_view bytes, ::WinUIEditor::RegexJob const &job)
 			{
+				if (bytes.empty()) return;
+				if (indexedOutput) {
+					job.Check();
+					if (bytes.size() > baselineBytes - written) throw ::WinUIEditor::RegexFailure{Status::Failed};
+					std::memcpy(indexedOutput + written, bytes.data(), bytes.size());
+					written += bytes.size();
+					return;
+				}
 				while (!bytes.empty())
 				{
 					job.Check();
@@ -121,6 +169,7 @@ namespace winrt::WinUIEditor::implementation
 			void Prepare(Scintilla::Internal::Document const &source, ::WinUIEditor::RegexJob const &job,
 				const Scintilla::Internal::ReplacementBounds *bounds)
 			{
+				if (indexedOutput && written != baselineBytes) throw ::WinUIEditor::RegexFailure{Status::Failed};
 				Flush(true, job);
 				// An empty regex match replaced by nothing on an empty document
 				// appends no action, so the clone retains the entire redo branch.
@@ -217,7 +266,7 @@ namespace winrt::WinUIEditor::implementation
 		::WinUIEditor::RegexRequest request{std::wstring(pattern), std::wstring(replacement), matchCase};
 		request.replace = request.replaceAll = request.literal = true;
 		request.wholeWord = wholeWord;
-		CompleteRegexAsync(operation, RunRegexOperationAsync(std::move(request), std::move(job)));
+		CompleteRegexAsync(operation, RunRegexOperationAsync(std::move(request), std::move(job)), true);
 		return operation.as<SearchOperation>();
 	}
 
@@ -267,14 +316,16 @@ namespace winrt::WinUIEditor::implementation
 		auto revision = view->DocumentRevision();
 		auto selectionRevision = view->SelectionRevision();
 		auto const &document = view->LeasedDocument();
+		if (request.replaceAll && document.HasChangeHistory()) { result.Status = Status::Failed; co_return result; }
 		if (document.LengthNoExcept() > INT32_MAX) { result.Status = Status::ResourceLimit; co_return result; }
 		auto source = Split(document.AllView());
 		std::optional<Scintilla::Internal::Selection> mappedSelection;
 		Scintilla::Internal::InlineEdits edits;
 		Scintilla::Internal::ReplacementBounds bounds;
 		if (request.literal) {
+			edits.capacityLimit = document.TextCapacity();
 			mappedSelection = view->CopySelectionState();
-			bounds.originalTop = view->TopDocumentPosition();
+			view->CaptureReplacementViewport(bounds);
 		}
 		std::shared_ptr<::WinUIEditor::NativeDocumentJournal> journal;
 		if (request.replaceAll) journal = view->PrepareJournalReplacement();
@@ -289,13 +340,32 @@ namespace winrt::WinUIEditor::implementation
 		// its policy on the UI thread; optional styles are rebuilt after commit.
 		// Generic SCI_SETILEXER documents retain their mandatory style policy.
 		const auto candidateOptions = document.ReplacementOptions();
+		// A render tick can beat the owner continuation. Only signal when
+		// an inline plan is ready and the expensive old line is disposable.
+		// ActiveJob keeps the control alive. The worker touches only the flag.
+		auto paintHint = request.literal && document.LengthNoExcept() >= 1024 * 1024 &&
+			document.LinesTotal() == 1 ? &view->InlinePaintHint() : nullptr;
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		const auto generation = SearchTrace::activeGeneration.load();
+		{ NOTEPADS_EDITOR_TRACE(submit, SearchSubmit); }
+#endif
 		co_await resume_background();
 		try
 		{
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			SearchTrace::BackgroundScope worker{generation, SearchTrace::Phase::SearchWorker};
+#endif
 			ComScope com;
 			auto ensureCandidate = [&]() {
-				if (!candidate) candidate = std::make_unique<Candidate>(document, candidateOptions, request.literal,
-					request.literal && bounds.sameLength);
+				if (candidate) return;
+				uint64_t reserve = bounds.sameLength ? document.LengthNoExcept() : edits.finalLength;
+				// A fallback for a small growing edit should leave enough gap
+				// for subsequent edits, without paying for a second large growth.
+				if (edits.finalLength > document.LengthNoExcept())
+					reserve = std::min<uint64_t>(INT32_MAX - 1, reserve + 128 * 1024);
+				candidate = std::make_unique<Candidate>(document, candidateOptions, request.literal, reserve);
+				if (request.literal && bounds.preservesIndexes)
+					candidate->TryReuseIndexes(document);
 			};
 			const auto emit = [&](std::string_view bytes)
 			{
@@ -329,20 +399,70 @@ namespace winrt::WinUIEditor::implementation
 		result.Revision = revision;
 		result.SelectionRevision = selectionRevision;
 		bool committed = false;
+		const bool ready = paintHint && edits.prepared && result.Status == Status::Found && !job->canceled.load();
+		if (ready) paintHint->store(true, std::memory_order_relaxed);
 		try
 		{
 			co_await owner;
-			if (request.replace && result.Status == Status::Found && !view->IsFinalized())
+			{ NOTEPADS_EDITOR_TRACE(resumed, SearchResume); }
+			if (ready) view->ResumeInlinePaint();
+			int projections = 0;
+			while (request.replace && result.Status == Status::Found && !view->IsFinalized()) {
 				co_await view->WaitForTextStoreUnlockAsync();
+				if (!request.literal || job->canceled.load() || view->IsFinalized() ||
+					revision != view->DocumentRevision() || !view->IsEnabled() ||
+					selectionRevision == view->SelectionRevision()) break;
+				selectionRevision = view->SelectionRevision();
+				// Inline notifications already move the live row selections.
+				// Only thin rectangle corners are excluded by ordinary typing.
+				mappedSelection = view->CopySelectionState();
+				if (edits.prepared) {
+					if (mappedSelection->selType == Scintilla::Internal::Selection::SelTypes::thin) {
+						auto &corners = mappedSelection->Rectangular();
+						for (const auto &edit : edits.edits) {
+							corners.MoveForInsertDelete(false, edit.position, edit.removed.size());
+							if (!edits.replacement.empty())
+								corners.MoveForInsertDelete(true, edit.position, edits.replacement.size());
+						}
+					}
+					break;
+				}
+				// One ordinary range replays at most two 8 KiB blocks. Resolve
+				// it without yielding again when the block index is small.
+				const bool local = mappedSelection->Count() == 1 && !mappedSelection->IsRectangular() &&
+					bounds.viewport.size() <= 4096;
+				// Bound retries for large multi-selections under continuous drag.
+				if (++projections > 3) {
+					result.Status = Status::TimedOut;
+					break;
+				}
+				if (!local) co_await resume_background();
+				try { ::WinUIEditor::RemapLiteralSelection(document, *mappedSelection, bounds, *job); }
+				catch (::WinUIEditor::RegexFailure const &failure) { result.Status = failure.status; }
+				catch (std::bad_alloc const &) { result.Status = Status::ResourceLimit; }
+				catch (...) { result.Status = Status::Failed; }
+				if (local) break;
+				co_await owner;
+			}
 			if (job->canceled.load()) result.Status = Status::Canceled;
-			else if (view->IsFinalized() || revision != view->DocumentRevision() || selectionRevision != view->SelectionRevision()) result.Status = Status::Stale;
+			else if (view->IsFinalized() || revision != view->DocumentRevision() ||
+				(!request.literal && selectionRevision != view->SelectionRevision())) result.Status = Status::Stale;
 			else if (request.replace && !view->IsEnabled()) result.Status = Status::ReadOnly;
 			if (request.replaceAll && result.Status == Status::Found)
 			{
-				if (edits.prepared) view->PublishInlineEdits(edits, mappedSelection.value());
-				else view->PublishPreparedReplacement(*candidate->document,
-					candidate->previousText.empty() ? nullptr : candidate->previousText.data(), std::move(candidate->contraction), true,
-					mappedSelection ? &*mappedSelection : nullptr, bounds);
+				result.SelectionBeforeEdit = selectionRevision;
+				NOTEPADS_EDITOR_TRACE(publish, SearchPublish);
+				if (edits.prepared) view->PublishInlineEdits(edits, mappedSelection.value(), bounds);
+				else {
+					if (request.literal) {
+						bounds.mapPeerSelection = [&](Scintilla::Internal::Selection &selection) {
+							::WinUIEditor::RemapLiteralSelection(document, selection, bounds, *job);
+						};
+					}
+					view->PublishPreparedReplacement(*candidate->document,
+						candidate->previousText.empty() ? nullptr : candidate->previousText.data(), std::move(candidate->contraction), true,
+						mappedSelection ? &*mappedSelection : nullptr, bounds);
+				}
 				committed = true;
 				if (journal) journal->CommitReplacement();
 				result.Revision = view->DocumentRevision();
@@ -351,6 +471,7 @@ namespace winrt::WinUIEditor::implementation
 			else if (request.replace && result.Status == Status::Found)
 			{
 				// One ordinary range edit: undone in place and journaled like typing.
+				result.SelectionBeforeEdit = selectionRevision;
 				lease.Release();
 				if (ReadOnly()) result.Status = Status::ReadOnly;
 				else
@@ -399,6 +520,7 @@ namespace winrt::WinUIEditor::implementation
 			journal->FinishReplacement();
 		}
 		if (disconnected) view->FinalizeAfterApartmentClosed();
+		else { NOTEPADS_EDITOR_TRACE(returned, SearchReturn); }
 		co_return result;
 	}
 }

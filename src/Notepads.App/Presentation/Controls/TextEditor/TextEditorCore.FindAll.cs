@@ -29,10 +29,13 @@ public sealed partial class TextEditorCore
         if (context.SearchText.Length > SearchPatternLimit)
             return new(SearchResult(EditorSearchStatus.ResourceLimit), rows, false);
         var revision = Native.DocumentRevision;
+        var attachment = _view.DocumentAttachmentGeneration;
+        var admitted = CaptureSearchAdmission();
+        bool Current() => admitted() && attachment == _view.DocumentAttachmentGeneration && Native.DocumentRevision == revision;
         var watch = Stopwatch.StartNew();
         cancellation.ThrowIfCancellationRequested();
         using var literal = context.UseRegex ? null :
-            await Native.CreateLiteralSearchAsync(context.SearchText, context.MatchCase, context.MatchWholeWord, false).AsTask(cancellation);
+            Native.CreateLiteralSearch(context.SearchText, context.MatchCase, context.MatchWholeWord, false);
         long lastYield = -8;
         long position = 0;
         long excludedEmpty = -1;
@@ -40,7 +43,7 @@ public sealed partial class TextEditorCore
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!CanSelect || Native.DocumentRevision != revision)
+            if (!Current())
                 return new(SearchResult(EditorSearchStatus.Stale), [], false);
             if (position > Native.Length) break;
             if (watch.Elapsed.TotalSeconds >= 5) { limited = true; break; }
@@ -50,7 +53,7 @@ public sealed partial class TextEditorCore
                 // Use the same ICU engine, timeout and draining read lease as Find Next.
                 match = await RunNativeRegexAsync(() => Native.FindRegexAsync(context.SearchText, context.MatchCase, position, false,
                     false, excludedEmpty), cancellation);
-                if (!CanSelect || Native.DocumentRevision != revision)
+                if (!Current())
                     return new(SearchResult(EditorSearchStatus.Stale), [], false);
             }
             else
@@ -98,7 +101,7 @@ public sealed partial class TextEditorCore
             }
         }
         cancellation.ThrowIfCancellationRequested();
-        if (!CanSelect || Native.DocumentRevision != revision) return new(SearchResult(EditorSearchStatus.Stale), [], false);
+        if (!Current()) return new(SearchResult(EditorSearchStatus.Stale), [], false);
         summary.Status = rows.Count == 0 ? EditorSearchStatus.NotFound : EditorSearchStatus.Found;
         summary.MatchCount = (ulong)rows.Count;
         summary.Revision = revision;

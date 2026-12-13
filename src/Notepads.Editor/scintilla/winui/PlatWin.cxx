@@ -158,12 +158,16 @@ void Window::InvalidateAll() {
 	}
 }
 
-void Window::InvalidateRectangle(PRectangle rc) {
+bool Window::InvalidateRectangle(PRectangle rc) {
 	auto wrapper{ reinterpret_cast<WinUIEditor::Wrapper *>(GetID()) };
-	if (wrapper && wrapper->VsisNative())
-	{
-		wrapper->VsisNative()->Invalidate(RectFromPRectangle(rc));
-	}
+	if (!wrapper) return false;
+	const auto surface = wrapper->VsisNative();
+	if (!surface) return false;
+	// A batch can have just one dirty rectangle. Retry once on the same
+	// surface and leave later redraws eligible if neither request succeeded.
+	const auto rect = RectFromPRectangle(rc);
+	if (SUCCEEDED(surface->Invalidate(rect))) return true;
+	return SUCCEEDED(surface->Invalidate(rect));
 }
 
 void Window::SetCursor(Cursor curs) {

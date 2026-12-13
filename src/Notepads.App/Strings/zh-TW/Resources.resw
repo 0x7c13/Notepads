@@ -276,6 +276,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>取代內容包含無效文字。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>搜尋耗時過長，請嘗試更簡單的運算式。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>搜尋或取代超出了可用資源。</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>請等取代完成後再試。</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>無法完成搜尋或取代。</value></data>
   <data name="TextEditor_Language_Select" xml:space="preserve"><value>選擇文件語言</value></data>
   <data name="TextEditor_Language_Automatic" xml:space="preserve"><value>自動</value></data>

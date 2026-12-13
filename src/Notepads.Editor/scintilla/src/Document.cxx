@@ -32,6 +32,10 @@
 #include <memory>
 #include <chrono>
 
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+#include <arm64_neon.h>
+#endif
+
 #ifndef NO_CXX11_REGEX
 #include <regex>
 #endif
@@ -214,9 +218,9 @@ Document::Document(DocumentOption options) :
 }
 
 Document::~Document() {
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifyDeleted(this, watcher.userData);
-	}
+	});
 }
 
 // Increase reference count and return its previous value.
@@ -263,11 +267,15 @@ bool Document::PrepareInlineEdits(InlineEdits &plan, const std::function<void()>
 		plan.peakLength = std::max(plan.peakLength, LengthNoExcept() + delta);
 	}
 	plan.finalLength = LengthNoExcept() + delta;
+	// A small insertion can exhaust the gap of a very large document.
+	// Let the worker build the replacement instead of growing it on the UI.
+	const auto capacity = std::min(plan.capacityLimit, cb.substance.Capacity());
+	if (plan.peakLength > 256 * 1024 && static_cast<size_t>(plan.peakLength) > capacity) return false;
 	cb.PrepareInlineHistory(plan, check);
 	return true;
 }
 
-void Document::PublishInlineEdits(InlineEdits &plan) {
+void Document::PublishInlineEdits(InlineEdits &plan, const DocWatcher *owner) {
 	if (!plan.prepared || cb.ReadLeaseCount() != 1 || enteredModification || cb.UndoSequenceDepth() || cb.TentativeActive())
 		throw Failure(Status::Failure);
 	// All fallible storage growth precedes the first mutation. There is no
@@ -289,8 +297,9 @@ void Document::PublishInlineEdits(InlineEdits &plan) {
 	if (plan.history) cb.uh.swap(plan.history);
 	else mark = cb.uh->MarkAppend();
 	++enteredModification;
+	publication = {branch, owner, nullptr, &plan};
 	try {
-		cb.AppendInlineHistory(plan);
+		if (mark) cb.AppendInlineHistory(*cb.uh, plan);
 		for (const auto &edit : plan.edits) {
 			const auto position = edit.position;
 			auto apply = [&](const std::string &text, bool insert) {
@@ -327,17 +336,41 @@ void Document::PublishInlineEdits(InlineEdits &plan) {
 		endStyled = 0;
 		for (const auto &weak : snapshotObservers)
 			if (const auto snapshot = weak.lock()) snapshot->Invalidate();
-		for (const auto &watcher : watchers) watcher.watcher->NotifyTransactionAborted(this, watcher.userData);
+		NotifyTransactionAborted();
+		publication = {};
 		--enteredModification;
 		throw;
 	}
-	--enteredModification;
+	publication = {};
+	// Completing peer input notifications can synchronously call the host.
+	// Keep the watcher list stable until every view has finished.
 	NotifyGroupCompleted();
+	--enteredModification;
+}
+
+// Only for an unpublished candidate whose exact ASCII substitutions preserve
+// every newline and UTF-16 boundary. No source storage is shared. The caller
+// must fill the complete output before preparing history or publishing it.
+char *Document::AllocateIndexedReplacement(Document &replacement) const {
+	const auto length = LengthNoExcept();
+	if (!cb.IsReadLeaseActive() || dbcsCodePage != CpUtf8 || cb.GetLineEndTypes() != LineEndType::Default ||
+		LineCharacterIndex() != LineCharacterIndexType::Utf16 || replacement.LineCharacterIndex() != LineCharacterIndexType::Utf16 ||
+		replacement.IsLarge() != IsLarge() || replacement.LengthNoExcept() || replacement.cb.IsCollectingUndo() ||
+		!length || static_cast<size_t>(length) > replacement.TextCapacity())
+		return nullptr;
+	replacement.cb.CopyReplacementIndexes(cb);
+	replacement.decorations->InsertSpace(0, length);
+	if (replacement.cb.hasStyles)
+		replacement.cb.style.InsertValue(0, length, 0);
+	return replacement.cb.substance.ClaimForOverwrite(length);
 }
 
 void Document::PrepareLeasedReplacement(Document &replacement, const std::function<void()> &check, const ReplacementBounds *bounds) const {
 	// The caller owns an exclusive lease freezing text and undo metadata.
-	if (enteredModification || cb.UndoSequenceDepth()) throw Failure(Status::Failure);
+	// A change log can retain markers even after the undo stack was cleared.
+	// Replaying the cloned stack cannot recover those markers. Reject batch
+	// publication before the swap rather than silently disabling tracking.
+	if (enteredModification || cb.UndoSequenceDepth() || cb.changeHistory) throw Failure(Status::Failure);
 	replacement.cb.PrepareWholeDocumentUndo(cb, check, 0, bounds);
 	replacement.cb.SetReadOnly(false);
 }
@@ -359,7 +392,8 @@ void Document::SetStyleStorage(bool enabled, bool optional) {
 	}
 }
 
-void Document::ReplaceWithPreparedDocument(Document &replacement, const char *preparedPreviousText) {
+void Document::ReplaceWithPreparedDocument(Document &replacement, const char *preparedPreviousText, const DocWatcher *owner,
+	const ReplacementBounds *bounds) {
 	const auto previousLength = LengthNoExcept();
 	const auto previousLines = LinesTotal();
 	const auto finalLength = replacement.LengthNoExcept();
@@ -368,6 +402,9 @@ void Document::ReplaceWithPreparedDocument(Document &replacement, const char *pr
 	const char *finalText = replacement.cb.RangePointer(0, finalLength);
 	bool published = false;
 	atomicReplacement = true;
+	const int branch = cb.UndoCurrent();
+	const bool truncate = cb.CanRedo() && replacement.cb.UndoCurrent() > branch;
+	publication = {branch, owner, bounds};
 	++enteredModification;
 	try {
 		if (previousLength)
@@ -387,19 +424,26 @@ void Document::ReplaceWithPreparedDocument(Document &replacement, const char *pr
 			NotifyModified(DocModification(ModificationFlags::InsertText | ModificationFlags::User,
 				0, finalLength, finalLines - 1, finalText));
 		NotifySavePoint(IsSavePoint());
+		// Detached views retain selection history but receive no group completion.
+		// Keep their redo entries intact until all publication callbacks succeed.
+		if (truncate) TruncateUndoComments(branch);
 	} catch (...) {
 		if (published) SwapPreparedContents(replacement);
 		for (const auto &weak : snapshotObservers) {
 			if (const auto snapshot = weak.lock()) snapshot->Invalidate();
 		}
-		for (const auto &watcher : watchers) watcher.watcher->NotifyTransactionAborted(this, watcher.userData);
+		NotifyTransactionAborted();
+		publication = {};
 		atomicReplacement = false;
 		--enteredModification;
 		throw;
 	}
+	publication = {};
 	atomicReplacement = false;
-	--enteredModification;
+	// Completing peer input notifications can synchronously call the host.
+	// Keep the watcher list stable until every view has finished.
 	NotifyGroupCompleted();
+	--enteredModification;
 }
 
 void Document::InsertLine(Sci::Line line) {
@@ -723,9 +767,9 @@ int SCI_METHOD Document::DEVersion() const noexcept {
 
 void SCI_METHOD Document::SetErrorStatus(int status) {
 	// Tell the watchers an error has occurred.
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifyErrorOccurred(this, watcher.userData, static_cast<Status>(status));
-	}
+	});
 }
 
 void Document::CheckPosition(Sci::Position pos) const {
@@ -2042,6 +2086,24 @@ Sci::Position Document::CountCharacters(Sci::Position startPos, Sci::Position en
 Sci::Position Document::CountUTF16(Sci::Position startPos, Sci::Position endPos) const noexcept {
 	startPos = MovePositionOutsideChar(startPos, 1, false);
 	endPos = MovePositionOutsideChar(endPos, -1, false);
+	if (endPos - startPos >= 4096 && dbcsCodePage == CpUtf8 &&
+		FlagSet(LineCharacterIndex(), LineCharacterIndexType::Utf16)) {
+		// UTF-8 scalars consume at least as many bytes as UTF-16 units.
+		// Equal totals therefore imply one unit per byte throughout the range.
+		const auto first = SciLineFromPosition(startPos);
+		const auto after = SciLineFromPosition(endPos - 1) + 1;
+		const auto firstByte = LineStart(first);
+		const auto afterByte = LineStart(after);
+		const auto units = IndexLineStart(after, LineCharacterIndexType::Utf16) -
+			IndexLineStart(first, LineCharacterIndexType::Utf16);
+		if (afterByte - firstByte == units) return endPos - startPos;
+		// A single non-ASCII character defeats the equal-length shortcut.
+		// For a caret near the end of a long line subtract the short suffix
+		// from the indexed total. The suffix is below the index threshold,
+		// so this calls only the scalar loop, including on malformed UTF-8.
+		if (startPos == firstByte && afterByte - endPos < 4096)
+			return units - CountUTF16(endPos, afterByte);
+	}
 	Sci::Position count = 0;
 	Sci::Position i = startPos;
 	while (i < endPos) {
@@ -2283,14 +2345,19 @@ CharacterClass Document::WordCharacterClass(unsigned int ch) const {
  * Used by commands that want to select whole words.
  * Finds the start of word at pos when delta < 0 or the end of the word when delta >= 0.
  */
-Sci::Position Document::ExtendWordSelect(Sci::Position pos, int delta, bool onlyWordCharacters) const {
+Sci::Position Document::ExtendWordSelect(Sci::Position pos, int delta, bool onlyWordCharacters,
+	Sci::Position byteLimit) const {
 	CharacterClass ccStart = CharacterClass::word;
+	// Include the first scalar over the limit so the caller can distinguish
+	// an oversized word from one that fits exactly.
+	const auto origin = pos;
 	if (delta < 0) {
 		if (!onlyWordCharacters) {
 			const CharacterExtracted ce = CharacterBefore(pos);
 			ccStart = WordCharacterClass(ce.character);
 		}
-		while (pos > 0) {
+		const auto lower = byteLimit < 0 ? 0 : std::max<Sci::Position>(0, origin - byteLimit - 1);
+		while (pos > lower) {
 			const CharacterExtracted ce = CharacterBefore(pos);
 			if (WordCharacterClass(ce.character) != ccStart)
 				break;
@@ -2301,7 +2368,9 @@ Sci::Position Document::ExtendWordSelect(Sci::Position pos, int delta, bool only
 			const CharacterExtracted ce = CharacterAfter(pos);
 			ccStart = WordCharacterClass(ce.character);
 		}
-		while (pos < LengthNoExcept()) {
+		const auto upper = byteLimit < 0 || byteLimit >= LengthNoExcept() - origin ?
+			LengthNoExcept() : origin + byteLimit + 1;
+		while (pos < upper) {
 			const CharacterExtracted ce = CharacterAfter(pos);
 			if (WordCharacterClass(ce.character) != ccStart)
 				break;
@@ -2492,6 +2561,7 @@ ptrdiff_t SplitFindChar(const SplitView &view, size_t start, size_t length, int 
 		if (match) {
 			return match - view.segment1;
 		}
+		if (range1Length == length) return -1;
 		start += range1Length;
 	}
 	const char *match2 = static_cast<const char *>(memchr(view.segment2 + start, ch, length - range1Length));
@@ -2499,6 +2569,63 @@ ptrdiff_t SplitFindChar(const SplitView &view, size_t start, size_t length, int 
 		return match2 - view.segment2;
 	}
 	return -1;
+}
+
+// Skip only complete ASCII words that cannot start a folded match.
+// At the gap or any high byte, defer to scalar folding (including U+00DF -> ss).
+Sci::Position SkipFoldedMisses(const SplitView &view, Sci::Position pos, Sci::Position available,
+	unsigned char first, bool forward) noexcept {
+	constexpr uint64_t ones = 0x0101010101010101ULL;
+	constexpr uint64_t highBits = ones * 0x80;
+	const auto caseBit = first >= 'a' && first <= 'z' ? ones * 0x20 : 0;
+	const uint64_t needle = ones * first;
+	if (available < 8) return 0;
+	const size_t at = static_cast<size_t>(pos);
+	const bool beforeGap = at < view.length1;
+	const size_t contiguous = forward ? (beforeGap ? view.length1 : view.length) - at :
+		at + 1 - (beforeGap ? 0 : view.length1);
+	const size_t count = std::min(static_cast<size_t>(available), contiguous);
+	if (count < 8) return 0;
+	const char *data = view.ContiguousData(forward ? at : at + 1 - count, count);
+	const auto candidates = [=](const char *p) noexcept {
+		uint64_t word;
+		std::memcpy(&word, p, sizeof(word));
+		const uint64_t diff = (word | caseBit) ^ needle;
+		return word | ((diff - ones) & ~diff);
+	};
+	// Test four independent words per branch. Recheck a suspect group
+	// one word at a time in search order before returning to scalar folding.
+	size_t skipped = 0;
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+	// A block can be skipped only when every byte is ASCII and none
+	// could begin the match. Recheck suspect blocks in search order below.
+	if (count >= 64) {
+		const auto mask = vdupq_n_u8(static_cast<uint8_t>(caseBit));
+		const auto key = vdupq_n_u8(first);
+		const auto possible = [=](const char *p) noexcept {
+			const auto bytes = vld1q_u8(reinterpret_cast<const uint8_t *>(p));
+			return vorrq_u8(bytes, vceqq_u8(vorrq_u8(bytes, mask), key));
+		};
+		while (count - skipped >= 64) {
+			const char *p = data + (forward ? skipped : count - skipped - 64);
+			const auto low = vorrq_u8(possible(p), possible(p + 16));
+			const auto high = vorrq_u8(possible(p + 32), possible(p + 48));
+			if (vmaxvq_u8(vorrq_u8(low, high)) >= 0x80) break;
+			skipped += 64;
+		}
+	}
+#endif
+	while (count - skipped >= 32) {
+		const char *p = data + (forward ? skipped : count - skipped - 32);
+		if ((candidates(p) | candidates(p + 8) | candidates(p + 16) | candidates(p + 24)) & highBits) break;
+		skipped += 32;
+	}
+	while (count - skipped >= 8) {
+		const char *p = data + (forward ? skipped : count - skipped - 8);
+		if (candidates(p) & highBits) break;
+		skipped += 8;
+	}
+	return static_cast<Sci::Position>(skipped);
 }
 
 // Equivalent of memcmp over the split view
@@ -2539,7 +2666,7 @@ Sci::Position Document::FindText(Sci::Position minPos, Sci::Position maxPos, con
 	return FindLiteral(minPos, maxPos, search, flags, length, candidateEnd, pcf.get());
 }
 
-LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder &folder) :
+LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder &folder, bool streaming) :
 	bytes(std::move(text)), flags(options) {
 	if (!FlagSet(flags, FindOption::MatchCase) && !bytes.empty()) {
 		if (bytes.size() > (folded.max_size() - 1) / maxExpansionCaseConversion) throw std::bad_alloc();
@@ -2550,16 +2677,28 @@ LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder 
 		if (count > 4096) folded.shrink_to_fit();
 	}
 	const std::string_view key = folded.empty() ? bytes : folded;
-	// Probe where a long repeated prefix breaks, even if the mismatch
-	// uses the same alphabet (e.g. "abab...abbb"). Ignore short repeats
-	// that could hide a better filter near the beginning of the key.
-	constexpr size_t prefixLength = 64;
-	if (key.size() > prefixLength) {
-		const auto period = key.substr(0, prefixLength).find(key.substr(0, 8), 1);
-		if (period != std::string_view::npos && period > 1) {
-			size_t i = period + 8;
+	// Long streaming queries already have a failure table. For the legacy
+	// stateless API, detect the shortest period of a bounded prefix, then
+	// probe where it breaks. Checking only the first repeated bytes misses
+	// rotated runs and periods containing shorter internal repeats.
+	if (streaming && key.size() >= 16) return;
+	if (key.size() > 64) {
+		const size_t sample = std::min<size_t>(key.size() / 2, 32768);
+		std::vector<uint16_t> borders(sample);
+		for (size_t i = 1, k = 0; i < sample; ++i) {
+			while (k && key[i] != key[k]) k = borders[k - 1];
+			if (key[i] == key[k]) ++k;
+			borders[i] = static_cast<uint16_t>(k);
+		}
+		// The break can itself be inside the sample. Retain the longest
+		// prefix containing at least two periods, not just its final border.
+		size_t repeated = sample;
+		while (repeated >= 32 && repeated - borders[repeated - 1] > repeated / 2) --repeated;
+		if (repeated >= 32) {
+			const size_t period = repeated - borders[repeated - 1];
+			size_t i = repeated;
 			while (i < key.size() && key[i] == key[i - period]) ++i;
-			if (i >= prefixLength && i < key.size()) probe = i;
+			if (i < key.size()) probe = i;
 		}
 	}
 	if (!probe && key.size() >= 8 && key[0] == key[1]) {
@@ -2569,7 +2708,7 @@ LiteralPattern::LiteralPattern(std::string text, FindOption options, CaseFolder 
 }
 
 LiteralSearch::LiteralSearch(std::string text, FindOption options, CaseFolder &folder, bool previous_) :
-	previous(previous_), pattern(std::move(text), options, folder) {
+	previous(previous_), pattern(std::move(text), options, folder, true) {
 	const std::string_view key = pattern.folded.empty() ? pattern.bytes : pattern.folded;
 	// Short needles have a fixed comparison bound and need no extra storage.
 	if (key.size() < 16) return;
@@ -2595,7 +2734,7 @@ LiteralSearch::LiteralSearch(std::string text, FindOption options, CaseFolder &f
 			const auto ch = static_cast<unsigned char>(at(key.size() - 1 - i));
 			if (ch < asciiShift.size()) asciiShift[ch] = static_cast<uint8_t>(i);
 		}
-	} else if (!previous) {
+	} else {
 		// Only used for a bulk skip, never to drive a per-candidate loop.
 		std::array<uint32_t, 256> counts{};
 		for (const unsigned char ch : key) ++counts[ch];
@@ -2636,6 +2775,23 @@ std::pair<Sci::Position, Sci::Position> LiteralSearch::Next(const Document &docu
 	};
 	if (pattern.folded.empty()) {
 		length = static_cast<Sci::Position>(key.size());
+		// A nearby reverse hit should not pay for probing an entire block.
+		// If no match can end in the last cache line, a first block can
+		// use the same rare-byte test as a continuation.
+		constexpr Sci::Position lookBehind = 64;
+		if (previous && length <= (cursor - limit) / 2 &&
+			(continuing || (cursor - limit >= lookBehind &&
+				SplitFindChar(view, cursor - lookBehind, lookBehind, static_cast<unsigned char>(key.back())) < 0))) {
+			// A reverse match must still consume its first byte. Without
+			// a partial match, any rare byte of the key is a valid probe.
+			const auto probe = matched ? size_t{0} : filter;
+			if (SplitFindChar(view, limit, cursor - limit, static_cast<unsigned char>(key[probe])) < 0) {
+				// No match can finish in this slice. Only the final bytes
+				// before the next slice can form a new partial match.
+				matched = 0;
+				cursor = limit + static_cast<Sci::Position>(key.size() - 1 - probe);
+			}
+		}
 		if (!previous && !matched) {
 			// Both probes must occur for a match. Search at most once per
 			// block for each, then switch to streaming even on dense hits.
@@ -2853,7 +3009,27 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 				}
 			}
 		} else {
+			int untilProbe = 8;
 			while (forward ? (pos < endSearch) : (pos >= endSearch)) {
+				// Probe from the right in bounded blocks. Synchronous FindText
+				// can cover the entire document even when the next hit is close.
+				if (!forward && (prepared || dbcsCodePage == CpUtf8) && --untilProbe == 0 && pos - endSearch >= 64) {
+					const auto last = std::min(pos, std::min(limitPos, LengthNoExcept()) - lengthFind);
+					if (last < endSearch) break;
+					const auto first = std::max(endSearch, last - 8191);
+					const auto starts = last - first + 1;
+					const auto offset = lengthFind - 1;
+					if (SplitFindChar(cbView, first, starts, charStartSearch) < 0 ||
+						(offset > 0 && offset < 15 && SplitFindChar(cbView, first + offset, starts,
+							static_cast<unsigned char>(search[offset])) < 0)) {
+						if (first == endSearch) break;
+						pos = NextPosition(first, -1);
+						untilProbe = 1;
+						continue;
+					}
+					// A possible hit needs scalar comparisons, nearest first.
+					untilProbe = 1024;
+				}
 				const unsigned char leadByte = cbView.CharAt(pos);
 				if (leadByte == charStartSearch) {
 					bool found = lengthFind <= limitPos - pos && (!checkStart || IsWordStartAt(pos)) &&
@@ -2874,6 +3050,8 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 				}
 				if (forward && UTF8IsAscii(leadByte)) {
 					pos++;
+				} else if (!forward && dbcsCodePage == CpUtf8 && pos > 0 && pos > endSearch && UTF8IsAscii(cbView.CharAt(pos - 1))) {
+					--pos;
 				} else {
 					if (dbcsCodePage) {
 						if (!NextCharacter(pos, increment)) {
@@ -2893,6 +3071,8 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 			folder->Fold(storage.data(), storage.size(), search, lengthFind);
 		const std::string_view searchThing(prepared ? prepared->folded.data() : storage.data(), lenSearch);
 		Sci::Position asciiEnd = -1;
+		const bool shortKey = lenSearch && lenSearch < 16;
+		int untilProbe = 8;
 		while (forward ? (pos < candidateLimit) : (pos >= endPos)) {
 			// On repetitive input, reject mismatches by the final byte only
 			// inside a verified ASCII run. Other UTF-8 folds can change width.
@@ -2976,6 +3156,30 @@ Sci::Position Document::FindLiteral(Sci::Position minPos, Sci::Position maxPos, 
 			} else {
 				if (!NextCharacter(pos, increment)) {
 					break;
+				}
+			}
+			// Avoid probing for dense hits. After a failed word probe, try
+			// at least eight more candidates before looking ahead again.
+			if (shortKey && --untilProbe == 0) {
+				untilProbe = 8;
+				const auto available = forward ? candidateLimit - pos : pos - endPos + 1;
+				auto skipped = SkipFoldedMisses(cbView, pos, available, searchThing.front(), forward);
+				if (!skipped && available >= 32 && searchThing.front() != searchThing.back()) {
+					// A frequent first byte (e.g. "aaaa" searched for "az")
+					// defeats the prefix probe. The last folded byte is a safe
+					// filter only for candidates wholly inside this ASCII run.
+					const auto tail = static_cast<Sci::Position>(lenSearch - 1);
+					if (forward || limitPos - pos > tail) {
+						const auto run = SkipFoldedMisses(cbView, forward ? pos : pos + tail, available, searchThing.back(), forward);
+						skipped = std::max<Sci::Position>(0, run - tail);
+					}
+				}
+				if (forward) {
+					pos += skipped;
+				} else if (skipped) {
+					// The scalar preceding the ASCII run may occupy several bytes.
+					pos -= skipped - 1;
+					if (!NextCharacter(pos, -1)) break;
 				}
 			}
 		}
@@ -3153,18 +3357,18 @@ void Document::EnsureStyledTo(Sci::Position pos) {
 			pli->Colourise(endStyledTo, pos);
 		} else {
 			// Ask the watchers to style, and stop as soon as one responds.
-			for (std::vector<WatcherWithUserData>::iterator it = watchers.begin();
-				(pos > GetEndStyled()) && (it != watchers.end()); ++it) {
-				it->watcher->NotifyStyleNeeded(this, it->userData, pos);
-			}
+			ForEachWatcher([&](WatcherWithUserData watcher) {
+				if (pos > GetEndStyled())
+					watcher.watcher->NotifyStyleNeeded(this, watcher.userData, pos);
+			});
 		}
 	}
 }
 
 void Document::NotifyStylingCompleted() {
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifyStylingCompleted(this, watcher.userData);
-	}
+	});
 }
 
 bool Document::EnsureStyledToWithinLimit(Sci::Position pos, Sci::Position maximumBytes) {
@@ -3389,8 +3593,16 @@ bool Document::AddWatcher(DocWatcher *watcher, void *userData, bool beforeViews)
 		std::find(watchers.begin(), watchers.end(), wwud);
 	if (it != watchers.end())
 		return false;
-	if (beforeViews) watchers.insert(watchers.begin(), wwud);
-	else watchers.push_back(wwud);
+	if (beforeViews) {
+		watchers.insert(watchers.begin(), wwud);
+		// New registrations only participate in subsequent notifications.
+		for (auto *cursor = activeCursor; cursor; cursor = cursor->previous) {
+			++cursor->next;
+			++cursor->end;
+		}
+	} else {
+		watchers.push_back(wwud);
+	}
 	return true;
 }
 
@@ -3401,6 +3613,11 @@ bool Document::RemoveWatcher(DocWatcher *watcher, void *userData) noexcept {
 		const std::vector<WatcherWithUserData>::iterator it =
 			std::find(watchers.begin(), watchers.end(), WatcherWithUserData(watcher, userData));
 		if (it != watchers.end()) {
+			const size_t index = it - watchers.begin();
+			for (auto *cursor = activeCursor; cursor; cursor = cursor->previous) {
+				if (index < cursor->next) --cursor->next;
+				if (index < cursor->end) --cursor->end;
+			}
 			watchers.erase(it);
 			return true;
 		}
@@ -3411,21 +3628,27 @@ bool Document::RemoveWatcher(DocWatcher *watcher, void *userData) noexcept {
 }
 
 void Document::NotifyModifyAttempt() {
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifyModifyAttempt(this, watcher.userData);
-	}
+	});
 }
 
 void Document::NotifySavePoint(bool atSavePoint) {
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifySavePoint(this, watcher.userData, atSavePoint);
-	}
+	});
+}
+
+void Document::NotifyTransactionAborted() noexcept {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
+		watcher.watcher->NotifyTransactionAborted(this, watcher.userData);
+	});
 }
 
 void Document::NotifyGroupCompleted() noexcept {
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifyGroupCompleted(this, watcher.userData);
-	}
+	});
 }
 
 void Document::NotifyModified(DocModification mh) {
@@ -3451,9 +3674,9 @@ void Document::NotifyModified(DocModification mh) {
 			decorations->DeleteRange(mh.position, mh.length);
 		}
 	}
-	for (const WatcherWithUserData &watcher : watchers) {
+	ForEachWatcher([&](WatcherWithUserData watcher) {
 		watcher.watcher->NotifyModified(this, mh, watcher.userData);
-	}
+	});
 }
 
 bool Document::IsWordPartSeparator(unsigned int ch) const {

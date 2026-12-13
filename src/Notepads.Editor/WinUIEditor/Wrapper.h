@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <optional>
+#include <winrt/Windows.Foundation.h>
+
 namespace Scintilla::Internal
 {
 	class ScintillaWinUI;
@@ -49,7 +52,8 @@ namespace WinUIEditor
 		bool TransformToRoot(float &x, float &y) const noexcept;
 		bool TransformFromRoot(float &x, float &y) const noexcept;
 		bool TransformToRoot(Scintilla::Internal::PRectangle &rectangle) const noexcept;
-		bool TransformToScreen(Scintilla::Internal::PRectangle &rectangle) const noexcept;
+		using WindowBounds = std::optional<winrt::Windows::Foundation::Rect>;
+		bool TransformToScreen(Scintilla::Internal::PRectangle &rectangle, WindowBounds &windowBounds) const noexcept;
 
 		void ReleaseAutocompletePopup(bool apartmentClosed = false) noexcept;
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)

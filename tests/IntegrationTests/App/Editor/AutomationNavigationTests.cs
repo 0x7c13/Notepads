@@ -152,6 +152,19 @@ internal static class AutomationNavigationTests
             host.Children.Add(core);
             await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(() => view.IsLoaded && view.ActualWidth > 0 && view.ActualHeight > 0,
                 "The signed-point editor is actually arranged before querying its geometry");
+            // Compare the ordinary layout with the unwrapped line-origin path
+            // before a paint or hit test can warm the long line.
+            double[] reference = null;
+            foreach (var size in new[] { 65535, 65536, 4 * 1024 * 1024 })
+            {
+                core.SetText(new string('x', size));
+                native.SetSel(0, 0);
+                native.XOffset = 0;
+                At(provider, 0).GetBoundingRectangles(out var origin);
+                Check(origin is { Length: 4 } && (reference == null || origin.SequenceEqual(reference)),
+                    $"The unwrapped LTR caret at byte zero must have the same screen bounds at {size} bytes.");
+                reference = origin;
+            }
             foreach (var fixture in new[] { (Text: "abcdef", Rtl: false), (Text: "abc אבג def", Rtl: false), (Text: "אבג", Rtl: true) })
             {
                 await AfterPaintAsync(native, () =>

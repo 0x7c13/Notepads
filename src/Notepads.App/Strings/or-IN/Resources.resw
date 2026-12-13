@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>ପ୍ରତିସ୍ଥାପନରେ ଅବୈଧ ପାଠ୍ୟ ରହିଛି।</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>ଖୋଜିବାରେ ଅଧିକ ସମୟ ଲାଗିଲା। ଏକ ସରଳ ଅଭିବ୍ୟକ୍ତି ବ୍ୟବହାର କରନ୍ତୁ।</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>ଖୋଜିବା କିମ୍ବା ପ୍ରତିସ୍ଥାପନ ଉପଲବ୍ଧ ସମ୍ବଳର ସୀମା ଅତିକ୍ରମ କରିଛି।</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>ପ୍ରତିସ୍ଥାପନ ଶେଷ ହେବା ପର୍ଯ୍ୟନ୍ତ ଅପେକ୍ଷା କରନ୍ତୁ, ତାପରେ ପୁଣି ଚେଷ୍ଟା କରନ୍ତୁ।</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>ଖୋଜିବା କିମ୍ବା ପ୍ରତିସ୍ଥାପନ ସମ୍ପୂର୍ଣ୍ଣ କରାଯାଇପାରିଲା ନାହିଁ।</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>ସେସନ୍ ସୂଚୀ କ୍ଷତିଗ୍ରସ୍ତ ଥିଲା। ଏହାର ଯାଞ୍ଚ ହୋଇଥିବା ବ୍ୟାକଅପ୍ ପୁନଃସ୍ଥାପନ କରାଯାଇଛି।</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>ସବୁଠାରୁ ନୂଆ ସେସନ୍ ପୁନରୁଦ୍ଧାର କରାଯାଇପାରିଲା ନାହିଁ। ଏକ ପୁରୁଣା ଚେକ୍‌ପଏଣ୍ଟ ଖୋଲାଯାଇଛି; ସମ୍ପ୍ରତିର ସମ୍ପାଦନ ଏବଂ ଟ୍ୟାବ୍ ବନ୍ଦ କରିବାର ପରିବର୍ତ୍ତନ ନଥାଇପାରେ।</value></data>

@@ -280,6 +280,7 @@
   <data name="FindAndReplace_NotificationMsg_InvalidReplacement" xml:space="preserve"><value>Zamjena sadrži nevaljan tekst.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Pretraživanje je trajalo predugo. Pokušajte s jednostavnijim izrazom.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Pretraživanje ili zamjena premašili su dostupne resurse.</value></data>
+  <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Pričekajte završetak zamjene pa pokušajte ponovno.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Pretraživanje ili zamjenu nije bilo moguće dovršiti.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Indeks sesije bio je oštećen. Vraćena je njegova provjerena sigurnosna kopija.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Nije moguće oporaviti posljednju sesiju. Otvorena je starija kontrolna točka; nedavne izmjene i zatvaranja kartica možda nisu obuhvaćeni.</value></data>

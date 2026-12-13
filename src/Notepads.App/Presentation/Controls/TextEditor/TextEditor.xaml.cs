@@ -466,19 +466,19 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         ReconcileFindOptionProjection();
     }
 
-    private void RevokeSourcePresentation()
+    private void RevokeSourcePresentation(bool leavingView = false)
     {
         _sourcePresentationEpoch++;
         // Only signal here. The search continuation owns Find All cleanup
         // and must not update XAML inside the input gate property callback.
-        _searchCancellation?.Cancel();
+        if (!leavingView || !TextEditorCore.HasDocumentReplacement) _searchCancellation?.Cancel();
     }
 
     internal bool SetCachedPresentationVisible(bool visible)
     {
         if (_disposed || _cachedPresentationHidden == !visible) return false;
         _cachedPresentationHidden = !visible;
-        if (!visible) RevokeSourcePresentation();
+        if (!visible) RevokeSourcePresentation(leavingView: true);
         _markdownPreview?.SetCachedPresentationVisible(visible);
         if (_disposed || _cachedPresentationHidden != !visible) return false;
         if (!visible) CancelFileStatusCheck();
@@ -591,7 +591,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     private void TextEditor_Unloaded(object sender, RoutedEventArgs e)
     {
         _presentationEverLoaded = true;
-        RevokeSourcePresentation();
+        RevokeSourcePresentation(leavingView: true);
         _presentationLoadPending = false;
         _presentationLogPending = false;
         _cachedPresentationHidden = false;
@@ -1074,12 +1074,24 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             input.SelectAll();
         }
         else TextEditorCore.Focus(FocusState.Programmatic);
+        var flyoutReturn = e.FindAndReplaceMode == FindAndReplaceMode.FindAll ? control.FindAllFocusReturnTarget : null;
+        var searchFocus = e.FindAndReplaceMode == FindAndReplaceMode.FindAll ? FocusManager.GetFocusedElement() : null;
         var admitted = TextEditorCore.CaptureSearchAdmission();
-        var search = InitiateFindAndReplaceAsync(e);
-        var version = _searchRequestVersion;
+        // Deferred Find All receives its own version after the replacement settles.
+        long? version = null;
+        ulong selection = 0;
+        var search = InitiateFindAndReplaceAsync(e, current =>
+        {
+            version = current;
+            // Activating a row returns focus to the same source view. A new
+            // selection there also supersedes the initial focus transfer.
+            if (e.FindAndReplaceMode == FindAndReplaceMode.FindAll) selection = TextEditorCore.SearchSelectionRevision;
+        });
         bool StillCurrent() => admitted() && IsLoaded && version == _searchRequestVersion &&
+            selection == TextEditorCore.SearchSelectionRevision &&
             FindAndReplacePlaceholder?.IsOpen == true && ReferenceEquals(FindAndReplacePlaceholder.Content, control) &&
-            FocusManager.GetFocusedElement() is not TextBox;
+            FocusManager.GetFocusedElement() is { } focused && focused is not TextBox &&
+            (ReferenceEquals(searchFocus, focused) || ReferenceEquals(flyoutReturn, focused));
         var found = await search;
         Task continuationWait = null;
         BeforeFindControlContinuation(ref continuationWait);
@@ -1128,7 +1140,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     public void ShowGoToControl()
     {
-        if (!CanExecuteSourceCommand) return;
+        if (!CanExecuteSourceCommand || ReplacementBusy()) return;
 
         HideFindAndReplaceControl();
 

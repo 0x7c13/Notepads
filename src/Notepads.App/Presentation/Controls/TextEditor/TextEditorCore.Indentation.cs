@@ -45,7 +45,7 @@ public sealed partial class TextEditorCore
             return value == 0 ? Native.TabWidth : value;
         }
     }
-    internal bool CanConvertIndentation => CanEdit && !_view.IsComposing && !_view.HasTextStoreLock;
+    internal bool CanConvertIndentation => CanEdit && !HasPendingReplacement && !_view.IsComposing && !_view.HasTextStoreLock;
 
     private static bool IsIndentationOverride(int value) => value is 0 or -1 or 2 or 4 or 8;
 

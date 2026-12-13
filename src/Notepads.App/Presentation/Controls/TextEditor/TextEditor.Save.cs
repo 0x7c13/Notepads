@@ -192,27 +192,49 @@ public sealed partial class TextEditor
         _documentOperations.ObserveAsync(token => DocumentSaveTarget.ReadVersionAsync(file, token), cancellation);
 
     public Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(StorageFile file, DocumentFileVersion? pickedFileVersion = null,
-        CancellationToken cancellation = default, Guid? verificationId = null)
+        CancellationToken cancellation = default, Guid? verificationId = null) =>
+        SaveContentToFileAndUpdateEditorStateAsync(file, pickedFileVersion, cancellation, verificationId, null);
+
+    internal Func<bool> CaptureReplacementSaveBoundary()
+    {
+        var current = TextEditorCore.CaptureReplacementSaveBoundary();
+        if (current == null) return null;
+        var encoding = GetEncoding();
+        var ending = GetLineEnding();
+        return () => current() && EncodingCatalog.Equals(GetEncoding(), encoding) && GetLineEnding() == ending;
+    }
+
+    internal Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(StorageFile file, DocumentFileVersion? pickedFileVersion,
+        CancellationToken cancellation, Guid? verificationId, Func<bool> replacementCurrent)
     {
         // Convert the existing caller API once, before queueing. Admission keeps
         // this intent even if another save changes the file binding in the meantime.
         SaveRequest request = verificationId is { } id ? new ConfirmSave(id) :
             pickedFileVersion is { } version ? new PickedSave(file, version) : new InPlaceSave(file);
-        return SaveContentToFileAndUpdateEditorStateAsync(request, cancellation);
+        return SaveContentToFileAndUpdateEditorStateAsync(request, cancellation, replacementCurrent);
     }
 
-    private async Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(SaveRequest request, CancellationToken cancellation)
+    private async Task<StorageFile> SaveContentToFileAndUpdateEditorStateAsync(SaveRequest request, CancellationToken cancellation,
+        Func<bool> replacementCurrent)
     {
         if (request is not ConfirmSave) ArgumentNullException.ThrowIfNull(request.File);
         var originalBinding = EditingFile;
         StorageFile committedFile = null;
-        // A save supersedes navigation but queues behind a pending edit.
-        if (!TextEditorCore.HasPendingReplacement) CancelSearch();
+        // Ordinary queued saves still capture the latest text at admission.
+        // A save waiting for a replacement owns only that edit, and confirming
+        // a receipt always uses the revision originally written.
+        if (request is not ConfirmSave) replacementCurrent ??= CaptureReplacementSaveBoundary();
+        // Cancel an automatic Find after publication, but never a newer
+        // navigation queued while an earlier clean Ctrl+S awaited the edit.
+        if (TextEditorCore.HasReplacementFollowUp ||
+            (replacementCurrent == null && !TextEditorCore.HasPendingReplacement)) CancelSearch();
         await _documentOperations.RunAsync(async token =>
         {
             IsFileSaveActive = true;
             try
             {
+                if (request is not ConfirmSave && replacementCurrent?.Invoke() == false)
+                    throw new DocumentSaveException(DocumentSaveStage.ReplacementChanged);
                 if (Mode == TextEditorMode.DiffPreview) CloseSideBySideDiffViewer();
                 var pending = _pendingFileSave;
                 if (request is ConfirmSave confirmation && pending?.Id != confirmation.Id)

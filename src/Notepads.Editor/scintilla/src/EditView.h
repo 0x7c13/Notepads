@@ -110,6 +110,7 @@ public:
 	std::shared_ptr<IBackgroundLineService> backgroundLineService;
 	std::vector<Sci::Line> completedLeadingLines;
 	bool repaintLeadingLayouts = false;
+	bool mayHaveLeadingLayouts = false;
 	Sci::Line snapshotNextLine = 0;
 	uint64_t representationSnapshotGeneration = 0;
 	std::shared_ptr<const std::vector<unsigned int>> representationSnapshot;
@@ -192,6 +193,8 @@ public:
 		bool charPosition, bool virtualSpace, const ViewStyle &vs, const PRectangle rcClient);
 	SelectionPosition SPositionFromTextLocation(Surface *surface, const EditModel &model, TextPositionX x, double y,
 		bool canReturnInvalid, bool charPosition, bool virtualSpace, const ViewStyle &vs, const PRectangle rcClient);
+	SelectionPosition SPositionFromTextRow(Surface *surface, const EditModel &model, TextPositionX x, Sci::Line lineDoc,
+		int subLine, bool canReturnInvalid, bool charPosition, bool virtualSpace, const ViewStyle &vs, PRectangle rcClient);
 	SelectionPosition SPositionFromLineX(Surface *surface, const EditModel &model, Sci::Line lineDoc, TextPositionX x, const ViewStyle &vs);
 	Sci::Line DisplayFromPosition(Surface *surface, const EditModel &model, SelectionPosition pos, const ViewStyle &vs);
 	Sci::Position StartEndDisplayLine(Surface *surface, const EditModel &model, Sci::Position pos, bool start, const ViewStyle &vs);

@@ -49,5 +49,7 @@
 		WinUIEditor::EditorSearchResult FindDirectionalSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin);
 		WinUIEditor::EditorSearchResult FindPreparedLiteralSlice(hstring const &pattern, bool matchCase, bool wholeWord, int64_t start, int64_t reverseOrigin, bool enumerate);
 		Windows::Foundation::IAsyncOperation<WinUIEditor::EditorSearchResult> ReplaceAllLiteralAsync(hstring const &pattern, bool matchCase, bool wholeWord, hstring const &replacement);
-		com_array<WinUIEditor::EditorCopyRange> GetSelectionCopyRanges();
+		Windows::Foundation::IAsyncOperation<WinUIEditor::IEditorSelectionCopy> CreateSelectionCopyAsync();
 		Windows::Foundation::IAsyncOperation<WinUIEditor::IEditorLiteralSearch> CreateLiteralSearchAsync(hstring pattern, bool matchCase, bool wholeWord, bool previous);
+		hstring GetSearchWord(int32_t maxBytes);
+		WinUIEditor::IEditorLiteralSearch CreateLiteralSearch(hstring const &pattern, bool matchCase, bool wholeWord, bool previous);

@@ -108,6 +108,74 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         if (!condition) throw std::runtime_error(message);
         ++checks;
     };
+    for (const auto level : {LineCache::Page, LineCache::Document}) {
+        LineLayoutCache cache;
+        cache.SetLevel(level);
+        const std::array<Sci::Line, 1> visible{20};
+        cache.SetVisibleLines(visible);
+        const auto row = [&](Sci::Line line) {
+            auto layout = cache.Retrieve(line, 19, 8, 1, 32, 200);
+            layout->validity = LineLayout::ValidLevel::lines;
+            return layout;
+        };
+        const auto caret = row(19), onScreen = row(20), adjacent = row(21), outside = row(22);
+        cache.InvalidateRange(19, 21);
+        require(caret->validity == LineLayout::ValidLevel::checkTextAndStyle &&
+            onScreen->validity == caret->validity && adjacent->validity == caret->validity &&
+            outside->validity == LineLayout::ValidLevel::lines, "Invalidate caret, viewport and ordinary slots only in range.");
+        cache.InvalidateRange(-1, 1000);
+        require(outside->validity == LineLayout::ValidLevel::checkTextAndStyle, "Invalidate a range larger than the cache.");
+    }
+    for (Sci::Position prefix = 0; prefix < 32; ++prefix) {
+        const std::string run(static_cast<size_t>(prefix), 'x');
+        require(UTF8IsValid(run + "\xF0\x9F\x98\x80" + run) && !UTF8IsValid(run + "\xE2\x82") &&
+            !UTF8IsValid(run + "\x80" + run), "ASCII skipping must stop at malformed or truncated UTF-8.");
+        Document doc(DocumentOption::Default);
+        const std::string first = run + "\r\n" + run + "\n" + run + "\r";
+        doc.InsertString(0, first);
+        doc.InsertString(doc.Length(), "\n" + run + "\r" + run);
+        require(doc.LinesTotal() == 5 && doc.LineStart(1) == prefix + 2 &&
+            doc.LineStart(2) == prefix * 2 + 3 && doc.LineStart(3) == prefix * 3 + 5 &&
+            doc.LineStart(4) == prefix * 4 + 6, "CRLF and single breaks survive all word and block boundaries.");
+    }
+    for (const auto mode : {DocumentOption::Default, DocumentOption::TextLarge}) {
+        for (const bool splitCRLF : {false, true}) {
+            Document doc(mode);
+            doc.SetDBCSCodePage(CpUtf8);
+            doc.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+            const std::string prefix = std::string("\xE4\xB8\xAD\xF0\x9F\x98\x80") + (splitCRLF ? "\r" : "");
+            doc.InsertString(0, prefix);
+            doc.DeleteUndoHistory();
+            std::string rows = splitCRLF ? "\n" : "";
+            for (int i = 0; i < 512; ++i) rows += i % 2 ? "ab\r" : "cd\r\n";
+            doc.InsertString(doc.Length(), rows);
+            const auto checkIndex = [&]() {
+                require(doc.LinesTotal() == (splitCRLF ? 514 : 513), "A bulk append preserves every CRLF boundary.");
+                for (Sci::Line i = 1; i <= doc.LinesTotal(); ++i) {
+                    const auto pos = doc.LineStart(i);
+                    const auto utf16 = doc.IndexLineStart(i, LineCharacterIndexType::Utf16);
+                    const auto utf32 = doc.IndexLineStart(i, LineCharacterIndexType::Utf32);
+                    require(utf16 == pos - 4 && utf32 == pos - 5, "Both indices account for the mixed-width prefix.");
+                    if (i < doc.LinesTotal()) {
+                        require(doc.LineFromPosition(pos) == i && doc.LineFromPosition(pos - 1) == i - 1 &&
+                            doc.LineFromPositionIndex(utf16, LineCharacterIndexType::Utf16) == i &&
+                            doc.LineFromPositionIndex(utf32 - 1, LineCharacterIndexType::Utf32) == i - 1,
+                            "Byte and character lookups agree on both sides of the pending index step.");
+                    }
+                }
+            };
+            checkIndex();
+            doc.Undo();
+            require(doc.Length() == static_cast<Sci::Position>(prefix.size()), "Undo removes the append only.");
+            doc.Redo();
+            checkIndex();
+            const auto middle = doc.LineStart(190);
+            doc.InsertString(middle, "ascii");
+            checkIndex();
+            doc.DeleteChars(middle, 6);
+            checkIndex();
+        }
+    }
     const auto retainedCapacity = [](const auto &entries) {
         uint64_t total = 0;
         for (const auto &entry : entries)
@@ -254,6 +322,30 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         };
         require(document.LinesTotal() == 2 && lineText(0) == "a\xC2\x85" && lineText(1) == "b",
             "The original UTF-8 NEL separates two real physical lines");
+        Document candidate(document.ReplacementOptions());
+        candidate.SetDBCSCodePage(CpUtf8);
+        candidate.SetUndoCollection(false);
+        candidate.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+        candidate.InsertString(0, "x\xC2\x85" "b");
+        ReplacementBounds bounds;
+        bounds.Add({0, 1, 0, 1});
+        document.SetReadOnly(true);
+        document.SetReadLease(true);
+        document.PrepareLeasedReplacement(candidate, [] {}, &bounds);
+        document.ReplaceWithPreparedDocument(candidate);
+        document.SetReadLease(false);
+        document.SetReadOnly(false);
+        require(document.GetLineEndTypesActive() == LineEndType::Unicode && document.LinesTotal() == 2 &&
+            document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 2 && lineText(0) == "x\xC2\x85",
+            "Publishing a lexer-free candidate must preserve the active line endings and index");
+        document.Undo();
+        require(document.GetLineEndTypesActive() == LineEndType::Unicode && document.LinesTotal() == 2 &&
+            document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 2 &&
+            lineText(0) == "a\xC2\x85", "Undo preserves the original NEL boundary");
+        document.Redo();
+        require(document.LinesTotal() == 2 && document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 2 &&
+            lineText(0) == "x\xC2\x85", "Redo restores the replacement and its indexed NEL boundary.");
+        document.Undo();
         LineLayoutCache cache;
         cache.SetLevel(LineCache::Page);
         const std::array<Sci::Line, 2> page{0, 1};
@@ -523,6 +615,81 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         auto style = MakeGeometryTestStyle();
         style.tabWidth = 64;
         style.lastSegItalicsOffset = 3;
+        {
+            class TailMetrics final : public IPositionCache {
+            public:
+                void Clear() noexcept override {}
+                void SetSize(size_t) override {}
+                size_t GetSize() const noexcept override { return 0; }
+                void MeasureWidths(Surface *, const ViewStyle &, unsigned int, bool, std::string_view run,
+                    XYPOSITION *positions, bool) override {
+                    XYPOSITION x = 0;
+                    for (char ch : run) *positions++ = (x += ch == 'W' ? 12.5 : 8.125);
+                }
+            } metrics;
+            constexpr int bytes = 65536;
+            std::string oldText(bytes - 512, 'x'), newText = oldText;
+            for (int n = 0; n < 128; ++n) {
+                oldText += "cat ";
+                newText += "dog ";
+            }
+            // Change a word break used by the selection but not by the canonical run.
+            newText[bytes - 448 + 99] = 'z';
+            const auto rebuild = [&](LineLayout &row, std::string_view text, bool foreground) {
+                row.ClearPositions();
+                row.numCharsInLine = row.numCharsBeforeEOL = bytes;
+                std::copy(text.begin(), text.end(), row.chars.get());
+                std::fill_n(row.styles.get(), bytes + 1, static_cast<unsigned char>(0));
+                std::vector<TextSegment> segments;
+                constexpr size_t window = BreakFinder::lengthEachSubdivision;
+                for (int at = 0; at < bytes;) {
+                    const auto run = text.substr(at);
+                    const auto count = run.size() <= window ? run.size() : SafeSegmentUtf8(run.substr(0, window));
+                    segments.emplace_back(at, static_cast<int>(count));
+                    for (size_t i = 0; i < count; ++i) row.SetValue(at++, run[i] == 'W' ? 12.5f : 8.125f);
+                }
+                const auto advance = row.CalculatePositions(0, tabs, style, false);
+                row.PrimePlainPaintSegments(std::move(segments), foreground ? advance : 0.0f);
+            };
+            LineLayout cached(0, bytes), rebuilt(0, bytes);
+            rebuild(cached, oldText, false);
+            const auto tail = newText.substr(bytes - 1024);
+            require(!cached.TryUpdatePlainTail(tail, metrics, nullptr, style), "An unverified background run must rebuild.");
+            rebuild(cached, oldText, true);
+            rebuild(rebuilt, newText, true);
+            for (auto changed : {std::string(tail).replace(99, 1, "z"), std::string(tail).replace(640, 1, "W"),
+                std::string(tail).replace(640, 1, "\t"), std::string(1024, 'x')}) {
+                require(!cached.TryUpdatePlainTail(changed, metrics, nullptr, style) &&
+                    std::string_view(cached.chars.get(), bytes) == oldText,
+                    "Changed lookahead, advances, controls and segmentation must preserve the original snapshot on rejection.");
+            }
+            // Painting a selection pushes the canonical run to the other cache slot.
+            cached.widthLine = rebuilt.widthLine = LineLayout::wrapWidthInfinite;
+            Selection tailSelection;
+            tailSelection.SetSelection(SelectionRange(bytes - 13, bytes - 448));
+            Document tailDocument(DocumentOption::Default);
+            tailDocument.InsertString(0, oldText);
+            SpecialRepresentations tailRepresentations;
+            const auto tailBreaks = [&](LineLayout &row) {
+                const Interval area(row.GetPosition(bytes - 600), row.GetPosition(bytes));
+                BreakFinder finder(&row, &tailSelection, ForwardRange(0, bytes), 0, area.left,
+                    BreakFinder::BreakFor::Selection, &tailDocument, &tailRepresentations, &style, area);
+                std::vector<int> offsets;
+                while (finder.More()) offsets.push_back(finder.Next().start);
+                return offsets;
+            };
+            const auto oldBreaks = tailBreaks(cached);
+            require(!oldBreaks.empty() && oldBreaks != tailBreaks(rebuilt), "The selected run changes its paint boundaries.");
+            require(cached.TryUpdatePlainTail(tail, metrics, nullptr, style) &&
+                std::string_view(cached.chars.get(), bytes) == newText, "Reuse must publish the replacement glyphs.");
+            require(tailBreaks(cached) == tailBreaks(rebuilt), "Selected segments agree with a fresh layout.");
+            require(cached.HasUniformPlainSegments(), "A selection repaint retains the canonical run for subsequent undo.");
+            for (int at = 0; at <= bytes; ++at)
+                require(cached.GetPosition(at) == rebuilt.GetPosition(at), "Reused advances must match a full layout exactly.");
+            cached.Invalidate(LineLayout::ValidLevel::invalid);
+            require(!cached.TryUpdatePlainTail(oldText.substr(bytes - 1024), metrics, nullptr, style),
+                "Hard invalidation must retire the measured advance.");
+        }
         for (const int length : {0, 1, 4096, 1000000}) {
             LineLayout row(0, length);
             row.numCharsInLine = row.numCharsBeforeEOL = length;
