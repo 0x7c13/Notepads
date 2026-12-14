@@ -24,7 +24,7 @@
 
 ## Notepads 2.0
 
-**2.0.0 is in preparation.** See the [2.0 release notes and current status](docs/release-2.0.md),
+**2.0.0 is in RC1 testing.** See the [2.0 release notes and current status](docs/release-2.0.md),
 including [how to upgrade from V1](docs/release-2.0.md#upgrade-from-v1) and
 [known limits](docs/release-2.0.md#known-limits).
 

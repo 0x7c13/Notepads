@@ -50,6 +50,7 @@ function Get-TestSourceFiles {
     if ($Profile -eq 'Unit') {
         $projectInputs += @('tests/Shared/TestProcessLifetime.cs',
             'src/Notepads.App/Composition/PendingWindowMove.cs',
+            'src/Notepads.App/Features/Preferences/EditorFontLocaleResolver.cs',
             'src/Notepads.App/Presentation/Controls/Dialog/DialogQueue.cs',
             'src/Notepads.App/Infrastructure/Diagnostics/ErrorEventName.cs',
             'src/Notepads.App/Infrastructure/Settings/SessionSnapshotSettingStore.cs',

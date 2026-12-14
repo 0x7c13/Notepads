@@ -203,6 +203,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         _view.ViewportGeometryChanged += OnNativeViewportGeometryChanged;
         _view.ScrollStarted += OnNativeScrollStarted;
         Native.CodePage = (int)EditorConstants.ScCpUtf8;
+        Native.SetFontLocale(LanguageOptions.EditorFontLocale);
         // Reuse visible line measurements across viewport restoration and paint tiles.
         // Native layout bounds retained source capacity, allowing one oversized active line.
         Native.LayoutCache = LineCache.Page;

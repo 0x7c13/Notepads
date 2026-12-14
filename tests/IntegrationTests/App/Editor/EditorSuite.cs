@@ -123,6 +123,8 @@ internal static partial class EditorSuite
             var initialText = core.GetText();
             var nativeView = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
             var native = nativeView.Editor;
+            Check(native.GetFontLocale() == LanguageOptions.EditorFontLocale,
+                "Scintilla must receive the resolved DirectWrite locale.");
             if (string.IsNullOrEmpty(arguments) || arguments is "--editor" or "--automation-navigation" or "--native-faults")
                 await CheckQueuedThemeDisposalAsync(log);
             if (string.IsNullOrEmpty(arguments) || arguments is "--editor" or "--automation-navigation" or "--native-faults")

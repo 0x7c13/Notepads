@@ -215,7 +215,7 @@ public sealed partial class NotepadsMainPage : Page
         Sets.ScrollForwardButtonAutomationName = _resourceLoader.GetString("Tabs_ScrollForward_AutomationName");
         ToolTipService.SetToolTip(ExitCompactOverlayButton, _resourceLoader.GetString("App_ExitCompactOverlayMode_Text"));
         RootSplitView.PaneOpening += delegate { SettingsFrame.Navigate(typeof(SettingsPage), _settingsContext, new SuppressNavigationTransitionInfo()); };
-        RootSplitView.PaneClosed += delegate { NotepadsCore.FocusOnSelectedTextEditor(); };
+        RootSplitView.PaneClosed += delegate { RestoreEditorFocus(); };
         NewSetButton.Click += async (sender, args) => await CreateNewTextEditorAsync();
     }
 
@@ -698,12 +698,21 @@ public sealed partial class NotepadsMainPage : Page
         MainMenuButtonFlyout_Opening(null, null);
     }
 
+    private void RestoreEditorFocus()
+    {
+        if (!IsEnabled || _isAppClosing || _viewClosed || RootSplitView.IsPaneOpen) return;
+        var editor = NotepadsCore.GetSelectedReadyEditor();
+        // A late PaneClosed or Loaded can follow an explicit Find or Go To command.
+        if (editor is TextEditor textEditor && textEditor.HasFocusedCommandPanel()) return;
+        NotepadsCore.FocusOnTextEditor(editor);
+    }
+
     private void OnTextEditorLoaded(object sender, ITextEditor textEditor)
     {
         if (NotepadsCore.GetSelectedReadyEditor() == textEditor)
         {
             SetupStatusBar(textEditor);
-            if (IsEnabled && !_isAppClosing) NotepadsCore.FocusOnSelectedTextEditor();
+            RestoreEditorFocus();
         }
     }
 

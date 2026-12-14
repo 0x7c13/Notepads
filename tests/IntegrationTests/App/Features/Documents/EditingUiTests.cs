@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using Notepads.Controls;
 using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
+using Notepads.Presentation.Views.Settings;
 using Notepads.Presentation.Workspace;
 using NotepadsIntegrationTests;
 using Windows.System;
@@ -40,10 +41,26 @@ internal static class EditingUiTests
         const string original = "cat Cat scatter cat\rsecond line\rthird";
         var editor = await OpenAsync(host, "find.txt", Encoding.UTF8.GetBytes(original));
         await AccessibilityFeatureTests.CheckPageAsync(host, log);
-        editor.TestNativeCore.SetTextSelectionPosition(0, 3);
-        Selection(editor, 0, 3, "The cold Find fixture must begin with the intended native selection");
-        Check(editor.TestNativeCore.GetSearchString() == "cat", "The native selection must provide cat before opening Find.");
-        editor.ShowFindAndReplaceControl(showReplaceBar: false);
+        await FeatureUI.SettingsAsync<AdvancedSettingsPage>(host.Page, "Advanced");
+        var pane = host.Page.TestFeatureSettingsPane;
+        var paneClosed = false;
+        void OnPaneClosed(SplitView sender, object args)
+        {
+            paneClosed = true;
+            log.AppendLine($"OBSERVED: PaneClosed focus={FocusManager.GetFocusedElement()?.GetType().Name}.");
+        }
+        pane.PaneClosed += OnPaneClosed;
+        try
+        {
+            editor.TestNativeCore.SetTextSelectionPosition(0, 3);
+            Selection(editor, 0, 3, "The cold Find fixture must begin with the intended native selection");
+            Check(editor.TestNativeCore.GetSearchString() == "cat", "The native selection must provide cat before opening Find.");
+            Check(pane.IsPaneOpen, "Settings must be open before starting the close and Find in one turn.");
+            pane.IsPaneOpen = false;
+            editor.ShowFindAndReplaceControl(showReplaceBar: false);
+            await UntilAsync(() => paneClosed, "The settings pane must complete its real close event.");
+        }
+        finally { pane.PaneClosed -= OnPaneClosed; }
         var find = editor.TestFindControl;
         // FocusManager can report the new target before its routed GotFocus
         // handler runs. Wait for its observable selection effect as well.
@@ -51,6 +68,10 @@ internal static class EditingUiTests
             ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput) &&
             find.TestFindInput.Text == "cat" && find.TestFindInput.SelectionStart == 0 && find.TestFindInput.SelectionLength == 3,
             "Find must prefill, focus and select the editor's selected search text.", () => find.TestInputState);
+        host.Page.TestRestoreEditorFocus();
+        Check(ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput) &&
+            find.TestFindInput.SelectionStart == 0 && find.TestFindInput.SelectionLength == 3,
+            "A delayed settings close must preserve Find focus and its selection.");
         Check(!find.TestReplaceVisible && !find.TestReplaceButton.IsEnabled && !find.TestReplaceAllButton.IsEnabled,
             "Find-only mode must disable replacement actions.");
         find.TestFindInput.Text = string.Empty;
@@ -173,7 +194,7 @@ internal static class EditingUiTests
         // Drain callbacks before host disposal; no synthetic physical keyboard or clipboard input.
         await editor.Dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
         log.AppendLine("PASS: editing/go-to validates actual TextBox input, live button binding, current-line prefill and panel exclusivity.");
-        await CheckPanelReopenDuringCloseAsync(editor, log);
+        await CheckPanelReopenDuringCloseAsync(host, editor, log);
         await CheckClosingPanelEventsAsync(host, editor, log);
         await CheckPanelCloseAcrossTabsAsync(host, editor, log);
     }
@@ -252,7 +273,7 @@ internal static class EditingUiTests
         public void PostNotification(string notification, int duration) => notifications.Add(notification);
     }
 
-    private static async Task CheckPanelReopenDuringCloseAsync(TextEditor editor, StringBuilder log)
+    private static async Task CheckPanelReopenDuringCloseAsync(FeatureTestHost host, TextEditor editor, StringBuilder log)
     {
         foreach (var isFind in new[] { true, false })
         {
@@ -317,6 +338,7 @@ internal static class EditingUiTests
                 "An in-flight Find submitted from the input must leave the next keystroke in that input.");
             editor.ShowGoToControl();
             var goTo = editor.TestGoToControl;
+            host.Page.TestRestoreEditorFocus();
             Check(!findPanel.IsOpen && findPanel.Visibility == Visibility.Visible && editor.TestGoToNotification.IsOpen &&
                 ReferenceEquals(FocusManager.GetFocusedElement(), goTo.TestInput),
                 "Switching to Go To transfers focus while Find remains visually present only for its closing animation.");
@@ -409,12 +431,19 @@ internal static class EditingUiTests
             try
             {
                 await UntilAsync(() => findAll.IsLoaded, "The real Find All flyout has opened.");
+                Check(findAll.Focus(FocusState.Keyboard), "The options menu must accept keyboard focus.");
+                host.Page.TestRestoreEditorFocus();
+                Check(options.Flyout.IsOpen && ReferenceEquals(FocusManager.GetFocusedElement(), findAll),
+                    "Delayed focus restoration must preserve the open search menu and focused command.");
                 FeatureUI.Invoke(findAll);
             }
             finally { options.Flyout.Hide(); }
             await UntilAsync(() => editor.TestFindAllVisible && editor.TestFindAllList.Items.Count == 2 &&
                 editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem item && item.FocusState == FocusState.Pointer,
                 "The production Find All menu must publish and focus its actual populated results before switching panels.");
+            host.Page.TestRestoreEditorFocus();
+            Check(ReferenceEquals(FocusManager.GetFocusedElement(), editor.TestFindAllList.ContainerFromIndex(0)) &&
+                editor.TestFindAllList.SelectedIndex == 0, "Delayed focus restoration must preserve the active result row.");
             findPanel.AnimationDuration = TimeSpan.FromMinutes(1);
             editor.ShowGoToControl();
             Check(!findPanel.IsOpen && findPanel.Visibility == Visibility.Visible && !editor.TestFindAllVisible &&
@@ -433,6 +462,7 @@ internal static class EditingUiTests
             findPanel.AnimationDuration = findDuration;
         }
         log.AppendLine("PASS: actual Find/Go To rapid closing-phase reopen survives the old timer; delayed Find focus and Escape respect the logically active panel.");
+        log.AppendLine("PASS: delayed focus restoration preserves the search options menu and focused Find All result.");
         log.AppendLine("PASS: actual Find All menu/results to Go To synchronously clears search UI, so one Escape closes Go To during Find's visible close animation.");
     }
 
@@ -481,6 +511,9 @@ internal static class EditingUiTests
             {
                 await UntilAsync(() => input.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), input),
                     "The panel must open and focus its actual input.");
+                host.Page.TestRestoreEditorFocus();
+                Check(ReferenceEquals(FocusManager.GetFocusedElement(), input),
+                    "Delayed focus restoration must leave an active panel input alone.");
                 // An ordinary tab switch, including a vetoed close, must not invent Closed.
                 foreach (var cancelClose in new[] { false, true })
                 {
@@ -496,11 +529,23 @@ internal static class EditingUiTests
                     await SwitchAwayAsync();
                     Check(closed == 0 && panel.Visibility == Visibility.Visible,
                         "Unloading an open panel or a cancelled close must preserve its open state.");
-                    host.Core.SwitchTo(originalTab);
-                    await UntilAsync(() => editor.IsLoaded && panel.IsLoaded, "Returning must reattach the same panel.");
+                    var loaded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    void Loaded(object sender, RoutedEventArgs args) => loaded.TrySetResult(true);
+                    panel.Loaded += Loaded;
+                    try
+                    {
+                        host.Core.SwitchTo(originalTab);
+                        await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    finally { panel.Loaded -= Loaded; }
+                    string State() => $"Find={isFind}, cancelled={cancelClose}, draft='{input.Text}', open={panel.IsOpen}, " +
+                        $"focus={FocusManager.GetFocusedElement()?.GetType().Name}, native={editor.TestNativeCore.TestFeatureNative.Focus}";
+                    await UntilUiAsync(() => editor.IsLoaded && panel.IsLoaded && editor.TestNativeCore.TestFeatureNative.Focus,
+                        "Tab return must restore the host editor's focus.", State);
                     await editor.Dispatcher.RunAsync(CoreDispatcherPriority.Low, () => { });
-                    Check(input.Text == draft && panel.IsOpen && editor.TestNativeCore.TestFeatureNative.Focus,
-                        "Tab return alone preserves the panel draft and the host's editor focus before any explicit Open command.");
+                    Check(input.Text == draft, $"Tab return must preserve the draft. {State()}");
+                    Check(panel.IsOpen, $"Tab return must preserve the open panel. {State()}");
+                    Check(editor.TestNativeCore.TestFeatureNative.Focus, $"Tab return must retain editor focus. {State()}");
                     Open();
                     await UntilAsync(() => ReferenceEquals(FocusManager.GetFocusedElement(), input),
                         "A preserved panel must remain focusable after returning.");

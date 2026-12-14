@@ -2,8 +2,10 @@
 
 ## Release status
 
-**In preparation.** The `v2` branch targets Notepads 2.0.0. The current
-public GitHub release is [1.5.6.0](https://github.com/0x7c13/Notepads/releases/tag/v1.5.6.0).
+**Release candidate 1 (RC1).** Features are frozen for 2.0.0. Work on `v2`
+is limited to bug fixes, release validation and documentation.
+
+The current public GitHub release is [1.5.6.0](https://github.com/0x7c13/Notepads/releases/tag/v1.5.6.0).
 Follow [GitHub Releases](https://github.com/0x7c13/Notepads/releases) for the
 published 2.0 package. Development and CI packages are for testing.
 

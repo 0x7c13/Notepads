@@ -10,12 +10,12 @@ namespace Notepads.Features.Documents.FileTypes;
 
 public static class FileExtensionProvider
 {
-    public static ISet<string> TextDocumentFileExtensions { get; } = new HashSet<string>()
+    public static ISet<string> TextDocumentFileExtensions { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         ".txt", ".md", ".markdown"
     };
 
-    public static ISet<string> AllSupportedFileExtensions { get; } = new HashSet<string>()
+    public static ISet<string> AllSupportedFileExtensions { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         //Aegisub Advanced Subtitle
         ".ass",
@@ -116,7 +116,7 @@ public static class FileExtensionProvider
         //Map
         ".map",
         //Markdown
-        ".md", ".markdown", ".mkd", ".mdwn", ".mdown", ".markdn", ".mdtxt",
+        ".md", ".markdown", ".mkd", ".mdwn", ".mdown", ".markdn", ".mdtxt", ".workbook",
         //NFO
         ".nfo",
         //NPM Config
@@ -220,6 +220,6 @@ public static class FileExtensionProvider
             fileExtension = "." + fileExtension;
         }
 
-        return AllSupportedFileExtensions.Contains(fileExtension.ToLower());
+        return AllSupportedFileExtensions.Contains(fileExtension);
     }
 }

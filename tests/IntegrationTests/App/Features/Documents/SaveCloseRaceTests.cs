@@ -53,6 +53,10 @@ internal static partial class SaveCloseRaceTests
         await RunCaseAsync("Picked version / unexpected provider cancellation", () => UnexpectedPickedCancellationAsync(log));
         await RunCaseAsync("Opening a file / active placeholder save", () => ActivePlaceholderSaveAsync(log));
         await RunCaseAsync("Replace All during tab changes", () => ReplacementTabTransitionsAsync(log));
+        await RunCaseAsync("Single replacement during tab changes", () => SingleReplacementTabTransitionsAsync(log));
+        await RunCaseAsync("Save All during single replacement", () => SaveAllReplacementAsync(log));
+        await RunCaseAsync("Save All after publication", () => SaveAllPublishedReplacementAsync(log));
+        await RunCaseAsync("Save All behind an earlier save", () => SaveAllBehindSaveAsync(log));
         await RunCaseAsync("Replacement save boundary", () => ReplacementSaveBoundaryAsync(log));
         await RunCaseAsync("Replacement save versions", () => ReplacementSaveVersionsAsync(log));
         await RunCaseAsync("Replacement navigation", () => ReplacementNavigationAsync(log));

@@ -3,7 +3,6 @@
 //  See LICENSE.txt in the project root for license information.
 // ---------------------------------------------------------------------------------------------
 
-using System;
 using System.Collections.Generic;
 using System.Linq;
 using Notepads.Features.Documents.FileTypes;
@@ -63,15 +62,15 @@ public static class FilePickerFactory
         };
 
         var fileName = textEditor.EditingFileName ?? textEditor.FileNamePlaceholder;
-        var extension = FileTypeUtility.GetFileExtension(fileName).ToLower();
+        var extension = FileTypeUtility.GetFileExtension(fileName);
 
-        if (FileExtensionProvider.TextDocumentFileExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
+        if (FileExtensionProvider.TextDocumentFileExtensions.Contains(extension))
         {
             savePicker.FileTypeChoices.Add("Text Documents", FileExtensionProvider.TextDocumentFileExtensions.ToList());
             savePicker.FileTypeChoices.Add("All Supported Files", AllSupportedExtensions);
             savePicker.FileTypeChoices.Add("Unknown", new List<string>() { "." });
         }
-        else if (AllSupportedExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
+        else if (FileExtensionProvider.AllSupportedFileExtensions.Contains(extension))
         {
             savePicker.FileTypeChoices.Add("All Supported Files", AllSupportedExtensions);
             savePicker.FileTypeChoices.Add("Text Documents", FileExtensionProvider.TextDocumentFileExtensions.ToList());

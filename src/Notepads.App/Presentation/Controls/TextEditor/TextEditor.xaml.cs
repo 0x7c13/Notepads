@@ -32,6 +32,7 @@ using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Controls.Primitives;
 using Windows.UI.Xaml.Input;
+using Windows.UI.Xaml.Media;
 
 namespace Notepads.Presentation.Controls.TextEditor;
 
@@ -817,6 +818,26 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         {
             TextEditorCore.TypeText(text);
         }
+    }
+
+    internal bool HasFocusedCommandPanel()
+    {
+        var findOpen = FindAndReplacePlaceholder?.IsOpen == true;
+        var goToOpen = GoToPlaceholder?.IsOpen == true;
+        var resultsVisible = FindAllPanel?.Visibility == Visibility.Visible;
+        if (!findOpen && !goToOpen && !resultsVisible) return false;
+
+        // The options flyout lives in a separate popup tree.
+        if (findOpen && FindAndReplaceControl?.IsOptionsMenuOpen == true) return true;
+        for (var element = FocusManager.GetFocusedElement() as DependencyObject; element != null;
+            element = VisualTreeHelper.GetParent(element))
+        {
+            if ((findOpen && ReferenceEquals(element, FindAndReplacePlaceholder)) ||
+                (goToOpen && ReferenceEquals(element, GoToPlaceholder)) ||
+                (resultsVisible && ReferenceEquals(element, FindAllPanel)))
+                return true;
+        }
+        return false;
     }
 
     public void Focus()

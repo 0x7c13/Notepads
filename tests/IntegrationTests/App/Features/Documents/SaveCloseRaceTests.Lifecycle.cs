@@ -37,6 +37,270 @@ internal static partial class SaveCloseRaceTests
         }
     }
 
+    private static async Task SaveAllReplacementAsync(StringBuilder log)
+    {
+        var deadline = TimeSpan.FromSeconds(30);
+        foreach (var scenario in new[] { "picker", "regex-picker", "cancel-picker", "slow", "selection", "later-edit", "stale-draft" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var regex = scenario == "regex-picker";
+            var pick = regex || scenario is "picker" or "cancel-picker";
+            var first = pick ? (TextEditor)host.Core.GetTabs().Single().ReadyEditor :
+                await OpenAsync(host, "first.txt", "first"u8.ToArray());
+            first.TypeText("draft");
+            var destination = first.EditingFile ?? await host.Folder.CreateFileAsync("draft.txt");
+            var staleDraft = scenario == "stale-draft";
+            var laterEdit = scenario == "later-edit" || staleDraft;
+            TextEditor editor;
+            if (staleDraft)
+            {
+                editor = (TextEditor)await host.Core.CreateNewTextEditorAsync("draft");
+                host.Core.OpenTextEditor(editor);
+                // Standalone commands are allowed before the first Loaded. Wait
+                // for presentation so switching away exercises the visibility gate.
+                await UntilAsync(() => editor.IsLoaded && editor.TestNativeCore.IsLoaded && editor.CanExecuteSourceCommand &&
+                    ReferenceEquals(host.Core.GetSelectedReadyEditor(), editor), "The draft must be loaded and selected.");
+                editor.TypeText("cat cat");
+            }
+            else editor = await OpenAsync(host, "second.txt", "cat cat"u8.ToArray());
+            var native = editor.TestNativeCore.TestFeatureNative;
+            native.SetSel(0, 0);
+            var writing = Signal();
+            var releaseFirst = Signal();
+            var releaseEdit = Signal();
+            var held = editor.TestHoldDocumentOperationAsync(() => releaseEdit.Task);
+            Task<bool> edit = null, save = null;
+            try
+            {
+                TestFileSavePicker.Reset();
+                if (pick) TestFileSavePicker.Results.Enqueue(scenario == "cancel-picker" ? null : destination);
+                else first.TestResolvingSaveTarget = () => { writing.TrySetResult(); return releaseFirst.Task; };
+                edit = editor.TestSourceFindAsync(new SearchContext("cat", matchCase: true, useRegex: regex),
+                    mode: FindAndReplaceMode.Replace, replacement: "dog");
+                Check(editor.HasPendingReplacement && !edit.IsCompleted, "Save All must overlap a queued edit.");
+                save = host.Page.TestSaveAllDocumentsAsync();
+                if (regex)
+                {
+                    await Task.Yield();
+                    Check(!save.IsCompleted && editor.HasPendingReplacement && editor.CanExecuteSourceCommand &&
+                        ReferenceEquals(host.Core.GetSelectedReadyEditor(), editor) && TestFileSavePicker.LastCreated == null,
+                        "Save All must leave the queued regex on screen until it can finish.");
+                    releaseEdit.TrySetResult();
+                    Check(await edit.WaitAsync(deadline), "The picker must not cancel a single regex replacement.");
+                }
+                else if (!pick)
+                {
+                    await writing.Task.WaitAsync(deadline);
+                    host.Core.SwitchTo(first);
+                }
+                await UntilAsync(() => !editor.CanExecuteSourceCommand && ReferenceEquals(host.Core.GetSelectedReadyEditor(), first),
+                    "The picker or explicit switch must select the earlier tab.");
+                if (!regex)
+                    Check(!save.IsCompleted && editor.HasPendingReplacement && (!pick || TestFileSavePicker.Results.Count == 0),
+                        "The batch must retain the same pending edit across the switch: " + scenario);
+                if (scenario == "selection") native.SetSel(4, 4);
+                releaseEdit.TrySetResult();
+                Check(await edit.WaitAsync(deadline) == (scenario != "selection"), "Batch edit result: " + scenario);
+                if (laterEdit)
+                {
+                    host.Core.SwitchTo(editor);
+                    await UntilAsync(() => editor.CanExecuteSourceCommand, "Return to the edited tab.");
+                    editor.TypeText("!");
+                }
+            }
+            finally
+            {
+                releaseEdit.TrySetResult();
+                releaseFirst.TrySetResult();
+                try
+                {
+                    await Task.WhenAll(new Task[] { held, edit, save }.Where(task => task != null)).WaitAsync(deadline);
+                    if (staleDraft) Check(TestFileSavePicker.LastCreated == null, "Do not prompt for an obsolete draft revision.");
+                }
+                finally { first.TestResolvingSaveTarget = null; TestFileSavePicker.Reset(); }
+            }
+            var written = scenario != "selection" && !laterEdit;
+            Check(await save == (scenario is "picker" or "regex-picker" or "slow") && first.IsModified == (scenario == "cancel-picker") &&
+                editor.IsModified == laterEdit && !editor.HasPendingReplacement &&
+                editor.GetText() == (scenario == "selection" ? "cat cat" : laterEdit ? "dog! cat" : "dog cat"),
+                "Save All must preserve cancellation and reject changes after the original edit: " + scenario);
+            if (!staleDraft)
+                await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(written ? "dog cat" : "cat cat"),
+                    "Save All writes only the requested replacement: " + scenario);
+        }
+        log.AppendLine("PASS: Save All protects pending edits through picker and slow writes without saving later input.");
+    }
+
+    private static async Task SaveAllBehindSaveAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var deadline = TimeSpan.FromSeconds(30);
+        var first = await OpenAsync(host, "earlier.txt", "first"u8.ToArray());
+        first.TypeText("draft");
+        var editor = await OpenAsync(host, "later.txt", "cat"u8.ToArray());
+        var native = editor.TestNativeCore.TestFeatureNative;
+        native.SetSel(3, 3);
+        editor.TypeText("?");
+        native.SetSel(0, 0);
+        var captured = Signal();
+        var releaseSave = Signal();
+        var releaseFirst = Signal();
+        var releaseEdit = Signal();
+        var firstHeld = first.TestHoldDocumentOperationAsync(() => releaseFirst.Task);
+        editor.TestSaveReaderCaptured = () => { captured.TrySetResult(); return releaseSave.Task; };
+        Task held = null;
+        Task<bool> earlier = null, edit = null, batch = null;
+        try
+        {
+            earlier = host.Page.TestSaveDocumentAsync(editor);
+            await captured.Task.WaitAsync(deadline);
+            held = editor.TestHoldDocumentOperationAsync(() => releaseEdit.Task);
+            edit = editor.TestSourceFindAsync(new SearchContext("cat", matchCase: true),
+                mode: FindAndReplaceMode.Replace, replacement: "dog");
+            Check(editor.IsModified && editor.HasPendingReplacement, "The earlier save must precede the pending edit.");
+            batch = host.Page.TestSaveAllDocumentsAsync();
+            releaseSave.TrySetResult();
+            Check(await earlier.WaitAsync(deadline) && !editor.IsModified && editor.HasPendingReplacement,
+                "The earlier save marks the tab clean while its edit is still queued.");
+            await BytesAsync(editor.EditingFile, "cat?"u8.ToArray(), "Before the queued replacement");
+            releaseFirst.TrySetResult();
+            await UntilAsync(() => batch.IsCompleted || host.Page.TestWaitingForReplacementSave,
+                "The batch must reach the second tab.");
+            Check(!batch.IsCompleted, "A prior save cannot satisfy the replacement requested by Save All.");
+        }
+        finally
+        {
+            editor.TestSaveReaderCaptured = null;
+            releaseSave.TrySetResult();
+            releaseFirst.TrySetResult();
+            releaseEdit.TrySetResult();
+            await Task.WhenAll(new Task[] { firstHeld, held, earlier, edit, batch }.Where(task => task != null)).WaitAsync(deadline);
+        }
+        Check(await edit && await batch && !editor.IsModified, "Save All must wait for and persist the replacement.");
+        await BytesAsync(editor.EditingFile, "dog?"u8.ToArray(), "After the queued replacement");
+        log.AppendLine("PASS: an earlier save cannot mark a queued replacement as already saved.");
+    }
+
+    private static async Task SaveAllPublishedReplacementAsync(StringBuilder log)
+    {
+        var deadline = TimeSpan.FromSeconds(30);
+        foreach (var scenario in new[] { "save", "save-as", "follow-up" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var first = await OpenAsync(host, "earlier.txt", "first"u8.ToArray());
+            first.TypeText("draft");
+            var followUp = scenario == "follow-up";
+            var original = followUp ? "cat" + new string('x', 1024 * 1024) + "cat" : "cat";
+            var editor = await OpenAsync(host, "later.txt", Encoding.UTF8.GetBytes(original));
+            var file = editor.EditingFile;
+            var native = editor.TestNativeCore.TestFeatureNative;
+            var writes = 0;
+            editor.FileSaved += (_, _) => writes++;
+            if (!followUp)
+            {
+                native.SetSel(3, 3);
+                editor.TypeText("?");
+            }
+            native.SetSel(0, 0);
+            var writing = Signal();
+            var releaseFirst = Signal();
+            var releaseEdit = Signal();
+            first.TestResolvingSaveTarget = () => { writing.TrySetResult(); return releaseFirst.Task; };
+            var held = followUp ? Task.CompletedTask : editor.TestHoldDocumentOperationAsync(() => releaseEdit.Task);
+            Task<bool> edit = null, batch = null;
+            try
+            {
+                TestFileSavePicker.Reset();
+                edit = editor.TestSourceFindAsync(new SearchContext("cat", matchCase: true),
+                    mode: FindAndReplaceMode.Replace, replacement: "dog");
+                Check(editor.IsModified && !edit.IsCompleted &&
+                    (followUp ? editor.TestNativeCore.HasReplacementFollowUp : editor.HasPendingReplacement),
+                    "The batch must capture a dirty tab during the intended replacement phase: " + scenario);
+                batch = host.Page.TestSaveAllDocumentsAsync();
+                await writing.Task.WaitAsync(deadline);
+                releaseEdit.TrySetResult();
+                Check(await edit.WaitAsync(deadline) && !batch.IsCompleted, "The first write still holds the batch.");
+                if (followUp)
+                    editor.TypeText("!");
+                else
+                {
+                    if (scenario == "save-as") TestFileSavePicker.Results.Enqueue(await host.Folder.CreateFileAsync("rebound.txt"));
+                    Check(await host.Page.TestSaveDocumentAsync(editor, saveAs: scenario == "save-as").WaitAsync(deadline) &&
+                        !editor.IsModified && writes == 1, "The independent save must finish before the batch resumes.");
+                }
+            }
+            finally
+            {
+                releaseEdit.TrySetResult();
+                releaseFirst.TrySetResult();
+                try { await Task.WhenAll(new Task[] { held, edit, batch }.Where(task => task != null)).WaitAsync(deadline); }
+                finally { first.TestResolvingSaveTarget = null; TestFileSavePicker.Reset(); }
+            }
+            Check(await batch != followUp && writes == (followUp ? 0 : 1) && editor.IsModified == followUp,
+                "Save All must skip a separately saved file and exclude input after publication: " + scenario);
+            await BytesAsync(file, Encoding.UTF8.GetBytes(scenario == "save" ? "dog?" : original), "Original binding: " + scenario);
+            if (scenario == "save-as") await BytesAsync(editor.EditingFile, "dog?"u8.ToArray(), "Rebound file");
+        }
+        log.AppendLine("PASS: Save All rechecks clean tabs and retains the original boundary through automatic Find.");
+    }
+
+    private static async Task SingleReplacementTabTransitionsAsync(StringBuilder log)
+    {
+        var deadline = TimeSpan.FromSeconds(30);
+        foreach (var scenario in new[] { "queued", "scanning", "selection", "scan-selection", "disabled", "undo", "unsaved", "regex" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var other = await OpenAsync(host, "other.txt", "other"u8.ToArray());
+            var scanning = scenario is "scanning" or "scan-selection";
+            var prefix = scanning ? new string('x', 1024 * 1024) : "";
+            var editor = await OpenAsync(host, "single.txt", Encoding.UTF8.GetBytes(prefix + "cat cat"));
+            var core = editor.TestNativeCore;
+            var native = core.TestFeatureNative;
+            native.SetSel(0, 0);
+            var release = Signal();
+            var held = scanning ? Task.CompletedTask : editor.TestHoldDocumentOperationAsync(() => release.Task);
+            Task<bool> edit = null, save = null;
+            var resumedHidden = false;
+            core.SearchStageObserver = stage =>
+            {
+                if (stage == "resume" && !editor.CanExecuteSourceCommand) resumedHidden = true;
+            };
+            try
+            {
+                edit = editor.TestSourceFindAsync(new SearchContext("cat", matchCase: true, useRegex: scenario == "regex"),
+                    mode: FindAndReplaceMode.Replace, replacement: "dog");
+                if (scenario != "unsaved") save = host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
+                Check(!edit.IsCompleted && core.HasPendingReplacement && save?.IsCompleted != true,
+                    "Switch before the single edit writes: " + scenario);
+                host.Core.SwitchTo(other);
+                await UntilAsync(() => !editor.CanExecuteSourceCommand, "The original editing surface must be hidden.");
+                if (scenario is "selection" or "scan-selection") native.SetSel(4, 4);
+                if (scenario == "disabled")
+                {
+                    editor.IsEnabled = false;
+                    editor.IsEnabled = true;
+                }
+                if (scenario == "undo") core.Undo();
+            }
+            finally
+            {
+                release.TrySetResult();
+                try { await Task.WhenAll(new Task[] { held, edit, save }.Where(task => task != null)).WaitAsync(deadline); }
+                finally { core.SearchStageObserver = null; }
+            }
+            var commit = scenario is "queued" or "scanning";
+            var expected = prefix + (commit ? "dog cat" : "cat cat");
+            Check(await edit == commit && (save == null || await save == commit) && !editor.IsModified &&
+                !core.HasPendingReplacement && editor.GetText() == expected && (!scanning || resumedHidden),
+                "Only an unchanged, saved literal replacement can finish offscreen: " + scenario);
+            Check(ReferenceEquals(host.Core.GetSelectedReadyEditor(), other) && other.GetText() == "other" &&
+                (!commit || (native.CurrentPos == prefix.Length + 3 && native.Anchor == native.CurrentPos)),
+                "No follow-up Find or tab activation after the save: " + scenario);
+            await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(expected), "Single replacement disk content: " + scenario);
+        }
+        log.AppendLine("PASS: saved single replacements survive queue and scan tab switches, respecting selection, Undo and view-only commands.");
+    }
+
     private static async Task ReplacementTabTransitionsAsync(StringBuilder log)
     {
         var deadline = TimeSpan.FromSeconds(20);

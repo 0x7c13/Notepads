@@ -5,11 +5,13 @@
 
 using System.Collections.Generic;
 using Windows.Globalization;
+using Windows.System.UserProfile;
 
 namespace Notepads.Infrastructure.Localization;
 
 internal static class SystemLanguages
 {
     public static IReadOnlyList<string> ManifestLanguages => ApplicationLanguages.ManifestLanguages;
+    public static IReadOnlyList<string> PreferredLanguages => GlobalizationPreferences.Languages;
     public static string PrimaryLanguageOverride => ApplicationLanguages.PrimaryLanguageOverride;
 }

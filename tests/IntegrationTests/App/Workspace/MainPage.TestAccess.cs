@@ -32,6 +32,7 @@ public sealed partial class NotepadsMainPage
         TestApplicationExit();
     }
 
+    internal void TestRestoreEditorFocus() => RestoreEditorFocus();
     internal bool TestViewClosed => _viewClosed;
     internal bool TestLifecycleEventsBound => _lifecycleEventsBound;
     internal bool TestLastTabMoved => _lastTabMovedToAnotherInstance;

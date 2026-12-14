@@ -110,10 +110,11 @@ public sealed partial class NotepadsMainPage
                     TrackFileExtensionIfNotSupported(file);
                     break;
                 case WorkspaceFileOpenKind.Failed:
-                    LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to open [{file.Path}]: {result.Error}");
+                    var displayPath = string.IsNullOrWhiteSpace(file.Path) ? file.Name : file.Path;
+                    LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to open [{displayPath}]: {result.Error}");
                     var message = result.Error is SessionFileRecoveryException ?
                         _resourceLoader.GetString("SessionBackup_NotificationMsg_RecoveryIncomplete") : result.Error.Message;
-                    var dialog = new FileOpenErrorDialog(file.Path, message);
+                    var dialog = new FileOpenErrorDialog(displayPath, message);
                     await OpenFileErrorDialogAsync(dialog);
                     if (!dialog.IsAborted) NotepadsCore.FocusOnSelectedTextEditor();
                     break;
@@ -152,7 +153,7 @@ public sealed partial class NotepadsMainPage
     {
         try
         {
-            var extension = FileTypeUtility.GetFileExtension(file.Name).ToLower();
+            var extension = FileTypeUtility.GetFileExtension(file.Name);
             if (!FileExtensionProvider.AllSupportedFileExtensions.Contains(extension))
             {
                 AnalyticsService.TrackEvent("UnsupportedFileExtension");
@@ -212,10 +213,15 @@ public sealed partial class NotepadsMainPage
     private TaskCompletionSource _replacementSaveAdmissions;
     private int _waitingReplacementSaves;
 
+    private sealed record BatchReplacement(TextEditor Editor, StorageFile Binding, bool WasClean,
+        Task<bool> Edit, Func<bool> IsCurrent);
+
     private async Task<bool> SaveAsync(ITextEditor textEditor, bool saveAs, bool ignoreUnmodifiedDocument = false,
-        bool rebuildOpenRecentItems = true, bool allowWhileClosing = false, bool allowWhileTabClosing = false)
+        bool rebuildOpenRecentItems = true, bool allowWhileClosing = false, bool allowWhileTabClosing = false,
+        BatchReplacement batch = null)
     {
-        if (!CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
+        if (!CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing) ||
+            (batch != null && !ReferenceEquals(batch.Editor, textEditor))) return false;
 
         StorageFile file = null;
         var cancellation = NotepadsCore.GetTab(textEditor).SaveToken;
@@ -233,11 +239,14 @@ public sealed partial class NotepadsMainPage
 
         try
         {
-            var binding = textEditor.EditingFile;
-            var replacementCurrent = (textEditor as TextEditor)?.CaptureReplacementSaveBoundary();
-            if (ignoreUnmodifiedDocument && !textEditor.IsModified)
+            var binding = batch != null ? batch.Binding : textEditor.EditingFile;
+            var replacementCurrent = batch?.IsCurrent ?? (textEditor as TextEditor)?.CaptureReplacementSaveBoundary();
+            // A clean tab depends on the original edit succeeding. A prior save
+            // can also mark a dirty tab clean while that edit is still queued.
+            if (ignoreUnmodifiedDocument && (batch?.WasClean == true || !textEditor.IsModified))
             {
-                if (textEditor is TextEditor { PendingReplacement: { } edit })
+                var edit = batch != null ? batch.Edit : (textEditor as TextEditor)?.PendingReplacement;
+                if (edit != null)
                 {
                     // A tab close can be awaiting the very same edit. Keep the
                     // modal gate open until this continuation can admit Save.
@@ -276,9 +285,23 @@ public sealed partial class NotepadsMainPage
             {
                 if (pickTarget)
                 {
-                    // A picker can remain open indefinitely. No file write has
-                    // been admitted yet. Revalidate the tab after it returns.
+                    // A completed replacement may have been superseded during an
+                    // earlier save. Avoid asking for a destination we cannot use.
+                    if (batch != null && batch.Edit?.IsCompleted != false && !batch.IsCurrent())
+                    {
+                        NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FileSaveErrorDialog_SnapshotFailed"), 3500);
+                        return false;
+                    }
+                    // Switching to the picker owner would cancel a single regex
+                    // edit in the selected tab. Wait outside both document queues
+                    // and recheck the binding and selection before switching.
                     ReleaseAdmission();
+                    if (!_isAppClosing && NotepadsCore.GetSelectedReadyEditor() is TextEditor selected &&
+                        !ReferenceEquals(selected, textEditor) && selected.PendingViewReplacement is { } pending)
+                    {
+                        await pending.WaitAsync(cancellation);
+                        continue;
+                    }
                     file = await OpenFileUsingFileSavePickerAsync(textEditor);
                     if (file == null || !await CanContinueAsync()) return false;
                     // The picker authorizes this destination, including an explicit replace.
@@ -384,6 +407,24 @@ public sealed partial class NotepadsMainPage
         var complete = true;
         bool CanContinueBatch() => !_viewClosed && !_isAppClosing && _closeDecisionCount == 0;
 
+        // An earlier tab's picker can hide the current editor before its turn.
+        // Register existing edits now, without admitting file writes out of order.
+        if (!CanContinueBatch()) return false;
+        var replacements = new Dictionary<WorkspaceTab, BatchReplacement>();
+        foreach (var tab in tabs)
+        {
+            // The caller just captured this roster. No await precedes this
+            // pass, so only check the per-tab close gate here. SaveAsync
+            // revalidates live membership when the tab's turn arrives.
+            if (tab.ReadyEditor is TextEditor editor && !_closingTextEditors.Contains(editor.Id) &&
+                editor.CaptureReplacementSaveBoundary() is { } current)
+            {
+                // A published edit may still own a follow-up Find. Its version
+                // matters even though there is no longer a write to wait for.
+                replacements.Add(tab, new(editor, editor.EditingFile, !editor.IsModified, editor.PendingReplacement, current));
+            }
+        }
+
         foreach (var tab in tabs)
         {
             if (!CanContinueBatch()) { complete = false; break; }
@@ -396,7 +437,9 @@ public sealed partial class NotepadsMainPage
                 NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 3500);
                 continue;
             }
-            if (await SaveAsync(textEditor, saveAs: false, ignoreUnmodifiedDocument: true, rebuildOpenRecentItems: false)) success = true;
+            replacements.TryGetValue(tab, out var batch);
+            if (await SaveAsync(textEditor, saveAs: false, ignoreUnmodifiedDocument: true,
+                rebuildOpenRecentItems: false, batch: batch)) success = true;
             else complete = false;
         }
 

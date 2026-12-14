@@ -747,7 +747,8 @@ namespace Scintilla::Internal {
 			void NotifyFocusLeave() {}
 			void NotifyTextChanged(CoreTextRange range, int32_t length, CoreTextRange selection) { if (changed) changed(range, length, selection); }
 			void NotifySelectionChanged(CoreTextRange range) { if (selected) selected(range); }
-			void NotifyLayoutChanged() {}
+			int layoutNotices = 0;
+			void NotifyLayoutChanged() { ++layoutNotices; }
 		};
 	}
 #endif
@@ -2186,23 +2187,29 @@ namespace Scintilla::Internal {
 		validSelection = validSelection && TextStoreConversions::ValidRange(start, end, documentEnd);
 		const auto rowStart = _coreTextComposition ? _coreTextComposition->inputStart : result.insertionStart;
 		const auto rowEnd = _coreTextComposition ? _coreTextComposition->inputEnd : result.insertionEnd;
+		const auto attachment = _documentAttachmentGeneration;
+		bool roundedStart = false, roundedEnd = false, notifyLayout = false;
 		if (validSelection && sel.selType == Selection::SelTypes::thin &&
 			(start != result.insertionEnd || end != result.insertionEnd)) {
 			validSelection = rectangle && sel.Empty() && rowEnd > rowStart && start >= rowStart && end <= rowEnd &&
 				sel.MainCaret() == AcpToDocPosition(result.insertionEnd) &&
-				SelectRectangularInput(AcpToDocPosition(start), AcpToDocPosition(end));
+				SelectRectangularInput(AcpToDocPosition(start, &roundedStart), AcpToDocPosition(end, &roundedEnd));
 		} else if (validSelection) {
-			SetTextStoreSelection(AcpToDocPosition(end), AcpToDocPosition(start));
+			SetTextStoreSelection(AcpToDocPosition(end, &roundedEnd), AcpToDocPosition(start, &roundedStart));
 		}
-		if (!validSelection) {
-			// The text was already accepted. Keep the native edit's selection
-			// and resynchronize it instead of reporting the whole edit as failed.
+		if (!validSelection || roundedStart || roundedEnd) {
+			// The text was accepted. Report the actual selection when a requested
+			// endpoint fell inside a surrogate pair or could not be applied.
+			validSelection = false;
 			TS_SELECTION_ACP current{};
 			ULONG fetched = 0;
 			if (SUCCEEDED(GetSelection(TS_DEFAULT_SELECTION, 1, &current, &fetched)) && fetched == 1) {
 				start = current.acpStart;
 				end = current.acpEnd;
 				validSelection = true;
+				// Queue the pending UI update while the text service owns the
+				// lock, so idle paint cannot echo the correction back to it.
+				if (roundedStart || roundedEnd) notifyLayout = NotifyUpdateUI();
 				if (!resynchronize) sender.NotifySelectionChanged({ start, end });
 			}
 		}
@@ -2222,6 +2229,10 @@ namespace Scintilla::Internal {
 		if (_journal && _coreTextComposition && pdoc->UndoSequenceDepth() == 1)
 			_journal->CompleteEdit();
 		session.Finish();
+		// The queued UpdateUI still reached the app, but skipped the service.
+		// Layout requests need the unlocked store and the original attachment.
+		if (notifyLayout && !_idleFinalized && _tsfCore && attachment == _documentAttachmentGeneration && sender == _editContext)
+			sender.NotifyLayoutChanged();
 	}
 
 	void ScintillaWinUI::OnSelectionUpdating(winrt::Windows::UI::Text::Core::CoreTextEditContext const &/*sender*/, winrt::Windows::UI::Text::Core::CoreTextSelectionUpdatingEventArgs const &args)
@@ -4427,6 +4438,47 @@ namespace Scintilla::Internal {
 			_tsfCore = false;
 			WndProc(Message::Undo, 0, 0);
 			require(AutomationText(0, pdoc->Length()) == L"ab", "Multiline CoreText input must undo in one step.");
+			++scenarios;
+		}
+		// Requested start/end, actual start/end. Also cover a midpoint
+		// without newline conversion, which only needs a selection notice.
+		struct EmojiSelection { bool multiline; LONG start, end, actualStart, actualEnd; };
+		for (const auto [multiline, start, end, actualStart, actualEnd] : std::array<EmojiSelection, 6>{{
+			{true, 1, 1, 2, 2}, {true, 0, 1, 0, 2}, {true, 1, 4, 2, 3},
+			{true, 2, 4, 2, 3}, {false, 1, 2, 2, 2}, {false, 0, 1, 0, 2}}})
+		{
+			_tsfCore = false;
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(""));
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			int textNotices = 0, selectionNotices = 0;
+			CoreTextRange notified{};
+			context->changed = [&](CoreTextRange old, int32_t length, CoreTextRange current) {
+				++textNotices;
+				require(old.StartCaretPosition == 0 && old.EndCaretPosition == 4 && length == 3,
+					"CoreText must reconcile the full requested UTF-16 range.");
+				notified = current;
+			};
+			context->selected = [&](CoreTextRange current) { ++selectionNotices; notified = current; };
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {0, 0};
+			args->selection = {start, end};
+			args->text = multiline ? L"\U0001f600\r\n" : L"\U0001f600";
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			// A pending idle UI update must not repeat a midpoint correction.
+			if (start == 1 || end == 1) {
+				NotifyUpdateUI();
+				require(context->layoutNotices == 1, "A corrected selection must preserve the CoreText layout notice.");
+			}
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				textNotices == (multiline ? 1 : 0) && selectionNotices == (multiline ? 0 : 1) &&
+				notified.StartCaretPosition == actualStart && notified.EndCaretPosition == actualEnd &&
+				DocPositionToAcp(sel.MainAnchor()) == actualStart && DocPositionToAcp(sel.MainCaret()) == actualEnd &&
+				AutomationText(0, pdoc->Length()) == (multiline ? L"\U0001f600\r" : L"\U0001f600"),
+				"CoreText must report the applied scalar boundaries after an emoji commit.");
+			context->changed = {};
+			context->selected = {};
 			++scenarios;
 		}
 		for (const bool pair : {false, true}) {

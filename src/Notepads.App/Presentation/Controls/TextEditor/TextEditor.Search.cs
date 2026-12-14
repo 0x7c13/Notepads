@@ -51,6 +51,7 @@ public sealed partial class TextEditor
     // Save and tab closure need the result of the admitted edit, independent
     // of whether the original search UI still owns the presentation.
     internal Task<bool> PendingReplacement => TextEditorCore.PendingReplacement;
+    internal Task<bool> PendingViewReplacement => TextEditorCore.HasDocumentReplacement ? null : PendingReplacement;
     internal bool HasPendingReplacement => TextEditorCore.HasPendingReplacement;
 
     private bool ReplacementBusy()
@@ -90,8 +91,8 @@ public sealed partial class TextEditor
         var version = _searchRequestVersion;
         onAdmitted?.Invoke(version);
         var all = request.FindAndReplaceMode == FindAndReplaceMode.ReplaceAll;
+        // Presentation of the result always belongs to the original visible tab.
         var admitted = TextEditorCore.CaptureSearchAdmission();
-        var canStart = all ? TextEditorCore.CaptureSearchAdmission(documentWrite: true) : admitted;
         // Find Next/Previous depends on the caret at invocation. A save may
         // hold the queue before FindAsync can capture its own starting state.
         var checkOrigin = navigationCurrent == null && request.FindAndReplaceMode == FindAndReplaceMode.FindOnly;
@@ -104,21 +105,20 @@ public sealed partial class TextEditor
 
         var result = new EditorSearchResult { Status = EditorSearchStatus.Canceled };
         DocumentSearchResults allResults = null;
+        bool DocumentAdmitted() => IsOuterInputEnabled && _inputDisableState.Generation == outerDisable &&
+            !_windowMoveActive && Mode == TextEditorMode.Editing;
         var replacement = all || request.FindAndReplaceMode == FindAndReplaceMode.Replace
-            ? TextEditorCore.BeginReplacement(cancellation, all) : null;
+            ? TextEditorCore.BeginReplacement(cancellation, all, request.SearchContext, DocumentAdmitted) : null;
         try
         {
+            var canStart = replacement == null ? admitted : TextEditorCore.CaptureSearchAdmission(replacement);
             if (request.FindAndReplaceMode == FindAndReplaceMode.FindAll) BeginFindAll(request.SearchContext);
             await _documentOperations.RunAsync(async token =>
             {
-                // A whole-document write survives a tab switch. Explicit cancellation,
-                // input fences, mode changes and document identity still apply.
                 if (version != _searchRequestVersion || !canStart()) return;
                 // A save ahead of the deferred navigation can hold this queue
                 // after the replacement has finished. Respect later caret moves.
                 if (navigationCurrent?.Invoke() == false || (checkOrigin && origin != TextEditorCore.SearchOrigin)) return;
-                if (all && (!IsOuterInputEnabled || _inputDisableState.Generation != outerDisable ||
-                    _windowMoveActive || Mode != TextEditorMode.Editing)) return;
                 var previous = request.SearchDirection == SearchDirection.Previous;
                 switch (request.FindAndReplaceMode)
                 {

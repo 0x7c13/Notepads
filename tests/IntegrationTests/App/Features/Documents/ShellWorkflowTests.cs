@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -16,9 +17,11 @@ using Notepads.Features.Preferences;
 using Notepads.Features.WebSearch;
 using Notepads.Infrastructure.DocumentAssets;
 using Notepads.Infrastructure.Shell;
+using Notepads.Presentation.Controls.FilePicker;
 using Notepads.Presentation.Controls.Print;
 using Notepads.Presentation.Controls.Markdown;
 using Notepads.Presentation.Controls.TextEditor;
+using Notepads.Presentation.Views.MainPage;
 using Notepads.Presentation.Workspace.Activation;
 using NotepadsIntegrationTests;
 using Windows.ApplicationModel;
@@ -128,10 +131,11 @@ internal static class ShellWorkflowTests
             await host.Page.TestOpenPickerAsync();
             Check(host.Core.GetTabCount() == before, "Canceling an Open picker must not create or close tabs.");
             Check(TestFileOpenPicker.LastCreated.FileTypeFilter.First() == "*" &&
-                TestFileOpenPicker.LastCreated.FileTypeFilter.Contains(".txt"),
+                TestFileOpenPicker.LastCreated.FileTypeFilter.Contains(".txt") &&
+                TestFileOpenPicker.LastCreated.FileTypeFilter.Contains(".workbook"),
                 "The real open-picker factory must offer all files and supported text documents.");
-            var first = await host.Folder.CreateFileAsync("picker-first.txt");
-            var second = await host.Folder.CreateFileAsync("picker-second.txt");
+            var first = await host.Folder.CreateFileAsync("picker-first.INI");
+            var second = await host.Folder.CreateFileAsync("picker-second.unknown");
             await FileIO.WriteTextAsync(first, "first");
             await FileIO.WriteTextAsync(second, "second");
             TestFileOpenPicker.Results.Enqueue(new[] { first, second, first });
@@ -141,6 +145,30 @@ internal static class ShellWorkflowTests
                 "Opening multiple picker results must create one tab per distinct file and reuse repeats.");
             Check(host.Core.GetSelectedReadyEditor().EditingFile.IsEqual(first) && host.Core.GetSelectedReadyEditor().GetText() == "first",
                 "The final repeated picker result must select its existing document without replacing its text.");
+            var culture = CultureInfo.CurrentCulture;
+            try
+            {
+                CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
+                var picker = FilePickerFactory.GetFileSavePicker(host.Core.GetSelectedReadyEditor());
+                Check(picker.SuggestedFileName == "picker-first.INI" &&
+                    picker.FileTypeChoices.Keys.First() == "All Supported Files" &&
+                    picker.FileTypeChoices["All Supported Files"].Contains(".ini"),
+                    "Save As must keep the uppercase name and select the supported group under Turkish casing.");
+                var other = host.Core.GetTabs().Single(tab => tab.ReadyEditor?.EditingFile?.IsEqual(second) == true);
+                var unknown = FilePickerFactory.GetFileSavePicker(other.ReadyEditor);
+                Check(unknown.SuggestedFileName == second.Name && unknown.FileTypeChoices.Keys.First() == "Unknown",
+                    "The Save As fixture must distinguish an unknown extension from the supported group.");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = culture;
+                TestFileSavePicker.Reset();
+            }
+            log.AppendLine("PASS: the Save As factory preserves the .INI name and supported group under tr-TR.");
+            // Opening the first file closes the startup draft asynchronously.
+            // Snapshot only the two file tabs before injecting a picker failure.
+            await UntilAsync(() => !host.Page.TestTabCloseTailPending && host.Core.GetTabCount() == 2,
+                "Opening the picker results must finish closing the empty startup tab.");
             var retained = host.Core.GetTabs();
             TestFileOpenPicker.Failure = new IOException("Injected picker failure");
             await ChooseDialogAsync(host.Page.TestOpenPickerAsync(), "PrimaryButton", "Injected picker failure");
@@ -155,6 +183,15 @@ internal static class ShellWorkflowTests
     {
         try
         {
+            var paths = new HashSet<string>();
+            Check(NotepadsMainPage.GetRecentFileLabel(paths, "", "same.txt") == "same.txt" &&
+                NotepadsMainPage.GetRecentFileLabel(paths, "", "same.txt") == "same.txt" &&
+                NotepadsMainPage.GetRecentFileLabel(paths, null, "other.txt") == "other.txt" && paths.Count == 0,
+                "Pathless provider files must keep their names and remain distinct.");
+            Check(NotepadsMainPage.GetRecentFileLabel(paths, "", "") == null &&
+                NotepadsMainPage.GetRecentFileLabel(paths, " ", "  ") == null &&
+                NotepadsMainPage.GetRecentFileLabel(paths, null, null) == null && paths.Count == 0,
+                "Providers with neither a usable path nor a name must not create blank menu entries.");
             MRUService.ClearAll();
             await host.Page.TestBuildOpenRecentAsync();
             Check(!host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0,

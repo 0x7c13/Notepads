@@ -46,29 +46,30 @@ public sealed partial class TextEditorCore
         return text.Contains("\r") ? string.Empty : text;
     }
 
-    // A temporary input fence or unload revokes an outstanding command
-    // even if the editor is enabled and attached again before it resumes.
-    internal Func<bool> CaptureSearchAdmission(bool documentWrite = false)
+    // Save can arrive while a literal replacement is queued or between search
+    // slices. Only relax visibility for that write, never the input fences.
+    internal Func<bool> CaptureSearchAdmission(Replacement write = null)
     {
-        var owner = documentWrite ? null : CaptureOwnerCommandAdmission?.Invoke();
+        var owner = CaptureOwnerCommandAdmission?.Invoke();
         var disable = _inputDisableState.Generation;
         var input = _inputDisableGeneration;
         var load = _loadGeneration;
         var loaded = IsLoaded;
         return () => CanSelect && _inputDisableState.Generation == disable && _inputDisableGeneration == input &&
-            (documentWrite || (_loadGeneration == load && (!loaded || IsLoaded) && owner?.Invoke() != false));
+            (write?.CanLeaveView == true ? write.DocumentAdmission?.Invoke() != false :
+                _loadGeneration == load && (!loaded || IsLoaded) && owner?.Invoke() != false);
     }
 
     partial void TraceSearchStage(string stage);
 
     private async Task<EditorSearchResult> FindLiteralAsync(SearchContext context, long origin, bool previous,
-        bool wrap, bool editing, CancellationToken cancellation)
+        bool wrap, Replacement write, CancellationToken cancellation)
     {
         var attachment = _view.DocumentAttachmentGeneration;
         var revision = Native.DocumentRevision;
         var selection = Native.SelectionRevision;
         var content = ContentVersion;
-        var admitted = CaptureSearchAdmission();
+        var admitted = CaptureSearchAdmission(write);
         var length = Native.Length;
         var watch = Stopwatch.StartNew();
         cancellation.ThrowIfCancellationRequested();
@@ -82,7 +83,7 @@ public sealed partial class TextEditorCore
         while (true)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (!admitted() || (editing && !CanEdit) || attachment != _view.DocumentAttachmentGeneration ||
+            if (!admitted() || (write != null && !CanEdit) || attachment != _view.DocumentAttachmentGeneration ||
                 revision != Native.DocumentRevision || selection != Native.SelectionRevision || content != ContentVersion)
                 return SearchResult(EditorSearchStatus.Stale);
             var match = search.Next(cursor, false);
@@ -162,7 +163,7 @@ public sealed partial class TextEditorCore
         }
         else
         {
-            result = await FindLiteralAsync(context, origin, previous, !stopAtBoundary, false, cancellationToken);
+            result = await FindLiteralAsync(context, origin, previous, !stopAtBoundary, null, cancellationToken);
         }
 
         if (result.Status != EditorSearchStatus.Found) return result;
@@ -203,6 +204,9 @@ public sealed partial class TextEditorCore
         internal bool LostFocus { get; set; }
         internal bool SkipFollowUp { get; set; }
         internal bool SaveRequested { get; set; }
+        internal bool Literal { get; init; }
+        internal Func<bool> DocumentAdmission { get; init; }
+        internal bool CanLeaveView => All || (Literal && SaveRequested);
     }
 
     private Replacement _replacement;
@@ -217,7 +221,7 @@ public sealed partial class TextEditorCore
     internal ulong SearchSelectionRevision => Native.SelectionRevision;
     internal (ulong Attachment, long Version, ulong Selection) SearchOrigin =>
         (_view.DocumentAttachmentGeneration, ContentVersion, Native.SelectionRevision);
-    internal bool HasDocumentReplacement => _replacement is { All: true } && HasPendingReplacement;
+    internal bool HasDocumentReplacement => _replacement is { CanLeaveView: true } && HasPendingReplacement;
     internal bool HasReplacementFollowUp => _replacement is { All: false, PublishedVersion: not null };
 
     internal void SkipReplacementFollowUp()
@@ -276,8 +280,13 @@ public sealed partial class TextEditorCore
         }
     }
 
-    internal Replacement BeginReplacement(CancellationTokenSource cancellation, bool all) =>
-        _replacement = new(ContentVersion, _view.DocumentAttachmentGeneration, Native.SelectionRevision, all, cancellation);
+    internal Replacement BeginReplacement(CancellationTokenSource cancellation, bool all, SearchContext context,
+        Func<bool> documentAdmission = null) =>
+        _replacement = new(ContentVersion, _view.DocumentAttachmentGeneration, Native.SelectionRevision, all, cancellation)
+        {
+            Literal = context?.UseRegex == false,
+            DocumentAdmission = documentAdmission
+        };
 
     internal Task<bool> PendingReplacement => HasPendingReplacement
         ? (_replacement.Completion ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task : null;
@@ -302,7 +311,7 @@ public sealed partial class TextEditorCore
         if (!CanEdit) return SearchResult(EditorSearchStatus.ReadOnly);
         if (_replacement != null) return SearchResult(EditorSearchStatus.Stale);
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var command = BeginReplacement(cancellation, all);
+        var command = BeginReplacement(cancellation, all, context);
         var result = SearchResult(EditorSearchStatus.Canceled);
         try
         {
@@ -405,7 +414,7 @@ public sealed partial class TextEditorCore
         else
         {
             ClearMarkdownSearchMatch();
-            result = await FindLiteralAsync(context, origin, previous, false, true, cancellationToken);
+            result = await FindLiteralAsync(context, origin, previous, false, command, cancellationToken);
             if (result.Status != EditorSearchStatus.Found) return result;
             cancellationToken.ThrowIfCancellationRequested();
             var start = result.Start;

@@ -178,6 +178,7 @@ namespace Notepads.Presentation.Views.MainPage
         internal string TestFileStatusMessage => FileModificationStateIndicator?.Visibility == Visibility.Visible
             ? ToolTipService.GetToolTip(FileModificationStateIndicator) as string : null;
         internal Task<bool> TestSaveAllDocumentsAsync() => SaveAllAsync(NotepadsCore.GetTabs());
+        internal bool TestWaitingForReplacementSave => _waitingReplacementSaves != 0;
         internal Task TestRenameDocumentAsync(ITextEditor editor) => RenameFileAsync(editor);
         internal Task TestRevertAllChangesAsync() => ExecuteModificationCommandAsync("RevertAllChanges");
     }

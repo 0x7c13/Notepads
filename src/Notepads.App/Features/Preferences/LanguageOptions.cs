@@ -12,6 +12,11 @@ namespace Notepads.Features.Preferences;
 internal static class LanguageOptions
 {
     public static string InitialLanguageId { get; } = SystemLanguages.PrimaryLanguageOverride;
+
+    // Like the UI language, keep font fallback stable across tabs until restart.
+    public static string EditorFontLocale { get; } = EditorFontLocaleResolver.Resolve(
+        InitialLanguageId, CultureInfo.CurrentCulture.Name, SystemLanguages.PreferredLanguages);
+
     public static IReadOnlyList<string> SupportedLanguageIds => SystemLanguages.ManifestLanguages;
     public static string GetNativeName(string languageId) => new CultureInfo(languageId).NativeName;
 }

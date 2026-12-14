@@ -37,6 +37,8 @@
     <Compile Include="../../src/Notepads.App/Features/Documents/Contracts/DocumentLimits.cs" />
     <Compile Include="../../src/Notepads.App/Features/Documents/FileTypes/DocumentLanguage.cs" />
     <Compile Include="../../src/Notepads.App/Features/Documents/FileTypes/DocumentLanguages.cs" />
+    <Compile Include="../../src/Notepads.App/Features/Preferences/EditorFontLocaleResolver.cs" />
+    <Compile Include="../../src/Notepads.App/Features/Documents/FileTypes/FileExtensionProvider.cs" />
     <Compile Include="../../src/Notepads.App/Features/Documents/FileTypes/FileTypeUtility.cs" />
     <Compile Include="../../src/Notepads.App/Features/Documents/Text/LineEndingUtility.cs" />
     <Compile Include="../../src/Notepads.App/Features/Documents/Text/DocumentTextCodec.cs" />

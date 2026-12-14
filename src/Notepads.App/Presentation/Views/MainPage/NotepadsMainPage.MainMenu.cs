@@ -82,6 +82,13 @@ public sealed partial class NotepadsMainPage
 
     private long _openRecentRequest;
 
+    internal static string GetRecentFileLabel(HashSet<string> paths, string path, string name)
+    {
+        // Provider-backed files can share a name without exposing a filesystem path.
+        if (string.IsNullOrWhiteSpace(path)) return string.IsNullOrWhiteSpace(name) ? null : name;
+        return paths.Add(path) ? path : null;
+    }
+
     private async Task BuildOpenRecentButtonSubItemsAsync()
     {
         if (_viewClosed) return;
@@ -95,26 +102,18 @@ public sealed partial class NotepadsMainPage
             Name = "MenuOpenRecentlyUsedFileButton",
         };
 
-        var MRUFileList = new HashSet<string>();
+        var paths = new HashSet<string>();
 
         foreach (var item in recent)
         {
             if (item is StorageFile file)
             {
-                if (MRUFileList.Contains(file.Path))
-                {
-                    // MRU might contains files with same path (User opens a recently used file after renaming it)
-                    // So we need to do the decouple here
-                    continue;
-                }
-                var newItem = new MenuFlyoutItem()
-                {
-                    Text = file.Path
-                };
-                ToolTipService.SetToolTip(newItem, file.Path);
+                var label = GetRecentFileLabel(paths, file.Path, file.Name);
+                if (label == null) continue;
+                var newItem = new MenuFlyoutItem { Text = label };
+                ToolTipService.SetToolTip(newItem, label);
                 newItem.Click += async (sender, args) => { await OpenFileAsync(file); };
                 openRecentSubItem.Items?.Add(newItem);
-                MRUFileList.Add(file.Path);
             }
         }
 

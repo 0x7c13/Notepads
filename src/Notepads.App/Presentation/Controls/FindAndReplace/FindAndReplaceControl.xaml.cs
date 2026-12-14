@@ -22,6 +22,8 @@ public sealed partial class FindAndReplaceControl : UserControl
     public event EventHandler<RoutedEventArgs> OnDismissKeyDown;
     public event EventHandler<SearchContext> SearchQueryChanged;
 
+    internal bool IsOptionsMenuOpen => OptionButton.Flyout?.IsOpen == true;
+
     // Only a command from an open menu may return focus to its opener.
     internal Button FindAllFocusReturnTarget => FindAllButton.IsLoaded ? OptionButton : null;
 

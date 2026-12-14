@@ -51,7 +51,8 @@ public static class FileTypeUtility
             extension.Equals("mdwn", StringComparison.OrdinalIgnoreCase) ||
             extension.Equals("mdown", StringComparison.OrdinalIgnoreCase) ||
             extension.Equals("markdn", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals("mdtxt", StringComparison.OrdinalIgnoreCase))
+            extension.Equals("mdtxt", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals("workbook", StringComparison.OrdinalIgnoreCase))
         {
             return FileType.MarkdownFile;
         }
