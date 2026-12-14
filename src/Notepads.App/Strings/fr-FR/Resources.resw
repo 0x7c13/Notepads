@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>La recherche a pris trop de temps. Essayez une expression plus simple.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>La recherche ou le remplacement a dépassé les ressources disponibles.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Attendez la fin du remplacement, puis réessayez.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Attendez la fin du traitement des lignes, puis réessayez.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>La recherche ou le remplacement n’a pas pu être terminé.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>L’index de session était endommagé. Sa sauvegarde vérifiée a été restaurée.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>La dernière session n’a pas pu être récupérée. Un point de récupération antérieur a été ouvert ; des modifications récentes et des fermetures d’onglets peuvent manquer.</value></data>

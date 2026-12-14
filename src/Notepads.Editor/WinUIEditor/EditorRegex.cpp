@@ -336,6 +336,7 @@ namespace winrt::WinUIEditor::implementation
 		} preparation{journal};
 		std::unique_ptr<Candidate> candidate;
 		std::string replacementText;
+		bool hasEdits = request.literal;
 		// A byte/undo read lease does not freeze optional lexer storage. Snapshot
 		// its policy on the UI thread; optional styles are rebuilt after commit.
 		// Generic SCI_SETILEXER documents retain their mandatory style policy.
@@ -378,8 +379,8 @@ namespace winrt::WinUIEditor::implementation
 				candidate->Emit(bytes, *job);
 			};
 			result = request.literal ? ::WinUIEditor::ReplaceAllLiteral(document, source, *mappedSelection, edits, bounds, request, *job, emit) :
-				::WinUIEditor::RunRegex(source, request, *job, emit);
-			if (request.replaceAll && result.Status == Status::Found)
+				::WinUIEditor::RunRegex(source, request, *job, hasEdits, emit);
+			if (request.replaceAll && hasEdits && result.Status == Status::Found)
 			{
 				if (!edits.prepared) {
 					ensureCandidate();
@@ -448,9 +449,10 @@ namespace winrt::WinUIEditor::implementation
 			else if (view->IsFinalized() || revision != view->DocumentRevision() ||
 				(!request.literal && selectionRevision != view->SelectionRevision())) result.Status = Status::Stale;
 			else if (request.replace && !view->IsEnabled()) result.Status = Status::ReadOnly;
-			if (request.replaceAll && result.Status == Status::Found)
-			{
+			if (request.replace && result.Status == Status::Found)
 				result.SelectionBeforeEdit = selectionRevision;
+			if (request.replaceAll && hasEdits && result.Status == Status::Found)
+			{
 				NOTEPADS_EDITOR_TRACE(publish, SearchPublish);
 				if (edits.prepared) view->PublishInlineEdits(edits, mappedSelection.value(), bounds);
 				else {
@@ -468,10 +470,9 @@ namespace winrt::WinUIEditor::implementation
 				result.Revision = view->DocumentRevision();
 				result.SelectionRevision = view->SelectionRevision();
 			}
-			else if (request.replace && result.Status == Status::Found)
+			else if (request.replace && !request.replaceAll && result.Status == Status::Found)
 			{
 				// One ordinary range edit: undone in place and journaled like typing.
-				result.SelectionBeforeEdit = selectionRevision;
 				lease.Release();
 				if (ReadOnly()) result.Status = Status::ReadOnly;
 				else

@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Поиск занял слишком много времени. Попробуйте более простое выражение.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Поиск или замена превысили доступные ресурсы.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Дождитесь завершения замены и повторите попытку.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Дождитесь завершения обработки строк и повторите попытку.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Не удалось завершить поиск или замену.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Индекс сеанса был повреждён. Восстановлена его проверенная резервная копия.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Не удалось восстановить последний сеанс. Открыта более ранняя контрольная точка; последние правки и закрытия вкладок могут быть не учтены.</value></data>

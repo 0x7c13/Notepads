@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>खोज में बहुत अधिक समय लगा। कोई सरल व्यंजक आज़माएँ।</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>खोज या प्रतिस्थापन उपलब्ध संसाधनों की सीमा से बाहर हो गया।</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>बदलाव पूरा होने तक प्रतीक्षा करें, फिर दोबारा कोशिश करें।</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>पंक्तियों पर चल रही कार्रवाई पूरी होने दें, फिर दोबारा कोशिश करें।</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>खोज या प्रतिस्थापन पूरा नहीं किया जा सका।</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>सत्र सूचकांक क्षतिग्रस्त था। उसका सत्यापित बैकअप बहाल कर दिया गया है।</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>सबसे हाल का सत्र पुनर्प्राप्त नहीं किया जा सका। एक पुराना चेकपॉइंट खोला गया है; हाल के संपादन और टैब बंद करने के बदलाव शामिल न हों।</value></data>

@@ -11,6 +11,7 @@
 namespace Scintilla::Internal {
 
 class SelectionPosition {
+	friend class Selection;
 	Sci::Position position = Sci::invalidPosition;
 	Sci::Position virtualSpace = 0;
 	// Visual edge is independent of logical range equality and ordering.
@@ -178,7 +179,17 @@ enum InSelection { inNone, inMain, inAdditional };
 
 class Selection {
 	using Ranges = std::vector<SelectionRange>;
-	Ranges ranges;
+	// During multi-step history, blocks strictly after an edit can share
+	// one translation. Bounds include both endpoints, in either row order.
+	static constexpr size_t blockSize = 96;
+	struct HistoryBlock {
+		Sci::Position low = 1, high = 0, shift = 0;
+	};
+	mutable Ranges ranges;
+	mutable std::vector<HistoryBlock> historyBlocks;
+	void ApplyShift(size_t block) const noexcept;
+	void FlushHistory() const noexcept;
+	void MoveHistory(bool insertion, Sci::Position startChange, Sci::Position length) noexcept;
 	Ranges rangesSaved;
 	SelectionRange rangeRectangular;
 	size_t mainRange;
@@ -217,7 +228,7 @@ public:
 	[[nodiscard]] bool Empty() const noexcept;
 	[[nodiscard]] SelectionPosition Last() const noexcept;
 	[[nodiscard]] Sci::Position Length() const noexcept;
-	void MovePositions(bool insertion, Sci::Position startChange, Sci::Position length) noexcept;
+	void MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep = false) noexcept;
 	void TrimSelection(SelectionRange range) noexcept;
 	void TrimOtherSelections(size_t r, SelectionRange range) noexcept;
 	void SetSelection(SelectionRange range) noexcept;
@@ -236,6 +247,7 @@ public:
 	void RotateMain() noexcept;
 	[[nodiscard]] bool Tentative() const noexcept { return tentativeMain; }
 	[[nodiscard]] Ranges RangesCopy() const {
+		FlushHistory();
 		return ranges;
 	}
 	void SetRanges(const Ranges &rangesToSet);

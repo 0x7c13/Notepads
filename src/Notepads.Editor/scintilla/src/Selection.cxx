@@ -339,11 +339,11 @@ bool Selection::IsRectangular() const noexcept {
 }
 
 Sci::Position Selection::MainCaret() const noexcept {
-	return ranges[mainRange].caret.Position();
+	return RangeMain().caret.Position();
 }
 
 Sci::Position Selection::MainAnchor() const noexcept {
-	return ranges[mainRange].anchor.Position();
+	return RangeMain().anchor.Position();
 }
 
 SelectionRange &Selection::Rectangular() noexcept {
@@ -355,6 +355,7 @@ SelectionRange Selection::RectangularCopy() const noexcept {
 }
 
 SelectionSegment Selection::Limits() const noexcept {
+	FlushHistory();
 	PLATFORM_ASSERT(!ranges.empty());
 	SelectionSegment sr = ranges[0].AsSegment();
 	for (size_t i=1; i<ranges.size(); i++) {
@@ -368,7 +369,7 @@ SelectionSegment Selection::LimitsForRectangularElseMain() const noexcept {
 	if (IsRectangular()) {
 		return Limits();
 	}
-	return ranges[mainRange].AsSegment();
+	return RangeMain().AsSegment();
 }
 
 size_t Selection::Count() const noexcept {
@@ -385,30 +386,36 @@ void Selection::SetMain(size_t r) noexcept {
 }
 
 SelectionRange &Selection::Range(size_t r) noexcept {
+	if (!historyBlocks.empty()) {
+		ApplyShift(r / blockSize);
+		// A notification handler may write either endpoint.
+		historyBlocks[r / blockSize] = {};
+	}
 	return ranges[r];
 }
 
 const SelectionRange &Selection::Range(size_t r) const noexcept {
+	if (!historyBlocks.empty()) ApplyShift(r / blockSize);
 	return ranges[r];
 }
 
 SelectionRange &Selection::RangeMain() noexcept {
-	return ranges[mainRange];
+	return Range(mainRange);
 }
 
 const SelectionRange &Selection::RangeMain() const noexcept {
-	return ranges[mainRange];
+	return Range(mainRange);
 }
 
 SelectionPosition Selection::CaretForDisplay() const noexcept {
-	return selType == SelTypes::rectangle ? rangeRectangular.caret : ranges[mainRange].caret;
+	return selType == SelTypes::rectangle ? rangeRectangular.caret : RangeMain().caret;
 }
 
 SelectionPosition Selection::Start() const noexcept {
 	if (IsRectangular()) {
 		return rangeRectangular.Start();
 	}
-	return ranges[mainRange].Start();
+	return RangeMain().Start();
 }
 
 bool Selection::MoveExtends() const noexcept {
@@ -428,6 +435,7 @@ bool Selection::Empty() const noexcept {
 }
 
 SelectionPosition Selection::Last() const noexcept {
+	FlushHistory();
 	SelectionPosition lastPosition;
 	for (const SelectionRange &range : ranges) {
 		if (lastPosition < range.caret)
@@ -446,9 +454,72 @@ Sci::Position Selection::Length() const noexcept {
 	return len;
 }
 
-void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Position length) noexcept {
-	for (SelectionRange &range : ranges) {
-		range.MoveForInsertDelete(insertion, startChange, length);
+void Selection::ApplyShift(size_t block) const noexcept {
+	auto &shift = historyBlocks[block].shift;
+	if (!shift) return;
+	const size_t end = std::min(ranges.size(), (block + 1) * blockSize);
+	for (size_t i = block * blockSize; i < end; ++i) {
+		// Unlike an edit at an endpoint, translation preserves virtual
+		// space and the visual edge of a bidirectional caret.
+		ranges[i].anchor.position += shift;
+		ranges[i].caret.position += shift;
+	}
+	shift = 0;
+}
+
+void Selection::FlushHistory() const noexcept {
+	if (historyBlocks.empty()) return;
+	for (size_t b = 0; b < historyBlocks.size(); ++b) ApplyShift(b);
+	historyBlocks.clear();
+}
+
+void Selection::MoveHistory(bool insertion, Sci::Position startChange, Sci::Position length) noexcept {
+	const auto endChange = insertion ? startChange : startChange + length;
+	const auto delta = insertion ? length : -length;
+	for (size_t b = 0; b < historyBlocks.size(); ++b) {
+		auto &block = historyBlocks[b];
+		if (block.low <= block.high) {
+			if (block.high < startChange) continue;
+			if (block.low > endChange) {
+				block.low += delta;
+				block.high += delta;
+				block.shift += delta;
+				continue;
+			}
+		}
+		// First use, mutable access, or contact with either edit boundary.
+		// Keep the ordinary rules for collapse and insertion affinity.
+		ApplyShift(b);
+		const size_t first = b * blockSize;
+		const size_t end = std::min(ranges.size(), first + blockSize);
+		for (size_t i = first; i < end; ++i) {
+			auto &range = ranges[i];
+			range.MoveForInsertDelete(insertion, startChange, length);
+			const auto low = range.Start().Position();
+			const auto high = range.End().Position();
+			block.low = i == first ? low : std::min(block.low, low);
+			block.high = i == first ? high : std::max(block.high, high);
+		}
+	}
+}
+
+void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep) noexcept {
+	if (multiStep && ranges.size() >= 2 * blockSize) {
+		if (historyBlocks.empty()) {
+			try {
+				historyBlocks.resize((ranges.size() + blockSize - 1) / blockSize);
+			} catch (const std::bad_alloc &) {
+				// History has already modified the document. Fall back to the linear pass.
+			}
+		}
+	} else if (!historyBlocks.empty()) {
+		FlushHistory();
+	}
+	if (!historyBlocks.empty()) {
+		MoveHistory(insertion, startChange, length);
+	} else {
+		for (SelectionRange &range : ranges)
+			range.MoveForInsertDelete(insertion, startChange, length);
 	}
 	if (selType == SelTypes::rectangle) {
 		rangeRectangular.MoveForInsertDelete(insertion, startChange, length);
@@ -520,6 +591,7 @@ void ReplacementSelection::Finish() noexcept {
 }
 
 void Selection::TrimSelection(SelectionRange range) noexcept {
+	FlushHistory();
 	for (size_t i=0; i<ranges.size();) {
 		if ((i != mainRange) && (ranges[i].Trim(range))) {
 			// Trimmed to empty so remove
@@ -536,6 +608,7 @@ void Selection::TrimSelection(SelectionRange range) noexcept {
 }
 
 void Selection::TrimOtherSelections(size_t r, SelectionRange range) noexcept {
+	FlushHistory();
 	for (size_t i = 0; i<ranges.size(); ++i) {
 		if (i != r) {
 			ranges[i].Trim(range);
@@ -544,6 +617,7 @@ void Selection::TrimOtherSelections(size_t r, SelectionRange range) noexcept {
 }
 
 void Selection::SetSelection(SelectionRange range) noexcept {
+	historyBlocks.clear();
 	if (ranges.size() > 1) {
 		ranges.erase(ranges.begin() + 1, ranges.end());
 	}
@@ -558,11 +632,13 @@ void Selection::AddSelection(SelectionRange range) {
 }
 
 void Selection::AddSelectionWithoutTrim(SelectionRange range) {
+	FlushHistory();
 	ranges.push_back(range);
 	mainRange = ranges.size() - 1;
 }
 
 void Selection::DropSelection(size_t r) noexcept {
+	FlushHistory();
 	if ((ranges.size() > 1) && (r < ranges.size())) {
 		size_t mainNew = mainRange;
 		if (mainNew >= r) {
@@ -582,6 +658,7 @@ void Selection::DropAdditionalRanges() noexcept {
 }
 
 void Selection::TentativeSelection(SelectionRange range) {
+	FlushHistory();
 	if (!tentativeMain) {
 		rangesSaved = ranges;
 	}
@@ -601,6 +678,7 @@ InSelection Selection::RangeType(size_t r) const noexcept {
 }
 
 InSelection Selection::CharacterInSelection(Sci::Position posCharacter) const noexcept {
+	FlushHistory();
 	for (size_t i=0; i<ranges.size(); i++) {
 		if (ranges[i].ContainsCharacter(posCharacter))
 			return RangeType(i);
@@ -609,6 +687,7 @@ InSelection Selection::CharacterInSelection(Sci::Position posCharacter) const no
 }
 
 InSelection Selection::InSelectionForEOL(Sci::Position pos) const noexcept {
+	FlushHistory();
 	for (size_t i=0; i<ranges.size(); i++) {
 		if (!ranges[i].Empty() && (pos > ranges[i].Start().Position()) && (pos <= ranges[i].End().Position()))
 			return RangeType(i);
@@ -617,6 +696,7 @@ InSelection Selection::InSelectionForEOL(Sci::Position pos) const noexcept {
 }
 
 Sci::Position Selection::VirtualSpaceFor(Sci::Position pos) const noexcept {
+	FlushHistory();
 	Sci::Position virtualSpace = 0;
 	for (const SelectionRange &range : ranges) {
 		if ((range.caret.Position() == pos) && (virtualSpace < range.caret.VirtualSpace()))
@@ -628,6 +708,7 @@ Sci::Position Selection::VirtualSpaceFor(Sci::Position pos) const noexcept {
 }
 
 void Selection::Clear() noexcept {
+	historyBlocks.clear();
 	if (ranges.size() > 1) {
 		ranges.erase(ranges.begin() + 1, ranges.end());
 	}
@@ -641,6 +722,7 @@ void Selection::Clear() noexcept {
 }
 
 void Selection::RemoveDuplicates() noexcept {
+	FlushHistory();
 	for (size_t i=0; i<ranges.size()-1; i++) {
 		if (ranges[i].Empty()) {
 			size_t j=i+1;
@@ -663,9 +745,11 @@ void Selection::RotateMain() noexcept {
 
 void Selection::SetRanges(const Ranges &rangesToSet) {
 	ranges = rangesToSet;
+	historyBlocks.clear();
 }
 
 void Selection::Truncate(Sci::Position length) noexcept {
+	FlushHistory();
 	// This may be needed when applying a persisted selection onto a document that has been shortened.
 	for (SelectionRange &range : ranges) {
 		range.Truncate(length);
@@ -676,6 +760,7 @@ void Selection::Truncate(Sci::Position length) noexcept {
 }
 
 std::string Selection::ToString() const {
+	FlushHistory();
 	std::string result;
 	switch (selType) {
 	case SelTypes::rectangle:

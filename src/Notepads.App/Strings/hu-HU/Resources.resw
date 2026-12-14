@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>A keresés túl sokáig tartott. Próbáljon egyszerűbb kifejezést.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>A keresés vagy csere túllépte a rendelkezésre álló erőforrásokat.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Várja meg a csere befejezését, majd próbálja újra.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Várja meg a sorok feldolgozásának befejezését, majd próbálja újra.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>A keresést vagy cserét nem sikerült befejezni.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>A munkamenet indexe sérült volt. Az ellenőrzött biztonsági másolata vissza lett állítva.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>A legutóbbi munkamenetet nem sikerült helyreállítani. Egy korábbi ellenőrzőpont nyílt meg; a legutóbbi módosítások és lapbezárások hiányozhatnak.</value></data>

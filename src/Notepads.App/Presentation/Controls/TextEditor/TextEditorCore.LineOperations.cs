@@ -12,10 +12,14 @@ namespace Notepads.Presentation.Controls.TextEditor;
 
 public sealed partial class TextEditorCore
 {
-    private sealed record LineTransformation(ulong DocumentRevision, ulong SelectionRevision, CancellationTokenSource Cancellation);
+    private sealed record LineTransformation(ulong DocumentRevision, ulong SelectionRevision, CancellationTokenSource Cancellation)
+    {
+        internal bool Running { get; set; }
+    }
     private LineTransformation _lineTransformation;
-    private bool HasCurrentLineTransformation => _lineTransformation is { Cancellation.IsCancellationRequested: false } request &&
+    internal bool HasCurrentLineTransformation => _lineTransformation is { Cancellation.IsCancellationRequested: false } request &&
         request.DocumentRevision == Native.DocumentRevision && request.SelectionRevision == Native.SelectionRevision;
+    internal bool IsTransformingLines => _lineTransformation is { Running: true } && HasCurrentLineTransformation;
 
     private bool CanPublishLineTransformation => CanEdit && !HasPendingReplacement && !_movingToWindow && !_diffPreview &&
         !_view.IsComposing && !_view.HasTextStoreLock;
@@ -55,6 +59,9 @@ public sealed partial class TextEditorCore
     internal async Task<bool> TransformSelectedLinesAsync(SelectedLineOperation operation, CancellationToken cancellation)
     {
         if (!CanApplyLineTransformation) return true;
+        // A queued tool can still yield to a replacement and explain why. Once
+        // it owns the document queue, protect its result until publication.
+        _lineTransformation.Running = true;
         var (first, last) = SelectedLineRange();
         var start = Native.PositionFromLine(first);
         var end = Native.GetLineEndPosition(last);
@@ -63,6 +70,9 @@ public sealed partial class TextEditorCore
         // Keep the editor focusable so the context menu can return focus when it
         // closes. If the user edits or changes the selection, discard stale work.
         var result = await Task.Run(() => SelectedLineOperations.Transform(original, operation, cancellation), cancellation);
+        Task wait = null;
+        BeforeLineTransformationCommit(ref wait);
+        if (wait != null) await wait;
         cancellation.ThrowIfCancellationRequested();
         if (!CanApplyLineTransformation || result == original) return true;
         Native.BeginUndoAction();
@@ -74,4 +84,6 @@ public sealed partial class TextEditorCore
         finally { Native.EndUndoAction(); }
         return true;
     }
+
+    partial void BeforeLineTransformationCommit(ref Task wait);
 }

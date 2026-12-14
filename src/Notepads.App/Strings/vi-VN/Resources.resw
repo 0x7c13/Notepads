@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Tìm kiếm mất quá nhiều thời gian. Hãy thử biểu thức đơn giản hơn.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Tìm kiếm hoặc thay thế đã vượt quá tài nguyên hiện có.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Hãy đợi quá trình thay thế hoàn tất rồi thử lại.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Hãy đợi quá trình xử lý dòng hoàn tất rồi thử lại.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Không thể hoàn tất tìm kiếm hoặc thay thế.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Chỉ mục phiên bị hỏng. Bản sao lưu đã được xác minh của nó đã được khôi phục.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Không thể khôi phục phiên mới nhất. Đã mở một điểm khôi phục cũ hơn; có thể thiếu các chỉnh sửa và thao tác đóng thẻ gần đây.</value></data>

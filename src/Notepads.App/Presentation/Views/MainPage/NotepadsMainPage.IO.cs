@@ -213,8 +213,8 @@ public sealed partial class NotepadsMainPage
     private TaskCompletionSource _replacementSaveAdmissions;
     private int _waitingReplacementSaves;
 
-    private sealed record BatchReplacement(TextEditor Editor, StorageFile Binding, bool WasClean,
-        Task<bool> Edit, Func<bool> IsCurrent);
+    private sealed record BatchReplacement(TextEditor Editor, StorageFile Binding, bool WaitForEdit,
+        Task<bool> Edit, Func<bool> IsCurrent, TextEditor.ReplacementReport Report);
 
     private async Task<bool> SaveAsync(ITextEditor textEditor, bool saveAs, bool ignoreUnmodifiedDocument = false,
         bool rebuildOpenRecentItems = true, bool allowWhileClosing = false, bool allowWhileTabClosing = false,
@@ -243,9 +243,14 @@ public sealed partial class NotepadsMainPage
             var replacementCurrent = batch?.IsCurrent ?? (textEditor as TextEditor)?.CaptureReplacementSaveBoundary();
             // A clean tab depends on the original edit succeeding. A prior save
             // can also mark a dirty tab clean while that edit is still queued.
-            if (ignoreUnmodifiedDocument && (batch?.WasClean == true || !textEditor.IsModified))
+            // Undo can arrive after Save All captured a published replacement
+            // with no pending edit. Wait for it without changing the batch's
+            // version boundary or adopting a newer replacement.
+            var pendingUndo = textEditor is TextEditor { HasPendingReplacementUndo: true } editor
+                ? editor.PendingReplacement : null;
+            if (ignoreUnmodifiedDocument && (batch?.WaitForEdit == true || !textEditor.IsModified || pendingUndo != null))
             {
-                var edit = batch != null ? batch.Edit : (textEditor as TextEditor)?.PendingReplacement;
+                var edit = batch != null ? batch.Edit ?? pendingUndo : (textEditor as TextEditor)?.PendingReplacement;
                 if (edit != null)
                 {
                     // A tab close can be awaiting the very same edit. Keep the
@@ -258,7 +263,12 @@ public sealed partial class NotepadsMainPage
                     if (!await edit.WaitAsync(cancellation)) return false;
                 }
                 if (cancellation.IsCancellationRequested || !CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
-                if (!textEditor.IsModified) return true;
+                if (!textEditor.IsModified)
+                {
+                    if (textEditor is not TextEditor { HasPendingLineTransformation: true }) return true;
+                    PostSaveFailure(_resourceLoader.GetString("EditorTools_LineOperationBusy"));
+                    return false;
+                }
             }
             file = binding;
             var pickTarget = saveAs || file == null;
@@ -277,7 +287,7 @@ public sealed partial class NotepadsMainPage
                     break;
                 }
                 if (cancellation.IsCancellationRequested || !CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing)) return false;
-                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FileSaveErrorDialog_VersionConflict"), 3500);
+                PostSaveFailure(_resourceLoader.GetString("FileSaveErrorDialog_VersionConflict"));
                 return false;
             }
 
@@ -289,7 +299,7 @@ public sealed partial class NotepadsMainPage
                     // earlier save. Avoid asking for a destination we cannot use.
                     if (batch != null && batch.Edit?.IsCompleted != false && !batch.IsCurrent())
                     {
-                        NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FileSaveErrorDialog_SnapshotFailed"), 3500);
+                        PostSaveFailure(_resourceLoader.GetString("FileSaveErrorDialog_SnapshotFailed"));
                         return false;
                     }
                     // Switching to the picker owner would cancel a single regex
@@ -330,7 +340,7 @@ public sealed partial class NotepadsMainPage
                 catch (DocumentSaveException failure) when (failure.Stage == DocumentSaveStage.ReplacementChanged)
                 {
                     if (!cancellation.IsCancellationRequested && CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing))
-                        NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FileSaveErrorDialog_SnapshotFailed"), 3500);
+                        PostSaveFailure(_resourceLoader.GetString("FileSaveErrorDialog_SnapshotFailed"));
                     return false;
                 }
                 catch (DocumentSaveException failure)
@@ -401,6 +411,54 @@ public sealed partial class NotepadsMainPage
         (_closeDecisionCount == 0 || allowWhileClosing || allowWhileTabClosing) &&
         (allowWhileTabClosing || !_closingTextEditors.Contains(textEditor.Id)) && NotepadsCore.GetTab(textEditor) != null;
 
+    private List<string> _deferredReplacementFailures;
+    // Overlapping batches share the same status control and edit reports.
+    // A cancelled picker can finish the batch before its edit reports failure.
+    private sealed class SaveFailureGroup
+    {
+        internal int Active;
+        internal string Message;
+    }
+    private SaveFailureGroup _saveFailures;
+
+    void INotificationDelegate.PostSaveWarning(string message, int duration) => PostSaveFailure(message, duration);
+
+    private void PostSaveFailure(string message, int duration = 3500, bool preserveCloseError = false, SaveFailureGroup group = null)
+    {
+        group ??= _saveFailures;
+        // The status control replaces its content synchronously. Combine active
+        // failures in either order without carrying text into a later batch.
+        if (StatusNotification is { IsOpen: true, Content: string current } && current.Length != 0 &&
+            (preserveCloseError || current == group?.Message))
+        {
+            message = string.Join(Environment.NewLine,
+                current.Split(Environment.NewLine).Concat(message.Split(Environment.NewLine)).Distinct());
+            duration = Math.Max(duration, 5000);
+        }
+        if (group != null) group.Message = message;
+        NotificationCenter.Instance.PostNotification(message, duration);
+    }
+
+    private void ReportReplacementFailure(string message, SaveFailureGroup group)
+    {
+        if (_viewClosed) return;
+        if (_isAppClosing || _closeDecisionCount != 0)
+        {
+            (_deferredReplacementFailures ??= []).Add(message);
+            return;
+        }
+        PostSaveFailure(message, 5000, group: group);
+    }
+
+    private void FlushReplacementFailures()
+    {
+        if (_viewClosed || _isAppClosing || _closeDecisionCount != 0 || _deferredReplacementFailures is not { } failures) return;
+        _deferredReplacementFailures = null;
+        PostSaveFailure(string.Join(Environment.NewLine, failures), 5000, preserveCloseError: true);
+    }
+
+    partial void OnSaveBatchCaptured();
+
     private async Task<bool> SaveAllAsync(WorkspaceTab[] tabs)
     {
         var success = false;
@@ -410,6 +468,8 @@ public sealed partial class NotepadsMainPage
         // An earlier tab's picker can hide the current editor before its turn.
         // Register existing edits now, without admitting file writes out of order.
         if (!CanContinueBatch()) return false;
+        var group = _saveFailures ?? new SaveFailureGroup();
+        void Report(string message) => ReportReplacementFailure(message, group);
         var replacements = new Dictionary<WorkspaceTab, BatchReplacement>();
         foreach (var tab in tabs)
         {
@@ -421,31 +481,59 @@ public sealed partial class NotepadsMainPage
             {
                 // A published edit may still own a follow-up Find. Its version
                 // matters even though there is no longer a write to wait for.
-                replacements.Add(tab, new(editor, editor.EditingFile, !editor.IsModified, editor.PendingReplacement, current));
+                replacements.Add(tab, new(editor, editor.EditingFile, !editor.IsModified || editor.HasPendingReplacementUndo,
+                    editor.PendingReplacement, current, editor.ObserveBatchReplacement(Report)));
             }
         }
 
-        foreach (var tab in tabs)
+        _saveFailures = group;
+        group.Active++;
+        try
         {
-            if (!CanContinueBatch()) { complete = false; break; }
-            var textEditor = await SessionController.EnsureLoadedAsync(tab);
-            if (!CanContinueBatch()) { complete = false; break; }
-            if (!NotepadsCore.ContainsTab(tab)) continue;
-            if (textEditor == null)
+            OnSaveBatchCaptured();
+            foreach (var tab in tabs)
             {
-                complete = false;
-                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 3500);
-                continue;
+                if (!CanContinueBatch()) { complete = false; break; }
+                var textEditor = await SessionController.EnsureLoadedAsync(tab);
+                if (!CanContinueBatch()) { complete = false; break; }
+                if (!NotepadsCore.ContainsTab(tab)) continue;
+                if (textEditor == null)
+                {
+                    complete = false;
+                    PostSaveFailure(_resourceLoader.GetString("WorkspaceTab_LoadFailed"));
+                    continue;
+                }
+                replacements.TryGetValue(tab, out var batch);
+                if (await SaveAsync(textEditor, saveAs: false, ignoreUnmodifiedDocument: true,
+                    rebuildOpenRecentItems: false, batch: batch)) success = true;
+                else complete = false;
             }
-            replacements.TryGetValue(tab, out var batch);
-            if (await SaveAsync(textEditor, saveAs: false, ignoreUnmodifiedDocument: true,
-                rebuildOpenRecentItems: false, batch: batch)) success = true;
-            else complete = false;
-        }
 
-        if (success && !_viewClosed && !_isAppClosing)
+            if (success && !_viewClosed && !_isAppClosing)
+                await BuildOpenRecentButtonSubItemsAsync();
+        }
+        finally
         {
-            await BuildOpenRecentButtonSubItemsAsync();
+            // A failed replacement does not invalidate existing dirty edits.
+            // Save those edits, but don't present the combined operation as successful.
+            List<string> failures = null;
+            foreach (var batch in replacements.Values)
+            {
+                if (batch.Report is not { } report) continue;
+                report.Batches--;
+                if (report.FailureMessage is not { } message) continue;
+                complete = false;
+                if (report.Batches == 0 && !report.Reported && !_viewClosed)
+                    (failures ??= []).Add(message);
+            }
+            try
+            {
+                if (failures != null) Report(string.Join(Environment.NewLine, failures));
+            }
+            finally
+            {
+                if (--group.Active == 0) _saveFailures = null;
+            }
         }
 
         return complete;

@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Search took too long. Try a simpler expression.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Search or replacement exceeded the available resources.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Wait for the replacement to finish, then try again.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Wait for the line operation to finish, then try again.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Search or replacement could not be completed.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>The session index was damaged. Its verified backup was restored.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>The latest session could not be recovered. An older checkpoint was opened; recent edits and tab closures may be missing.</value></data>

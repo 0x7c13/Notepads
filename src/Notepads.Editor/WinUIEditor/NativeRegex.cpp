@@ -398,8 +398,9 @@ namespace WinUIEditor
 	}
 
 	winrt::WinUIEditor::EditorSearchResult RunRegex(SplitText source, RegexRequest const &request,
-		RegexJob const &job, std::function<void(std::string_view)> const &emit)
+		RegexJob const &job, bool &hasEdits, std::function<void(std::string_view)> const &emit)
 	{
+		hasEdits = false;
 		job.Check();
 		auto matcher = Compile(request, job);
 		UErrorCode error = U_ZERO_ERROR;
@@ -432,8 +433,23 @@ namespace WinUIEditor
 				if (eligible)
 				{
 					result = {Status::Found, start, end, result.MatchCount + 1, 0, -1};
-					if (all)
+					if (all && start == end && !hasEdits)
 					{
+						// Count empty matches but don't copy the document until an
+						// expansion actually inserts bytes. A capture can be empty too.
+						if (!tokens.empty()) Expand(matcher.get(), source, tokens, job, [&](std::string_view bytes) {
+							if (bytes.empty()) return;
+							if (!hasEdits) {
+								EmitRange(source, 0, start, job, emit);
+								tail = start;
+								hasEdits = true;
+							}
+							emit(bytes);
+						});
+					}
+					else if (all)
+					{
+						hasEdits = true;
 						EmitRange(source, tail, start, job, emit);
 						Expand(matcher.get(), source, tokens, job, emit);
 						tail = end;
@@ -450,7 +466,9 @@ namespace WinUIEditor
 		if (request.replace && result.Status == Status::Found)
 		{
 			if (request.replaceAll)
-				EmitRange(source, tail, source.Length(), job, emit);
+			{
+				if (hasEdits) EmitRange(source, tail, source.Length(), job, emit);
+			}
 			else
 			{
 				// A single replacement is one literal token and emits only its text;

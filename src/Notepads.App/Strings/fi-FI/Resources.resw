@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Haku kesti liian kauan. Kokeile yksinkertaisempaa lauseketta.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Haku tai korvaaminen ylitti käytettävissä olevat resurssit.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Odota, että korvaaminen päättyy, ja yritä uudelleen.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Odota, että rivien käsittely päättyy, ja yritä uudelleen.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Hakua tai korvaamista ei voitu suorittaa loppuun.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Istunnon hakemisto oli vioittunut. Sen tarkistettu varmuuskopio palautettiin.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Viimeisintä istuntoa ei voitu palauttaa. Vanhempi palautuspiste avattiin; viimeisimmät muokkaukset ja välilehtien sulkemiset saattavat puuttua.</value></data>

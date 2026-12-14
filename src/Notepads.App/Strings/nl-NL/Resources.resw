@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Het zoeken duurde te lang. Probeer een eenvoudigere expressie.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Het zoeken of vervangen overschreed de beschikbare middelen.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Wacht tot het vervangen is voltooid en probeer het opnieuw.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Wacht tot de regels zijn verwerkt en probeer het opnieuw.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Het zoeken of vervangen kon niet worden voltooid.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>De sessie-index was beschadigd. De gecontroleerde back-up is hersteld.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>De laatste sessie kon niet worden hersteld. Een ouder herstelpunt is geopend; recente wijzigingen en gesloten tabbladen kunnen ontbreken.</value></data>

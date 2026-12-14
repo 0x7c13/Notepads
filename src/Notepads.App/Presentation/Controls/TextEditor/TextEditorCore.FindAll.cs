@@ -14,7 +14,8 @@ using WinUIEditor;
 namespace Notepads.Presentation.Controls.TextEditor;
 
 public sealed record DocumentSearchRow(long Start, long End, string Label);
-internal sealed record DocumentSearchResults(EditorSearchResult Summary, List<DocumentSearchRow> Rows, bool Limited);
+internal sealed record DocumentSearchResults(EditorSearchResult Summary, List<DocumentSearchRow> Rows, bool Limited,
+    SearchContext Context = null);
 
 public sealed partial class TextEditorCore
 {
@@ -105,7 +106,7 @@ public sealed partial class TextEditorCore
         summary.Status = rows.Count == 0 ? EditorSearchStatus.NotFound : EditorSearchStatus.Found;
         summary.MatchCount = (ulong)rows.Count;
         summary.Revision = revision;
-        return new(summary, rows, limited);
+        return new(summary, rows, limited, context);
     }
 
     internal bool NavigateSearchResult(DocumentSearchResults results, int index)
@@ -118,6 +119,9 @@ public sealed partial class TextEditorCore
         var contentVersion = ContentVersion;
         Native.SetSel(row.Start, row.End);
         Native.ScrollCaret();
+        var prior = index == 0 ? null : results.Rows[index - 1];
+        RememberSearchMatch(results.Context, row.Start, row.End, attachment, revision,
+            new(prior?.End ?? 0, false, prior != null && prior.Start == prior.End ? prior.End : -1));
         PublishMarkdownSearchMatch(row.Start, row.End, attachment, revision, contentVersion);
         return true;
     }

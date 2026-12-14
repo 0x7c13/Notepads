@@ -586,11 +586,11 @@ public sealed partial class NotepadsMainPage : Page
         ++_sessionBackupFailureNotificationCount;
         if (_sessionManager?.IsRecoveryBlocked != true)
         {
-            NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("SessionBackup_NotificationMsg_SaveFailed"), 3500);
+            PostSaveFailure(_resourceLoader.GetString("SessionBackup_NotificationMsg_SaveFailed"));
         }
         else if (!offerRecoveryFolder || _recoveryFolderDialogOpen)
         {
-            NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("SessionBackup_NotificationMsg_SaveBlocked"), 7000);
+            PostSaveFailure(_resourceLoader.GetString("SessionBackup_NotificationMsg_SaveBlocked"), 7000);
         }
         else
         {
@@ -657,7 +657,7 @@ public sealed partial class NotepadsMainPage : Page
         if (key == null || (_lastNotifiedRecoveryOutcome == outcome && _lastNotifiedUnrecoveredCount == unrecoveredCount)) return;
         _lastNotifiedRecoveryOutcome = outcome;
         _lastNotifiedUnrecoveredCount = unrecoveredCount;
-        NotificationCenter.Instance.PostNotification(_resourceLoader.GetString(key), 7000);
+        PostSaveFailure(_resourceLoader.GetString(key), 7000);
     }
 
     private void HideAllOpenFlyouts()
@@ -736,6 +736,9 @@ public sealed partial class NotepadsMainPage : Page
         {
             SetupStatusBar(textEditor);
         }
+        // A successful tab must not overwrite a warning from this Save All.
+        if (_saveFailures?.Message is { } warning &&
+            StatusNotification is { IsOpen: true, Content: string current } && current == warning) return;
         NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileSaved"), 1500);
     }
 

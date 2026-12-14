@@ -14,6 +14,8 @@ namespace Notepads.Presentation.Controls.TextEditor;
 
 public sealed partial class TextEditor
 {
+    internal bool HasPendingLineTransformation => TextEditorCore.HasCurrentLineTransformation;
+
     internal async Task TransformSelectedLinesAsync(SelectedLineOperation operation)
     {
         using var request = new CancellationTokenSource();

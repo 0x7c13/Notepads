@@ -24,6 +24,39 @@ public sealed partial class TextEditor
     private long _deferredNavigation;
     private SearchContext _markdownSearchContext;
 
+    // Save All can open another tab's picker before the result is ready.
+    // Share one report across overlapping batches, scoped to this edit only.
+    internal sealed class ReplacementReport
+    {
+        internal int Batches;
+        internal string FailureMessage;
+        internal bool Reported;
+        internal Action<string> Notify;
+    }
+
+    private ReplacementReport _replacementReport;
+
+    internal ReplacementReport ObserveBatchReplacement(Action<string> notify)
+    {
+        if (_replacementReport is not { } report || !HasPendingReplacement) return null;
+        report.Notify = notify;
+        report.Batches++;
+        return report;
+    }
+
+    private string ReplacementFailureMessage(string key) =>
+        $"{EditingFileName ?? FileNamePlaceholder} — {_resourceLoader.GetString(key)}";
+
+    private static string SearchFailureKey(EditorSearchStatus status) => status switch
+    {
+        EditorSearchStatus.InvalidPattern => "FindAndReplace_NotificationMsg_InvalidRegex",
+        EditorSearchStatus.InvalidReplacement => "FindAndReplace_NotificationMsg_InvalidReplacement",
+        EditorSearchStatus.TimedOut => "FindAndReplace_NotificationMsg_SearchTimedOut",
+        EditorSearchStatus.ResourceLimit => "FindAndReplace_NotificationMsg_SearchLimit",
+        EditorSearchStatus.Failed => "FindAndReplace_NotificationMsg_SearchFailed",
+        _ => null
+    };
+
     private static bool SameSearchContext(SearchContext left, SearchContext right) => left != null && right != null &&
         left.SearchText == right.SearchText && left.MatchCase == right.MatchCase &&
         left.MatchWholeWord == right.MatchWholeWord && left.UseRegex == right.UseRegex;
@@ -53,6 +86,7 @@ public sealed partial class TextEditor
     internal Task<bool> PendingReplacement => TextEditorCore.PendingReplacement;
     internal Task<bool> PendingViewReplacement => TextEditorCore.HasDocumentReplacement ? null : PendingReplacement;
     internal bool HasPendingReplacement => TextEditorCore.HasPendingReplacement;
+    internal bool HasPendingReplacementUndo => TextEditorCore.HasPendingReplacementUndo;
 
     private bool ReplacementBusy()
     {
@@ -69,6 +103,11 @@ public sealed partial class TextEditor
         if (request.FindAndReplaceMode is FindAndReplaceMode.Replace or FindAndReplaceMode.ReplaceAll)
         {
             if (ReplacementBusy()) return false;
+            if (TextEditorCore.IsTransformingLines)
+            {
+                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_LineOperationBusy"), 2000);
+                return false;
+            }
         }
         else if (PendingReplacement is { } edit)
         {
@@ -97,7 +136,6 @@ public sealed partial class TextEditor
         // hold the queue before FindAsync can capture its own starting state.
         var checkOrigin = navigationCurrent == null && request.FindAndReplaceMode == FindAndReplaceMode.FindOnly;
         var origin = checkOrigin ? TextEditorCore.SearchOrigin : default;
-        var outerDisable = _inputDisableState.Generation;
         using var cancellation = new CancellationTokenSource();
         _searchCancellation = cancellation;
         if (FindAndReplacePlaceholder?.IsOpen == true)
@@ -105,10 +143,16 @@ public sealed partial class TextEditor
 
         var result = new EditorSearchResult { Status = EditorSearchStatus.Canceled };
         DocumentSearchResults allResults = null;
-        bool DocumentAdmitted() => IsOuterInputEnabled && _inputDisableState.Generation == outerDisable &&
-            !_windowMoveActive && Mode == TextEditorMode.Editing;
+        Func<bool> CaptureDocumentAdmission()
+        {
+            var generation = _inputDisableState.Generation;
+            return () => IsOuterInputEnabled && _inputDisableState.Generation == generation &&
+                !_windowMoveActive && Mode == TextEditorMode.Editing;
+        }
         var replacement = all || request.FindAndReplaceMode == FindAndReplaceMode.Replace
-            ? TextEditorCore.BeginReplacement(cancellation, all, request.SearchContext, DocumentAdmitted) : null;
+            ? TextEditorCore.BeginReplacement(cancellation, all, request.SearchContext, CaptureDocumentAdmission) : null;
+        var report = replacement == null ? null : new ReplacementReport();
+        if (report != null) _replacementReport = report;
         try
         {
             var canStart = replacement == null ? admitted : TextEditorCore.CaptureSearchAdmission(replacement);
@@ -148,14 +192,31 @@ public sealed partial class TextEditor
         {
             if (replacement != null)
             {
+                if (ReferenceEquals(report, _replacementReport)) _replacementReport = null;
+                if (report.Notify != null && !_disposed && !cancellation.IsCancellationRequested && version == _searchRequestVersion &&
+                    SearchFailureKey(result.Status) is { } key)
+                    report.FailureMessage = ReplacementFailureMessage(key);
                 TextEditorCore.EndReplacement(replacement, result.Status);
-                if (cancellation.IsCancellationRequested && version == _searchRequestVersion) _searchRequestVersion++;
+                // An applied Undo canceled this write, not a newer F3 waiting on it.
+                if (cancellation.IsCancellationRequested && replacement.Undo?.AppliedVersion == null &&
+                    version == _searchRequestVersion) _searchRequestVersion++;
             }
             if (_searchCancellation == cancellation) _searchCancellation = null;
             if (_findAllRunning && version == _searchRequestVersion &&
                 (allResults == null || result.Status is not (EditorSearchStatus.Found or EditorSearchStatus.NotFound))) InvalidateFindAll();
         }
 
+        if (report?.FailureMessage is { } failure)
+        {
+            // A slow write on another tab must not delay feedback on the visible
+            // editor. A batch can also finish before the edit if every picker closed.
+            if (report.Batches == 0 || admitted())
+            {
+                report.Reported = true;
+                report.Notify(failure);
+            }
+            return false;
+        }
         Task completionWait = null;
         BeforeSearchResultPresentation(ref completionWait);
         if (completionWait != null) await completionWait;
@@ -164,7 +225,8 @@ public sealed partial class TextEditor
             // A completed Find All still owns its running marker even when the
             // presentation gate refuses the result. Retire that bookkeeping.
             if (_findAllRunning && version == _searchRequestVersion) InvalidateFindAll();
-            // Canceling the follow-up Find cannot undo an already committed edit.
+            // An explicit Undo returns Canceled. Canceling only navigation
+            // leaves a published edit intact.
             return replacement != null && result.Status == EditorSearchStatus.Found;
         }
         if (allResults != null && result.Status is EditorSearchStatus.Found or EditorSearchStatus.NotFound)
@@ -181,11 +243,6 @@ public sealed partial class TextEditor
                 return true;
             case EditorSearchStatus.NotFound when replacement?.SkipFollowUp == true: return false;
             case EditorSearchStatus.NotFound: resourceKey = "FindAndReplace_NotificationMsg_NotFound"; break;
-            case EditorSearchStatus.InvalidPattern: resourceKey = "FindAndReplace_NotificationMsg_InvalidRegex"; break;
-            case EditorSearchStatus.InvalidReplacement: resourceKey = "FindAndReplace_NotificationMsg_InvalidReplacement"; break;
-            case EditorSearchStatus.TimedOut: resourceKey = "FindAndReplace_NotificationMsg_SearchTimedOut"; break;
-            case EditorSearchStatus.ResourceLimit: resourceKey = "FindAndReplace_NotificationMsg_SearchLimit"; break;
-            case EditorSearchStatus.Failed: resourceKey = "FindAndReplace_NotificationMsg_SearchFailed"; break;
             case EditorSearchStatus.Stale:
             case EditorSearchStatus.Canceled:
                 // A newer editor interaction owns focus, even if the flyout
@@ -194,7 +251,10 @@ public sealed partial class TextEditor
                 // navigation was requested. That request owns its own guard.
                 if (replacement?.SkipFollowUp != true) _searchRequestVersion++;
                 return false;
-            default: return false;
+            default:
+                resourceKey = SearchFailureKey(result.Status);
+                if (resourceKey == null) return false;
+                break;
         }
         var message = _resourceLoader.GetString(resourceKey);
         if (request.FindAndReplaceMode == FindAndReplaceMode.FindAll && FindAllPanel?.Visibility == Visibility.Visible)

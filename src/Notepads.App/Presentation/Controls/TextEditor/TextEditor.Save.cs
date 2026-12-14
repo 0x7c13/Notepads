@@ -486,7 +486,7 @@ public sealed partial class TextEditor
         StartCheckingFileStatusPeriodically();
         if (result.ProviderError != null)
         {
-            NotificationCenter.Instance.PostNotification(
+            NotificationCenter.Instance.PostSaveWarning(
                 _resourceLoader.GetString("TextEditor_NotificationMsg_CloudSyncPending"), 5000);
         }
     }

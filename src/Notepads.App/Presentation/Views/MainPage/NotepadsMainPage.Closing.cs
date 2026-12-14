@@ -153,6 +153,7 @@ public sealed partial class NotepadsMainPage
                         NotepadsCore.IsClosing = false;
                         if (pausedRestoration) SessionController.ResumeRestoration();
                         else NotepadsCore.ResumeEditorPresentation();
+                        FlushReplacementFailures();
                         if (NotepadsCore.GetTabCount() == 0) await CreateNewTextEditorAsync(onlyIfEmpty: true);
                         if (!_viewClosed && !_isAppClosing && !_isLastTabCloseInProgress &&
                             ReferenceEquals(_windowCloseDecision, closeDecision))
@@ -509,6 +510,7 @@ public sealed partial class NotepadsMainPage
                 IsEnabled = _enabledBeforeCloseDecisions;
                 NotepadsCore.IsClosePresentationPaused = false;
                 NotepadsCore.ResumeEditorPresentation();
+                FlushReplacementFailures();
             }
         }
         finally

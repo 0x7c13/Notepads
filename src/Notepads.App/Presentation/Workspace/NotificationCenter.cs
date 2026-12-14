@@ -29,9 +29,13 @@ public class NotificationCenter
     {
         Volatile.Read(ref _notificationDelegate)?.PostNotification(notification, duration);
     }
+
+    public void PostSaveWarning(string notification, int duration) =>
+        Volatile.Read(ref _notificationDelegate)?.PostSaveWarning(notification, duration);
 }
 
 public interface INotificationDelegate
 {
     void PostNotification(string notification, int duration);
+    void PostSaveWarning(string notification, int duration) => PostNotification(notification, duration);
 }

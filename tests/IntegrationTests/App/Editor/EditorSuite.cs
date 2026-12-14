@@ -529,8 +529,8 @@ internal static partial class EditorSuite
             await Task.Delay(100);
             Check(horizontalBar.Visibility == Visibility.Collapsed, "short line hides horizontal scrollbar");
             core.SetText(new string('x', 800));
-            await Task.Delay(200);
-            Check(horizontalBar.Visibility == Visibility.Visible, "overflow shows horizontal scrollbar");
+            await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(
+                () => horizontalBar.Visibility == Visibility.Visible, "overflow shows horizontal scrollbar");
             native.XOffset = 140;
             var previousXOffset = native.XOffset;
             var previousForeground = native.StyleGetFore(DefaultStyle);
@@ -900,6 +900,40 @@ internal static partial class EditorSuite
                 Check(native.GetText(native.Length) == "after" &&
                     (native.DocumentOptions & WinUIEditor.DocumentOption.StylesNone) == 0 && native.GetStyleAt(1) == 7,
                     "Both preserved-undo stream APIs retain generic mandatory style storage: token=" + tokenBearing);
+                native.SetSel(0, 0);
+                native.StartStyling(1, 0);
+                native.SetStyling(2, 5);
+                var blocked = 0;
+                void TryRestyle(Action changeStyle)
+                {
+                    try { changeStyle(); }
+                    catch (Exception error) when (error.HResult == IllegalMethodCall) { blocked++; }
+                }
+                WinUIEditor.ModifiedHandler restyle = (sender, change) =>
+                {
+                    if ((change.ModificationType & (int)WinUIEditor.ModificationFlags.DeleteText) == 0) return;
+                    TryRestyle(() => sender.AddStyledText(2, new byte[] { 65, 9 }));
+                    TryRestyle(() => sender.StartStyling(1, 0));
+                    TryRestyle(() => sender.SetStyling(1, 9));
+                    TryRestyle(() => sender.SetStylingEx(1, "\t"));
+                    TryRestyle(() => sender.ClearDocumentStyle());
+                };
+                native.ModEventMask = WinUIEditor.ModificationFlags.EventMaskAll;
+                Check(native.PrivateLexerCall(0x4e50000e, 21) == 1, "Arm inline rollback with manual styling.");
+                native.Modified += restyle;
+                try
+                {
+                    var failed = await native.ReplaceAllLiteralAsync("ft", true, false, "longer");
+                    Check(failed.Status == WinUIEditor.EditorSearchStatus.Failed && native.GetText(native.Length) == "after" &&
+                        blocked == 5 && native.EndStyled == 3 && native.GetStyleAt(3) == 7 &&
+                        native.GetStyleAt(0) == 7 && native.GetStyleAt(1) == 5 && native.GetStyleAt(2) == 5 && native.GetStyleAt(4) == 7,
+                        "Rollback must preserve both removed and untouched manual styles.");
+                }
+                finally
+                {
+                    native.Modified -= restyle;
+                    Check(native.PrivateLexerCall(0x4e50000e, 22) == 1, "The style rollback fault was consumed.");
+                }
                 native.Undo();
                 Equal("before", native.GetText(native.Length), "Preserved mandatory styles retain the actual text undo operation");
                 native.Redo();
@@ -1167,8 +1201,8 @@ internal static partial class EditorSuite
                 "changing token runs from a wide font to a narrow font retires tracked metrics");
             stylingEditor.ScrollWidth = 9000;
             stylingEditor.StyleClearAll();
-            await Task.Delay(150);
-            Check(stylingEditor.ScrollWidth < 9000, "clearing styles with different font metrics retires tracked width");
+            await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(
+                () => stylingEditor.ScrollWidth < 9000, "clearing styles with different font metrics retires tracked width");
             editor.ScrollWidth = 9000;
             var replacement = Encoding.UTF8.GetBytes("replacement");
             using (var stream = await CreateUtf8StreamAsync(replacement))
@@ -2936,6 +2970,58 @@ internal static partial class EditorSuite
         native.SetSel(0, 0);
     }
 
+    private static async Task CheckRectangleHistoryAsync(TextEditorCore core, WinUIEditor.Editor native)
+    {
+        const int rows = 321;
+        const string row = "cat012345678901234567890123456789X\r";
+        var original = string.Concat(System.Linq.Enumerable.Repeat(row, rows));
+        var history = native.UndoSelectionHistory;
+        var mask = native.ModEventMask;
+        try
+        {
+            core.TextWrapping = TextWrapping.NoWrap;
+            core.SetText(original);
+            native.UndoSelectionHistory = WinUIEditor.UndoSelectionHistoryOption.Enabled;
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = row.Length - 2;
+            native.RectangularSelectionCaret = original.Length - 1;
+            native.SetSelectionNCaretVirtualSpace(rows - 1, 2);
+            var main = native.MainSelection;
+            bool HasRows(int width) => native.SelectionIsRectangle && native.Selections == rows &&
+                native.MainSelection == main && native.GetSelectionNAnchor(0) == width - 2 &&
+                native.GetSelectionNCaret(rows / 2) == (rows / 2 + 1) * width - 1 &&
+                native.GetSelectionNCaret(rows - 1) == rows * width - 1 &&
+                native.GetSelectionNCaretVirtualSpace(rows - 1) == 2;
+            Check(HasRows(row.Length), "Select the last column across a large rectangle.");
+            var result = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "kitten");
+            Check(result.MatchCount == rows && HasRows(row.Length + 3), "Replacement moves every rectangular row.");
+            core.Undo();
+            Check(HasRows(row.Length) && core.GetText() == original, "Undo restores the original rows and virtual space.");
+
+            // Observe a suffix shift after two edits, before the final
+            // selection is restored from history.
+            long observed = -1;
+            WinUIEditor.ModifiedHandler observe = (sender, change) =>
+            {
+                if (observed < 0 && (change.ModificationType & (int)WinUIEditor.ModificationFlags.InsertText) != 0)
+                    observed = sender.GetSelectionNCaret(rows - 1);
+            };
+            native.ModEventMask = WinUIEditor.ModificationFlags.EventMaskAll;
+            native.Modified += observe;
+            try { core.Redo(); }
+            finally { native.Modified -= observe; }
+            Check(observed == original.Length + 2, "Observers see the translated row during history playback.");
+            Check(HasRows(row.Length + 3) && core.GetText() == original.Replace("cat", "kitten"),
+                "Redo restores the projected rows and virtual space.");
+        }
+        finally
+        {
+            native.ModEventMask = mask;
+            native.SelectionMode = WinUIEditor.SelectionMode.Stream;
+            native.UndoSelectionHistory = history;
+        }
+    }
+
     private static async Task CheckReplacementViewportAsync(TextEditorCore core)
     {
         var view = (WinUIEditor.EditorBaseControl)((Grid)core.Content).Children[0];
@@ -2944,6 +3030,7 @@ internal static partial class EditorSuite
         try
         {
             await EditorTestLayout.EnsureWindowVisibleAsync(core);
+            await CheckRectangleHistoryAsync(core, native);
             // The first row moves one column to the right. The two corners
             // then share a column, but X and Y must both stay selected.
             foreach (var extraHits in new[] { 0, 256 })
@@ -3250,6 +3337,70 @@ internal static partial class EditorSuite
         core.SetText("a1\ra2");
         Check(((await core.ReplaceAllAsync(regex, "$1\\tX\\n")).Status == WinUIEditor.EditorSearchStatus.Found), "regex replacement escapes");
         Equal("1\tX\r\r2\tX\r", core.GetText(), "regex capture and tab/newline expansion");
+        WriteDiagnostic("Search behavior: empty regex replacements preserve history");
+        core.SetText("aa");
+        var lookahead = new SearchContext("(?=a)", useRegex: true);
+        var boundaries = await core.FindAllAsync(lookahead, default);
+        Check(boundaries.Rows.Count == 2 && core.NavigateSearchResult(boundaries, 0) && native.CurrentPos == 0 &&
+            (await core.FindAsync(lookahead)).Status == WinUIEditor.EditorSearchStatus.Found && native.CurrentPos == 1,
+            "F3 advances immediately after jumping to the first zero-width Find All result.");
+        Check(core.NavigateSearchResult(boundaries, 1) &&
+            (await core.FindAsync(lookahead, previous: true)).Status == WinUIEditor.EditorSearchStatus.Found && native.CurrentPos == 0,
+            "Shift+F3 skips the selected zero-width Find All result.");
+        Check(core.NavigateSearchResult(boundaries, 0) &&
+            (await core.FindAsync(new SearchContext("(?=aa)", useRegex: true))).Status == WinUIEditor.EditorSearchStatus.Found &&
+            native.CurrentPos == 0, "A different regex may still match at the selected empty position.");
+        core.SetText("a");
+        var mixed = new SearchContext("a*", useRegex: true);
+        var matches = await core.FindAllAsync(mixed, default);
+        Check(matches.Rows.Count == 2 && core.NavigateSearchResult(matches, 0) &&
+            (await core.ReplaceAsync(mixed, "x", previous: true)).Status == WinUIEditor.EditorSearchStatus.Found &&
+            core.GetText() == "x", "Reverse Replace honors the selected Find All row over a trailing empty match.");
+        core.SetText("aa");
+        native.SetSel(1, 1);
+        Check((await core.FindAsync(mixed)).Status == WinUIEditor.EditorSearchStatus.Found &&
+            native.SelectionStart == 1 && native.SelectionEnd == 2 &&
+            (await core.ReplaceAsync(mixed, "x", previous: true)).Status == WinUIEditor.EditorSearchStatus.Found &&
+            core.GetText() == "ax", "Changing direction cannot extend a greedy match outside the highlighted suffix.");
+        core.Undo();
+        Equal("aa", core.GetText(), "One undo restores the highlighted suffix.");
+        core.SetText("ab");
+        native.SetSel(2, 2);
+        var wrappedPattern = new SearchContext("a", useRegex: true);
+        Check((await core.FindAsync(wrappedPattern)).Start == 0 &&
+            (await core.ReplaceAsync(wrappedPattern, "x", previous: true)).Status == WinUIEditor.EditorSearchStatus.Found &&
+            core.GetText() == "xb", "A wrapped match is replayed from its actual search edge.");
+        core.SetText("cat");
+        native.EmptyUndoBuffer();
+        native.SetSavePoint();
+        native.SetSel(3, 3);
+        core.TypeText("!");
+        var undoPosition = native.UndoCurrent;
+        var beforeEmpty = core.ContentVersion;
+        var emptyStart = await core.ReplaceAllAsync(new SearchContext("^", useRegex: true), "");
+        Check(emptyStart.Status == WinUIEditor.EditorSearchStatus.Found && emptyStart.MatchCount == 1 &&
+            native.UndoCurrent == undoPosition && core.ContentVersion == beforeEmpty && native.Modify,
+            "A zero-width Replace All reports the hit without adding an undo step.");
+        core.Undo();
+        Check(core.GetText() == "cat" && !native.Modify && native.CanRedo(),
+            "One Undo reaches the actual edit before the empty replacement.");
+        native.SetSel(2, 1);
+        var revisionBeforeEmpty = native.DocumentRevision;
+        var hits = await core.ReplaceAllAsync(new SearchContext("(?=())", useRegex: true), "$1");
+        Check(hits.Status == WinUIEditor.EditorSearchStatus.Found && hits.MatchCount == 4 &&
+            native.DocumentRevision == revisionBeforeEmpty && native.Anchor == 2 && native.CurrentPos == 1 &&
+            !native.Modify && native.CanRedo(), "Empty capture expansion preserves selection, save point and redo.");
+        core.Redo();
+        Equal("cat!", core.GetText(), "Redo retains the original insertion after a no-op Replace All.");
+        var inserted = await core.ReplaceAllAsync(new SearchContext("(?=(a?))", useRegex: true), "$1");
+        Check(inserted.MatchCount == 5 && core.GetText() == "caat!",
+            "An empty first expansion preserves the prefix when a later expansion inserts text.");
+        core.Undo();
+        var consumed = await core.ReplaceAllAsync(new SearchContext("^|a", useRegex: true), "");
+        Check(consumed.MatchCount == 2 && core.GetText() == "ct!",
+            "A consuming match after an empty match still commits a deletion.");
+        core.Undo();
+        Equal("cat!", core.GetText(), "Mixed zero-width and consuming matches undo together.");
         WriteDiagnostic("Search behavior: invalid regex reporting");
         core.SetText("unchanged");
         var invalidRegex = new SearchContext("[", useRegex: true);

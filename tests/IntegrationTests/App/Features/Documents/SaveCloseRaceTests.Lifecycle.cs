@@ -8,8 +8,11 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using Notepads.Features.Documents.Contracts;
 using Notepads.Features.Documents.Text;
 using Notepads.Features.Preferences;
+using Notepads.Features.Sessions.Contracts.Legacy;
+using Notepads.Features.Sessions.Recovery;
 using Notepads.Presentation.Controls.Dialog;
 using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
@@ -29,9 +32,13 @@ internal static partial class SaveCloseRaceTests
     {
         internal string Message;
         internal int BusyCount;
+        internal int InvalidRegexCount;
         public void PostNotification(string notification, int duration)
         {
             Message = notification;
+            if (notification.Contains(Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView()
+                    .GetString("FindAndReplace_NotificationMsg_InvalidRegex"), StringComparison.Ordinal))
+                InvalidRegexCount++;
             if (notification == Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView().GetString("EditorTools_ReplacementBusy"))
                 BusyCount++;
         }
@@ -128,7 +135,303 @@ internal static partial class SaveCloseRaceTests
                 await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(written ? "dog cat" : "cat cat"),
                     "Save All writes only the requested replacement: " + scenario);
         }
-        log.AppendLine("PASS: Save All protects pending edits through picker and slow writes without saving later input.");
+        foreach (var scenario in new[] { "clean", "dirty", "veto", "tab-veto", "tab-failure", "visible" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var visible = scenario == "visible";
+            var first = visible ? await OpenAsync(host, "first.txt", "first"u8.ToArray()) :
+                (TextEditor)host.Core.GetTabs().Single().ReadyEditor;
+            first.TypeText("draft");
+            var destination = await host.Folder.CreateFileAsync("draft.txt");
+            var closingTab = scenario is "tab-veto" or "tab-failure" ? await OpenAsync(host, "third.txt", "other"u8.ToArray()) : null;
+            closingTab?.TypeText("!");
+            var editor = await OpenAsync(host, "second.txt", "cat"u8.ToArray());
+            var dirty = scenario != "clean" && !visible;
+            var writing = Signal();
+            var finish = Signal();
+            if (scenario == "veto" || closingTab != null || visible)
+                first.TestResolvingSaveTarget = () => { writing.TrySetResult(); return finish.Task; };
+            if (dirty)
+            {
+                editor.TestNativeCore.TestFeatureNative.SetSel(3, 3);
+                editor.TypeText("!");
+            }
+            var notice = new BusyNotice();
+            var release = Signal();
+            var held = editor.TestHoldDocumentOperationAsync(() => release.Task);
+            TestFileSavePicker.Reset();
+            TestFileSavePicker.Results.Enqueue(destination);
+            NotificationCenter.Instance.SetNotificationDelegate(notice);
+            try
+            {
+                var edit = editor.TestSourceFindAsync(new SearchContext("(", useRegex: true),
+                    mode: FindAndReplaceMode.ReplaceAll, replacement: "dog");
+                var saving = host.Page.TestSaveAllDocumentsAsync();
+                if (visible)
+                {
+                    await writing.Task.WaitAsync(deadline);
+                    release.TrySetResult();
+                    Check(!await edit.WaitAsync(deadline) && !saving.IsCompleted && editor.CanExecuteSourceCommand &&
+                        notice.InvalidRegexCount == 1, "A visible failure is reported before the first file finishes saving.");
+                    finish.TrySetResult();
+                    Check(!await saving.WaitAsync(deadline) && notice.InvalidRegexCount == 1 && !first.IsModified,
+                        "The batch still fails without repeating the visible failure.");
+                    continue;
+                }
+                await UntilAsync(() => !editor.CanExecuteSourceCommand && ReferenceEquals(host.Core.GetSelectedReadyEditor(), first),
+                    "The picker must hide the editor before the invalid regex finishes.");
+                Check(!edit.IsCompleted && !saving.IsCompleted, "Save All must overlap the failed replacement.");
+                release.TrySetResult();
+                if (closingTab != null)
+                {
+                    await Task.WhenAll(writing.Task, edit).WaitAsync(deadline);
+                    var close = host.Page.TestCloseTabAsync(host.Core.GetTab(closingTab));
+                    var deferred = false;
+                    var strings = Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView();
+                    var backup = strings.GetString("SessionBackup_NotificationMsg_SaveFailed");
+                    await ChooseDialogAsync(close, "CloseButton", whileDialogOpen: async () =>
+                    {
+                        finish.TrySetResult();
+                        deferred = !await saving.WaitAsync(deadline) && notice.InvalidRegexCount == 0;
+                        if (scenario == "tab-failure")
+                        {
+                            // Inject the other failure at the notification boundary, before
+                            // the real close operation releases its deferred notifications.
+                            NotificationCenter.Instance.SetNotificationDelegate(host.Page);
+                            host.Page.PostNotification(backup, 3500);
+                        }
+                    });
+                    if (scenario == "tab-failure")
+                    {
+                        Check(deferred && host.Page.TestStatusToast is { IsOpen: true, Content: string text } &&
+                            text.Contains(backup, StringComparison.Ordinal) && text.Contains("second.txt", StringComparison.Ordinal) &&
+                            text.Contains(strings.GetString("FindAndReplace_NotificationMsg_InvalidRegex"), StringComparison.Ordinal),
+                            "The status control keeps the backup failure alongside the deferred regex failure.");
+                        continue;
+                    }
+                    Check(deferred && notice.InvalidRegexCount == 1 && host.Core.GetTab(closingTab) != null &&
+                        editor.IsModified, "A tab close dialog defers the batch failure until the user cancels closing.");
+                    continue;
+                }
+                if (scenario == "veto")
+                {
+                    await Task.WhenAll(writing.Task, edit).WaitAsync(deadline);
+                    var close = host.Page.TestCloseWindowAsync();
+                    finish.TrySetResult();
+                    await ChooseDialogAsync(close, "CloseButton");
+                    Check(!await close.WaitAsync(deadline) && !await saving.WaitAsync(deadline) &&
+                        notice.InvalidRegexCount == 1 && editor.IsModified,
+                        "Canceling a close restores the failed replacement notice and leaves the interrupted tab dirty.");
+                    continue;
+                }
+                await Task.WhenAll(edit, saving).WaitAsync(deadline);
+                Check(!await edit && !await saving && notice.InvalidRegexCount == 1 &&
+                    notice.Message.Contains("second.txt", StringComparison.Ordinal) &&
+                    ReferenceEquals(host.Core.GetSelectedReadyEditor(), first) && !editor.IsModified,
+                    "Save All reports the failed hidden regex once without stealing focus or discarding dirty edits.");
+                await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(dirty ? "cat!" : "cat"),
+                    "A failed replacement must not lose existing edits.");
+            }
+            finally
+            {
+                release.TrySetResult();
+                finish.TrySetResult();
+                first.TestResolvingSaveTarget = null;
+                NotificationCenter.Instance.SetNotificationDelegate(host.Page);
+                TestFileSavePicker.Reset();
+                await held.WaitAsync(deadline);
+            }
+        }
+        foreach (var cancelPickers in new[] { true, false })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var editor = (TextEditor)host.Core.GetTabs().Single().ReadyEditor;
+            if (cancelPickers)
+            {
+                editor.TypeText("first");
+                editor = (TextEditor)await host.Core.CreateNewTextEditorAsync("second.txt");
+                host.Core.OpenTextEditor(editor);
+                await UntilAsync(() => editor.IsLoaded && editor.TestNativeCore.IsLoaded && editor.CanExecuteSourceCommand,
+                    "The second draft must be visible.");
+                editor.TypeText("cat");
+            }
+            else editor = await OpenAsync(host, "second.txt", "cat"u8.ToArray());
+            var notice = new BusyNotice();
+            var release = Signal();
+            var held = editor.TestHoldDocumentOperationAsync(() => release.Task);
+            TestFileSavePicker.Reset();
+            NotificationCenter.Instance.SetNotificationDelegate(notice);
+            try
+            {
+                var edit = editor.TestSourceFindAsync(new SearchContext("(", useRegex: true),
+                    mode: FindAndReplaceMode.ReplaceAll, replacement: "dog");
+                if (cancelPickers)
+                {
+                    TestFileSavePicker.Results.Enqueue(null);
+                    TestFileSavePicker.Results.Enqueue(null);
+                    Check(!await host.Page.TestSaveAllDocumentsAsync().WaitAsync(deadline) &&
+                        TestFileSavePicker.Results.Count == 0 && !edit.IsCompleted, "Both pickers cancel before the edit ends.");
+                    release.TrySetResult();
+                }
+                else
+                {
+                    var first = host.Page.TestSaveAllDocumentsAsync();
+                    var second = host.Page.TestSaveAllDocumentsAsync();
+                    Check(!first.IsCompleted && !second.IsCompleted, "Both batches observe the edit.");
+                    release.TrySetResult();
+                    await Task.WhenAll(first, second).WaitAsync(deadline);
+                    Check(!await first && !await second, "Both batches observe the failure.");
+                }
+                Check(!await edit.WaitAsync(deadline) && notice.InvalidRegexCount == 1 &&
+                    notice.Message.Contains("second.txt", StringComparison.Ordinal),
+                    "Report exactly once after canceled pickers or overlapping batches.");
+            }
+            finally
+            {
+                release.TrySetResult();
+                NotificationCenter.Instance.SetNotificationDelegate(host.Page);
+                TestFileSavePicker.Reset();
+                await held.WaitAsync(deadline);
+            }
+        }
+        await SaveAllBeforeUndoAsync();
+        await SaveAllMixedFailuresAsync(cancelPicker: false);
+        await SaveAllMixedFailuresAsync(cancelPicker: true);
+        log.AppendLine("PASS: Save All protects pending edits and reports hidden regex failures for clean and dirty tabs.");
+    }
+
+    private static async Task SaveAllMixedFailuresAsync(bool cancelPicker)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var deadline = TimeSpan.FromSeconds(30);
+        var controller = host.Page.TestController;
+        if (!cancelPicker)
+        {
+            await controller.LoadLastSessionAsync().WaitAsync(deadline);
+            await controller.WaitForRestorationAsync().WaitAsync(deadline);
+        }
+        var editor = cancelPicker ? (TextEditor)host.Core.GetSelectedReadyEditor() :
+            await OpenAsync(host, "bad-regex.txt", "cat"u8.ToArray());
+        if (cancelPicker) editor.TypeText("cat");
+        var missing = new WorkspaceTab(new RecoveryDocumentSource(null, new TextEditorSessionDataV1
+        {
+            Id = Guid.NewGuid(), EditingFileName = "unavailable",
+            StateMetaData = new DocumentMetadata { FileNamePlaceholder = "unavailable", IsModified = true }
+        }, true, null, null, new RecoverySourceLifetime()));
+        if (cancelPicker) missing.FailLoading(new IOException("Missing recovery payload."));
+        else controller.BeforeRestorePreparation = (_, _) => Task.FromException(new IOException("Missing recovery payload."));
+        host.Core.OpenTab(missing, select: false);
+        var release = Signal();
+        var held = editor.TestHoldDocumentOperationAsync(() => release.Task);
+        TestFileSavePicker.Reset();
+        try
+        {
+            if (cancelPicker) TestFileSavePicker.Results.Enqueue(null);
+            var edit = editor.TestSourceFindAsync(new SearchContext("(", useRegex: true),
+                mode: FindAndReplaceMode.ReplaceAll, replacement: "dog");
+            var saving = host.Page.TestSaveAllDocumentsAsync();
+            if (cancelPicker)
+                Check(!await saving.WaitAsync(deadline) && !edit.IsCompleted && TestFileSavePicker.Results.Count == 0,
+                    "The batch ends before the late edit failure.");
+            else
+            {
+                Check(!edit.IsCompleted && !saving.IsCompleted && host.Page.TestWaitingForReplacementSave,
+                    "Save All waits for the visible failure before visiting the unavailable tab.");
+                NotificationCenter.Instance.PostSaveWarning("Cloud sync pending", 5000);
+            }
+            release.TrySetResult();
+            var strings = Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView();
+            var regex = strings.GetString("FindAndReplace_NotificationMsg_InvalidRegex");
+            var load = strings.GetString("WorkspaceTab_LoadFailed");
+            Check(!await edit.WaitAsync(deadline) && !await saving.WaitAsync(deadline), "Both operations must report failure.");
+            if (!cancelPicker) await controller.WaitForRestorationAsync().WaitAsync(deadline);
+            Check(host.Page.TestStatusToast is { IsOpen: true, Content: string text } &&
+                text.Contains(regex, StringComparison.Ordinal) && text.Contains(load, StringComparison.Ordinal) &&
+                (cancelPicker || (text.Contains("Cloud sync pending", StringComparison.Ordinal) &&
+                    text.Contains(strings.GetString("SessionBackup_NotificationMsg_RecoveryIncomplete"), StringComparison.Ordinal))) &&
+                text.IndexOf(regex, StringComparison.Ordinal) == text.LastIndexOf(regex, StringComparison.Ordinal),
+                "The status control preserves each failure in either order. Late edit: " + cancelPicker +
+                " Actual: " + host.Page.TestStatusToast?.Content);
+            if (!cancelPicker)
+            {
+                var later = await OpenAsync(host, "saved-after-error.txt", "ok"u8.ToArray());
+                later.TestNativeCore.TestFeatureNative.SetSel(2, 2);
+                later.TypeText("!");
+                Check(!await host.Page.TestSaveAllDocumentsAsync().WaitAsync(deadline) && !later.IsModified &&
+                    host.Page.TestStatusToast.Content as string == load,
+                    "A new batch drops the old regex error and a later success preserves this batch's load failure.");
+                await BytesAsync(later.EditingFile, "ok!"u8.ToArray(), "A later tab still saves after a load failure.");
+            }
+        }
+        finally
+        {
+            controller.BeforeRestorePreparation = null;
+            TestFileSavePicker.Reset();
+            release.TrySetResult();
+            await held.WaitAsync(deadline);
+        }
+    }
+
+    private static async Task SaveAllBeforeUndoAsync()
+    {
+        var deadline = TimeSpan.FromSeconds(30);
+        foreach (var scenario in new[] { "bound", "draft", "dirty" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var draft = scenario == "draft";
+            var dirty = scenario == "dirty";
+            var editor = draft ? (TextEditor)host.Core.GetTabs().Single().ReadyEditor :
+                await OpenAsync(host, "before-undo.txt", "cat"u8.ToArray());
+            var core = editor.TestNativeCore;
+            var native = core.TestFeatureNative;
+            if (dirty)
+            {
+                native.SetSel(3, 3);
+                editor.TypeText("!");
+            }
+            native.SetSel(0, 0);
+            var notice = new BusyNotice();
+            var observed = false;
+            var waiting = false;
+            Task<bool> saving = null;
+            TestFileSavePicker.Reset();
+            TestFileSavePicker.Results.Enqueue(null);
+            NotificationCenter.Instance.SetNotificationDelegate(notice);
+            // Reproduce the gap between the batch snapshot and this tab's
+            // turn without racing a real disk write against the native Find.
+            host.Page.TestSaveBatchCaptured = () =>
+            {
+                observed = native.ReadOnly && !editor.HasPendingReplacement && editor.IsModified &&
+                    core.TestHandleCoreCommand(VirtualKey.Z, VirtualKeyModifiers.Control);
+            };
+            core.SearchStageObserver = stage =>
+            {
+                if (stage != "regex-follow-up") return;
+                saving = host.Page.TestSaveAllDocumentsAsync();
+                waiting = host.Page.TestWaitingForReplacementSave;
+            };
+            try
+            {
+                var edit = editor.TestSourceFindAsync(new SearchContext(draft ? "^" : "cat", useRegex: true),
+                    mode: FindAndReplaceMode.Replace, replacement: "dog");
+                Check(!await edit.WaitAsync(deadline) && observed && waiting && saving != null &&
+                    await saving.WaitAsync(deadline) == !dirty && editor.IsModified == dirty &&
+                    TestFileSavePicker.LastCreated == null && editor.GetText() == (draft ? "" : dirty ? "cat!" : "cat"),
+                    "Save All waits for a later Undo and preserves its original version boundary: " + scenario);
+                if (!dirty)
+                    Check(notice.Message == null, "Returning to the save point does not report a snapshot failure.");
+                if (!draft)
+                    await BytesAsync(editor.EditingFile, "cat"u8.ToArray(), "Late Undo cannot authorize a different revision.");
+            }
+            finally
+            {
+                core.SearchStageObserver = null;
+                host.Page.TestSaveBatchCaptured = null;
+                if (saving != null) await saving.WaitAsync(deadline);
+                NotificationCenter.Instance.SetNotificationDelegate(host.Page);
+                TestFileSavePicker.Reset();
+            }
+        }
     }
 
     private static async Task SaveAllBehindSaveAsync(StringBuilder log)
@@ -246,6 +549,7 @@ internal static partial class SaveCloseRaceTests
 
     private static async Task SingleReplacementTabTransitionsAsync(StringBuilder log)
     {
+        await DeferredUndoTabSwitchAsync();
         var deadline = TimeSpan.FromSeconds(30);
         foreach (var scenario in new[] { "queued", "scanning", "selection", "scan-selection", "disabled", "undo", "unsaved", "regex" })
         {
@@ -648,6 +952,7 @@ internal static partial class SaveCloseRaceTests
             await BytesAsync(editor.EditingFile, "dog"u8.ToArray(), "Navigation preserves the admitted save.");
         }
         foreach (var mode in new[] { FindAndReplaceMode.Replace, FindAndReplaceMode.ReplaceAll })
+        foreach (var undo in new[] { false, true })
         {
             await using var host = await FeatureTestHost.CreateAsync();
             var editor = await OpenAsync(host, "stale-regex-save.txt", "cat"u8.ToArray());
@@ -660,10 +965,79 @@ internal static partial class SaveCloseRaceTests
             native.SetSel(4, 4);
             Check(editor.CaptureReplacementSaveBoundary() == null && !editor.TestNativeCore.HasPendingReplacement,
                 "The stale regex releases the ordinary save and stops blocking new commands.");
+            if (undo)
+            {
+                var menu = (TextEditorContextFlyout)editor.GetContextFlyout();
+                menu.TestFeatureRefresh();
+                Check(menu.Undo.IsEnabled && !menu.Redo.IsEnabled && editor.TestNativeCore.CanUndo &&
+                    editor.TestNativeCore.TestHandleCoreCommand(VirtualKey.Z, VirtualKeyModifiers.Control) &&
+                    editor.HasPendingReplacementUndo, "The stale regex admits Undo through the menu and keyboard.");
+                menu.TestFeatureRefresh();
+                Check(!menu.Undo.IsEnabled && !editor.TestNativeCore.CanUndo, "Only one deferred Undo owns the history target.");
+            }
             var save = host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
             await Task.WhenAll(replace, save).WaitAsync(deadline);
             Check(!await replace && await save && !editor.IsModified, "The dirty draft remains saveable.");
-            await BytesAsync(editor.EditingFile, "cat?"u8.ToArray(), "A stale regex leaves the original draft intact.");
+            var expected = undo ? "cat" : "cat?";
+            Check(editor.GetText() == expected && !native.ReadOnly, "An invalidated regex respects an explicit Undo: " + mode);
+            await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(expected), "Save respects the last real edit.");
+        }
+        await using (var host = await FeatureTestHost.CreateAsync())
+        {
+            var editor = await OpenAsync(host, "empty-no-op.txt", "cat"u8.ToArray());
+            var core = editor.TestNativeCore;
+            var native = core.TestFeatureNative;
+            native.SetSel(3, 3);
+            editor.TypeText("!");
+            native.SetSel(0, 0);
+            var version = core.ContentVersion;
+            var admitted = false;
+            var menu = (TextEditorContextFlyout)editor.GetContextFlyout();
+            core.SearchStageObserver = stage =>
+            {
+                if (stage != "regex-follow-up") return;
+                menu.TestFeatureRefresh();
+                admitted = native.ReadOnly && core.ContentVersion == version && menu.Undo.IsEnabled &&
+                    core.TryHandlePendingHistoryAlias(VirtualKey.Back, VirtualKeyModifiers.Menu);
+            };
+            try
+            {
+                var edit = editor.TestSourceFindAsync(new SearchContext("^", useRegex: true),
+                    mode: FindAndReplaceMode.Replace, replacement: "");
+                Check(!await edit.WaitAsync(deadline) && admitted && editor.GetText() == "cat" && !editor.IsModified,
+                    "An empty regex no-op lets Undo reach the previous real edit.");
+            }
+            finally { core.SearchStageObserver = null; }
+        }
+        foreach (var action in new[] { "F3", "Find All", "move" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var editor = await OpenAsync(host, "undo-navigation.txt", "cat dog cat"u8.ToArray());
+            var findAll = action == "Find All";
+            var core = editor.TestNativeCore;
+            var native = core.TestFeatureNative;
+            native.SetSel(0, 0);
+            Task<bool> earlier = null, navigation = null;
+            core.SearchStageObserver = stage =>
+            {
+                if (stage != "regex-follow-up") return;
+                core.Undo();
+                earlier = editor.TestSourceFindAsync(new SearchContext("dog"));
+                navigation = editor.TestSourceFindAsync(new SearchContext("cat"),
+                    mode: findAll ? FindAndReplaceMode.FindAll : FindAndReplaceMode.FindOnly);
+                if (action == "move") native.SetSel(7, 7);
+            };
+            try
+            {
+                var edit = editor.TestSourceFindAsync(new SearchContext("cat", useRegex: true),
+                    mode: FindAndReplaceMode.Replace, replacement: "bird");
+                Check(!await edit.WaitAsync(deadline) && earlier != null && navigation != null &&
+                    !await earlier.WaitAsync(deadline) && await navigation.WaitAsync(deadline) == (action != "move") &&
+                    editor.GetText() == "cat dog cat" && !editor.IsModified &&
+                    (action == "move" || (findAll ? editor.TestFindAllVisible : core.GetSelectedText() == "cat")),
+                    "Only the latest navigation with an unchanged origin follows deferred Undo: " + action);
+            }
+            finally { core.SearchStageObserver = null; }
         }
         foreach (var moveAgain in new[] { false, true })
         {
@@ -682,7 +1056,7 @@ internal static partial class SaveCloseRaceTests
                 (moveAgain ? native.CurrentPos == 4 : editor.TestNativeCore.GetSelectedText() == "dog"),
                 "A selection change revokes only the requests that preceded it.");
         }
-        foreach (var move in new[] { false, true })
+        foreach (var action in new[] { "find", "replace", "undo" })
         {
             await using var host = await FeatureTestHost.CreateAsync();
             var editor = await OpenAsync(host, "empty-navigation.txt", "cat\rdog"u8.ToArray());
@@ -692,12 +1066,24 @@ internal static partial class SaveCloseRaceTests
             Check(await editor.TestSourceFindAsync(pattern, mode: FindAndReplaceMode.Replace, replacement: "X").WaitAsync(deadline) &&
                 native.CurrentPos == 5, "The forward replacement stops at the last line.");
             var reverse = editor.TestSourceFindAsync(pattern, previous: true, mode: FindAndReplaceMode.Replace, replacement: "Y");
-            if (move)
+            if (action != "find")
             {
                 native.SetSel(8, 8);
-                var stale = native.ReadOnly && editor.CaptureReplacementSaveBoundary() == null;
-                Check(!await reverse.WaitAsync(deadline) && stale,
-                    "An invalidated empty-match advance releases the ordinary save.");
+                var stale = native.ReadOnly && editor.CaptureReplacementSaveBoundary() == null && !editor.HasPendingReplacement;
+                if (action == "undo")
+                {
+                    var menu = (TextEditorContextFlyout)editor.GetContextFlyout();
+                    menu.TestFeatureRefresh();
+                    Check(stale && menu.Undo.IsEnabled && editor.TestNativeCore.TestHandleCoreCommand(VirtualKey.Z, VirtualKeyModifiers.Control) &&
+                        !await reverse.WaitAsync(deadline) && editor.GetText() == "cat\rdog" && !native.ReadOnly,
+                        "Undo during an invalidated empty advance undoes the last real edit.");
+                    continue;
+                }
+                var retry = editor.TestSourceFindAsync(new SearchContext("dog"), previous: true,
+                    mode: FindAndReplaceMode.Replace, replacement: "fox");
+                await Task.WhenAll(reverse, retry).WaitAsync(deadline);
+                Check(stale && !await reverse && await retry && editor.GetText() == "cat\rXfox",
+                    "An invalidated empty-match advance releases both Save and the next replacement.");
                 continue;
             }
             var find = editor.TestSourceFindAsync(new SearchContext("dog"));
@@ -846,8 +1232,126 @@ internal static partial class SaveCloseRaceTests
         log.AppendLine("PASS: queued Diff, Replace All and Save retain the replacement and share the pending close wait.");
     }
 
+    private static async Task DeferredUndoTabSwitchAsync()
+    {
+        var deadline = TimeSpan.FromSeconds(30);
+        foreach (var scenario in new[] { "switch", "return", "disabled", "restored" })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var other = await OpenAsync(host, "other.txt", "other"u8.ToArray());
+            var editor = await OpenAsync(host, "undo.md", "cat cat"u8.ToArray());
+            // A file extension alone does not enable the cached presenter.
+            // Exercise the synchronous hide/restore path, independent of XAML Unloaded timing.
+            if (!editor.TestMarkdownPanelOpen) editor.ShowHideContentPreview();
+            await UntilAsync(() => editor.CanCacheMarkdownPresentation && editor.CanExecuteSourceCommand,
+                "The Markdown source must be cacheable before the tab switch.");
+            var core = editor.TestNativeCore;
+            var native = core.TestFeatureNative;
+            native.SetSel(7, 7);
+            editor.TypeText("!");
+            native.SetSel(0, 0);
+            Task<bool> saving = null, navigation = null;
+            bool pending = false, waiting = false, hidden = false;
+            core.SearchStageObserver = stage =>
+            {
+                if (stage != "regex-follow-up") return;
+                if (scenario == "restored")
+                {
+                    editor.IsEnabled = false;
+                    editor.IsEnabled = true;
+                }
+                core.TestHandleCoreCommand(VirtualKey.Z, VirtualKeyModifiers.Control);
+                saving = host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
+                navigation = editor.TestSourceFindAsync(new SearchContext("cat"));
+                host.Core.SwitchTo(other);
+                pending = core.HasPendingReplacementUndo;
+                waiting = host.Page.TestWaitingForReplacementSave;
+                hidden = !editor.CanExecuteSourceCommand;
+                if (scenario == "return") host.Core.SwitchTo(editor);
+                if (scenario == "disabled")
+                {
+                    editor.IsEnabled = false;
+                    editor.IsEnabled = true;
+                }
+            };
+            try
+            {
+                var edit = editor.TestSourceFindAsync(new SearchContext("cat", useRegex: true),
+                    mode: FindAndReplaceMode.Replace, replacement: "dog");
+                await edit.WaitAsync(deadline);
+                var applied = scenario != "disabled";
+                Check(saving != null && navigation != null, "The regex follow-up received both commands: " + scenario);
+                var navigated = await navigation.WaitAsync(deadline);
+                var saved = await saving.WaitAsync(deadline);
+                Check(pending && waiting && hidden,
+                    $"The cached tab was hidden with admitted Undo and save: {scenario}, pending={pending}, waiting={waiting}, hidden={hidden}");
+                Check(!navigated, "Navigation from the old view is fenced: " + scenario);
+                Check(saved == applied && editor.IsModified != applied,
+                    $"Save follows the admitted Undo: {scenario}, saved={saved}, modified={editor.IsModified}");
+                Check(editor.GetText() == (applied ? "cat cat!" : "dog cat!") && other.GetText() == "other",
+                    "Only the original document can change: " + scenario);
+                Check(ReferenceEquals(host.Core.GetSelectedReadyEditor(), scenario == "return" ? editor : other),
+                    "The background command never switches the active tab: " + scenario);
+                await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(applied ? "cat cat!" : "cat cat"),
+                    "A tab switch saves only the authorized Undo result: " + scenario);
+                if (applied)
+                {
+                    host.Core.SwitchTo(editor);
+                    core.Redo();
+                    Check(editor.GetText() == "dog cat!", "Redo restores only the replacement on its original tab.");
+                }
+            }
+            finally { core.SearchStageObserver = null; }
+        }
+    }
+
+    private static async Task CheckRunningLineOperationAsync()
+    {
+        var deadline = TimeSpan.FromSeconds(30);
+        foreach (var mode in new[] { FindAndReplaceMode.Replace, FindAndReplaceMode.ReplaceAll })
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var editor = await OpenAsync(host, "lines.txt", "b\r\na\r\na"u8.ToArray());
+            var core = editor.TestNativeCore;
+            core.SelectAll();
+            var entered = Signal();
+            var release = Signal();
+            core.TestBeforeLineCommit = () => { entered.TrySetResult(); return release.Task; };
+            var sort = mode == FindAndReplaceMode.Replace;
+            var transform = editor.TransformSelectedLinesAsync(sort
+                ? SelectedLineOperation.SortAscending : SelectedLineOperation.RemoveDuplicates);
+            try
+            {
+                await entered.Task.WaitAsync(deadline);
+                Check(!await host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true) &&
+                    (await core.ReplaceAllAsync(new SearchContext("b"), "x")).Status == WinUIEditor.EditorSearchStatus.Stale,
+                    "A clean running transformation cannot acknowledge an early save or admit a direct replacement.");
+                var edit = editor.TestSourceFindAsync(new SearchContext("b", useRegex: sort), mode: mode, replacement: "c");
+                var busy = Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView().GetString("EditorTools_LineOperationBusy");
+                Check(edit.IsCompletedSuccessfully && !await edit && !editor.HasPendingReplacement &&
+                    host.Page.TestStatusToast?.Content as string == busy,
+                    "A running line operation refuses the later replacement with feedback: " + mode);
+            }
+            finally
+            {
+                release.TrySetResult();
+                core.TestBeforeLineCommit = null;
+                await transform.WaitAsync(deadline);
+            }
+            Check(editor.GetText() == (sort ? "a\ra\rb" : "b\ra"), "The admitted line operation publishes: " + mode);
+            Check(await editor.TestSourceFindAsync(new SearchContext("b"), mode: FindAndReplaceMode.ReplaceAll, replacement: "c") &&
+                await host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true), "A retry saves the transformed document.");
+            await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(sort ? "a\r\na\r\nc" : "c\r\na"),
+                "The saved retry includes both operations: " + mode);
+            core.Undo();
+            core.Undo();
+            Check(editor.GetText() == "b\ra\ra", "Undo history contains the two successful edits only.");
+        }
+    }
+
     private static async Task CheckReplacementToolsAsync(StringBuilder log)
     {
+        await CheckRunningLineOperationAsync();
         var deadline = TimeSpan.FromSeconds(20);
         foreach (var toolsFirst in new[] { false, true })
         {
@@ -871,6 +1375,8 @@ internal static partial class SaveCloseRaceTests
                     sort = editor.TransformSelectedLinesAsync(SelectedLineOperation.SortAscending);
                     convert = editor.ConvertIndentationAsync(false);
                     Check(!sort.IsCompleted && !convert.IsCompleted, "Both tools are waiting for the document queue.");
+                    Check(!await host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true).WaitAsync(deadline),
+                        "A queued line operation cannot acknowledge saving a still-clean document.");
                 }
                 edit = editor.TestSourceFindAsync(new SearchContext("cat"), mode: FindAndReplaceMode.ReplaceAll, replacement: "dog");
                 save = host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
@@ -1084,6 +1590,54 @@ internal static partial class SaveCloseRaceTests
             "A stale follow-up preserves both the committed result and the user's newer selection and revokes refocus.");
         core.Undo();
         Check(editor.GetText() == "!cat" + middle + "tail", "Undo after publication reverses just the replacement.");
+        foreach (var action in new[] { "save-dirty", "save-all-clean", "save-clean" })
+        {
+            var altBackspace = action == "save-all-clean";
+            var dirty = action == "save-dirty";
+            Check(editor.IsModified == dirty, "Undo fixture must start with the expected save point.");
+            var resolving = false;
+            native.SetSel(0, 0);
+            var leased = false;
+            var handled = false;
+            Task<bool> saving = null;
+            var menu = (TextEditorContextFlyout)editor.GetContextFlyout();
+            editor.TestResolvingSaveTarget = () => { resolving = true; return Task.CompletedTask; };
+            core.SearchStageObserver = stage =>
+            {
+                if (stage != "regex-follow-up") return;
+                menu.TestFeatureRefresh();
+                leased = native.ReadOnly && !core.HasPendingReplacement && native.UndoCurrent > history && core.CanUndo &&
+                    menu.Undo.IsEnabled && !menu.Redo.IsEnabled;
+                handled = altBackspace
+                    ? core.TryHandlePendingHistoryAlias(VirtualKey.Back, VirtualKeyModifiers.Menu)
+                    : core.TestHandleCoreCommand(VirtualKey.Z, VirtualKeyModifiers.Control);
+                saving = altBackspace ? host.Page.TestSaveAllDocumentsAsync() :
+                    host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
+            };
+            try
+            {
+                Check(!await editor.TestSourceFindAsync(new SearchContext("cat", useRegex: true),
+                    mode: FindAndReplaceMode.Replace, replacement: "dog").WaitAsync(deadline),
+                    "The explicitly undone replacement is no longer a successful edit.");
+                Check(saving != null && await saving.WaitAsync(deadline) && !editor.IsModified,
+                    "A save requested after Undo uses the revision produced by Undo.");
+                Check(resolving == dirty, "Return to the save point without opening the write path: " + action);
+            }
+            finally
+            {
+                core.SearchStageObserver = null;
+                editor.TestResolvingSaveTarget = null;
+            }
+            await BytesAsync(editor.EditingFile, Encoding.UTF8.GetBytes(
+                LineEndingUtility.ApplyLineEnding("!cat" + middle + "tail", editor.GetLineEnding())),
+                "Save after regex Undo preserves the earlier input.");
+            Check(leased && handled && !native.ReadOnly && native.UndoCurrent == history &&
+                editor.GetText() == "!cat" + middle + "tail",
+                "Undo during the automatic regex Find must drain its lease and undo only the published edit.");
+            core.Redo();
+            Check(editor.GetText() == "!dog" + middle + "tail", "The undone replacement remains redoable.");
+            core.Undo();
+        }
         log.AppendLine("PASS: Save waits for queued replacements, Undo cancels before publication, stale continuation cannot refocus.");
     }
 

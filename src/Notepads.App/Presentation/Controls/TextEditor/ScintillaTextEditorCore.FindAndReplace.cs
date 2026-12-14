@@ -16,19 +16,22 @@ public sealed partial class TextEditorCore
 {
     // Mirrors the native MaximumRegexInput (NativeRegex.h).
     internal const long SearchPatternLimit = 32 * 1024;
-    private readonly record struct EmptySearchBoundary(string Pattern, bool MatchCase, long Position,
-        ulong Attachment, ulong Revision, ulong SelectionRevision, bool Replaced);
-    private EmptySearchBoundary? _emptySearchBoundary;
+    private readonly record struct RegexSearchPass(long Origin, bool Previous, long ExcludedEmpty);
+    private readonly record struct RegexMatchState(string Pattern, bool MatchCase, long Start, long End,
+        ulong Attachment, ulong Revision, ulong SelectionRevision, RegexSearchPass Pass, bool Replaced);
+    private RegexMatchState? _regexMatch;
 
-    private bool IsCurrentEmptyBoundary(SearchContext context, long position) =>
-        _emptySearchBoundary is { } boundary && boundary.Pattern == context.SearchText &&
-        boundary.MatchCase == context.MatchCase && boundary.Position == position &&
-        boundary.Attachment == _view.DocumentAttachmentGeneration &&
-        boundary.Revision == Native.DocumentRevision && boundary.SelectionRevision == Native.SelectionRevision;
+    private bool IsCurrentSearchMatch(SearchContext context) =>
+        _regexMatch is { } match && match.Pattern == context.SearchText && match.MatchCase == context.MatchCase &&
+        match.Attachment == _view.DocumentAttachmentGeneration && match.Revision == Native.DocumentRevision &&
+        match.SelectionRevision == Native.SelectionRevision &&
+        match.Start == Native.SelectionStart && match.End == Native.SelectionEnd;
 
-    private void RememberEmptyBoundary(SearchContext context, long position, ulong attachment, ulong revision, bool replaced = false) =>
-        _emptySearchBoundary = new(context.SearchText, context.MatchCase, position,
-            attachment, revision, Native.SelectionRevision, replaced);
+    private void RememberSearchMatch(SearchContext context, long start, long end, ulong attachment, ulong revision,
+        RegexSearchPass pass = default, bool replaced = false) =>
+        _regexMatch = context?.UseRegex == true
+            ? new(context.SearchText, context.MatchCase, start, end, attachment, revision, Native.SelectionRevision, pass, replaced)
+            : null;
 
     public string GetSearchString()
     {
@@ -46,17 +49,20 @@ public sealed partial class TextEditorCore
         return text.Contains("\r") ? string.Empty : text;
     }
 
-    // Save can arrive while a literal replacement is queued or between search
-    // slices. Only relax visibility for that write, never the input fences.
-    internal Func<bool> CaptureSearchAdmission(Replacement write = null)
+    // An admitted Undo belongs to the document even when a tab switch hides
+    // its view. Keep all input fences; navigation still requires the same view.
+    internal Func<bool> CaptureSearchAdmission(Replacement write = null, bool forUndo = false)
     {
         var owner = CaptureOwnerCommandAdmission?.Invoke();
+        // Capture the outer input generation for this command. An Undo may
+        // arrive after input was disabled and restored during the search.
+        var document = write?.CaptureDocumentAdmission?.Invoke();
         var disable = _inputDisableState.Generation;
         var input = _inputDisableGeneration;
         var load = _loadGeneration;
         var loaded = IsLoaded;
         return () => CanSelect && _inputDisableState.Generation == disable && _inputDisableGeneration == input &&
-            (write?.CanLeaveView == true ? write.DocumentAdmission?.Invoke() != false :
+            ((forUndo ? document != null : write?.CanLeaveView == true) ? document?.Invoke() != false :
                 _loadGeneration == load && (!loaded || IsLoaded) && owner?.Invoke() != false);
     }
 
@@ -151,7 +157,7 @@ public sealed partial class TextEditorCore
         if (context.UseRegex)
         {
             var admitted = CaptureSearchAdmission();
-            excludedEmpty = Native.SelectionStart == Native.SelectionEnd && IsCurrentEmptyBoundary(context, origin) ? origin : -1;
+            excludedEmpty = Native.SelectionStart == Native.SelectionEnd && IsCurrentSearchMatch(context) ? origin : -1;
             result = await RunNativeRegexAsync(() => Native.FindRegexAsync(context.SearchText, context.MatchCase, origin, previous,
                 !stopAtBoundary, excludedEmpty), cancellationToken);
             if (_disposed || cancellationToken.IsCancellationRequested) return SearchResult(EditorSearchStatus.Canceled);
@@ -176,15 +182,11 @@ public sealed partial class TextEditorCore
         TraceSearchStage("scroll");
         Native.ScrollCaret();
         TraceSearchStage("selected");
-        if (context.UseRegex && result.Start == result.End)
-            RememberEmptyBoundary(context, result.Start, attachment, revision);
-        else if (context.UseRegex && excludedEmpty >= 0 &&
-            (result.Start == excludedEmpty || result.End == excludedEmpty))
-            // The highlighted consuming match can touch the empty match that
-            // Find just skipped. Preserve that exclusion when Replace searches
-            // from this selection boundary, so it honors the highlight.
-            RememberEmptyBoundary(context, excludedEmpty, attachment, revision);
-        else _emptySearchBoundary = null;
+        // A wrapped search ran a second pass from the opposite document edge.
+        var wrapped = previous ? result.End > origin : result.Start < origin;
+        var matchOrigin = wrapped ? (previous ? Native.Length : 0) : origin;
+        RememberSearchMatch(context, result.Start, result.End, attachment, revision,
+            new(matchOrigin, previous, excludedEmpty));
         PublishMarkdownSearchMatch(result.Start, result.End, attachment, revision, contentVersion);
         return result;
     }
@@ -200,28 +202,38 @@ public sealed partial class TextEditorCore
         internal ulong? SelectionBeforeEdit { get; set; }
         internal ulong SelectionAfterEdit { get; set; }
         internal (ulong Before, ulong After)? EmptyMatchAdvance { get; set; }
-        internal bool OwnsSelection { get; set; }
+        internal bool RegexActive { get; set; }
+        internal DeferredUndo Undo { get; set; }
         internal bool LostFocus { get; set; }
         internal bool SkipFollowUp { get; set; }
         internal bool SaveRequested { get; set; }
         internal bool Literal { get; init; }
-        internal Func<bool> DocumentAdmission { get; init; }
+        internal Func<Func<bool>> CaptureDocumentAdmission { get; init; }
         internal bool CanLeaveView => All || (Literal && SaveRequested);
     }
 
+    internal sealed record DeferredUndo(int Position, long Version, ulong Revision, Func<bool> Admitted)
+    {
+        internal long? AppliedVersion { get; set; }
+        internal ulong SelectionBeforeUndo { get; set; }
+        internal ulong SelectionAfterUndo { get; set; }
+    }
+
     private Replacement _replacement;
-    internal bool HasPendingReplacement => _replacement is { Cancellation.IsCancellationRequested: false, PublishedVersion: null } pending &&
+    internal bool HasPendingReplacementUndo => _replacement?.Undo != null;
+    internal bool HasPendingReplacement => HasPendingReplacementUndo ||
+        _replacement is { Cancellation.IsCancellationRequested: false, PublishedVersion: null } pending &&
         !_disposed && pending.Version == ContentVersion && pending.Attachment == _view.DocumentAttachmentGeneration &&
-        // The native regex cannot publish across an external selection change.
-        // An empty-match advance may move the caret before the write starts.
-        (pending.OwnsSelection && pending.WriteStarted
-            ? pending.SelectionBeforeEdit == Native.SelectionRevision
-            : pending.All || pending.OwnsSelection || pending.Selection == Native.SelectionRevision);
+        // A regex preflight for an empty match also depends on its starting
+        // selection. Only a successful advance can establish a new origin.
+        (pending.SelectionBeforeEdit is { } before
+            ? before == Native.SelectionRevision
+            : pending.All || pending.Selection == Native.SelectionRevision);
 
     internal ulong SearchSelectionRevision => Native.SelectionRevision;
     internal (ulong Attachment, long Version, ulong Selection) SearchOrigin =>
         (_view.DocumentAttachmentGeneration, ContentVersion, Native.SelectionRevision);
-    internal bool HasDocumentReplacement => _replacement is { CanLeaveView: true } && HasPendingReplacement;
+    internal bool HasDocumentReplacement => _replacement is { CanLeaveView: true, Undo: null } && HasPendingReplacement;
     internal bool HasReplacementFollowUp => _replacement is { All: false, PublishedVersion: not null };
 
     internal void SkipReplacementFollowUp()
@@ -232,13 +244,20 @@ public sealed partial class TextEditorCore
     internal Func<bool> CaptureNavigationAfterReplacement()
     {
         var command = _replacement;
+        var undo = command.Undo;
+        var waitingForUndo = undo is { AppliedVersion: null };
         var selection = Native.SelectionRevision;
         var admitted = CaptureSearchAdmission();
         command.SkipFollowUp = true;
         return () =>
         {
-            if (!admitted() || command.Attachment != _view.DocumentAttachmentGeneration ||
-                ContentVersion != (command.PublishedVersion ?? command.Version)) return false;
+            if (!admitted() || command.Attachment != _view.DocumentAttachmentGeneration) return false;
+            // Only the Undo itself may move the caret while navigation waits.
+            if (undo != null)
+                return undo.AppliedVersion == ContentVersion && (waitingForUndo
+                    ? selection == undo.SelectionBeforeUndo && undo.SelectionAfterUndo == Native.SelectionRevision
+                    : selection == Native.SelectionRevision);
+            if (ContentVersion != (command.PublishedVersion ?? command.Version)) return false;
             // A second zero-width Replace can first select a match in the
             // opposite direction. Only that verified transition is internal.
             var expected = command.EmptyMatchAdvance is { } move && selection == move.Before ? move.After : selection;
@@ -252,6 +271,11 @@ public sealed partial class TextEditorCore
     internal Func<bool> CaptureReplacementSaveBoundary()
     {
         if (_replacement is not { } command) return null;
+        // Save after Undo owns only the version produced by that Undo.
+        // In particular a rejected Undo cannot authorize saving the replacement.
+        if (command.Undo is { } undo)
+            return () => !_disposed && command.Attachment == _view.DocumentAttachmentGeneration &&
+                undo.AppliedVersion == ContentVersion;
         var waiting = HasPendingReplacement;
         // A stale queued command or literal scan cannot write anymore. A native
         // write, however, can publish before its managed continuation runs.
@@ -281,11 +305,11 @@ public sealed partial class TextEditorCore
     }
 
     internal Replacement BeginReplacement(CancellationTokenSource cancellation, bool all, SearchContext context,
-        Func<bool> documentAdmission = null) =>
+        Func<Func<bool>> captureDocumentAdmission = null) =>
         _replacement = new(ContentVersion, _view.DocumentAttachmentGeneration, Native.SelectionRevision, all, cancellation)
         {
             Literal = context?.UseRegex == false,
-            DocumentAdmission = documentAdmission
+            CaptureDocumentAdmission = captureDocumentAdmission
         };
 
     internal Task<bool> PendingReplacement => HasPendingReplacement
@@ -294,7 +318,7 @@ public sealed partial class TextEditorCore
     internal void EndReplacement(Replacement command, EditorSearchStatus status)
     {
         if (ReferenceEquals(_replacement, command)) _replacement = null;
-        command.Completion?.TrySetResult(status == EditorSearchStatus.Found);
+        command.Completion?.TrySetResult(command.Undo is { } undo ? undo.AppliedVersion != null : status == EditorSearchStatus.Found);
     }
 
     public Task<EditorSearchResult> ReplaceAsync(SearchContext context, string replacement, bool previous = false,
@@ -309,7 +333,7 @@ public sealed partial class TextEditorCore
         bool all, CancellationToken cancellationToken)
     {
         if (!CanEdit) return SearchResult(EditorSearchStatus.ReadOnly);
-        if (_replacement != null) return SearchResult(EditorSearchStatus.Stale);
+        if (_replacement != null || IsTransformingLines) return SearchResult(EditorSearchStatus.Stale);
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var command = BeginReplacement(cancellation, all, context);
         var result = SearchResult(EditorSearchStatus.Canceled);
@@ -329,19 +353,17 @@ public sealed partial class TextEditorCore
         cancellationToken.ThrowIfCancellationRequested();
         if (!ReferenceEquals(_replacement, command) || !HasPendingReplacement)
             return SearchResult(EditorSearchStatus.Stale);
-        // A running regex can own a read lease and advance an empty match.
-        // A literal scan still depends on the original selection after every yield.
-        command.OwnsSelection = context.UseRegex;
         if (command.All)
         {
             command.WriteStarted = true;
             // Only literal Replace All remaps a late selection. Regex rejects it.
             if (context.UseRegex) command.SelectionBeforeEdit = Native.SelectionRevision;
             TraceSearchStage("native");
-            var outcome = await RunNativeRegexAsync(() => context.UseRegex
+            var replacing = RunNativeRegexAsync(() => context.UseRegex
                 ? Native.ReplaceRegexAsync(context.SearchText, context.MatchCase, replacement ?? string.Empty, 0, false, true)
                 : Native.ReplaceAllLiteralAsync(context.SearchText, context.MatchCase, context.MatchWholeWord, replacement ?? string.Empty),
                 cancellationToken, resumeOnOwner: !context.UseRegex, replacement: command);
+            var outcome = context.UseRegex ? await AwaitReplacementRegexAsync(command, replacing) : await replacing;
             TraceSearchStage("managed");
             // Native rollback restores bytes and save point without publishing
             // inverse edits. Discard any derived state built from a prefix.
@@ -367,22 +389,27 @@ public sealed partial class TextEditorCore
         {
             // A previous replacement reached the document boundary without
             // finding another match. Do not replace that empty position again.
-            if (_emptySearchBoundary is { Replaced: true } && IsCurrentEmptyBoundary(context, origin))
+            if (_regexMatch is { Replaced: true } && IsCurrentSearchMatch(context))
             {
                 var before = Native.SelectionRevision;
                 command.SelectionBeforeEdit = before;
-                var next = await FindAsync(context, previous, true, cancellationToken);
+                var next = await AwaitReplacementRegexAsync(command, FindAsync(context, previous, true, cancellationToken));
                 if (next.Status != EditorSearchStatus.Found) return next;
                 command.EmptyMatchAdvance = (before, Native.SelectionRevision);
+                command.SelectionBeforeEdit = Native.SelectionRevision;
                 origin = previous ? Native.SelectionEnd : Native.SelectionStart;
             }
             var originalLength = Native.Length;
-            var excludedEmpty = Native.SelectionStart < Native.SelectionEnd && IsCurrentEmptyBoundary(context, origin)
-                ? origin : -1;
+            // Reproduce the search that selected this exact range. Reversing a
+            // greedy scan can otherwise consume text outside the highlight.
+            // The requested direction still governs the follow-up Find.
+            var pass = _regexMatch is { Replaced: false } match && IsCurrentSearchMatch(context)
+                ? match.Pass : new RegexSearchPass(origin, previous, -1);
             command.WriteStarted = true;
             command.SelectionBeforeEdit = Native.SelectionRevision;
-            result = await RunNativeRegexAsync(() => Native.ReplaceRegexWithEmptyExclusionAsync(context.SearchText, context.MatchCase,
-                replacement ?? string.Empty, origin, previous, false, excludedEmpty), cancellationToken, replacement: command);
+            var replacing = RunNativeRegexAsync(() => Native.ReplaceRegexWithEmptyExclusionAsync(context.SearchText, context.MatchCase,
+                replacement ?? string.Empty, pass.Origin, pass.Previous, false, pass.ExcludedEmpty), cancellationToken, replacement: command);
+            result = await AwaitReplacementRegexAsync(command, replacing);
             if (result.Status != EditorSearchStatus.Found || _disposed || cancellationToken.IsCancellationRequested ||
                 !CanEdit || attachment != _view.DocumentAttachmentGeneration || result.Revision != Native.DocumentRevision ||
                 result.SelectionRevision != Native.SelectionRevision)
@@ -402,8 +429,8 @@ public sealed partial class TextEditorCore
                 Native.SetSel(caret, caret);
                 Native.ScrollCaret();
                 if (removedBytes == 0)
-                    RememberEmptyBoundary(context, caret, attachment, result.Revision, replaced: true);
-                else _emptySearchBoundary = null;
+                    RememberSearchMatch(context, caret, caret, attachment, result.Revision, replaced: true);
+                else _regexMatch = null;
             }
             catch (Exception error)
             {
@@ -439,7 +466,8 @@ public sealed partial class TextEditorCore
         {
             try
             {
-                var next = await FindAsync(context, previous, true, cancellationToken);
+                var finding = FindAsync(context, previous, true, cancellationToken);
+                var next = context.UseRegex ? await AwaitReplacementRegexAsync(command, finding, followUp: true) : await finding;
                 command.LostFocus = next.Status is EditorSearchStatus.Stale or EditorSearchStatus.Canceled;
             }
             catch (OperationCanceledException) { /* Replacement already committed. */ }
@@ -447,7 +475,37 @@ public sealed partial class TextEditorCore
             {
                 Infrastructure.Diagnostics.LoggingService.LogError($"[{nameof(TextEditorCore)}] Search after replacement failed: {error.Message}");
             }
+            if (command.Undo?.AppliedVersion != null) return SearchResult(EditorSearchStatus.Canceled);
         }
         return result;
+    }
+
+    private async Task<EditorSearchResult> AwaitReplacementRegexAsync(Replacement command,
+        Task<EditorSearchResult> operation, bool followUp = false)
+    {
+        command.RegexActive = true;
+        try
+        {
+            if (followUp) TraceSearchStage("regex-follow-up");
+            return await operation;
+        }
+        finally
+        {
+            // The native operation drains its lease even on cancellation. Complete Undo
+            // inside the document operation, ahead of any later queued save.
+            command.RegexActive = false;
+            if (command.Undo is { } undo && !_disposed && undo.Admitted() && CanEdit &&
+                command.Attachment == _view.DocumentAttachmentGeneration && undo.Version == ContentVersion &&
+                undo.Revision == Native.DocumentRevision && undo.Position == Native.UndoCurrent && Native.CanUndo())
+            {
+                undo.SelectionBeforeUndo = Native.SelectionRevision;
+                Native.Undo();
+                if (Native.UndoCurrent < undo.Position)
+                {
+                    undo.SelectionAfterUndo = Native.SelectionRevision;
+                    undo.AppliedVersion = ContentVersion;
+                }
+            }
+        }
     }
 }

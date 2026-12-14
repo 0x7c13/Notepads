@@ -89,7 +89,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public bool IsDocumentEmpty => Native.Length == 0;
     public long DocumentLength => Native.Length;
     public bool IsDocumentModified => Native.Modify;
-    public bool CanUndo => HasPendingReplacement || HasCurrentLineTransformation || Native.CanUndo();
+    public bool CanUndo => CurrentUndoAction != UndoAction.None;
     public bool CanRedo => !HasPendingReplacement && !HasCurrentLineTransformation && Native.CanRedo();
     public long ContentVersion { get; private set; }
     internal long LeadingTextVersion { get; private set; }
@@ -661,28 +661,61 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     public string GetSelectedText() => Native.GetSelText();
     public void SelectAll() { if (CanSelect) Native.SelectAll(); }
+    private enum UndoAction { None, CancelReplacement, Defer, CancelTransformation, History }
+
+    private UndoAction CurrentUndoAction
+    {
+        get
+        {
+            if (_disposed || !CanSelect || HasPendingReplacementUndo) return UndoAction.None;
+            if (HasPendingReplacement) return UndoAction.CancelReplacement;
+            if (CanEdit)
+            {
+                if (HasCurrentLineTransformation) return UndoAction.CancelTransformation;
+                return Native.CanUndo() ? UndoAction.History : UndoAction.None;
+            }
+
+            // A stale regex cannot publish after a selection change. A completed
+            // zero-width no-op has no edit of its own. In either case Undo should
+            // reach the same history entry as it would just after lease release.
+            if (_replacement is { RegexActive: true } command &&
+                command.Attachment == _view.DocumentAttachmentGeneration && Native.UndoCurrent > 0 &&
+                (command.PublishedVersion == ContentVersion ||
+                 command.Version == ContentVersion && command.SelectionBeforeEdit is { } before && before != Native.SelectionRevision))
+                return UndoAction.Defer;
+            return UndoAction.None;
+        }
+    }
+
     public void Undo()
     {
-        // A replacement owns a native read lease until it commits or cancels.
-        // Its cancellation must be admitted before the read-only check.
-        if (CanSelect && HasPendingReplacement)
+        switch (CurrentUndoAction)
         {
-            _replacement.Cancellation.Cancel();
-            return;
+            case UndoAction.CancelReplacement:
+                _replacement.Cancellation.Cancel();
+                break;
+            case UndoAction.Defer:
+                var command = _replacement;
+                command.Undo = new(Native.UndoCurrent, ContentVersion, Native.DocumentRevision,
+                    CaptureSearchAdmission(command, forUndo: true));
+                command.Cancellation.Cancel();
+                break;
+            case UndoAction.CancelTransformation:
+                TryCancelLineTransformation();
+                break;
+            case UndoAction.History:
+                Native.Undo();
+                break;
         }
-        if (!CanEdit) return;
-        // Undoing a command that hasn't published yet cancels that command.
-        if (!TryCancelLineTransformation() && Native.CanUndo()) Native.Undo();
     }
 
     public void Redo() { if (CanEdit && CanRedo) Native.Redo(); }
 
     internal bool TryHandlePendingHistoryAlias(VirtualKey key, VirtualKeyModifiers modifiers)
     {
-        if (!HasPendingReplacement && !HasCurrentLineTransformation) return false;
+        if (!HasPendingReplacement && !HasCurrentLineTransformation && CurrentUndoAction != UndoAction.Defer) return false;
         if (key == VirtualKey.Back && modifiers == VirtualKeyModifiers.Menu)
         {
-            if (!HasPendingReplacement) return TryCancelLineTransformation();
             Undo();
             return true;
         }

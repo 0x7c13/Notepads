@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Претрага је трајала предуго. Покушајте са једноставнијим изразом.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Претрага или замена премашила је доступне ресурсе.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Сачекајте да се замена заврши, па покушајте поново.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Сачекајте да се обрада редова заврши, па покушајте поново.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Није могуће довршити претрагу или замену.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Индекс сесије био је оштећен. Враћена је његова проверена резервна копија.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Није могуће опоравити последњу сесију. Отворена је старија контролна тачка; недавне измене и затварања картица можда нису обухваћени.</value></data>

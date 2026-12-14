@@ -3466,12 +3466,14 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 			}
 		}
 		// Move selection and brace highlights
+		const bool multiStep = FlagSet(mh.modificationType, ModificationFlags::MultiStepUndoRedo) &&
+			!FlagSet(mh.modificationType, ModificationFlags::LastStepInUndoRedo);
 		if (FlagSet(mh.modificationType, ModificationFlags::InsertText)) {
-			sel.MovePositions(true, mh.position, mh.length);
+			sel.MovePositions(true, mh.position, mh.length, multiStep);
 			braces[0] = MovePositionForInsertion(braces[0], mh.position, mh.length);
 			braces[1] = MovePositionForInsertion(braces[1], mh.position, mh.length);
 		} else if (FlagSet(mh.modificationType, ModificationFlags::DeleteText)) {
-			sel.MovePositions(false, mh.position, mh.length);
+			sel.MovePositions(false, mh.position, mh.length, multiStep);
 			braces[0] = MovePositionForDeletion(braces[0], mh.position, mh.length);
 			braces[1] = MovePositionForDeletion(braces[1], mh.position, mh.length);
 		}

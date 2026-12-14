@@ -820,6 +820,59 @@ size_t CheckDocumentSearchBounds() {
         require(actual.Rectangular() == expected.Rectangular() && actual.Rectangular().caret.Position() == 20 + shift,
             "A thin rectangle must move with its rows.");
     }
+    // Multi-step history must match an eager per-range update even when
+    // callbacks read, copy, or edit a row between two changes.
+    for (const auto type : {Selection::SelTypes::rectangle, Selection::SelTypes::thin, Selection::SelTypes::stream}) {
+        for (const bool reversed : {false, true}) {
+            Selection eager;
+            eager.selType = type;
+            constexpr int rows = 513;
+            for (int i = 0; i < rows; ++i) {
+                const int p = 16 * (reversed ? rows - i - 1 : i);
+                SelectionRange row(SelectionPosition(p + i % 7, i % 3), SelectionPosition(p + 3, i % 5));
+                row.caret.SetTrailingEdge(i % 2 != 0);
+                row.anchor.SetTrailingEdge(i % 3 != 0);
+                if (i) eager.AddSelectionWithoutTrim(row);
+                else eager.SetSelection(row);
+            }
+            eager.Rectangular() = SelectionRange(eager.Range(rows - 1).caret, eager.Range(0).anchor);
+            eager.SetMain(314);
+            Selection actual = eager;
+            const auto same = [](const SelectionRange &a, const SelectionRange &b) {
+                return a == b && a.caret.TrailingEdge() == b.caret.TrailingEdge() &&
+                    a.anchor.TrailingEdge() == b.anchor.TrailingEdge();
+            };
+            auto compare = [&](const Selection &snapshot) {
+                require(snapshot.Count() == eager.Count() && snapshot.Main() == eager.Main() &&
+                    same(snapshot.RectangularCopy(), eager.RectangularCopy()), "History changed the selection shape.");
+                for (size_t i = 0; i < eager.Count(); ++i)
+                    require(same(snapshot.Range(i), eager.Range(i)), "History lost a row, virtual space or caret affinity.");
+            };
+            for (int step = 0; step < 1024; ++step) {
+                const auto p = (step * 71) % 8100;
+                const auto length = 1 + step % 11;
+                const bool insert = step % 2 == 0;
+                eager.MovePositions(insert, p, length);
+                actual.MovePositions(insert, p, length, true);
+                if (step % 113 == 0) compare(Selection(actual));
+                if (step % 139 == 0) {
+                    const auto index = (step + 17) % rows;
+                    actual.Range(index).anchor.SetPosition(p);
+                    eager.Range(index).anchor.SetPosition(p);
+                }
+                if (step == 512) {
+                    actual.AddSelectionWithoutTrim(SelectionRange(23, 18));
+                    eager.AddSelectionWithoutTrim(SelectionRange(23, 18));
+                }
+                require(actual.MainCaret() == eager.MainCaret() && actual.MainAnchor() == eager.MainAnchor(),
+                    "A callback observed a stale main row.");
+            }
+            compare(actual);
+            actual.MovePositions(false, 0, 8192);
+            eager.MovePositions(false, 0, 8192);
+            compare(actual);
+        }
+    }
     for (const uint32_t count : {4096U, 4097U, 16384U, 16385U}) {
         ReplacementBounds bounds;
         for (uint32_t i = 0; i < count; ++i) {
@@ -1526,6 +1579,9 @@ size_t CheckDocumentSearchBounds() {
         document.DecorationSetCurrentIndicator(8);
         document.DecorationFillRange(0, 5, 3);
         const auto originalUndo = document.UndoCurrent();
+        document.StartStyling(0);
+        document.SetStyles(8, "12345678");
+        document.StartStyling(3);
         document.AddWatcher(&watcher, nullptr);
         document.SetReadOnly(true);
         document.SetReadLease(true);
@@ -1546,6 +1602,11 @@ size_t CheckDocumentSearchBounds() {
             document.UndoCurrent() == originalUndo && document.IsSavePoint() && document.CanRedo() == branch &&
             document.decorations->ValueAt(8, 0) == 5 && document.decorations->End(8, 0) == 3,
             "Failed sparse publication changed text, decoration, line, save point or history.");
+        for (int i = 0; i < 8; ++i)
+            require(document.StyleAt(i) == '1' + i, "Rollback must preserve each deleted and untouched byte's style.");
+        require(document.GetEndStyled() == 3, "Rollback must restore the manual styling cursor.");
+        document.SetStyleFor(1, 9);
+        require(document.StyleAt(0) == '1' && document.StyleAt(3) == 9, "Continue styling at the original position.");
         for (const auto index : {LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32})
             require(document.IndexLineStart(1, index) == 4 && document.IndexLineStart(2, index) == 8,
                 "Rollback must restore both the interior character boundary and the end sentinel.");

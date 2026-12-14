@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Пошук тривав надто довго. Спробуйте простіший вираз.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Пошук або заміна перевищили доступні ресурси.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Дочекайтеся завершення заміни та спробуйте ще раз.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Дочекайтеся завершення обробки рядків і спробуйте ще раз.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Не вдалося завершити пошук або заміну.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Індекс сеансу був пошкоджений. Відновлено його перевірену резервну копію.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Не вдалося відновити останній сеанс. Відкрито попередню контрольну точку; останні зміни та закриття вкладок можуть бути не враховані.</value></data>

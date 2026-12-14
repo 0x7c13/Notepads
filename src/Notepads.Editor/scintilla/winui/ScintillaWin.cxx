@@ -8592,6 +8592,12 @@ namespace Scintilla::Internal {
 		}
 		const bool atomicReplacement = pdoc->InAtomicReplacement();
 		const bool modifying = pdoc->ModificationInProgress();
+		// Inline rollback journals only the removed bytes. Keep callbacks
+		// from restyling retained bytes in the transient document.
+		if (pdoc->PublishingEdits() && !pdoc->StyleStorageIsOptional() &&
+			(iMessage == Message::AddStyledText || iMessage == Message::StartStyling || iMessage == Message::SetStyling ||
+			 iMessage == Message::SetStylingEx || iMessage == Message::ClearDocumentStyle))
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		if (iMessage == Message::SetILexer)
 		{
 			RequireLexerChange();
@@ -9573,9 +9579,7 @@ namespace Scintilla::Internal {
 			}
 			sel = std::move(previous);
 			SetTopLine(top, offset);
-			view.llc.Deallocate();
-			RestoreSyntaxAfterRollback();
-			try { ResetSyntaxStyles(); NeedWrapping(); Redraw(); } catch (...) {}
+			RefreshAfterReplacementRollback();
 			throw;
 		}
 		RetireReplacementGesture();

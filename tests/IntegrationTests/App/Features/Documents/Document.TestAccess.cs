@@ -127,6 +127,12 @@ namespace Notepads.Infrastructure.Storage
 
 namespace Notepads.Presentation.Controls.TextEditor
 {
+    public sealed partial class TextEditorCore
+    {
+        internal Func<Task> TestBeforeLineCommit;
+        partial void BeforeLineTransformationCommit(ref Task wait) => wait = TestBeforeLineCommit?.Invoke();
+    }
+
     public sealed partial class TextEditor
     {
         internal Action TestReadingRenamedLocation;
@@ -173,6 +179,8 @@ namespace Notepads.Presentation.Views.MainPage
         internal Task<Features.Sessions.Recovery.SessionRecoveryPlan> TestDiscoverRecoveryAsync() => _context.Sessions.DiscoverRecoveryAsync();
         internal Action<StorageFile> TestPickedVersionCaptured;
         partial void OnPickedVersionCaptured(StorageFile file) => TestPickedVersionCaptured?.Invoke(file);
+        internal Action TestSaveBatchCaptured;
+        partial void OnSaveBatchCaptured() => TestSaveBatchCaptured?.Invoke();
 
         internal Task<bool> TestSaveDocumentAsync(ITextEditor editor, bool saveAs = false, bool ignoreUnmodified = false) => SaveAsync(editor, saveAs, ignoreUnmodified);
         internal string TestFileStatusMessage => FileModificationStateIndicator?.Visibility == Visibility.Visible

@@ -56,5 +56,5 @@ namespace WinUIEditor
 		Scintilla::Internal::Selection &selection, Scintilla::Internal::InlineEdits &plan,
 		Scintilla::Internal::ReplacementBounds &bounds, RegexRequest const &request, RegexJob const &job, std::function<void(std::string_view)> const &emit);
 	winrt::WinUIEditor::EditorSearchResult RunRegex(SplitText source, RegexRequest const &request,
-		RegexJob const &job, std::function<void(std::string_view)> const &emit = {});
+		RegexJob const &job, bool &hasEdits, std::function<void(std::string_view)> const &emit);
 }

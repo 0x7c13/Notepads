@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>ძებნას ძალიან დიდი დრო დასჭირდა. სცადეთ უფრო მარტივი გამოსახულება.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>ძებნამ ან ჩანაცვლებამ ხელმისაწვდომი რესურსების ზღვარს გადააჭარბა.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>დაელოდეთ ჩანაცვლების დასრულებას და ხელახლა სცადეთ.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>დაელოდეთ სტრიქონების დამუშავების დასრულებას და ხელახლა სცადეთ.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>ძებნის ან ჩანაცვლების დასრულება ვერ მოხერხდა.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>სესიის ინდექსი დაზიანებული იყო. აღდგა მისი შემოწმებული სარეზერვო ასლი.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>უახლესი სესიის აღდგენა ვერ მოხერხდა. გაიხსნა უფრო ძველი საკონტროლო წერტილი; ბოლო ცვლილებები და ჩანართების დახურვა შეიძლება არ იყოს ასახული.</value></data>

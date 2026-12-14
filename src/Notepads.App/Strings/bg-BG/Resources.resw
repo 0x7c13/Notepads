@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Търсенето отне твърде дълго време. Опитайте с по-прост израз.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Търсенето или заместването надхвърли наличните ресурси.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Изчакайте замяната да приключи и опитайте отново.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Изчакайте обработката на редовете да приключи и опитайте отново.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Търсенето или заместването не може да бъде завършено.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Индексът на сесията беше повреден. Провереният му архив беше възстановен.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Последната сесия не може да бъде възстановена. Отворена е по-стара контролна точка; може да липсват скорошни промени и затваряния на раздели.</value></data>

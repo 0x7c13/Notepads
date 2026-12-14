@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Arama çok uzun sürdü. Daha basit bir ifade deneyin.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Arama veya değiştirme kullanılabilir kaynakları aştı.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Değiştirme işleminin bitmesini bekleyip yeniden deneyin.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Satır işleminin bitmesini bekleyip yeniden deneyin.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Arama veya değiştirme tamamlanamadı.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Oturum dizini hasarlıydı. Doğrulanmış yedeği geri yüklendi.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Son oturum kurtarılamadı. Daha eski bir denetim noktası açıldı; son düzenlemeler ve sekme kapatmaları eksik olabilir.</value></data>

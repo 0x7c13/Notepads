@@ -281,6 +281,7 @@
   <data name="FindAndReplace_NotificationMsg_SearchTimedOut" xml:space="preserve"><value>Die Suche dauerte zu lange. Versuchen Sie einen einfacheren Ausdruck.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchLimit" xml:space="preserve"><value>Die Suche oder Ersetzung hat die verfügbaren Ressourcen überschritten.</value></data>
   <data name="EditorTools_ReplacementBusy" xml:space="preserve"><value>Warten Sie, bis das Ersetzen abgeschlossen ist, und versuchen Sie es erneut.</value></data>
+  <data name="EditorTools_LineOperationBusy" xml:space="preserve"><value>Warten Sie, bis die Zeilen verarbeitet wurden, und versuchen Sie es erneut.</value></data>
   <data name="FindAndReplace_NotificationMsg_SearchFailed" xml:space="preserve"><value>Die Suche oder Ersetzung konnte nicht abgeschlossen werden.</value></data>
   <data name="SessionBackup_NotificationMsg_MirrorRepaired" xml:space="preserve"><value>Der Sitzungsindex war beschädigt. Seine überprüfte Sicherung wurde wiederhergestellt.</value></data>
   <data name="SessionBackup_NotificationMsg_OlderCheckpoint" xml:space="preserve"><value>Die letzte Sitzung konnte nicht wiederhergestellt werden. Ein älterer Sicherungsstand wurde geöffnet; neuere Änderungen und geschlossene Tabs werden möglicherweise nicht berücksichtigt.</value></data>
