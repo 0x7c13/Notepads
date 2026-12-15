@@ -1,0 +1,29 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2013/01/nuspec.xsd">
+  <metadata minClientVersion="2.8.6">
+    <id>Win2D.uwp</id>
+    <version>1.28.3</version>
+    <title>Win2D.uwp</title>
+    <authors>Microsoft</authors>
+    <owners>win2d,microsoft</owners>
+    <requireLicenseAcceptance>true</requireLicenseAcceptance>
+    <licenseUrl>http://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm</licenseUrl>
+    <icon>icon.png</icon>
+    <projectUrl>http://go.microsoft.com/fwlink/?LinkID=519078</projectUrl>
+    <description>An easy-to-use Windows Runtime API for immediate mode 2D graphics rendering.
+For the Universal Windows Platform (Windows 10).</description>
+    <copyright>© Microsoft Corporation. All rights reserved.</copyright>
+    <tags>graphics 2D Direct2D DirectX WinRT XAML canvas drawing C# C++ Windows UWP UAP Universal Platform</tags>
+    <dependencies>
+      <group targetFramework="native0.0" />
+      <group targetFramework=".NETFramework4.5" />
+      <group targetFramework="net8.0-windows10.0.19041" />
+      <group targetFramework="UAP10.0" />
+    </dependencies>
+    <frameworkReferences>
+      <group targetFramework="net8.0-windows10.0.19041">
+        <frameworkReference name="Microsoft.Windows.SDK.NET.Ref.Xaml" />
+      </group>
+    </frameworkReferences>
+  </metadata>
+</package>

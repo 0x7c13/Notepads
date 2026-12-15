@@ -1,0 +1,596 @@
+{
+  "FormatVersion": 1,
+  "ReviewedDate": "2026-12-09",
+  "Scope": "Direct Notepads.App NuGet packages and locally copied .NET Foundation Toolkit controls/helpers; not a complete transitive/runtime SBOM",
+  "Packages": [
+    {
+      "Id": "Microsoft.Windows.CsWinRT",
+      "Version": "2.3.1",
+      "PackageUrl": "https://www.nuget.org/packages/Microsoft.Windows.CsWinRT/2.3.1",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.cswinrt/2.3.1/microsoft.windows.cswinrt.2.3.1.nupkg",
+      "ArchiveSha256": "A86A0F0A50544BEE373DC28784CF6D8A4F319A0D52A3463999C69EF87F38B2AF",
+      "ArchiveSha512Base64": "5LkAwRSxcbZpBiAdJjRE9w8q6Jh4voRckbtmbCpMW3jMDb0n2pwxlxANyXRcLEoMAxSTSCKcmjcX6waWrPAUuw==",
+      "DeclaredLicenseType": "file",
+      "DeclaredLicense": "LICENSE",
+      "DeclaredLicenseUrl": "https://aka.ms/deprecateLicenseUrl",
+      "ProjectUrl": "https://github.com/microsoft/cswinrt",
+      "RepositoryUrl": "",
+      "RepositoryCommit": "",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "Microsoft.Windows.CsWinRT/LICENSE",
+          "Source": "nupkg:LICENSE",
+          "Sha256": "9906940F61B1F0B533FA7D99BAF55178B2808FBE113EA51DFBFAD8572CCD5F2B"
+        },
+        {
+          "Path": "Microsoft.Windows.CsWinRT/microsoft.windows.cswinrt.2.3.1.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:microsoft.windows.cswinrt.2.3.1.nupkg.sha512",
+          "Sha256": "F58AE48DCFA1A6559AFD919B7B49E1B0E703F63D820FB105326711C23F487B18"
+        },
+        {
+          "Path": "Microsoft.Windows.CsWinRT/microsoft.windows.cswinrt.nuspec",
+          "Source": "nupkg:Microsoft.Windows.CsWinRT.nuspec",
+          "Sha256": "FC51D1571CD794CA67DBE5954FAAD535A572956A85FE6D3B2D7C3CE5609B42E8"
+        },
+        {
+          "Path": "Microsoft.Windows.CsWinRT/NOTICE.txt",
+          "Source": "nupkg:NOTICE.txt",
+          "Sha256": "5C73EC182C994ADC9D90CC576C3188A7F55DF4C129A7DFB923E1CE4D91ED154D"
+        }
+      ]
+    },
+    {
+      "Id": "Microsoft.UI.Xaml",
+      "Version": "2.8.7",
+      "PackageUrl": "https://www.nuget.org/packages/Microsoft.UI.Xaml/2.8.7",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
+      "ArchiveSha256": "79207B10FE243EB1A8DCDC29BECEBA2F472F145ED31F147F7AE3F43B0659C9F7",
+      "ArchiveSha512Base64": "BfSQc5D26qqwj+ylux8xSXib9jVz8nL6a6niQu5ia6a3aHM+vEPX/HT7/pOyA/XW4dba+dQ6nW/LgHh3OO9NFQ==",
+      "DeclaredLicenseType": "file",
+      "DeclaredLicense": "license.txt",
+      "DeclaredLicenseUrl": "https://aka.ms/deprecateLicenseUrl",
+      "ProjectUrl": "https://github.com/microsoft/microsoft-ui-xaml",
+      "RepositoryUrl": "",
+      "RepositoryCommit": "",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "Microsoft.UI.Xaml/license.txt",
+          "Source": "nupkg:license.txt",
+          "Sha256": "394500B97C5F2F7CBB18FD9AA3A9BCC4E11F48B6423AA1E48F3E9C1BBE4A9FEA"
+        },
+        {
+          "Path": "Microsoft.UI.Xaml/microsoft.ui.xaml.2.8.7.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:microsoft.ui.xaml.2.8.7.nupkg.sha512",
+          "Sha256": "3D6284076784E5C4AC8EE899E8B7A28A44003EE075CC5A3C495C853BC6547E64"
+        },
+        {
+          "Path": "Microsoft.UI.Xaml/microsoft.ui.xaml.nuspec",
+          "Source": "nupkg:Microsoft.UI.Xaml.nuspec",
+          "Sha256": "183A9A4F9149E685BD6FE4D7311B0AD9C32E9A1ED2559CDEFEDB38876D5341DD"
+        }
+      ]
+    },
+    {
+      "Id": "Microsoft.Web.WebView2",
+      "Version": "1.0.4314.35",
+      "PackageUrl": "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4314.35/microsoft.web.webview2.1.0.4314.35.nupkg",
+      "ArchiveSha256": "90778DEB1B77E36292828B4B5833C9255C27533F40E0DDD55891AE718944EDC4",
+      "ArchiveSha512Base64": "cOaiVqP3BmQHMnxGpZzANM22tUXgycrisyJHjIGNzIaMsm8iXj7Kx+ceYg+RbYwJtzT009qfcFTocvVLY+ekMw==",
+      "DeclaredLicenseType": "file",
+      "DeclaredLicense": "LICENSE.txt",
+      "DeclaredLicenseUrl": "https://aka.ms/deprecateLicenseUrl",
+      "ProjectUrl": "https://aka.ms/webview",
+      "RepositoryUrl": "",
+      "RepositoryCommit": "",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "Microsoft.Web.WebView2/LICENSE.txt",
+          "Source": "nupkg:LICENSE.txt",
+          "Sha256": "0AF8F1B807512AAE39C2AC1AA4D0CAE65CABECB6FD554B8439A5162A0D6ECA55"
+        },
+        {
+          "Path": "Microsoft.Web.WebView2/microsoft.web.webview2.1.0.4314.35.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:microsoft.web.webview2.1.0.4314.35.nupkg.sha512",
+          "Sha256": "D512A6EFB4ABD4612421B1AB295568DB4D7F689AB0A4D49D8F27F7EC9FCAE5BF"
+        },
+        {
+          "Path": "Microsoft.Web.WebView2/microsoft.web.webview2.nuspec",
+          "Source": "nupkg:Microsoft.Web.WebView2.nuspec",
+          "Sha256": "C173DD3FD4F3E076A012E118D03A110FEE47F62E8428DF73229FB225DEB0A465"
+        },
+        {
+          "Path": "Microsoft.Web.WebView2/NOTICE.txt",
+          "Source": "nupkg:NOTICE.txt",
+          "Sha256": "106423785C5B7EBA0A8E61D1837F2132E9C828E20AD530F565D981C1DF60DD90"
+        }
+      ]
+    },
+    {
+      "Id": "CommunityToolkit.Common",
+      "Version": "8.4.2",
+      "PackageUrl": "https://www.nuget.org/packages/CommunityToolkit.Common/8.4.2",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/communitytoolkit.common/8.4.2/communitytoolkit.common.8.4.2.nupkg",
+      "ArchiveSha256": "C6E639DC83D729CE97144D04F7C3C67187AF064DE11009A15B4247B534AAA003",
+      "ArchiveSha512Base64": "FikxdK6/p9+jDeMM2EMctl6h+WmicQe93WvxFnXxYJSIxoHqEGj9CfssYUgQBa37gpgNmyH+NE29z1msPUX92w==",
+      "DeclaredLicenseType": "expression",
+      "DeclaredLicense": "MIT",
+      "DeclaredLicenseUrl": "https://licenses.nuget.org/MIT",
+      "ProjectUrl": "https://github.com/CommunityToolkit/dotnet",
+      "RepositoryUrl": "https://github.com/CommunityToolkit/dotnet",
+      "RepositoryCommit": "35dfe7b12da0e64384bfaec7ebc0883196a89f9f",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "CommunityToolkit.Common/communitytoolkit.common.8.4.2.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:communitytoolkit.common.8.4.2.nupkg.sha512",
+          "Sha256": "D6DE0384D8B59780A33963368406019A5931D129732AA7002CFCA5854EFCD39F"
+        },
+        {
+          "Path": "CommunityToolkit.Common/communitytoolkit.common.nuspec",
+          "Source": "nupkg:CommunityToolkit.Common.nuspec",
+          "Sha256": "7368B1EE783FD53982724642F5A66DF30479B237EF2B7F1BDB227C010827E0AE"
+        },
+        {
+          "Path": "CommunityToolkit.Common/License.md",
+          "Source": "nupkg:License.md",
+          "Sha256": "651997EF19DBB9ECB8DD660DBC86444A65AF21F18CFE08DAA69BF201CD5CFDFC"
+        },
+        {
+          "Path": "CommunityToolkit.Common/ThirdPartyNotices.txt",
+          "Source": "nupkg:ThirdPartyNotices.txt",
+          "Sha256": "7774F8B0AB66BFB47EC154CE24A2D6D574FEBC44A74D940B8A037D1C56756163"
+        }
+      ]
+    },
+    {
+      "Id": "Microsoft.Services.Store.Engagement",
+      "Version": "10.2307.3001",
+      "PackageUrl": "https://www.nuget.org/packages/Microsoft.Services.Store.Engagement/10.2307.3001",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/microsoft.services.store.engagement/10.2307.3001/microsoft.services.store.engagement.10.2307.3001.nupkg",
+      "ArchiveSha256": "223D86691A9DFA9948A5B94A8631E82A6B4E5A147013B4E3603744172FAB2D81",
+      "ArchiveSha512Base64": "LZbbV6I4YB8qiDAj/buEc6J5MWEXo3IdifbXhWCDMaAm5kSh1n8NqEmuQQRbZ1y3cBh1vKSVE5yTURUDOzntHQ==",
+      "DeclaredLicenseType": "",
+      "DeclaredLicense": "",
+      "DeclaredLicenseUrl": "http://go.microsoft.com/fwlink/p/?linkid=248155",
+      "ProjectUrl": "https://msdn.microsoft.com/en-us/windows/uwp/monetize/microsoft-store-services-sdk",
+      "RepositoryUrl": "",
+      "RepositoryCommit": "",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "Microsoft.Services.Store.Engagement/License.rtf",
+          "Source": "nupkg:SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Services.Store.Engagement/10.0/License.rtf",
+          "Sha256": "03D31007E647D2CCBD2471BD2EFB0D3E5AF26730192C34A8BD651BB440D995E9"
+        },
+        {
+          "Path": "Microsoft.Services.Store.Engagement/microsoft.services.store.engagement.10.2307.3001.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:microsoft.services.store.engagement.10.2307.3001.nupkg.sha512",
+          "Sha256": "5C992F1C5C81245B440F7346E33D674FDA988346E787A4FA168B06819B9791BD"
+        },
+        {
+          "Path": "Microsoft.Services.Store.Engagement/microsoft.services.store.engagement.nuspec",
+          "Source": "nupkg:Microsoft.Services.Store.Engagement.nuspec",
+          "Sha256": "A88A17ECD4EAD84F1F8CDDECB91AABA22C2153A444B8ED4AB9B76C3D9D1FA853"
+        },
+        {
+          "Path": "Microsoft.Services.Store.Engagement/Redist.txt",
+          "Source": "nupkg:SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Services.Store.Engagement/10.0/Redist.txt",
+          "Sha256": "205F9849CB93DAA2B227A953878434B90BB476B91536F00B9B05DDD47540016E"
+        }
+      ]
+    },
+    {
+      "Id": "UTF.Unknown",
+      "Version": "2.8.0",
+      "PackageUrl": "https://www.nuget.org/packages/UTF.Unknown/2.8.0",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/utf.unknown/2.8.0/utf.unknown.2.8.0.nupkg",
+      "ArchiveSha256": "353D99018A08B4D5518C4DB82D70A5290D198626643CA63D2C9B8CEC5126B168",
+      "ArchiveSha512Base64": "gFEnDPIhK5dvK/3Jp2DyBLlcl+loTABzUXV2+36Xx7oorn3Da2F4ueGEBIMV0gXcwOE+3dchgp+MRCJNtc2bAg==",
+      "DeclaredLicenseType": "expression",
+      "DeclaredLicense": "MPL-1.1",
+      "DeclaredLicenseUrl": "https://licenses.nuget.org/MPL-1.1",
+      "ProjectUrl": "https://github.com/CharsetDetector/UTF-unknown",
+      "RepositoryUrl": "https://github.com/CharsetDetector/UTF-unknown",
+      "RepositoryCommit": "4654fbf0cdb47705e74a2c74bae20d486eb23fa8",
+      "Status": "Package README preserved; all three upstream license texts from exact package repository commit",
+      "Files": [
+        {
+          "Path": "UTF.Unknown/gpl-2.0.txt",
+          "Source": "https://raw.githubusercontent.com/CharsetDetector/UTF-unknown/4654fbf0cdb47705e74a2c74bae20d486eb23fa8/license/gpl-2.0.txt",
+          "Sha256": "AB15FD526BD8DD18A9E77EBC139656BF4D33E97FC7238CD11BF60E2B9B8666C6"
+        },
+        {
+          "Path": "UTF.Unknown/lgpl-2.1.txt",
+          "Source": "https://raw.githubusercontent.com/CharsetDetector/UTF-unknown/4654fbf0cdb47705e74a2c74bae20d486eb23fa8/license/lgpl-2.1.txt",
+          "Sha256": "5DF07007198989C622F5D41DE8D703E7BEF3D0E79D62E24332EE739A452AF62A"
+        },
+        {
+          "Path": "UTF.Unknown/MPL-1.1.txt",
+          "Source": "https://raw.githubusercontent.com/CharsetDetector/UTF-unknown/4654fbf0cdb47705e74a2c74bae20d486eb23fa8/license/MPL-1.1.txt",
+          "Sha256": "53692A2ED6C6A2C6EC9B32DD0B820DFAE91E0A1FCDF625CA9ED0BDF8705FCC4F"
+        },
+        {
+          "Path": "UTF.Unknown/README.md",
+          "Source": "nupkg:README.md",
+          "Sha256": "C4277420C6CE8A7A6106DF6CE6D0C3E25E07A94752496D136DA02C1D0802B7AF"
+        },
+        {
+          "Path": "UTF.Unknown/utf.unknown.2.8.0.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:utf.unknown.2.8.0.nupkg.sha512",
+          "Sha256": "5A07F8FAEB3311B6CF2E3ADD0F517343B31C10D2EE08662830BE68DDFCB9EF7B"
+        },
+        {
+          "Path": "UTF.Unknown/utf.unknown.nuspec",
+          "Source": "nupkg:UTF.Unknown.nuspec",
+          "Sha256": "FA957D640636C743D1D65FE7F62055593AF374956FC18065D4C3DDB4C0A12774"
+        }
+      ]
+    },
+    {
+      "Id": "Win2D.uwp",
+      "Version": "1.28.3",
+      "PackageUrl": "https://www.nuget.org/packages/Win2D.uwp/1.28.3",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/win2d.uwp/1.28.3/win2d.uwp.1.28.3.nupkg",
+      "ArchiveSha256": "2C522CC1258359DABDE5E6826A11081D33A17DB28CFCFDF5D44E887C4DAE0950",
+      "ArchiveSha512Base64": "pCIcHjjDBEr1e7DmKvOeJIbDwS6KMZshclvi1FG8c6DD3VeiaJGXkMC28ZHyVBSew1sjwhXW/Bubg06NJAV7Hw==",
+      "DeclaredLicenseType": "licenseUrl",
+      "DeclaredLicense": "Microsoft Software License Terms (Win2D)",
+      "DeclaredLicenseUrl": "http://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm",
+      "ProjectUrl": "http://go.microsoft.com/fwlink/?LinkID=519078",
+      "RepositoryUrl": "",
+      "RepositoryCommit": "",
+      "Status": "Original Microsoft Win2D EULA recovered from the archived response at the exact declared URL; raw HTML retained byte-for-byte; archival provenance documented",
+      "Files": [
+        {
+          "Path": "Win2D.uwp/Microsoft-Win2D-EULA-2014.html",
+          "Source": "Internet Archive capture 2025-01-13 of the exact Microsoft URL declared in the Win2D.uwp 1.28.3 nuspec: https://web.archive.org/web/20250113180923id_/https://www.microsoft.com/web/webpi/eula/eula_win2d_10012014.htm; response downloaded byte-for-byte",
+          "Sha256": "7B10B2C7D15A3062037D3820BFD5528235F8A287DED3D131E22C2F5286E61633"
+        },
+        {
+          "Path": "Win2D.uwp/BINARY-LICENSE-STATUS.txt",
+          "Source": "Notepads provenance note; not an upstream license",
+          "Sha256": "B9C724873E9E992D718DF028B9F031B72F94A769815B59F91C9180798CA436BC"
+        },
+        {
+          "Path": "Win2D.uwp/Win2d.githash.txt",
+          "Source": "nupkg:Win2d.githash.txt",
+          "Sha256": "E6619A5B70071979EBA244F3CE1EDE45488133FB93FE940B8273758D971EC726"
+        },
+        {
+          "Path": "Win2D.uwp/win2d.uwp.1.28.3.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:win2d.uwp.1.28.3.nupkg.sha512",
+          "Sha256": "8900AE7A38EA23AFA4F9E59767BC13753BE09CC6D90F309F3BF0927C411C50D0"
+        },
+        {
+          "Path": "Win2D.uwp/win2d.uwp.nuspec",
+          "Source": "nupkg:Win2D.uwp.nuspec",
+          "Sha256": "41B3FE6F34B9CD62BF9BAD8283F21D00207928B3A6DA2A206B50F5DC11738EFF"
+        }
+      ]
+    },
+    {
+      "Id": "CommunityToolkit.Uwp.Extensions",
+      "Version": "8.2.251219",
+      "PackageUrl": "https://www.nuget.org/packages/CommunityToolkit.Uwp.Extensions/8.2.251219",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/communitytoolkit.uwp.extensions/8.2.251219/communitytoolkit.uwp.extensions.8.2.251219.nupkg",
+      "ArchiveSha256": "6DC3154512D1AC9274A060B08C1796519A2D7DD7F179348B172E38A7EBB82868",
+      "ArchiveSha512Base64": "XSJYSnyXuO9DRhwqPvgfhELCuM51DqEjRstaH0cH+QGQQ5HR0LrmG7oAgt8+lSSJQxh5F+peS1/Nox+yd4a1DQ==",
+      "DeclaredLicenseType": "expression",
+      "DeclaredLicense": "MIT",
+      "DeclaredLicenseUrl": "https://licenses.nuget.org/MIT",
+      "ProjectUrl": "https://github.com/CommunityToolkit/Windows",
+      "RepositoryUrl": "https://github.com/CommunityToolkit/Windows",
+      "RepositoryCommit": "a6b4dc451c0e54dd29f58743894a956100e7f713",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "CommunityToolkit.Uwp.Extensions/communitytoolkit.uwp.extensions.8.2.251219.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:communitytoolkit.uwp.extensions.8.2.251219.nupkg.sha512",
+          "Sha256": "D95ECC9E20C0DECF8AB4816FFC916227C79224642F7AAA47E73E116C8E617DE0"
+        },
+        {
+          "Path": "CommunityToolkit.Uwp.Extensions/communitytoolkit.uwp.extensions.nuspec",
+          "Source": "nupkg:CommunityToolkit.Uwp.Extensions.nuspec",
+          "Sha256": "38557E52B99F0AA2B233E91C9E8B79BEC4D4CDCDF754E253D3F3AAFD43AE837A"
+        },
+        {
+          "Path": "CommunityToolkit.Uwp.Extensions/License.md",
+          "Source": "nupkg:License.md",
+          "Sha256": "C12410935503A2C9C4D3D4D14FDFDFF49D0A37AD0046DC761B07867E8D499E97"
+        }
+      ]
+    },
+    {
+      "Id": "CommunityToolkit.Uwp.Converters",
+      "Version": "8.2.251219",
+      "PackageUrl": "https://www.nuget.org/packages/CommunityToolkit.Uwp.Converters/8.2.251219",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/communitytoolkit.uwp.converters/8.2.251219/communitytoolkit.uwp.converters.8.2.251219.nupkg",
+      "ArchiveSha256": "7616972FF274C83AF9E77D25A331DD999F428CDAF127607017ACC89DBEE65BEA",
+      "ArchiveSha512Base64": "X5oHJcicsEuVrEJlypubW/RDv7DZe7i3PdtgKGvL45Yy9WdSIH/AtokJJuhtaI0buCNUAJ8GGB8RLn0BowScSw==",
+      "DeclaredLicenseType": "expression",
+      "DeclaredLicense": "MIT",
+      "DeclaredLicenseUrl": "https://licenses.nuget.org/MIT",
+      "ProjectUrl": "https://github.com/CommunityToolkit/Windows",
+      "RepositoryUrl": "https://github.com/CommunityToolkit/Windows",
+      "RepositoryCommit": "a6b4dc451c0e54dd29f58743894a956100e7f713",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "CommunityToolkit.Uwp.Converters/communitytoolkit.uwp.converters.8.2.251219.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:communitytoolkit.uwp.converters.8.2.251219.nupkg.sha512",
+          "Sha256": "66DE60E005C52C927D0DF3E90A44B113102FAED25D0D01CEBDECE007722596BD"
+        },
+        {
+          "Path": "CommunityToolkit.Uwp.Converters/communitytoolkit.uwp.converters.nuspec",
+          "Source": "nupkg:CommunityToolkit.Uwp.Converters.nuspec",
+          "Sha256": "15FAA6DC102B824D108CC9E3F68334FAE8E3CF3860E59B39E5FACEB4502696E6"
+        },
+        {
+          "Path": "CommunityToolkit.Uwp.Converters/License.md",
+          "Source": "nupkg:License.md",
+          "Sha256": "C12410935503A2C9C4D3D4D14FDFDFF49D0A37AD0046DC761B07867E8D499E97"
+        }
+      ]
+    },
+    {
+      "Id": "CommunityToolkit.Uwp.Helpers",
+      "Version": "8.2.251219",
+      "PackageUrl": "https://www.nuget.org/packages/CommunityToolkit.Uwp.Helpers/8.2.251219",
+      "ArchiveUrl": "https://api.nuget.org/v3-flatcontainer/communitytoolkit.uwp.helpers/8.2.251219/communitytoolkit.uwp.helpers.8.2.251219.nupkg",
+      "ArchiveSha256": "AC8B98F030EDB0491CBF07DBBDB7C4EB92E75C7F23B54827F4BF4399521ED986",
+      "ArchiveSha512Base64": "3nnSN6WEpWvBCXbjaaVtdrnw9QIPv0Kw272Xfcp4hQpypGBCB1VVhqv6uNzBH/Du0jYINzhG2k1iGSZfq8+bcw==",
+      "DeclaredLicenseType": "expression",
+      "DeclaredLicense": "MIT",
+      "DeclaredLicenseUrl": "https://licenses.nuget.org/MIT",
+      "ProjectUrl": "https://github.com/CommunityToolkit/Windows",
+      "RepositoryUrl": "https://github.com/CommunityToolkit/Windows",
+      "RepositoryCommit": "a6b4dc451c0e54dd29f58743894a956100e7f713",
+      "Status": "Original package license/notice files preserved byte-for-byte",
+      "Files": [
+        {
+          "Path": "CommunityToolkit.Uwp.Helpers/communitytoolkit.uwp.helpers.8.2.251219.nupkg.sha512",
+          "Source": "nuget-cache-sidecar:communitytoolkit.uwp.helpers.8.2.251219.nupkg.sha512",
+          "Sha256": "5B996935208F608ABC369E7F46ABBD35EE51605BFB59F88BDC484702138F9BE4"
+        },
+        {
+          "Path": "CommunityToolkit.Uwp.Helpers/communitytoolkit.uwp.helpers.nuspec",
+          "Source": "nupkg:CommunityToolkit.Uwp.Helpers.nuspec",
+          "Sha256": "BA09B8D489D1169F802C072574F77220B04A320DB8DEF254B766F980DBABD9AA"
+        },
+        {
+          "Path": "CommunityToolkit.Uwp.Helpers/License.md",
+          "Source": "nupkg:License.md",
+          "Sha256": "C12410935503A2C9C4D3D4D14FDFDFF49D0A37AD0046DC761B07867E8D499E97"
+        }
+      ]
+    }
+  ],
+  "CopiedToolkit": {
+    "LicensePath": "WindowsCommunityToolkit.Source/License.md",
+    "LicenseSource": "https://raw.githubusercontent.com/CommunityToolkit/WindowsCommunityToolkit/8464f8e5263686c1484732bdea86ebba3f30a075/license.md",
+    "LicenseSha256": "DF98634F603F39789497E4E10283EC7C2BBA82EF735AF351C34AC5A4A0B28E76",
+    "Notes": "License commit is pinned for the two Helpers only. Master-linked controls and MIT-header SetsView are not assigned that revision. Local source hashes identify this reviewed copy, not an upstream match.",
+    "LocalFiles": [
+      {
+        "Path": "src/Notepads.App/Controls/DropShadowPanel/DropShadowPanel.cs",
+        "Sha256": "5C77F40E95D709BCB4564D25266B98E04722A9722F62C65C034C3C2AB096D1A7",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/DropShadowPanel",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/DropShadowPanel/DropShadowPanel.Properties.cs",
+        "Sha256": "61D45807D9C2AB34DDBA0CBA1E91754415299D684F26DFDC103E860AAB3A9EBD",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/DropShadowPanel",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/DropShadowPanel/DropShadowPanel.xaml",
+        "Sha256": "2A38FC37ED66D2C377270A5BEBE8EDD11F45F314D52A4B3C398E8E107C04F6B2",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "Related XAML; upstream revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GridSplitter.cs",
+        "Sha256": "DF706E2DC878C20302CCBB3BF72D45C965CA46CC4C69D91561BA0AE6E9B2BCF2",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/GridSplitter",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GridSplitter.Data.cs",
+        "Sha256": "89834D13B2F15F97E6E0AF8B52990F2FF1BC8EC9D7DB9A656A6B5740EA070115",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/GridSplitter",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GridSplitter.Events.cs",
+        "Sha256": "B24044369E62CEBFD7343BF5424B6272DC23E1783CC7EAA192B0C5B60C42E168",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/GridSplitter",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GridSplitter.Helper.cs",
+        "Sha256": "9266E72713238698E02E45DADB2975384EFA802EC621BD6F417D0DAEA5A3B659",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/GridSplitter",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GridSplitter.Options.cs",
+        "Sha256": "98CA931397E1F5FD3916DA7E43CF3E21CFC973AC1EA6BA182B50D0BBD7C8C386",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/GridSplitter",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GridSplitter.xaml",
+        "Sha256": "88B0C4822DDF577F5DEC848D598A23F79BA527C265C15CE704A5B7C5FB096CCA",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "Related XAML; upstream revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/GridSplitter/GripperHoverWrapper.cs",
+        "Sha256": "1A9512A75109605C7172F802189382073CB35599C4F7F2694C4DF69B696B88EC",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/GridSplitter",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/Helpers/DispatcherQueueHelper.cs",
+        "Sha256": "5E74F6725065D83F6A69E11768BEB7E64CA97B8AFEFFF80CCA3190823E3093A6",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/blob/8464f8e5263686c1484732bdea86ebba3f30a075/Microsoft.Toolkit.Uwp/Helpers/DispatcherQueueHelper.cs",
+        "RevisionStatus": "Pinned by source header"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/Helpers/ThemeListener.cs",
+        "Sha256": "7E4DA0DA96145BB8785D575B88163FBA8C01BA63F94AB382BBC47648F52FD1F1",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/blob/8464f8e5263686c1484732bdea86ebba3f30a075/Microsoft.Toolkit.Uwp.UI/Helpers/ThemeListener.cs",
+        "RevisionStatus": "Pinned by source header"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotification.AttachedProperties.cs",
+        "Sha256": "8D3935774E51F0B05A894EDC952AB74BEC98A370F21A9A7E0BC1CC3834E88A17",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotification.Constants.cs",
+        "Sha256": "53F43AE22640CD3C640C176D729C9EA36573C8C72BF4FD233EE45735150EC5FD",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotification.cs",
+        "Sha256": "9A741B4B5CD095FA3EE10B07CF0F8D7C4FAD14B44926BF50E49D73E0F5EBE751",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotification.Events.cs",
+        "Sha256": "3E03BC10B083396BAC155FDEE22B13F4D6CCD6400124EE1511EAD27B1B1AE54C",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotification.Properties.cs",
+        "Sha256": "17A5B68ABA25B0AA446E4DC753C9103F872EC3C51C9A344115B111D16D08F26E",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotification.xaml",
+        "Sha256": "01D7B7D8865272ED61E14979F96BB3C2EE6C108268E475A3CFBBA57C03D81309",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "Related XAML; upstream revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotificationClosedEventArgs.cs",
+        "Sha256": "2EC5FD292CC7B2BCD14BBC88D952423A68962026B473867AE1D1B557566A8C6A",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotificationClosingEventArgs.cs",
+        "Sha256": "AE210FE2B07907C1C426F9893D53781140DA82AA28F2CAF1C8D2D8D42DC79B32",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotificationDismissKind.cs",
+        "Sha256": "D5F0A712B603203993D45DD4AE6666DA9B02D53F6053567F3C28729F368494E2",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/InAppNotificationOpeningEventArgs.cs",
+        "Sha256": "8B01AD571466773172B07ED01932FA7A1AA6547A8AC1F97639E77A583C8971A4",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/NotificationOptions.cs",
+        "Sha256": "A61B995C09AA43641EB5FD028DBD813F907E2311F1CD51D059550AA834986015",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/StackMode.cs",
+        "Sha256": "06E55EC8303FFE431B2C4DDB9D18525D4D0DF7D944D70C8D0D2AC08C24FEFF0C",
+        "DeclaredSourceUrl": "https://github.com/windows-toolkit/WindowsCommunityToolkit/tree/master/Microsoft.Toolkit.Uwp.UI.Controls/InAppNotification",
+        "RevisionStatus": "Unpinned master URL in source header; historical revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/InAppNotification/Styles/MSEdgeNotificationStyle.xaml",
+        "Sha256": "B641A0CA376645CBF8F204F52073A24968117FD56B1C7AC3872953718E99E971",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "Related XAML; upstream revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetClosingEventArgs.cs",
+        "Sha256": "5EB0286268EECF921DE5FFE4AB4677B2647FFFBEF2FA13796F91956CC18EFBC3",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetSelectedEventArgs.cs",
+        "Sha256": "4D6123FAFE65932B0D2199F627208F6313FCE4457DC04DBC1A6E967F5F04C1EC",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsView.ContentPresentation.cs",
+        "Sha256": "AC1F0CE2DEC5A742EF8EB0BD9DC101132C98A6AAE16125B4EEEA48459DBA2619",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsView.cs",
+        "Sha256": "929EF235D09760812A2FEF820530D01C8AAB5AC339A604C8059BB79460B81B4A",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsView.HeaderLayout.cs",
+        "Sha256": "071BF9A7D1B6CFA8BB6419387D79D51C063C5CEBF0CCB8924AE13D96398886B2",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsView.ItemSources.cs",
+        "Sha256": "5407E1CAD060DF39E1F5F5582B315021D4DD73153A731CF0D1F87D45A143A7A7",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsView.Properties.cs",
+        "Sha256": "97F6A1E4F3DC717774E51983CA3DED3667D45877F332853A0E7DBB2DF52C312F",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsView.xaml",
+        "Sha256": "58EB9012892EB9DD13C1166F1C39F6B565A2374BA465F68C7F99407C830C0419",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "Related XAML; upstream revision unverified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsViewItem.cs",
+        "Sha256": "CF21EE0E9632CED0D4481D5EE961806DBD9CB05B969C79D986D7DB17D4235D70",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsViewItem.Properties.cs",
+        "Sha256": "194D187633A87E555DC999C64CF4BFEF2A95BA9F790FECAEE6C0E870CFBDF787",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      },
+      {
+        "Path": "src/Notepads.App/Controls/SetsView/SetsWidthMode.cs",
+        "Sha256": "D779501D3C83907A0E2A6863628EA03A2334A2E0519D4C701E25A4E34B26C97D",
+        "DeclaredSourceUrl": "",
+        "RevisionStatus": "MIT header; upstream URL/revision unspecified"
+      }
+    ]
+  }
+}
