@@ -2274,6 +2274,26 @@ internal static partial class EditorSuite
             await DragAsync(29, "A real selected span still blocks a drop into itself.");
             Equal("abcd\refgh", core.GetText(), "No insertion inside a selected span");
 
+            // The same Ctrl+drop at the start of the last row must work
+            // whether that row contains the active caret or the anchor.
+            foreach (var reverse in new[] { false, true })
+            {
+                const string original = "abcd\refgh";
+                core.SetText(original);
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = reverse ? 7 : 0;
+                native.RectangularSelectionCaret = reverse ? 0 : 7;
+                Check(native.Selections == 2 && native.GetSelectionNStart(native.MainSelection) == (reverse ? 0 : 5),
+                    "Reversing the rectangle switches the main row.");
+                Equal("ab\ref\r", core.GetSelectedText(), "Both directions capture the same two source ranges");
+                await DragAsync(25, "Ctrl+drop on a rectangle edge copies even on a non-main row.");
+                Equal("abcd\rab\ref\refgh", core.GetText(), "Copy preserves both rows and inserts at the drop boundary");
+                Check(!native.SelectionIsRectangle && native.Selections == 1 && native.SelectionStart == 5 && native.SelectionEnd == 11,
+                    "Only the inserted stream is selected after copying.");
+                core.Undo();
+                Equal(original, core.GetText(), "One undo removes only the copied rectangle");
+            }
+
             WriteDiagnostic("Native editing: rectangle Tab fixture");
             core.SetText("aa\rbb\rcc");
             native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;

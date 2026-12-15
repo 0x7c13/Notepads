@@ -5451,13 +5451,7 @@ void Editor::DropAt(SelectionPosition position, std::string_view value, bool mov
 	if (inDragDrop == DragDrop::dragging)
 		dropWentOutside = false;
 
-	const bool positionWasInSelection = PositionInSelection(position.Position());
-
-	const bool positionOnEdgeOfSelection =
-	    (position == SelectionStart()) || (position == SelectionEnd());
-
-	if ((inDragDrop != DragDrop::dragging) || !(positionWasInSelection) ||
-	        (positionOnEdgeOfSelection && !moving)) {
+	if (inDragDrop != DragDrop::dragging || !PositionInSelection(position, moving)) {
 
 		const SelectionPosition selStart = SelectionStart();
 		const SelectionPosition selEnd = SelectionEnd();
@@ -5523,13 +5517,16 @@ void Editor::DropAt(SelectionPosition position, const char *value, bool moving, 
 /**
  * @return true if given position is inside the selection,
  */
-bool Editor::PositionInSelection(Sci::Position pos) {
-	pos = MovePositionOutsideChar(pos, sel.MainCaret() - pos);
+bool Editor::PositionInSelection(SelectionPosition position, bool includeEdges) {
+	const auto pos = MovePositionOutsideChar(position.Position(), sel.MainCaret() - position.Position());
 	for (size_t r=0; r<sel.Count(); r++) {
 		// A rectangle can cross an empty or short line. Its zero-byte
 		// placeholder owns no source text and must not block a drop there.
 		const auto &range = sel.Range(r);
-		if (range.Length() && range.Contains(pos))
+		// Copy may insert at either edge of any row, independent of
+		// which row is main. Move still rejects both source edges.
+		if (range.Length() && range.Contains(pos) &&
+			(includeEdges || (position != range.Start() && position != range.End())))
 			return true;
 	}
 	return false;

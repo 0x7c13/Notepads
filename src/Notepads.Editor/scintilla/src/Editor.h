@@ -626,7 +626,7 @@ protected:
 	[[deprecated]] void DropAt(SelectionPosition position, const char *value, size_t lengthValue, bool moving, bool rectangular);
 	[[deprecated]] void DropAt(SelectionPosition position, const char *value, bool moving, bool rectangular);
 	/** PositionInSelection returns true if position in selection. */
-	bool PositionInSelection(Sci::Position pos);
+	bool PositionInSelection(SelectionPosition position, bool includeEdges);
 	bool PointInSelection(Point pt);
 	ptrdiff_t SelectionFromPoint(Point pt);
 	bool PointInSelMargin(Point pt) const;
