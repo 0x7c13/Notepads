@@ -560,11 +560,19 @@ try {
 
     Ready
     $start = Point (Header 0)
+    $returnPoint = Point (Header 1)
     $destination = Point (Header 2)
     $driver.Begin($session.ProcessId, $start.X, $start.Y, $false)
     $driver.MoveTo($start.X + 15, $start.Y + 210, 12)
     $null = Wait-State { param($s) $s.tabStarts -eq '1' } 'The same held press did not promote'
-    $driver.MoveTo($destination.X, $start.Y, 12)
+    # Windows can still be switching drop targets on the first DragOver
+    # back inside the rail. Observe re-entry, then move within the rail
+    # and require the dragged header to follow before releasing the press.
+    $driver.MoveTo($returnPoint.X, $start.Y, 12)
+    $null = Wait-State { param($s) $s.tabDragOpaque -eq 'True' } 'Drag-back did not re-enter the rail'
+    $driver.MoveTo($destination.X, $start.Y, 6)
+    $null = Wait-State { param($s) $s.tabDragOpaque -eq 'True' -and
+        [Math]::Abs((Point (Header 0)).X - $destination.X) -le 4 } 'Drag-back did not reach the last slot'
     $state = Invoke-EditorTestCommand $session 'tabs-frame'
     Check ($state.tabDragOpaque -eq 'True') 'Drag-back must restore the opaque local source preview.'
     Start-Raster 'SamePressPromotionAndDragBack'
