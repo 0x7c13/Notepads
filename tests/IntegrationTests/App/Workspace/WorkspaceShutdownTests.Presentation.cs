@@ -18,14 +18,15 @@ namespace NotepadsWorkspaceTests;
 internal static partial class WorkspaceShutdownTests
 {
     // IsLoaded/IsEnabled can change before the corresponding inherited-tree
-    // callback reaches the editor. Observe after the constructor's handlers and
-    // leave polling and LOG results to the assertions after that boundary.
+    // callback reaches the editor. Its handlers queue presentation work, so
+    // observe that work too, independently of the polling and LOG assertions.
     private sealed partial class EditorPresentationLifecycle : IDisposable
     {
         private readonly Notepads.Presentation.Views.MainPage.NotepadsMainPage _page;
         private readonly TextEditor _editor;
         private readonly System.Text.StringBuilder _trace = new();
         private int _loaded, _unloaded, _enabled, _disabled, _nativeEnabled, _nativeDisabled;
+        private int _presentationEnabled, _presentationDisabled;
 
         internal EditorPresentationLifecycle(Notepads.Presentation.Views.MainPage.NotepadsMainPage page, TextEditor editor)
         {
@@ -35,6 +36,7 @@ internal static partial class WorkspaceShutdownTests
             editor.Unloaded += Unloaded;
             editor.IsEnabledChanged += EnabledChanged;
             editor.TestNativeCore.IsEnabledChanged += NativeEnabledChanged;
+            editor.InputReadinessChanged += PresentationUpdated;
             Observe("subscribed");
         }
 
@@ -52,6 +54,12 @@ internal static partial class WorkspaceShutdownTests
             Observe("native IsEnabledChanged completed");
         }
 
+        private void PresentationUpdated(object sender, EventArgs args)
+        {
+            if (_editor.IsPresentationEnabled) ++_presentationEnabled; else ++_presentationDisabled;
+            Observe("queued input presentation completed");
+        }
+
         internal Func<bool> AfterLoaded()
         {
             var previous = _loaded;
@@ -66,8 +74,10 @@ internal static partial class WorkspaceShutdownTests
         {
             var previous = enabled ? _enabled : _disabled;
             var nativePrevious = enabled ? _nativeEnabled : _nativeDisabled;
+            var presentationPrevious = enabled ? _presentationEnabled : _presentationDisabled;
             return () => (enabled ? _enabled : _disabled) > previous &&
                 (enabled ? _nativeEnabled : _nativeDisabled) > nativePrevious &&
+                (enabled ? _presentationEnabled : _presentationDisabled) > presentationPrevious &&
                 _editor.IsEnabled == enabled && _editor.TestNativeCore.IsEnabled == enabled;
         }
         internal async Task WaitAsync(Func<bool> completed, string message)
@@ -92,6 +102,7 @@ internal static partial class WorkspaceShutdownTests
             _editor.Unloaded -= Unloaded;
             _editor.IsEnabledChanged -= EnabledChanged;
             _editor.TestNativeCore.IsEnabledChanged -= NativeEnabledChanged;
+            _editor.InputReadinessChanged -= PresentationUpdated;
         }
     }
 
