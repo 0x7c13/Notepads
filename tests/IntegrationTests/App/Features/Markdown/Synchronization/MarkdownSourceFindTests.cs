@@ -377,6 +377,13 @@ internal static partial class MarkdownFeatureTests
             Check(editor.TestNativeCore.TryGetMarkdownSearchMatch(out var current) && current == newerMatch.Value,
                 "Old A cleanup preserves B's complete serial/attachment/native/content/selection stamp and source selection.");
         }
+        catch (TimeoutException)
+        {
+            log.AppendLine($"OBS: SourceFindReentry superseded={superseded}, search={newerSearch?.Status}, " +
+                $"match={newerMatch.HasValue}, busy={extension.TestSourceFindBusy}, owned={extension.TestOwnsSourceMatch}, " +
+                $"findVisible={editor.TestFindVisible}, native={native.Anchor}..{native.CurrentPos}@{native.SelectionRevision}.");
+            throw;
+        }
         finally { view.SelectionChanged -= SupersedeDuringPublication; }
         log.AppendLine("PASS: Markdown.SourceFindReentry — nested B is never claimed as A; clear/close fold only proved A, external B survives later clear, and a newer synchronous source Find B retains its full stamp/selection and becomes the owned projection.");
     }

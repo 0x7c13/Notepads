@@ -27,8 +27,10 @@ internal static class RetargetedSaveTests
     internal static async Task RunAsync(FeatureTestHost host, StringBuilder log)
     {
         var streamed = await StorageFile.CreateStreamedFileAsync("provider-document.txt", request => request.Dispose(), null);
+        Check(streamed != null && string.IsNullOrEmpty(streamed.Path) && !string.IsNullOrEmpty(streamed.Name),
+            "The streamed-file fixture must supply a named, pathless provider file before creating the save confirmation.");
         var confirmation = new FileSaveErrorDialog(streamed, "Saved {0}", committed: true);
-        Check(string.IsNullOrEmpty(streamed.Path) && (string)confirmation.Content == "Saved " + streamed.Name,
+        Check((string)confirmation.Content == "Saved " + streamed.Name,
             "A pathless provider's save confirmation must name the document.");
         ProtectLocalLinkToUnreachableShare(log);
         await RenameFileLinkAsync(host, log);

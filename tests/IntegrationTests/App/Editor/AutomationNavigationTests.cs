@@ -882,7 +882,7 @@ internal static class AutomationNavigationTests
 
                 void QueryForeign(Guid iid, int expected, string message)
                 {
-                    var status = Marshal.QueryInterface(foreignAbi, ref iid, out var result);
+                    var status = Marshal.QueryInterface(foreignAbi, in iid, out var result);
                     try { Check(status == expected && (result != IntPtr.Zero) == (expected == 0), message); }
                     finally { if (result != IntPtr.Zero) Marshal.Release(result); }
                 }
