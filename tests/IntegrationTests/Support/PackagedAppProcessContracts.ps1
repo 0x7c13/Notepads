@@ -79,16 +79,29 @@ foreach ($case in @(
 foreach ($case in @(
     @{ Name = 'crash-during-termination'; Code = -1073741819; Exits = $true; Error = '*0xC0000005*' },
     @{ Name = 'normal-exit-during-termination'; Code = 0; Exits = $true; Error = '' },
+    @{ Name = 'denied-during-close'; Code = 1; Exits = $true; Closed = $true; Win32 = 5; Error = '' },
+    @{ Name = 'denied-during-crash'; Code = -1073741819; Exits = $true; Closed = $true; Win32 = 5; Error = '*0xC0000005*' },
+    @{ Name = 'denied-minus-one'; Code = -1; Exits = $true; Closed = $true; Win32 = 5; Error = '*0xFFFFFFFF*' },
+    @{ Name = 'denied-still-live'; Code = $null; Exits = $false; Closed = $true; Win32 = 5; Error = '*fixture error 5*' },
+    @{ Name = 'denied-without-close'; Code = $null; Exits = $true; Win32 = 5; Error = '*fixture error 5*' },
+    @{ Name = 'other-error-during-close'; Code = $null; Exits = $true; Closed = $true; Win32 = 6; Error = '*fixture error 6*' },
     @{ Name = 'termination-timeout'; Code = 259; Exits = $false; Error = '*did not terminate*' }
 )) {
-    # Deterministically finish between the live check and termination return.
+    # Simulate teardown racing termination, including a handle that signals only during the wait.
     $fixture = [pscustomobject]@{
         Id = 123; Path = 'inert-race-fixture'; StartTime = [DateTime]::UtcNow
-        HasExited = $false; ExitCode = $case.Code; Exits = $case.Exits
+        HasExited = $false; ExitCode = $case.Code; Exits = $case.Exits; Win32 = $case.Win32
     }
-    $fixture | Add-Member -MemberType ScriptMethod -Name Kill -Value { $this.HasExited = $this.Exits }
-    $fixture | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($milliseconds); return $this.HasExited }
-    Verify-Exit $case.Name $fixture $case.Error $true
+    $fixture | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+        if ($this.Win32) { throw [ComponentModel.Win32Exception]::new($this.Win32, "fixture error $($this.Win32)") }
+        $this.HasExited = $this.Exits
+    }
+    $fixture | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        param($milliseconds)
+        if ($milliseconds -gt 0) { $this.HasExited = $this.Exits }
+        return $this.HasExited
+    }
+    Verify-Exit $case.Name $fixture $case.Error $true ([bool]$case.Closed)
 }
 
 $checks | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'checks.json'))
