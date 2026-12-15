@@ -157,10 +157,13 @@ internal static class LifecycleProbe
             var enabled = editor?.TestNativeCore.IsEnabled == true;
             var readOnly = view?.Editor.ReadOnly ?? true;
             var viewportPending = view?.IsViewportRestorePending ?? true;
-            if (matches && enabled && !readOnly && !viewportPending) break;
+            // A moved tab can paint while ReceiveWindowMoveAsync still awaits
+            // cleanup. Only the caller enables ordinary routing after it returns.
+            var routingReady = ((App)Application.Current).TestRoutingReady;
+            if (matches && enabled && !readOnly && !viewportPending && routingReady) break;
             if (DateTime.UtcNow > readyDeadline)
                 throw new TimeoutException($"The selected native editor did not become ready: matchesIncoming={matches}, " +
-                    $"enabled={enabled}, nativeReadOnly={readOnly}, viewportRestorePending={viewportPending}, " +
+                    $"enabled={enabled}, nativeReadOnly={readOnly}, viewportRestorePending={viewportPending}, routingReady={routingReady}, " +
                     $"selectedFile={editor?.EditingFile?.Name ?? "(untitled or absent)"}, incomingFile={activatedFile?.Name ?? "(none)"}.");
             onReadinessBlocked?.Invoke();
             await Task.Delay(25);

@@ -561,7 +561,7 @@ function Start-GatedMoveActivation($Source, [string] $Command, [int] $SourceActi
         $receiver = Wait-IndirectMoveActivation
         $pending = Wait-PendingMoveImport $receiver
         $receiverKey = ([guid]$pending.TransferId).ToString()
-        Check ($pending.ActiveInstance -cne $receiverKey) 'A pending receiver published itself as active.'
+        Check ($pending.ActiveInstance -cne $receiverKey) "A pending receiver published itself as active during $Command."
         $file = Join-Path $session.RunRoot 'pending-routing-file.npdtest'
         [IO.File]::WriteAllText($file, 'ordinary activation while a receiver is pending')
         $activated = Register-IsolatedTestProcess $session ($driver.OpenFile($file))
@@ -633,6 +633,12 @@ function Check-WindowMove {
     $repeated = Wait-Observation $target ready 3
     Check ($repeated.Tabs -eq 1 -and $repeated.TextHash -ceq $received.TextHash) 'Duplicate activation reimported or changed the document.'
     Close-LifecycleProcess $target
+    # Replay reuses the closed receiver's instance key. Its last-active hint
+    # can outlive the process, so establish a distinct baseline before testing
+    # whether the pending receiver advertises itself.
+    Send-Command $source clear-active
+    $baseline = Wait-Observation $source clear-active
+    Check ($baseline.ActiveInstance -cne $received.Instance) 'The closed receiver still owns the last-active hint before replay.'
     $rejected = Start-GatedMoveActivation $source repeat-move 3
     $null = Wait-Observation $source repeat-move
     Send-Command $source close-routing-file
