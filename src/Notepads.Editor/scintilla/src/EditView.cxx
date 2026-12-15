@@ -1001,7 +1001,12 @@ bool EditView::FinishLeadingLayoutsInIdle(const EditModel &model, Surface *surfa
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
 	try {
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
-		if (failBackgroundStages & 4U) { failBackgroundStages &= ~4U; throw std::bad_alloc(); }
+		// A timer tick can precede the first layout request. Do not spend
+		// the one-shot diagnostic failure on an empty repair pass.
+		if ((failBackgroundStages & 4U) && HasPendingLeadingPreviewWork()) {
+			failBackgroundStages &= ~4U;
+			throw std::bad_alloc();
+		}
 #endif
 		if (!backgroundLineService) backgroundLineService = surface->CreateBackgroundLineService();
 		if (!representationSnapshot || representationSnapshotGeneration != backgroundLayoutGeneration) {

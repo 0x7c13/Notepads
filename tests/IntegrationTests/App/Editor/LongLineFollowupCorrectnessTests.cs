@@ -249,7 +249,10 @@ internal static partial class LongLineScrollPerformanceTests
                     (NativeMethods.LayoutStatus(editor.DirectPointer) & uint.MaxValue) == 0 &&
                     (NativeMethods.ActivityState(editor.DirectPointer) & 512) == 0 &&
                     NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 0) >= requestQpc,
-                    $"Implicit {scenario} repair must wake restore and stop layout work: pending={view.IsViewportRestorePending}, state={NativeMethods.LeadingPaintState(editor.DirectPointer, 0)}, activity={NativeMethods.ActivityState(editor.DirectPointer)} ({phases}).");
+                    $"Implicit {scenario} repair must wake restore and stop layout work: pending={view.IsViewportRestorePending}, " +
+                    $"state={NativeMethods.LeadingPaintState(editor.DirectPointer, 0)}, activity={NativeMethods.ActivityState(editor.DirectPointer)}, " +
+                    $"layouts={NativeMethods.LayoutStatus(editor.DirectPointer)}, copy={NativeMethods.SnapshotCopyProgress(editor.DirectPointer, 0)}, " +
+                    $"painted={NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 0) >= requestQpc} ({phases}).");
                 var observed = trace.Drain();
                 var exercisedWork = observed.Dropped == 0 && HasPhase(observed, 15) && (mutation || HasPhase(observed, 21));
                 if (!exercisedWork)
