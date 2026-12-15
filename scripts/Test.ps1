@@ -21,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../src/Notepads.Markdown/scripts/FileSystemPaths.ps1')
 $repo = Split-Path $PSScriptRoot -Parent
 $integration = Join-Path $repo 'tests/IntegrationTests/IntegrationTests.csproj'
+$explicitTimeout = $PSBoundParameters.ContainsKey('TimeoutSeconds')
 $groups = [ordered]@{
     Runner = @{ Profile = 'Source'; Default = $true }
     Headers = @{ Profile = 'Source'; Default = $true }
@@ -41,7 +42,9 @@ $groups = [ordered]@{
     BidiPerformance = @{ Profile = 'App'; Arguments = @('--bidi-performance'); Default = $false; Performance = $true }
     BidiDirectionComparison = @{ Profile = 'App'; Arguments = @('--bidi-direction-comparison'); Default = $false; Performance = $true }
     ReadingOrder = @{ Profile = 'App'; Arguments = @('--reading-order'); Default = $true }
-    Documents = @{ Profile = 'App'; Arguments = @('--documents'); Default = $true }
+    # Save/close races run serially in one process. Allow the full suite
+    # to finish without changing the individual dialog or operation deadlines.
+    Documents = @{ Profile = 'App'; Arguments = @('--documents'); Default = $true; DefaultTimeoutSeconds = 360 }
     Activation = @{ Profile = 'App'; Arguments = @('--activation'); Default = $true }
     AppLifecycle = @{ Profile = 'Lifecycle'; Default = $false }
     WindowMove = @{ Profile = 'App'; Arguments = @('--window-move'); Default = $true }
@@ -290,6 +293,7 @@ try {
                     $appConfiguration = if ($spec.Configuration) { $spec.Configuration } else { $Configuration }
                     Ensure-TestBuild App $appConfiguration
                     $parameters = @{ Platform = $Platform; Configuration = $appConfiguration; TimeoutSeconds = $TimeoutSeconds }
+                    if (!$explicitTimeout -and $spec.DefaultTimeoutSeconds) { $parameters.TimeoutSeconds = $spec.DefaultTimeoutSeconds }
                     if ($name -eq 'LongLinePerformance' -and $LongLineInputPath) { $parameters.LongLineInputPath = 'FileSystem::' + $LongLineInputPath }
                     if ($spec.Lease) { $parameters.LeaseProbe = $true } else { $parameters.TestArguments = @($spec.Arguments) }
                     & (Join-Path $PSScriptRoot 'Test-IsolatedUwp.ps1') @parameters
