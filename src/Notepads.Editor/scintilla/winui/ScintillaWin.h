@@ -238,7 +238,7 @@ namespace Scintilla::Internal {
 		void DragOver(winrt::Windows::Foundation::Point const &point, winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation const &allowedOperations, winrt::Windows::ApplicationModel::DataTransfer::DragDrop::DragDropModifiers const &modifiers, winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation &operation);
 		void DragLeave();
 		winrt::Windows::Foundation::IAsyncOperation<winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation> DropAsync(winrt::Windows::Foundation::Point point, winrt::Windows::ApplicationModel::DataTransfer::DataPackageView dataView, winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation allowedOperations, winrt::Windows::ApplicationModel::DataTransfer::DragDrop::DragDropModifiers modifiers);
-		std::string_view GetDragData();
+		winrt::hstring GetDragData() const;
 		static sptr_t DirectFunction(sptr_t ptr, UINT iMessage, uptr_t wParam, sptr_t lParam);
 		static sptr_t DirectStatusFunction(sptr_t ptr, UINT iMessage, uptr_t wParam, sptr_t lParam, int *pStatus);
 		sptr_t WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) override;
@@ -300,10 +300,20 @@ namespace Scintilla::Internal {
 		uint64_t _beforeTextChangeAttachment{};
 		void ProcessCharacterReceivedMessage(char16_t character);
 		winrt::DUI::PointerPoint _dragPointer{ nullptr };
-		uint64_t _dragDocumentRevision{};
 		uint64_t _dragGeneration{};
-		uint64_t _dragStartGeneration{};
-		std::string _dragSelection;
+		struct DragSource {
+			uint64_t revision, attachment, generation;
+			Selection::SelTypes shape;
+			size_t main;
+			SelectionRange corners;
+			std::vector<SelectionRange> ranges;
+			std::string text;
+			bool hasNul;
+		};
+		std::shared_ptr<const DragSource> _dragSource;
+		void CaptureDragSource();
+		bool DragSourceCurrent(const DragSource &source) const noexcept;
+		void CompleteExternalMove(const DragSource &source);
 
 		Scintilla::KeyMod WindowsModifiers(winrt::Windows::System::VirtualKeyModifiers modifiers);
 		void AddWString(std::wstring_view wsv, CharacterSource charSource); // win32
@@ -398,7 +408,8 @@ namespace Scintilla::Internal {
 		sptr_t ProbeTextStoreOutputs();
 		sptr_t ProbeTextStorePostReview(sptr_t mode);
 		winrt::Windows::Foundation::IAsyncAction ProbePasteContentAsync(sptr_t mode);
-		winrt::Windows::Foundation::IAsyncAction _pasteProbeOperation{nullptr};
+		winrt::Windows::Foundation::IAsyncAction ProbeDragAsync(sptr_t mode);
+		winrt::Windows::Foundation::IAsyncAction _transferProbeOperation{nullptr};
 		std::shared_ptr<TextStoreDeferredProbe> _textStoreDeferredProbe;
 		std::shared_ptr<TextStoreReadonlyProbe> _textStoreReadonlyProbe;
 		uint8_t _textStoreFault{};

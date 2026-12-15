@@ -5444,6 +5444,51 @@ namespace Scintilla::Internal {
 		return 1;
 	}
 
+	winrt::Windows::Foundation::IAsyncAction ScintillaWinUI::ProbeDragAsync(sptr_t mode)
+	{
+		using namespace winrt::Windows::ApplicationModel::DataTransfer;
+		using Operation = DataPackageOperation;
+		using Modifiers = winrt::Windows::ApplicationModel::DataTransfer::DragDrop::DragDropModifiers;
+		auto lifetime = get_strong();
+		if (sel.Empty() || _dragSource || inDragDrop != DragDrop::none || !CanMutateForDrag())
+			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		CaptureDragSource();
+		const auto source = _dragSource;
+		struct ResetDrag {
+			ScintillaWinUI &editor;
+			~ResetDrag() {
+				editor.inDragDrop = DragDrop::none;
+				editor._dragSource.reset();
+			}
+		} reset{ *this };
+		DataPackage package;
+		package.SetText(GetDragData());
+		if (mode == 26) {
+			// An external target can acknowledge Move after reading only public text.
+			const auto text = co_await package.GetView().GetTextAsync();
+			if (source->hasNul && text != L"A \u03A9\U0001F600") winrt::throw_hresult(E_FAIL);
+			CompleteExternalMove(*source);
+			co_return;
+		}
+		if (mode == 27) {
+			// Change just the middle island through the real range messages.
+			const auto corners = sel.ToString();
+			WndProc(Message::SetSelectionNAnchor, 1, 7);
+			WndProc(Message::SetSelectionNCaret, 1, 8);
+			if (corners != sel.ToString() || DragSourceCurrent(*source)) winrt::throw_hresult(E_FAIL);
+			CompleteExternalMove(*source);
+		}
+		const auto position = mode == 28 ? pdoc->LineEnd(1) :
+			mode == 29 ? sel.RangeMain().Start().Position() + 1 : pdoc->LineStart(pdoc->LinesTotal() - 1);
+		const auto point = LocationFromPosition(position);
+		const winrt::Windows::Foundation::Point target{ static_cast<float>(point.x), static_cast<float>(point.y + vs.lineHeight / 2.0) };
+		const auto result = co_await DropAsync(target, package.GetView(),
+			Operation::Move | Operation::Copy, mode == 25 ? Modifiers::Control : Modifiers::None);
+		const auto expected = mode == 27 || mode == 29 ? Operation::None :
+			mode == 25 ? Operation::Copy : Operation::Move;
+		if (result != expected) winrt::throw_hresult(E_FAIL);
+	}
+
 	winrt::Windows::Foundation::IAsyncAction ScintillaWinUI::ProbePasteContentAsync(sptr_t mode)
 	{
 		using namespace winrt::Windows::ApplicationModel::DataTransfer;
@@ -8315,30 +8360,26 @@ namespace Scintilla::Internal {
 			}
 
 			const SelectionPosition movePos = SPositionFromLocation(Point{ point.X, point.Y }, false, false, UserVirtualSpace());
-			const bool internalMove = inDragDrop == DragDrop::dragging && operation == Operation::Move;
-			// An internal move deletes the source selection. It must still belong
-			// to the payload captured at drag start, including before mouse release.
-			const auto revision = internalMove ? _dragDocumentRevision : _documentRevision;
-			const auto generation = internalMove ? _dragStartGeneration : _dragGeneration;
-			const auto selection = internalMove ? _dragSelection : std::string{};
-			if (internalMove && (_documentRevision != revision || _dragGeneration != generation || sel.ToString() != selection))
-				co_return Operation::None;
+			const auto source = _dragSource;
+			const auto revision = _documentRevision;
+			const auto generation = _dragGeneration;
+			if (source && !DragSourceCurrent(*source)) co_return Operation::None;
 			const auto text = co_await dataView.GetTextAsync();
 			// Reject target edits while data is pending and recheck the drag source.
 			if (text.empty() || !CanMutateForDrag() || _dragGeneration != generation ||
-				_documentRevision != revision || (internalMove &&
-					(inDragDrop != DragDrop::dragging || sel.ToString() != selection)))
+				_documentRevision != revision || source != _dragSource || (source && !DragSourceCurrent(*source)))
 			{
 				co_return Operation::None;
 			}
-			if (internalMove) {
-				MoveSelectionAsText(movePos);
+			if (source) {
+				// Both Move and Ctrl+drag use the original counted bytes.
+				DropAt(movePos, source->text, operation == Operation::Move, false);
 			} else {
 				const auto encoded = EncodeWString(std::wstring_view(text));
 				DropAt(movePos, encoded, operation == Operation::Move, false);
 			}
 			// A rejected insertion must not authorize deletion in another editor.
-			if (!internalMove && _documentRevision == revision) co_return Operation::None;
+			if (_documentRevision == revision) co_return Operation::None;
 			co_return operation;
 		}
 		catch (winrt::hresult_error const &)
@@ -8359,35 +8400,50 @@ namespace Scintilla::Internal {
 		DoDragAsync();
 	}
 
+	void ScintillaWinUI::CaptureDragSource()
+	{
+		auto text = SelectionRangeText();
+		const bool hasNul = text.find('\0') != std::string::npos;
+		_dragSource = std::make_shared<DragSource>(DragSource{
+			_documentRevision, _documentAttachmentGeneration, _dragGeneration, sel.selType,
+			sel.Main(), sel.RectangularCopy(), sel.RangesCopy(), std::move(text), hasNul });
+		inDragDrop = DragDrop::dragging;
+		dropWentOutside = true;
+	}
+
+	bool ScintillaWinUI::DragSourceCurrent(const DragSource &source) const noexcept
+	{
+		// Drag caret repaint changes SelectionRevision. Rectangle serialization
+		// records only the corners, so compare every actual deletion range.
+		if (inDragDrop != DragDrop::dragging || _dragSource.get() != &source ||
+			source.revision != _documentRevision || source.attachment != _documentAttachmentGeneration ||
+			source.generation != _dragGeneration || source.shape != sel.selType ||
+			source.main != sel.Main() || source.ranges.size() != sel.Count() ||
+			(sel.IsRectangular() && !(source.corners == sel.RectangularCopy()))) return false;
+		for (size_t i = 0; i < source.ranges.size(); ++i)
+			if (!(source.ranges[i] == sel.Range(i))) return false;
+		return true;
+	}
+
+	void ScintillaWinUI::CompleteExternalMove(const DragSource &source)
+	{
+		// Other editors only receive public text. A Move receipt for that
+		// lossy representation cannot authorize deletion of the original.
+		if (dropWentOutside && !source.hasNul && CanMutateForDrag() && DragSourceCurrent(source))
+			ClearSelection();
+	}
+
 	winrt::fire_and_forget ScintillaWinUI::DoDragAsync()
 	{
 		auto lifetime = get_strong();
-		if (!_dragPointer)
-		{
-			co_return;
-		}
-		inDragDrop = DragDrop::dragging;
-		dropWentOutside = true;
-		//Platform::DebugPrintf("About to DoDragDrop %x %x\n", pDataObject, pDropSource);
+		if (!_dragPointer || _dragSource) co_return;
 		try
 		{
-			const auto revision = _documentRevision;
-			const auto generation = _dragGeneration;
-			// SelectionRevision also advances when the drag caret is repainted.
-			// Compare actual ranges, selection mode and main selection instead.
-			const auto selection = sel.ToString();
-			_dragDocumentRevision = revision;
-			_dragStartGeneration = generation;
-			_dragSelection = selection;
+			CaptureDragSource();
+			const auto source = _dragSource;
 			const auto operation{ co_await _mainWrapper->StartDragAsync(_dragPointer) };
-			//Platform::DebugPrintf("DoDragDrop = %x\n", hr);
-			if (operation == winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move && dropWentOutside &&
-				CanMutateForDrag() && _dragGeneration == generation &&
-				_documentRevision == revision && sel.ToString() == selection)
-			{
-				// Remove dragged out text
-				ClearSelection();
-			}
+			if (operation == winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move)
+				CompleteExternalMove(*source);
 		}
 		catch (winrt::hresult_error const &)
 		{
@@ -8398,13 +8454,17 @@ namespace Scintilla::Internal {
 		}
 		inDragDrop = DragDrop::none;
 		_dragPointer = nullptr;
-		_dragSelection.clear();
+		_dragSource.reset();
 		if (!_idleFinalized) SetDragPosition(SelectionPosition(Sci::invalidPosition));
 	}
 
-	std::string_view ScintillaWinUI::GetDragData()
+	winrt::hstring ScintillaWinUI::GetDragData() const
 	{
-		return drag.AsView();
+		if (!_dragSource) return {};
+		if (!_dragSource->hasNul) return winrt::to_hstring(std::string_view(_dragSource->text));
+		auto text = _dragSource->text;
+		std::replace(text.begin(), text.end(), '\0', ' ');
+		return winrt::to_hstring(std::string_view(text));
 	}
 
 	void ScintillaWinUI::ListNotify(ListBoxEvent *event)
@@ -8703,19 +8763,6 @@ namespace Scintilla::Internal {
 			if (wParam == 0x4e50000a) return ProbeTextStoreDeferred(lParam);
 			if (wParam == 0x4e50000e)
 			{
-				if (lParam == 24) {
-					// Exercise a same-editor move to the last line without an OS drag.
-					if (sel.Empty() || inDragDrop != DragDrop::none) return 0;
-					inDragDrop = DragDrop::dragging;
-					try {
-						MoveSelectionAsText(SelectionPosition(pdoc->LineStart(pdoc->LinesTotal() - 1)));
-					} catch (...) {
-						inDragDrop = DragDrop::none;
-						throw;
-					}
-					inDragDrop = DragDrop::none;
-					return 1;
-				}
 				if (lParam == 23) {
 					// Exercise direct overtype without sending physical keystrokes.
 					InsertCharacter("X", Scintilla::CharacterSource::DirectInput);
@@ -8779,18 +8826,18 @@ namespace Scintilla::Internal {
 					ButtonUpWithModifiers(Point{ 120, 32 }, 1010, KeyMod::Norm);
 					return retired && !HaveMouseCapture() && sel.RangesCopy() == ranges;
 				}
-				if (lParam >= 100 && lParam <= 107)
+				if ((lParam >= 24 && lParam <= 29) || (lParam >= 100 && lParam <= 107))
 				{
-					if (_pasteProbeOperation && _pasteProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
+					if (_transferProbeOperation && _transferProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
 						winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
-					_pasteProbeOperation = ProbePasteContentAsync(lParam - 100);
+					_transferProbeOperation = lParam < 100 ? ProbeDragAsync(lParam) : ProbePasteContentAsync(lParam - 100);
 					return 1;
 				}
 				if (lParam == 200)
 				{
-					if (!_pasteProbeOperation) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
-					if (_pasteProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started) return 0;
-					auto operation = std::exchange(_pasteProbeOperation, nullptr);
+					if (!_transferProbeOperation) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+					if (_transferProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started) return 0;
+					auto operation = std::exchange(_transferProbeOperation, nullptr);
 					operation.GetResults();
 					return 1;
 				}

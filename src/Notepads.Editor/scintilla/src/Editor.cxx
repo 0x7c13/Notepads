@@ -5442,13 +5442,8 @@ bool Editor::DragThreshold(Point ptStart, Point ptNow) {
 }
 
 void Editor::StartDrag() {
-	// Always handled by subclasses
-}
-
-// The public drag payload substitutes spaces for NUL. A validated move
-// within this document can use the original counted bytes.
-void Editor::MoveSelectionAsText(SelectionPosition position) {
-	DropAt(position, SelectionRangeText(), true, false);
+	// Platforms using the button-up fallback need a clipboard payload.
+	CopySelectionRange(&drag);
 }
 
 void Editor::DropAt(SelectionPosition position, std::string_view value, bool moving, bool rectangular) {
@@ -5531,7 +5526,10 @@ void Editor::DropAt(SelectionPosition position, const char *value, bool moving, 
 bool Editor::PositionInSelection(Sci::Position pos) {
 	pos = MovePositionOutsideChar(pos, sel.MainCaret() - pos);
 	for (size_t r=0; r<sel.Count(); r++) {
-		if (sel.Range(r).Contains(pos))
+		// A rectangle can cross an empty or short line. Its zero-byte
+		// placeholder owns no source text and must not block a drop there.
+		const auto &range = sel.Range(r);
+		if (range.Length() && range.Contains(pos))
 			return true;
 	}
 	return false;
@@ -5978,7 +5976,6 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 			const auto movePos = dragPosition();
 			ChangeMouseCapture(false);
 			SetDragPosition(movePos);
-			CopySelectionRange(&drag);
 			StartDrag();
 		}
 		return;

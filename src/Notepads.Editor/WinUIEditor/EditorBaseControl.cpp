@@ -1776,7 +1776,7 @@ namespace winrt::WinUIEditor::implementation
 	{
 		if (IsFinalized()) return;
 		e.AllowedOperations(DataPackageOperation::Copy | DataPackageOperation::Move);
-		e.Data().SetText(winrt::to_hstring(_scintilla->GetDragData()));
+		e.Data().SetText(_scintilla->GetDragData());
 		e.DragUI().SetContentFromDataPackage();
 	}
 

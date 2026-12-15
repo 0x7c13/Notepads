@@ -505,7 +505,7 @@ internal static partial class EditorSuite
             WriteDiagnostic("Search behavior checks completed");
             log.AppendLine("PASS: case-sensitive search, forward/backward wrap, whole-word boundaries, single replacement, regex captures/escapes, and invalid regex.");
             await CheckLoadedIndentationAsync(native);
-            CheckNativeEditingCommands(core, native);
+            await CheckNativeEditingCommandsAsync(core, native);
             WriteDiagnostic("Native editing command checks completed");
             log.AppendLine("PASS: native indentation/dedentation, reversed and rectangular selections, line-boundary exclusion, Unicode line joining, and grouped undo.");
             var selectionEvents = 0;
@@ -2160,7 +2160,7 @@ internal static partial class EditorSuite
         }
     }
 
-    private static void CheckNativeEditingCommands(TextEditorCore core, WinUIEditor.Editor native)
+    private static async Task CheckNativeEditingCommandsAsync(TextEditorCore core, WinUIEditor.Editor native)
     {
         WriteDiagnostic("Native editing: starting indentation checks");
         var previousIndent = ApplicationPreferences.EditorDefaultTabIndents;
@@ -2199,13 +2199,19 @@ internal static partial class EditorSuite
                 Equal(prefix + prefix + "aa", core.GetText(), "single dedentation undo");
             }
             ApplicationPreferences.EditorDefaultTabIndents = 4;
+            async Task DragAsync(ulong mode, string message)
+            {
+                Check(native.PrivateLexerCall(0x4e50000e, mode) == 1, message);
+                await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(
+                    () => native.PrivateLexerCall(0x4e50000e, 200) == 1, message);
+            }
             WriteDiagnostic("Native editing: same-document text moves");
             core.SetText("aa\rbb\rcc\rTAIL");
             native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
             native.RectangularSelectionAnchor = 1;
             native.RectangularSelectionCaret = 8;
             Check(native.Selections == 3 && core.GetSelectedText() == "a\rb\rc\r", "Three disjoint drag source ranges.");
-            Check(native.PrivateLexerCall(0x4e50000e, 24) == 1, "Move the rectangle to the start of the last line.");
+            await DragAsync(24, "Move the rectangle to the start of the last line.");
             Equal("a\rb\rc\ra\rb\rc\rTAIL", core.GetText(), "Drop before TAIL accounts for all three deletions");
             Check(!native.SelectionIsRectangle && native.Selections == 1 && native.SelectionStart == 6 && native.SelectionEnd == 12,
                 "The stream drop selects only the inserted text.");
@@ -2217,10 +2223,56 @@ internal static partial class EditorSuite
             core.SetText("A\0Ω😀tail\rEND");
             native.SetSel(0, 8);
             Equal("A Ω😀", core.GetSelectedText(), "The public clipboard text remains safe for NUL-terminated readers");
-            Check(native.PrivateLexerCall(0x4e50000e, 24) == 1, "Move a counted Unicode selection inside the document.");
+            await DragAsync(24, "Move a counted Unicode selection inside the document.");
             Equal("tail\rA\0Ω😀END", core.GetText(), "An internal move preserves embedded NUL and multibyte scalars");
             core.Undo();
             Equal("A\0Ω😀tail\rEND", core.GetText(), "One undo restores the original bytes after a Unicode move");
+
+            native.SetSel(0, 8);
+            await DragAsync(25, "Ctrl+drag copies the counted text.");
+            Equal("A\0Ω😀tail\rA\0Ω😀END", core.GetText(), "A local copy keeps both NULs");
+            core.Undo();
+            native.SetSel(0, 8);
+            var beforeReceipt = native.DocumentRevision;
+            await DragAsync(26, "A public Move receipt cannot delete a lossy source.");
+            Equal("A\0Ω😀tail\rEND", core.GetText(), "External NUL move retains the original bytes");
+            Check(native.DocumentRevision == beforeReceipt && native.SelectionStart == 0 && native.SelectionEnd == 8,
+                "A lossy receipt leaves the revision and selection untouched.");
+            native.SetSel(2, 8);
+            await DragAsync(26, "A lossless outgoing Move still removes its source.");
+            Equal("A\0tail\rEND", core.GetText(), "Only the actual lossless selection is deleted");
+            core.Undo();
+            Equal("A\0Ω😀tail\rEND", core.GetText(), "Undo the outgoing move");
+
+            core.SetText("aaaX\r1234\rbbbY");
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 3;
+            native.RectangularSelectionCaret = 14;
+            Equal("X\r4\rY\r", core.GetSelectedText(), "Start with three separate deletion ranges");
+            await DragAsync(27, "Changing only the middle range invalidates both internal and external moves.");
+            Equal("X\r3\rY\r", core.GetSelectedText(), "The same rectangle corners now enclose a different middle island");
+            Equal("aaaX\r1234\rbbbY", core.GetText(), "Neither stale move can delete the new selection");
+
+            foreach (var middle in new[] { "", "z" })
+            {
+                var original = $"aaaX\r{middle}\rbbbY";
+                core.SetText(original);
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = 3;
+                native.RectangularSelectionCaret = native.Length;
+                Check(native.Selections == 3 && native.GetSelectionNStart(1) == native.GetSelectionNEnd(1),
+                    "The short middle row contributes no bytes.");
+                await DragAsync(28, "Drop at the unselected middle row's end.");
+                Equal($"aaa\r{middle}X\r\rY\r\rbbb", core.GetText(), "Only earlier source bytes shift the destination");
+                core.Undo();
+                Equal(original, core.GetText(), "One undo restores the rectangle across a short row");
+            }
+            core.SetText("abcd\refgh");
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = 8;
+            await DragAsync(29, "A real selected span still blocks a drop into itself.");
+            Equal("abcd\refgh", core.GetText(), "No insertion inside a selected span");
 
             WriteDiagnostic("Native editing: rectangle Tab fixture");
             core.SetText("aa\rbb\rcc");

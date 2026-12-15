@@ -622,7 +622,6 @@ protected:
 	virtual void DisplayCursor(Window::Cursor c);
 	virtual bool DragThreshold(Point ptStart, Point ptNow);
 	virtual void StartDrag();
-	void MoveSelectionAsText(SelectionPosition position);
 	void DropAt(SelectionPosition position, std::string_view value, bool moving, bool rectangular);
 	[[deprecated]] void DropAt(SelectionPosition position, const char *value, size_t lengthValue, bool moving, bool rectangular);
 	[[deprecated]] void DropAt(SelectionPosition position, const char *value, bool moving, bool rectangular);

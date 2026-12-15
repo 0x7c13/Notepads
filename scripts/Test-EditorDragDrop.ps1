@@ -216,10 +216,11 @@ function Reset-Editor([string] $Text) {
     Assert-DragEqual (State-Bool $state.canUndo) $false 'Reset starts with an empty undo history'
     return $state
 }
-function New-DragCase([string] $Name, [string] $Direction, [string] $SourceMode, [string] $ReceiverMode) {
+function New-DragCase([string] $Name, [string] $Direction, [string] $SourceMode, [string] $ReceiverMode,
+    [string] $EditorPayload = $script:payload) {
     $script:activeCase = [Guid]::NewGuid().ToString('N')
     $script:caseIds.Add($script:activeCase)
-    $editorText = if ($Direction -eq 'incoming') { $script:targetFixture } else { (Normalize-Text $script:payload) + $script:sourceSuffix }
+    $editorText = if ($Direction -eq 'incoming') { $script:targetFixture } else { (Normalize-Text $EditorPayload) + $script:sourceSuffix }
     $editor = Reset-Editor $editorText
     $null = Editor-Command "begin-case|$script:activeCase"
     $peer = Invoke-PeerCommand "reset|$script:activeCase|$(Encode-Text $script:payload)|$(Encode-Text $script:receiverFixture)|$SourceMode|$ReceiverMode|3"
@@ -228,7 +229,7 @@ function New-DragCase([string] $Name, [string] $Direction, [string] $SourceMode,
     Assert-DragEqual ([int] $peer.allowed) 3 'Peer advertises both Copy and Move independently of the effective operation'
     Assert-DragEqual ([int] $peer.pid) ([int] $script:peer.ProcessId) 'Protocol peer PID matches the independently launched process'
     Assert-DragEqual ([long] $peer.hwnd) $script:inputDriver.PeerWindow.ToInt64() 'Peer reported HWND matches exact discovered window'
-    if ($Direction -eq 'outgoing') { $editor = Editor-Command "select|0|$(Text-Length (Normalize-Text $script:payload))" }
+    if ($Direction -eq 'outgoing') { $editor = Editor-Command "select|0|$(Text-Length (Normalize-Text $EditorPayload))" }
     Write-DragTrace 'case-start' @{ name = $Name; direction = $Direction; sourceMode = $SourceMode; receiverMode = $ReceiverMode; allowedEffect = 3; editor = $editor; peer = $peer }
     return @{ Editor = $editor; Peer = $peer; EditorText = $editorText; Name = $Name; Direction = $Direction }
 }
@@ -508,6 +509,19 @@ function Test-Immediate([string] $Name, [string] $Direction, [string] $Operation
     Assert-Immediate $fixture $state $effect
     if ($cancel) { Test-Recovery $Name }
 }
+function Test-OutgoingNulMove([string] $Name) {
+    # Only the editor source contains a NUL. The desktop peer accepts ordinary public text.
+    $original = "A`0" + [char]0x03A9 + [char]::ConvertFromUtf32(0x1F600)
+    $fixture = New-DragCase $Name 'outgoing' 'normal' 'normal' -EditorPayload $original
+    Start-RealDrag $fixture $false $false
+    $state = Complete-RealDrag $fixture
+    Assert-DragEqual ([int]$state.Peer.targetEffect) 2 'Receiver accepted Move for the public text'
+    Assert-DragEqual ([int]$state.Editor.dragResult) 2 'Editor received the external Move receipt'
+    $publicText = $original.Replace([char]0, [char]32)
+    Assert-DragEqual (Decode-Text $state.Peer.target64) ($script:receiverFixture + $publicText) 'Public text retains the Unicode suffix'
+    Assert-DragEqual (Decode-Text $state.Editor.text64) $fixture.EditorText 'A lossy external Move preserves the original NUL'
+    Assert-EditorUndo $fixture.EditorText $state.Editor $false
+}
 function Test-RtlOutgoing([string] $Name, [string] $Operation) {
     $previousPayload = $script:payload
     $previousSuffix = $script:sourceSuffix
@@ -718,6 +732,7 @@ function Stop-PressedDragSource {
 
 $matrix = @(
     @{ Name = 'outgoing-readonly-copy'; Kind = 'readonly-copy' }
+    @{ Name = 'outgoing-nul-move'; Kind = 'nul-move' }
     foreach ($rtl in @($false, $true)) {
         @{ Name = "incoming-wrap-affinity-rtl-$rtl"; Kind = 'affinity'; Value = $rtl }
     }
@@ -813,6 +828,7 @@ try {
                     $state = Complete-RealDrag $fixture
                     Assert-Immediate $fixture $state 1
                 }
+                'nul-move' { Test-OutgoingNulMove $scenario.Name }
                 'immediate' { Test-Immediate $scenario.Name $scenario.Direction $scenario.Value }
                 'rtl-outgoing' { Test-RtlOutgoing $scenario.Name $scenario.Value }
                 'affinity' { Test-DragAffinity $scenario.Name $scenario.Value }
