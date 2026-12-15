@@ -611,6 +611,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	virtual void CopyToClipboard(const SelectionText &selectedText) = 0;
 	std::string RangeText(Sci::Position start, Sci::Position end) const;
 	bool CopyLineRange(SelectionText *ss, bool allowProtected=true);
+	std::string SelectionRangeText();
 	void CopySelectionRange(SelectionText *ss, bool allowLineCopy=false);
 public:
 	bool AppendCopySeparator(const SelectionRange &range, const SelectionRange *next);
@@ -621,6 +622,7 @@ protected:
 	virtual void DisplayCursor(Window::Cursor c);
 	virtual bool DragThreshold(Point ptStart, Point ptNow);
 	virtual void StartDrag();
+	void MoveSelectionAsText(SelectionPosition position);
 	void DropAt(SelectionPosition position, std::string_view value, bool moving, bool rectangular);
 	[[deprecated]] void DropAt(SelectionPosition position, const char *value, size_t lengthValue, bool moving, bool rectangular);
 	[[deprecated]] void DropAt(SelectionPosition position, const char *value, bool moving, bool rectangular);

@@ -8331,8 +8331,12 @@ namespace Scintilla::Internal {
 			{
 				co_return Operation::None;
 			}
-			const auto encoded = EncodeWString(std::wstring_view(text));
-			DropAt(movePos, encoded, operation == Operation::Move, false);
+			if (internalMove) {
+				MoveSelectionAsText(movePos);
+			} else {
+				const auto encoded = EncodeWString(std::wstring_view(text));
+				DropAt(movePos, encoded, operation == Operation::Move, false);
+			}
 			// A rejected insertion must not authorize deletion in another editor.
 			if (!internalMove && _documentRevision == revision) co_return Operation::None;
 			co_return operation;
@@ -8699,6 +8703,19 @@ namespace Scintilla::Internal {
 			if (wParam == 0x4e50000a) return ProbeTextStoreDeferred(lParam);
 			if (wParam == 0x4e50000e)
 			{
+				if (lParam == 24) {
+					// Exercise a same-editor move to the last line without an OS drag.
+					if (sel.Empty() || inDragDrop != DragDrop::none) return 0;
+					inDragDrop = DragDrop::dragging;
+					try {
+						MoveSelectionAsText(SelectionPosition(pdoc->LineStart(pdoc->LinesTotal() - 1)));
+					} catch (...) {
+						inDragDrop = DragDrop::none;
+						throw;
+					}
+					inDragDrop = DragDrop::none;
+					return 1;
+				}
 				if (lParam == 23) {
 					// Exercise direct overtype without sending physical keystrokes.
 					InsertCharacter("X", Scintilla::CharacterSource::DirectInput);

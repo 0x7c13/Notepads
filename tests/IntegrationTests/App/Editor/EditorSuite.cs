@@ -2199,6 +2199,29 @@ internal static partial class EditorSuite
                 Equal(prefix + prefix + "aa", core.GetText(), "single dedentation undo");
             }
             ApplicationPreferences.EditorDefaultTabIndents = 4;
+            WriteDiagnostic("Native editing: same-document text moves");
+            core.SetText("aa\rbb\rcc\rTAIL");
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = 8;
+            Check(native.Selections == 3 && core.GetSelectedText() == "a\rb\rc\r", "Three disjoint drag source ranges.");
+            Check(native.PrivateLexerCall(0x4e50000e, 24) == 1, "Move the rectangle to the start of the last line.");
+            Equal("a\rb\rc\ra\rb\rc\rTAIL", core.GetText(), "Drop before TAIL accounts for all three deletions");
+            Check(!native.SelectionIsRectangle && native.Selections == 1 && native.SelectionStart == 6 && native.SelectionEnd == 12,
+                "The stream drop selects only the inserted text.");
+            core.Undo();
+            Equal("aa\rbb\rcc\rTAIL", core.GetText(), "One undo restores all rows of the dragged rectangle");
+            core.Redo();
+            Equal("a\rb\rc\ra\rb\rc\rTAIL", core.GetText(), "Redo restores the stream at the intended drop position");
+
+            core.SetText("A\0Ω😀tail\rEND");
+            native.SetSel(0, 8);
+            Equal("A Ω😀", core.GetSelectedText(), "The public clipboard text remains safe for NUL-terminated readers");
+            Check(native.PrivateLexerCall(0x4e50000e, 24) == 1, "Move a counted Unicode selection inside the document.");
+            Equal("tail\rA\0Ω😀END", core.GetText(), "An internal move preserves embedded NUL and multibyte scalars");
+            core.Undo();
+            Equal("A\0Ω😀tail\rEND", core.GetText(), "One undo restores the original bytes after a Unicode move");
+
             WriteDiagnostic("Native editing: rectangle Tab fixture");
             core.SetText("aa\rbb\rcc");
             native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;

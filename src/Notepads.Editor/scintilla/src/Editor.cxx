@@ -5363,23 +5363,27 @@ bool Editor::AppendCopySeparator(const SelectionRange &range, const SelectionRan
 	return DisplayFromPosition(range.Start()) != DisplayFromPosition(next->Start());
 }
 
+std::string Editor::SelectionRangeText() {
+	std::string text;
+	const std::string_view separator = sel.selType == Selection::SelTypes::rectangle ? pdoc->EOLString() : copySeparator;
+	auto ranges = sel.RangesCopy();
+	if (sel.selType == Selection::SelTypes::rectangle)
+		std::sort(ranges.begin(), ranges.end());
+	for (size_t part = 0; part < ranges.size(); ++part) {
+		text.append(RangeText(ranges[part].Start().Position(), ranges[part].End().Position()));
+		if (AppendCopySeparator(ranges[part], part + 1 < ranges.size() ? &ranges[part + 1] : nullptr))
+			text.append(separator);
+	}
+	return text;
+}
+
 void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {
 	if (sel.Empty()) {
 		if (allowLineCopy) {
 			CopyLineRange(ss);
 		}
 	} else {
-		std::string text;
-		const std::string_view separator = sel.selType == Selection::SelTypes::rectangle ? pdoc->EOLString() : copySeparator;
-		auto ranges = sel.RangesCopy();
-		if (sel.selType == Selection::SelTypes::rectangle)
-			std::sort(ranges.begin(), ranges.end());
-		for (size_t part = 0; part < ranges.size(); ++part) {
-			text.append(RangeText(ranges[part].Start().Position(), ranges[part].End().Position()));
-			if (AppendCopySeparator(ranges[part], part + 1 < ranges.size() ? &ranges[part + 1] : nullptr))
-				text.append(separator);
-		}
-		ss->Copy(text, pdoc->dbcsCodePage,
+		ss->Copy(SelectionRangeText(), pdoc->dbcsCodePage,
 			vs.styles[StyleDefault].characterSet, sel.IsRectangular(), sel.selType == Selection::SelTypes::lines);
 	}
 }
@@ -5441,6 +5445,12 @@ void Editor::StartDrag() {
 	// Always handled by subclasses
 }
 
+// The public drag payload substitutes spaces for NUL. A validated move
+// within this document can use the original counted bytes.
+void Editor::MoveSelectionAsText(SelectionPosition position) {
+	DropAt(position, SelectionRangeText(), true, false);
+}
+
 void Editor::DropAt(SelectionPosition position, std::string_view value, bool moving, bool rectangular) {
 	//Platform::DebugPrintf("DropAt %d %d\n", inDragDrop, position);
 	if (inDragDrop == DragDrop::dragging)
@@ -5459,10 +5469,14 @@ void Editor::DropAt(SelectionPosition position, std::string_view value, bool mov
 
 		UndoGroup ug(pdoc);
 
+		// Finish allocating the payload before removing the source selection.
+		const std::string convertedText = Document::TransformLineEnds(value, pdoc->eolMode);
 		SelectionPosition positionAfterDeletion = position;
 		if ((inDragDrop == DragDrop::dragging) && moving) {
 			// Remove dragged out text
-			if (rectangular || sel.selType == Selection::SelTypes::lines) {
+			// WinUI drops a rectangle as a plain text stream. The source still
+			// removes every selected range before the drop point.
+			if (rectangular || sel.IsRectangular() || sel.selType == Selection::SelTypes::lines) {
 				for (size_t r=0; r<sel.Count(); r++) {
 					if (position >= sel.Range(r).Start()) {
 						if (position > sel.Range(r).End()) {
@@ -5481,8 +5495,6 @@ void Editor::DropAt(SelectionPosition position, std::string_view value, bool mov
 		}
 		position = positionAfterDeletion;
 
-		std::string convertedText = Document::TransformLineEnds(value, pdoc->eolMode);
-
 		if (rectangular) {
 			PasteRectangular(position, convertedText);
 			// Should try to select new rectangle but it may not be a rectangle now so just select the drop position
@@ -5493,6 +5505,8 @@ void Editor::DropAt(SelectionPosition position, std::string_view value, bool mov
 			const Sci::Position lengthInserted = pdoc->InsertString(
 				position.Position(), convertedText);
 			if (lengthInserted > 0) {
+				// A stream drop selects just the inserted text, not the old row carets.
+				if (sel.IsRectangular()) SetEmptySelection(position);
 				SelectionPosition posAfterInsertion = position;
 				posAfterInsertion.Add(lengthInserted);
 				SetSelection(posAfterInsertion, position);
