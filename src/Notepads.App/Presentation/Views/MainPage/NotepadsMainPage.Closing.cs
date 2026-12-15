@@ -154,7 +154,13 @@ public sealed partial class NotepadsMainPage
                         if (pausedRestoration) SessionController.ResumeRestoration();
                         else NotepadsCore.ResumeEditorPresentation();
                         FlushDeferredSaveFailures();
-                        if (NotepadsCore.GetTabCount() == 0) await CreateNewTextEditorAsync(onlyIfEmpty: true);
+                        if (NotepadsCore.GetTabCount() == 0)
+                        {
+                            // Input has resumed. A new close or activation must be able to
+                            // supersede the fallback while its blank editor is preparing.
+                            closeDecision.TrySetResult(!_viewClosed);
+                            await CreateNewTextEditorAsync(onlyIfEmpty: true);
+                        }
                         if (!_viewClosed && !_isAppClosing && !_isLastTabCloseInProgress &&
                             ReferenceEquals(_windowCloseDecision, closeDecision))
                         {
