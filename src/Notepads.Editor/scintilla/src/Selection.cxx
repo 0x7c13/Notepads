@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <set>
 #include <optional>
 #include <algorithm>
 #include <memory>
@@ -719,6 +720,32 @@ void Selection::Clear() noexcept {
 	moveExtends = false;
 	tentativeMain = false;
 	selType = SelTypes::stream;
+}
+
+void Selection::CoalesceRectangularRanges() {
+	if (ranges.size() < 2) return;
+	FlushHistory();
+	const auto main = ranges[mainRange];
+	if (std::is_sorted(ranges.begin(), ranges.end()) || std::is_sorted(ranges.rbegin(), ranges.rend())) {
+		// Ordinary rectangular input stays linear and allocation-free.
+		const auto end = std::unique(ranges.begin(), ranges.end());
+		if (end == ranges.end()) return;
+		ranges.erase(end, ranges.end());
+	} else {
+		// Bidi islands need not follow the drag direction. Keep visual
+		// order and leave the original selection intact if allocation fails.
+		std::set<SelectionRange> seen;
+		Ranges distinct;
+		distinct.reserve(ranges.size());
+		for (const auto &range : ranges) {
+			if (seen.insert(range).second)
+				distinct.push_back(range);
+		}
+		if (distinct.size() == ranges.size()) return;
+		ranges.swap(distinct);
+	}
+	mainRange = static_cast<size_t>(std::find(ranges.begin(), ranges.end(), main) - ranges.begin());
+	ranges[mainRange] = main; // Keep the main caret's visual affinity.
 }
 
 void Selection::RemoveDuplicates() noexcept {

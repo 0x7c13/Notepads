@@ -243,6 +243,7 @@ public:
 	[[nodiscard]] InSelection InSelectionForEOL(Sci::Position pos) const noexcept;
 	[[nodiscard]] Sci::Position VirtualSpaceFor(Sci::Position pos) const noexcept;
 	void Clear() noexcept;
+	void CoalesceRectangularRanges();
 	void RemoveDuplicates() noexcept;
 	void RotateMain() noexcept;
 	[[nodiscard]] bool Tentative() const noexcept { return tentativeMain; }

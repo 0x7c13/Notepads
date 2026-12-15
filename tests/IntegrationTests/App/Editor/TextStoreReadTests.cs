@@ -219,6 +219,35 @@ internal static class TextStoreReadTests
             host.Children.Add(core);
             await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(() => view.IsLoaded && view.ActualWidth > 0 && view.ActualHeight > 0,
                 "The rectangle uses measured editor geometry.");
+            var oldTabWidth = native.TabWidth;
+            try
+            {
+                native.TabWidth = 4;
+                foreach (var scalar in new[] { "中", "é", "😀" })
+                foreach (var upward in new[] { false, true })
+                {
+                    await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("abcdeXfoo\rabcdeXfoo"));
+                    native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                    native.RectangularSelectionAnchor = upward ? 16 : 5;
+                    native.RectangularSelectionCaret = upward ? 5 : 16;
+                    var change = await core.ReplaceAllAsync(new SearchContext("e", matchCase: true), scalar);
+                    Check(change.MatchCount == 2 && native.Selections == 2 && !native.SelectionEmpty,
+                        "Replace the character before both rectangular spans.");
+                    core.TestIndentation(remove: true);
+                    var first = native.GetSelectionNCaret(upward ? 1 : 0);
+                    var second = native.GetSelectionNCaret(upward ? 0 : 1) - native.PositionFromLine(1);
+                    Check(native.SelectionEmpty && first == 4 && second == 4,
+                        $"Shift+Tab must stop before {scalar}, upward={upward}, offsets={first}/{second}.");
+                    core.TypeText("Q");
+                    Check(core.GetText() == $"abcdQ{scalar}Xfoo\rabcdQ{scalar}Xfoo",
+                        "Both rectangular insertions preserve complete UTF-8 characters.");
+                    core.Undo();
+                    Check(core.GetText() == $"abcd{scalar}Xfoo\rabcd{scalar}Xfoo", "Undo both insertions together.");
+                    core.Undo();
+                    Check(core.GetText() == "abcdeXfoo\rabcdeXfoo", "The replacement still has its own undo step.");
+                }
+            }
+            finally { native.TabWidth = oldTabWidth; }
             foreach (var wrap in new[] { Windows.UI.Xaml.TextWrapping.NoWrap, Windows.UI.Xaml.TextWrapping.Wrap })
             foreach (var mainFirst in new[] { false, true })
             {
@@ -331,6 +360,226 @@ internal static class TextStoreReadTests
                 "The middle caret must not be projected onto the following line before paint.");
 
             core.TextWrapping = Windows.UI.Xaml.TextWrapping.NoWrap;
+            foreach (var mainFirst in new[] { false, true })
+            foreach (var overtype in new[] { false, true })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("aaaXend\rbbbXend\rcccXend"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = mainFirst ? 20 : 3;
+                native.RectangularSelectionCaret = mainFirst ? 3 : 20;
+                var result = await core.ReplaceAllAsync(new SearchContext("bbbX", matchCase: true), "qABCDEא");
+                Check(result.MatchCount == 1 && native.Selections == 3 &&
+                    native.GetSelectionNStart(1) == 8 && native.GetSelectionNEnd(1) == 8,
+                    "The middle range collapses before a mixed-script replacement.");
+                native.Overtype = overtype;
+                try { Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Type at the mapped caret."); }
+                finally { native.Overtype = false; }
+                var expected = overtype ? "aaaXend\rXABCDEאend\rcccXend" : "aaaXend\rXqABCDEאend\rcccXend";
+                Check(core.GetText() == expected,
+                    $"Type at the mapped mixed-script caret, mainFirst={mainFirst}, overtype={overtype}: {core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == "aaaXend\rqABCDEאend\rcccXend", "Undo restores a collapsed mixed-script row.");
+            }
+            await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("abc אבג def"));
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = 8;
+            Check(native.Selections == 2, "The mixed row contains two separate selected islands.");
+            var merged = await core.ReplaceAllAsync(new SearchContext("abc אבג", matchCase: true), "q");
+            Check(merged.MatchCount == 1 && native.SelectionStart == 0 && native.SelectionEnd == 0,
+                "Both islands collapse to the same insertion point.");
+            Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Type after merging selected islands.");
+            Check(core.GetText() == "Xq def" && native.Selections == 1 && native.CurrentPos == 1,
+                $"Merged islands receive one character and advance one caret: {core.GetText()}");
+            core.Undo();
+            Check(core.GetText() == "q def", "One undo restores the mixed row before typing.");
+            foreach (var command in new[] { "delete", "backspace", "duplicate", "backtab", "line-end" })
+            {
+                var prefix = command == "backtab" ? "        " : "zz";
+                var suffix = command == "line-end" ? " def\rnext" : " def";
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText(prefix + "abc אבג" + suffix));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = prefix.Length + 1;
+                native.RectangularSelectionCaret = prefix.Length + 8;
+                var hit = await core.ReplaceAllAsync(new SearchContext(command == "line-end" ? "abc אבג def" : "abc אבג", matchCase: true),
+                    command == "line-end" ? "" : "q");
+                Check(hit.MatchCount == 1 && native.SelectionEmpty && native.Selections == 2 &&
+                    native.GetSelectionNCaret(0) == prefix.Length && native.GetSelectionNCaret(1) == prefix.Length,
+                    $"Both islands must reach the same physical caret before {command}.");
+                var before = core.GetText();
+                switch (command)
+                {
+                    case "backspace": native.DeleteBack(); break;
+                    case "duplicate": native.SelectionDuplicate(); break;
+                    case "backtab":
+                        native.TabIndents = true;
+                        native.Indent = 4;
+                        native.UseTabs = false;
+                        native.BackTab();
+                        break;
+                    default: native.Clear(); break;
+                }
+                var expected = command switch
+                {
+                    "backspace" => "zq def",
+                    "duplicate" => "zzq def\rzzq def",
+                    "backtab" => "    q def",
+                    "line-end" => "zz\rnext",
+                    _ => "zz def"
+                };
+                Check(core.GetText() == expected, $"Apply {command} once per caret: {core.GetText()}");
+                if (command != "line-end")
+                {
+                    core.Undo();
+                    Check(core.GetText() == before, $"One undo reverses {command}.");
+                }
+            }
+            foreach (var upward in new[] { false, true })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("aaaXXX\rcatXXX\rdogXXX"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = upward ? 20 : 3;
+                native.RectangularSelectionCaret = upward ? 3 : 20;
+                var expandedPrefix = await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "CCCCCCCCCC");
+                var joined = await core.ReplaceAllAsync(new SearchContext("\rdog", matchCase: true), "Z");
+                Check(expandedPrefix.MatchCount == 1 && joined.MatchCount == 1 && native.Selections == 3,
+                    "The joined plain row contains two shifted selected spans.");
+                Check(native.PrivateLexerCall(0x4e50000e, 23) == 1 && core.GetText() == "aaaX\rCCCCCCCCCCXZ",
+                    $"Insert at the leftmost selected edge on a joined row, upward={upward}: {core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == "aaaXXX\rCCCCCCCCCCXXXZXXX", "Undo restores both joined spans.");
+
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("aaaX1Y\rbbbX1Y"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = upward ? 13 : 3;
+                native.RectangularSelectionCaret = upward ? 3 : 13;
+                var splitRows = await core.ReplaceAllAsync(new SearchContext("1", matchCase: true), "\r");
+                Check(splitRows.MatchCount == 2 && native.Selections == 2 && core.GetText() == "aaaX\rY\rbbbX\rY",
+                    "Both mapped spans now contain a physical line break.");
+                core.TypeText("Z");
+                Check(core.GetText() == "aaaZ\rbbbZ", $"Keep unselected prefixes after splitting both spans, upward={upward}: {core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == "aaaX\rY\rbbbX\rY", "Undo restores both split spans.");
+                core.Undo();
+                Check(core.GetText() == "aaaX1Y\rbbbX1Y", "Undo the newline replacement separately.");
+
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("abc def\rabc אבג def"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = upward ? 16 : 1;
+                native.RectangularSelectionCaret = upward ? 1 : 16;
+                Check(native.Selections == 3, "A plain row and two bidi islands form three ranges.");
+                var crossLine = await core.ReplaceAllAsync(new SearchContext("bc def\rabc ", matchCase: true), "q");
+                var island = await core.ReplaceAllAsync(new SearchContext("ג", matchCase: true), "q");
+                Check(crossLine.MatchCount == 1 && island.MatchCount == 1 && core.GetText() == "aqאבq def" && native.SelectionEmpty,
+                    $"Collapse the plain row and the first island together: {core.GetText()}");
+                Check(native.PrivateLexerCall(0x4e50000e, 23) == 1 && core.GetText() == "aXqאבXq def" && native.Selections == 2,
+                    $"Type once per distinct caret, upward={upward}: {core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == "aqאבq def", "Undo both insertions together.");
+
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("abc def\rabc אבג def"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = upward ? 16 : 1;
+                native.RectangularSelectionCaret = upward ? 1 : 16;
+                await core.ReplaceAllAsync(new SearchContext("abc א", matchCase: true), "QABCDE");
+                await core.ReplaceAllAsync(new SearchContext("בג", matchCase: true), "Z");
+                var mapped = core.GetText();
+                Check(mapped == "abc def\rQABCDEZ def" && !native.SelectionEmpty && native.Selections == 3,
+                    $"The first row remains selected above two collapsed islands: {mapped}");
+                native.Overtype = true;
+                try { Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Overtype at mapped carets."); }
+                finally { native.Overtype = false; }
+                Check(core.GetText().EndsWith("\rXABCDEZ def", StringComparison.Ordinal),
+                    $"Overtype only at the mapped row edge, upward={upward}: {core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == mapped, "Undo preserves both rows after overtype.");
+            }
+            await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("abc אבג def"));
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = 8;
+            await core.ReplaceAllAsync(new SearchContext("abc א", matchCase: true), "QABCDE");
+            await core.ReplaceAllAsync(new SearchContext("בג", matchCase: true), "Z");
+            Check(native.Selections == 2 && native.SelectionEmpty && native.GetSelectionNCaret(0) != native.GetSelectionNCaret(1),
+                "Two distinct rectangular carets remain on one physical line.");
+            native.SelectionDuplicate();
+            Check(core.GetText() == "QABCDEZ def\rQABCDEZ def", $"Duplicate each physical line once: {core.GetText()}");
+            core.Undo();
+            Check(core.GetText() == "QABCDEZ def", "Undo the duplicated line in one step.");
+
+            var savedOptions = native.VirtualSpaceOptions;
+            try
+            {
+                native.VirtualSpaceOptions = WinUIEditor.VirtualSpace.RectangularSelection;
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("aaaXXX\rcatY\rbbbXXX"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = 3;
+                native.RectangularSelectionCaret = native.Length;
+                Check(native.GetSelectionNCaretVirtualSpace(1) > 0, "The short middle span ends in virtual space.");
+                await core.ReplaceAllAsync(new SearchContext("cat", matchCase: true), "CCCCCCCCCC");
+                Check(native.PrivateLexerCall(0x4e50000e, 23) == 1 && core.GetText() == "aaaX\rCCCCCCCCCCX\rbbbX",
+                    $"A virtual end does not move the real selected start: {core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == "aaaXXX\rCCCCCCCCCCY\rbbbXXX", "Undo virtual-ended input in one step.");
+            }
+            finally { native.VirtualSpaceOptions = savedOptions; }
+            await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("abc def\rabc אבג def"));
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = 16;
+            await core.ReplaceAllAsync(new SearchContext("bc def\rabc ", matchCase: true), "q");
+            await core.ReplaceAllAsync(new SearchContext("אבג", matchCase: true), "r");
+            Check(core.GetText() == "aqr def" && native.Selections == 3 && native.SelectionEmpty,
+                "The two collapsed islands now have a distinct adjacent caret.");
+            native.Clear();
+            Check(core.GetText() == "a def", "Delete preserves adjacent carets that coincide only after the first deletion.");
+            core.Undo();
+            Check(core.GetText() == "aqr def", "Undo restores both adjacent deleted characters.");
+            await EditorTestLayout.AfterPaintAsync(native, () =>
+            {
+                core.RightToLeftReadingOrder = true;
+                core.SetText("אאאאאא\rבא\rאאאאאא");
+            });
+            native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 6;
+            native.RectangularSelectionCaret = 30;
+            var rtl = await core.ReplaceAllAsync(new SearchContext("ב", matchCase: true), "אאאאאאאא");
+            Check(rtl.MatchCount == 1 && native.Selections == 3 &&
+                native.GetSelectionNStart(1) == native.GetLineEndPosition(1) && native.GetSelectionNEnd(1) == native.GetLineEndPosition(1),
+                "The middle RTL row has a real end-of-line caret.");
+            native.Overtype = true;
+            try { Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Overtype after growing a short RTL row."); }
+            finally { native.Overtype = false; }
+            Check(core.GetText() == "אאאX\rאאאאאאאאאX\rאאאX", $"Overtype preserves the mapped RTL line end: {core.GetText()}");
+            core.RightToLeftReadingOrder = false;
+
+            foreach (var prefix in new[] { "COMPUTER", "COMPUTERא" })
+            foreach (var overtype in new[] { true, false })
+            foreach (var mainFirst in new[] { false, true })
+            {
+                await EditorTestLayout.AfterPaintAsync(native, () => core.SetText("dogxxx\rCat\rpigxxx"));
+                native.SelectionMode = WinUIEditor.SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = mainFirst ? 17 : 3;
+                native.RectangularSelectionCaret = mainFirst ? 3 : 17;
+                var result = await core.ReplaceAllAsync(new SearchContext("Ca", matchCase: true), prefix);
+                var lineEnd = native.GetLineEndPosition(1);
+                Check(result.MatchCount == 1 && native.Selections == 3 &&
+                    native.GetSelectionNStart(1) == lineEnd && native.GetSelectionNEnd(1) == lineEnd,
+                    "The short row's mapped caret follows the expanded prefix to the line end.");
+                if (overtype)
+                {
+                    native.Overtype = true;
+                    try { Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Direct rectangular overtype."); }
+                    finally { native.Overtype = false; }
+                }
+                else core.TypeText("X");
+                Check(core.GetText() == $"dogX\r{prefix}tX\rpigX",
+                    $"Preserve the mapped line end, overtype={overtype}, mainFirst={mainFirst}, actual={core.GetText()}");
+                core.Undo();
+                Check(core.GetText() == $"dogxxx\r{prefix}t\rpigxxx", "Undo restores only the three row edits.");
+                core.Redo();
+                Check(core.GetText() == $"dogX\r{prefix}tX\rpigX", "Redo preserves the unselected prefix.");
+            }
             foreach (var capture in new ulong[] { 15, 16, 18, 19 })
             foreach (var replacement in new[] { "elephant", "elephant\rnew" })
             {

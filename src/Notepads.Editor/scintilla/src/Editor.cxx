@@ -846,12 +846,16 @@ void Editor::SetRectangularRange() {
 
 Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector<bool> *replacedSelections) {
 	if (replacedSelections) replacedSelections->clear();
-	if (!sel.IsRectangular() || sel.Empty() || pdoc->IsReadOnly() || SelectionContainsProtected())
+	if (!sel.IsRectangular() || pdoc->IsReadOnly())
 		return RectangularReplacement::unchanged;
 	// A continuing IME edit already has one logical range per original
 	// caret. Its end can be on a different row. Let InsertCharacter and
 	// ClearSelection edit these ranges directly, without projecting columns.
-	if (HasRectangularPreeditRanges()) return RectangularReplacement::unchanged;
+	if (HasRectangularPreeditRanges() || SelectionContainsProtected()) return RectangularReplacement::unchanged;
+	// Replacing across multiple visual rows or bidi islands can collapse
+	// ranges onto one byte. Only edit that physical caret once.
+	sel.CoalesceRectangularRanges();
+	if (sel.Empty()) return RectangularReplacement::unchanged;
 	AutoSurface surface(this);
 	if (!surface) {
 		errorStatus = Status::Failure;
@@ -871,18 +875,20 @@ Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector
 		bool useRangeStart = false;
 	};
 	std::map<Row, RowInsertion> insertions;
+	const auto leadingEdge = [this](TextPositionX x, TextPositionX other) {
+		return BidirectionalR2L() ? x.offset > other.offset : x.offset < other.offset;
+	};
 	std::vector<SelectionRange> ranges = sel.RangesCopy();
 	for (size_t i = 0; i < ranges.size(); ++i) {
 		const auto &range = ranges[i];
 		const auto start = range.Start();
 		const Sci::Line line = pdoc->SciLineFromPosition(start.Position());
 		const auto lineStart = pdoc->LineStart(line);
-		// A replacement can consume a single row's entire span. Preserve
-		// that caret inside the text, but project short rows and virtual
-		// space from the rectangle's visual edge.
-		const bool interiorCaret = range.Empty() && !start.VirtualSpace() &&
-			!BidirectionalR2L() && !pdoc->IsPositionInLineEnd(start.Position());
-		const bool inspectEdge = range.Length() || interiorCaret;
+		// A prefix edit can move a short row's end past the rectangle's
+		// original column. Preserve its mapped caret just like an interior
+		// caret, or overtype can delete an unselected character.
+		const bool realCaret = range.Empty() && !start.VirtualSpace();
+		const bool inspectEdge = range.Length() || realCaret;
 		std::shared_ptr<LineLayout> layout;
 		Sci::Line subLine = 0;
 		// A wrap-mode change can precede the corresponding width update.
@@ -896,26 +902,33 @@ Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector
 		}
 		const Row row{line, subLine};
 		if (i == sel.Main()) mainRow = row;
-		auto [entry, firstRange] = insertions.try_emplace(row);
-		auto &insertion = entry->second;
-		if (!firstRange) insertion.useRangeStart = false;
+		auto &insertion = insertions[row];
+		// Several collapsed islands can land on a row with no remaining
+		// span. Use an actual caret at the leading visual edge, never the
+		// old rectangle column, which may now point into unselected text.
+		if (realCaret && !insertion.hadSelection) {
+			if (!insertion.useRangeStart || leadingEdge(TextXFromPosition(start), TextXFromPosition(insertion.position)))
+				insertion.position = start;
+			insertion.useRangeStart = true;
+			continue;
+		}
+		if (!range.Empty() && !insertion.hadSelection) insertion.useRangeStart = false;
 		insertion.hadSelection |= !range.Empty();
-		if (inspectEdge) {
-			// A prefix edit can shift this span across a soft wrap. The
-			// original logical start still owns the insertion in plain LTR.
-			if (firstRange && !layout->paragraph && !layout->requiresParagraph && !BidirectionalR2L() &&
-				!range.anchor.VirtualSpace() && !range.caret.VirtualSpace() &&
-				range.End().Position() <= pdoc->LineEnd(line)) {
-				insertion.position = range.Start();
+		if (range.Length()) {
+			// A replacement may wrap the span or insert a newline inside
+			// it. Its mapped start still owns the insertion in plain LTR.
+			if (!layout->paragraph && !layout->requiresParagraph && !BidirectionalR2L() && !start.VirtualSpace()) {
+				// A deleted newline can join several shifted spans in either drag order.
+				if (!insertion.useRangeStart || start < insertion.position)
+					insertion.position = start;
 				insertion.useRangeStart = true;
-			} else if (range.Length() && layout->paragraph && subLine >= 0 && subLine < layout->lines) {
+			} else if (layout->paragraph && subLine >= 0 && subLine < layout->lines) {
 				const auto edge = ParagraphSelectionEdge(*layout->paragraph,
 					static_cast<size_t>(range.Start().Position() - lineStart),
 					static_cast<size_t>(range.End().Position() - lineStart), static_cast<size_t>(subLine), BidirectionalR2L());
 				if (edge) {
 					const TextPositionX selectedX = EditView::CaptureTextX(*this, vs, edge->x);
-					if (!insertion.selectedEdge || (BidirectionalR2L() ? selectedX.offset > insertion.selectedEdge->offset :
-						selectedX.offset < insertion.selectedEdge->offset)) {
+					if (!insertion.selectedEdge || leadingEdge(selectedX, *insertion.selectedEdge)) {
 						insertion.position = SelectionPosition(lineStart + static_cast<Sci::Position>(edge->caret.position));
 						insertion.position.SetTrailingEdge(edge->caret.trailing);
 						insertion.selectedEdge = selectedX;
@@ -2884,20 +2897,24 @@ bool Editor::CanPaste() {
 void Editor::Clear() {
 	// If multiple selections, don't delete EOLS
 	if (sel.Empty()) {
+		// Bidi islands or wrapped rows may have collapsed onto one caret.
+		// Merge before editing, retaining the original line-end protection.
+		const bool multiple = sel.Count() > 1;
+		if (sel.IsRectangular()) sel.CoalesceRectangularRanges();
 		bool singleVirtual = false;
-		if ((sel.Count() == 1) &&
+		if (!multiple &&
 			!RangeContainsProtected(sel.MainCaret(), sel.MainCaret() + 1) &&
 			sel.RangeMain().Start().VirtualSpace()) {
 			singleVirtual = true;
 		}
-		UndoGroup ug(pdoc, (sel.Count() > 1) || singleVirtual);
+		UndoGroup ug(pdoc, multiple || singleVirtual);
 		for (size_t r=0; r<sel.Count(); r++) {
 			if (!RangeContainsProtected(sel.Range(r).caret.Position(), sel.Range(r).caret.Position() + 1)) {
 				const SelectionPosition start = sel.Range(r).Start();
 				if (start.VirtualSpace()) {
 					sel.Range(r) = SelectionRange(RealizeVirtualSpace(start));
 				}
-				if ((sel.Count() == 1) || !pdoc->IsPositionInLineEnd(sel.Range(r).caret.Position())) {
+				if (!multiple || !pdoc->IsPositionInLineEnd(sel.Range(r).caret.Position())) {
 					pdoc->DelChar(sel.Range(r).caret.Position());
 					sel.Range(r).ClearVirtualSpace();
 				}  // else multiple selection so don't eat line ends
@@ -2987,6 +3004,7 @@ void Editor::DelCharBack(bool allowLineStartDeletion) {
 		allowLineStartDeletion = false;
 	UndoGroup ug(pdoc, (sel.Count() > 1) || !sel.Empty());
 	if (sel.Empty()) {
+		if (sel.IsRectangular()) sel.CoalesceRectangularRanges();
 		for (size_t r=0; r<sel.Count(); r++) {
 			if (!RangeContainsProtected(sel.Range(r).caret.Position() - 1, sel.Range(r).caret.Position())) {
 				if (sel.Range(r).caret.VirtualSpace()) {
@@ -3907,6 +3925,7 @@ void Editor::LineReverse() {
 
 void Editor::Duplicate(bool forLine) {
 	if (sel.Empty()) {
+		if (sel.IsRectangular()) sel.CoalesceRectangularRanges();
 		forLine = true;
 	}
 	UndoGroup ug(pdoc);
@@ -3914,11 +3933,16 @@ void Editor::Duplicate(bool forLine) {
 	if (forLine) {
 		eol = pdoc->EOLString();
 	}
+	Sci::Line lastDuplicated = -1;
 	for (size_t r=0; r<sel.Count(); r++) {
 		SelectionPosition start = sel.Range(r).Start();
 		SelectionPosition end = sel.Range(r).End();
 		if (forLine) {
 			const Sci::Line line = pdoc->SciLineFromPosition(sel.Range(r).caret.Position());
+			// Rectangle ranges follow visual row order. Wrapped rows or
+			// separate bidi carets may share the same physical line.
+			if (sel.IsRectangular() && line == lastDuplicated) continue;
+			lastDuplicated = line;
 			start = SelectionPosition(pdoc->LineStart(line));
 			end = SelectionPosition(pdoc->LineEnd(line));
 		}
@@ -4688,6 +4712,8 @@ int Editor::DelWordOrLine(Message iMessage) {
 	if (!additionalSelectionTyping) {
 		InvalidateWholeSelection();
 		sel.DropAdditionalRanges();
+	} else if (sel.IsRectangular()) {
+		sel.CoalesceRectangularRanges();
 	}
 
 	UndoGroup ug0(pdoc, (sel.Count() > 1) || !leftwards);
@@ -5024,6 +5050,8 @@ void Editor::Indent(bool forwards, bool lineIndent) {
 	if (forwards && !lineIndent && sel.IsRectangular()) {
 		if (pdoc->IsReadOnly() || SelectionContainsProtected()) return;
 		if (PrepareRectangularReplacement() == RectangularReplacement::unavailable) return;
+	} else if (sel.IsRectangular()) {
+		sel.CoalesceRectangularRanges();
 	}
 	// Avoid problems with recalculating rectangular range multiple times by temporarily
 	// treating rectangular selection as multiple stream selection.
@@ -5067,10 +5095,9 @@ void Editor::Indent(bool forwards, bool lineIndent) {
 				} else {
 					const Sci::Position newColumn = std::max<Sci::Position>(0,
 						((column - 1) / pdoc->tabInChars) * pdoc->tabInChars);
-					Sci::Position newPos = caretPosition;
-					while (pdoc->GetColumn(newPos) > newColumn)
-						newPos--;
-					sel.Range(r) = SelectionRange(newPos);
+					// GetColumn rounds positions inside a multibyte character
+					// down. Resolve the tab stop at an actual character boundary.
+					sel.Range(r) = SelectionRange(pdoc->FindColumn(lineCurrentPos, newColumn));
 				}
 			}
 		} else {	// Multiline or LineIndent

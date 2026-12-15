@@ -8699,6 +8699,11 @@ namespace Scintilla::Internal {
 			if (wParam == 0x4e50000a) return ProbeTextStoreDeferred(lParam);
 			if (wParam == 0x4e50000e)
 			{
+				if (lParam == 23) {
+					// Exercise direct overtype without sending physical keystrokes.
+					InsertCharacter("X", Scintilla::CharacterSource::DirectInput);
+					return 1;
+				}
 				if (lParam == 2) return ProbeNativeAdmissions();
 				if (lParam == 3) return ProbeTextStoreGeometry();
 				if (lParam == 4) return ProbeTextStoreOutputs();

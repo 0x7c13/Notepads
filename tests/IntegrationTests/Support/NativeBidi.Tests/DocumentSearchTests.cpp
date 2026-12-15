@@ -783,6 +783,25 @@ size_t CheckDocumentSearchBounds() {
             }
         }
     }
+    // An upward drag can place a higher bidi island between two ranges
+    // that collapse to the same position during a cross-line replacement.
+    for (const bool adjacent : {false, true}) {
+        Selection selection;
+        selection.selType = Selection::SelTypes::rectangle;
+        const SelectionRange right(SelectionPosition(8));
+        const SelectionRange left(SelectionPosition(2));
+        selection.SetSelection(adjacent ? right : left);
+        selection.AddSelectionWithoutTrim(adjacent ? left : right);
+        selection.AddSelectionWithoutTrim(left);
+        selection.RangeMain().caret.SetTrailingEdge(true);
+        selection.AddSelectionWithoutTrim(SelectionRange(SelectionPosition(adjacent ? 0 : 2, 1)));
+        selection.SetMain(2);
+        selection.CoalesceRectangularRanges();
+        require(selection.Count() == 3 && selection.Main() == (adjacent ? 1 : 0) &&
+            selection.RangeMain() == left && selection.RangeMain().caret.TrailingEdge() &&
+            selection.Range(2).caret.VirtualSpace() == 1,
+            "Merge repeated physical carets without losing virtual columns, order or main affinity.");
+    }
     // Exhaust all forward, reversed and collapsed endpoints around
     // adjacent hits. Compare with individual Scintilla notifications.
     for (const auto inserted : {0, 1, 4}) {
@@ -1266,6 +1285,25 @@ size_t CheckDocumentSearchBounds() {
                 "A split near the end of a long line must restore every interior boundary.");
         document.Redo();
         joined();
+    }
+    for (const auto &middle : {std::string("x"), std::string("x\ny"), std::string(4096, 'x') + "\ny"}) {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        document.InsertString(0, "a\r" + middle + "\n" + std::string(4096, 'b'));
+        const auto verifyJoined = [&] {
+            require(document.LinesTotal() == 2 && document.LineStart(1) == 3 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 3 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf32) == 3 &&
+                document.CountUTF16(document.LineStart(1), document.Length()) == 4096,
+                "Joining CR and LF by deletion must move the indexed line start past both bytes.");
+        };
+        document.DeleteChars(2, static_cast<Sci::Position>(middle.size()));
+        verifyJoined();
+        document.Undo();
+        require(document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 2, "Undo separates CR and LF.");
+        document.Redo();
+        verifyJoined();
     }
     for (const auto ending : {"\r"sv, "\r\n"sv, "\n"sv}) {
         Document document(DocumentOption::StylesNone);
