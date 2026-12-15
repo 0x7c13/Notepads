@@ -36,6 +36,7 @@ internal static class WorkspaceCommandFeatureTests
     internal static async Task RunAsync(StringBuilder log)
     {
         await TabCloseSelectionTests.RunAsync(log);
+        await VerifyOpenDuringBlankTabTransferAsync(log);
         await DocumentTitleFeatureTests.RunAsync(log);
         await IndentationFeatureTests.RunAsync(log);
         await EditorToolsFeatureTests.RunAsync(log);
@@ -211,6 +212,35 @@ internal static class WorkspaceCommandFeatureTests
         log.AppendLine("PASS: WorkspaceCommands.Pending — themed accessible skeleton, RTL alignment, failure and animation cleanup.");
 
         bool Enabled(string name) => ((Control)page.TestFeatureControl(name)).IsEnabled;
+    }
+
+    private static async Task VerifyOpenDuringBlankTabTransferAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var core = (NotepadsCore)host.Core;
+        var tab = core.GetSelectedTab();
+        Check(core.GetTabCount() == 1 && Editor(tab).IsDocumentEmpty && !Editor(tab).IsModified && Editor(tab).EditingFile == null,
+            "A lone blank tab would normally be replaced when opening a file.");
+        var operation = Guid.NewGuid();
+        var closing = false;
+        void OnClosing(object sender, WorkspaceTab candidate) => closing |= candidate == tab;
+        core.TabClosing += OnClosing;
+        try
+        {
+            var admission = core.TestBeginTabTransfer(operation, tab);
+            Check(!admission.Cancel && core.TestTabTransferOperation(tab) == operation, "The blank tab must own the drag reservation.");
+            var opened = await NotepadsWorkspaceTests.DocumentFeatureAssertions.OpenAsync(host, "during-drag.txt", Encoding.UTF8.GetBytes("opened"));
+            Check(!closing && core.ContainsTab(tab) && ReferenceEquals(core.GetSelectedReadyEditor(), opened) && core.GetTabCount() == 2,
+                "Opening a file must not request closure of a blank tab reserved for transfer.");
+        }
+        finally
+        {
+            core.TabClosing -= OnClosing;
+            core.TestEndTabTransfer(operation, tab);
+        }
+        await UntilAsync(() => core.TestTabTransferOperation(tab) == null, "Cancelling the drag must release the reservation.");
+        Check(core.ContainsTab(tab), "Cancelling the drag must retain the source tab.");
+        log.AppendLine("PASS: WorkspaceCommands.Open preserves a blank tab during transfer.");
     }
 
     private static async Task VerifyUnverifiedMoveAsync(FeatureTestHost host)
