@@ -3318,10 +3318,18 @@ public static class LifecycleContractFiles {
     }
     $checks.Add('Atomic lifecycle command replacement retries transient reader locks')
     [LifecycleContractFiles]::Failures = 1
+    [LifecycleContractFiles]::Code = 1175
+    [LifecycleContractFiles]::Moves = 0
+    Send-Command $identity reuse-window
+    if ([IO.File]::ReadAllText($command) -ne '2:reuse-window' -or [LifecycleContractFiles]::Moves -ne 2) {
+        throw 'ReplaceFile could not republish a staged command after a transient removal failure.'
+    }
+    $checks.Add('Lifecycle command replacement retries ERROR_UNABLE_TO_REMOVE_REPLACED')
+    [LifecycleContractFiles]::Failures = 1
     [LifecycleContractFiles]::Code = 5
     [LifecycleContractFiles]::Moves = 0
     Expect-Rejection 'Non-sharing command I/O error' '*Command publication rejected*' { Send-Command $identity exit }
-    if ([IO.File]::ReadAllText($command) -ne '1:new-window' -or [LifecycleContractFiles]::Moves -ne 1) {
+    if ([IO.File]::ReadAllText($command) -ne '2:reuse-window' -or [LifecycleContractFiles]::Moves -ne 1) {
         throw 'A non-sharing publication error was retried or changed the previous command.'
     }
 

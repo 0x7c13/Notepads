@@ -102,8 +102,12 @@ function Send-Command($Identity, [string] $Command, [hashtable] $PublicationStat
             }
             catch [IO.IOException] {
                 # The observer may briefly hold the previous command for reading.
-                # Retry only sharing/lock violations while the staged file is still unmoved.
-                if (![IO.File]::Exists($tmpPath) -or ($_.Exception.GetBaseException().HResult -band 0xffff) -notin @(32, 33) -or $watch.Elapsed.TotalSeconds -gt 5) { throw }
+                # ReplaceFile can also report ERROR_UNABLE_TO_REMOVE_REPLACED
+                # when the previous command is still open. Retry only while both
+                # files remain in place in that case. Never retry access denied.
+                $code = $_.Exception.GetBaseException().HResult -band 0xffff
+                if ($watch.Elapsed.TotalSeconds -gt 5 -or ![IO.File]::Exists($tmpPath) -or
+                    ($code -notin @(32, 33) -and !($code -eq 1175 -and [IO.File]::Exists($path)))) { throw }
                 Start-Sleep -Milliseconds 25
             }
         }
