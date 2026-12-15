@@ -77,6 +77,7 @@ internal static class ClipboardContractTests
             log.AppendLine("PASS: clipboard/smart-copy trims blank lines and trailing whitespace while retaining indentation.");
 
             VerifyRejectedCut(editor, log);
+            await VerifyWholeLineWithNullAsync(host, log);
             await VerifyCutAdmissionAsync(host, log);
             await VerifyRejectedSmartCopyAsync(host, log);
         }
@@ -103,6 +104,29 @@ internal static class ClipboardContractTests
             TestClipboard.Reset();
             ApplicationPreferences.IsSmartCopyEnabled = smartCopy;
         }
+    }
+
+    private static async Task VerifyWholeLineWithNullAsync(FeatureTestHost host, StringBuilder log)
+    {
+        TestClipboard.Reset();
+        const string line = "A\0Ω😀\0tail";
+        const string expected = "A Ω😀 tail\r\n";
+        var editor = await OpenAsync(host, "clipboard-nul.txt", [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes(line + "\r\nnext")]);
+        var core = editor.TestNativeCore;
+        core.SetTextSelectionPosition(1, 1);
+        editor.CopyTextToWindowsClipboard(null);
+        Check(await TestClipboard.GetContent().GetTextAsync() == expected,
+            "Whole-line Copy must replace embedded NULs with spaces and retain the Unicode suffix.");
+        Selection(editor, 1, 1, "Whole-line Copy must preserve the caret around NULs");
+        Check(editor.GetText() == line + "\rnext" && !editor.IsModified, "Copy must preserve the original NULs.");
+
+        TestClipboard.Reset();
+        editor.CutSelectedTextToWindowsClipboard(null);
+        Check(await TestClipboard.GetContent().GetTextAsync() == expected && editor.GetText() == "next" && editor.IsModified,
+            "Whole-line Cut must publish the same complete text as Copy before deleting the line.");
+        core.Undo();
+        Check(editor.GetText() == line + "\rnext" && !editor.IsModified, "Undo must restore the original NULs and save point.");
+        log.AppendLine("PASS: clipboard/whole-line Copy and Cut retain text after embedded NULs, with lossless undo.");
     }
 
     private static void VerifyRejectedCut(TextEditor editor, StringBuilder log)

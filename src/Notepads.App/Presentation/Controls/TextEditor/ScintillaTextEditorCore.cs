@@ -906,7 +906,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
             end = Native.PositionFromLine(line + 1);
             if (end < 0) end = Native.Length;
             selectionChanges = true;
-            return Native.GetLine(line);
+            // Match Scintilla's selected-text policy so NUL-terminated clipboard readers keep the suffix.
+            return Native.GetLine(line).Replace('\0', ' ');
         }
         var text = GetSelectedText();
         if (!smartCopy || Native.SelectionIsRectangle || Native.Selections != 1 || string.IsNullOrWhiteSpace(text)) return text;
