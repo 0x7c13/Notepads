@@ -21,10 +21,11 @@ public sealed class TestFileSavePicker
     public string SuggestedFileName { get; set; }
     public IDictionary<string, IList<string>> FileTypeChoices { get; } = new Dictionary<string, IList<string>>();
     internal static Queue<StorageFile> Results { get; } = new();
+    internal static Task<StorageFile> PendingResult { get; set; }
     internal static TestFileSavePicker LastCreated { get; private set; }
     public TestFileSavePicker() => LastCreated = this;
-    public Task<StorageFile> PickSaveFileAsync() => Results.Count == 0
+    public Task<StorageFile> PickSaveFileAsync() => PendingResult ?? (Results.Count == 0
         ? throw new InvalidOperationException("Save picker was invoked without an explicit test result.")
-        : Task.FromResult(Results.Dequeue());
-    internal static void Reset() { Results.Clear(); LastCreated = null; }
+        : Task.FromResult(Results.Dequeue()));
+    internal static void Reset() { Results.Clear(); LastCreated = null; PendingResult = null; }
 }

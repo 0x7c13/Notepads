@@ -40,6 +40,8 @@ public sealed partial class TextEditorCore
         string text;
         if (HasSelection)
         {
+            // The bounding span of a visual rectangle can contain unselected text.
+            if (Native.SelectionIsRectangle && Native.Selections != 1) return string.Empty;
             var start = Native.SelectionStart;
             var end = Native.SelectionEnd;
             if (end - start > SearchPatternLimit) return string.Empty;
@@ -201,6 +203,7 @@ public sealed partial class TextEditorCore
         internal long? PublishedVersion { get; set; }
         internal ulong? SelectionBeforeEdit { get; set; }
         internal ulong SelectionAfterEdit { get; set; }
+        internal ulong? SelectionAfterPositioning { get; set; }
         internal (ulong Before, ulong After)? EmptyMatchAdvance { get; set; }
         internal bool RegexActive { get; set; }
         internal DeferredUndo Undo { get; set; }
@@ -234,11 +237,31 @@ public sealed partial class TextEditorCore
     internal (ulong Attachment, long Version, ulong Selection) SearchOrigin =>
         (_view.DocumentAttachmentGeneration, ContentVersion, Native.SelectionRevision);
     internal bool HasDocumentReplacement => _replacement is { CanLeaveView: true, Undo: null } && HasPendingReplacement;
-    internal bool HasReplacementFollowUp => _replacement is { All: false, PublishedVersion: not null };
+    // The native write releases its lease before the managed continuation
+    // positions the caret. Undo already owns real history at this point, but
+    // a new search must not cancel the move or reuse the pre-edit origin.
+    private bool AwaitingRegexCaret => _replacement is
+        { All: false, Literal: false, WriteStarted: true, SelectionAfterPositioning: null,
+            Cancellation.IsCancellationRequested: false } command &&
+        (command.Version != ContentVersion || command.PublishedVersion != null);
+
+    internal bool HasUnsettledReplacement => HasPendingReplacement || AwaitingRegexCaret;
+    internal bool HasReplacementFollowUp => _replacement is { All: false, SelectionAfterPositioning: not null };
+
+    internal bool KeepReplacementOnViewExit() => KeepPublishedRegexCaret() || HasDocumentReplacement;
+
+    internal bool KeepPublishedRegexCaret()
+    {
+        if (!AwaitingRegexCaret) return false;
+        // The write already happened. Finish its caret and empty-match
+        // bookkeeping without starting a search after dismissal.
+        _replacement.SkipFollowUp = true;
+        return true;
+    }
 
     internal void SkipReplacementFollowUp()
     {
-        if (HasPendingReplacement) _replacement.SkipFollowUp = true;
+        if (HasUnsettledReplacement) _replacement.SkipFollowUp = true;
     }
 
     internal Func<bool> CaptureNavigationAfterReplacement()
@@ -246,6 +269,8 @@ public sealed partial class TextEditorCore
         var command = _replacement;
         var undo = command.Undo;
         var waitingForUndo = undo is { AppliedVersion: null };
+        var waitingForCaret = AwaitingRegexCaret;
+        var version = ContentVersion;
         var selection = Native.SelectionRevision;
         var admitted = CaptureSearchAdmission();
         command.SkipFollowUp = true;
@@ -257,12 +282,19 @@ public sealed partial class TextEditorCore
                 return undo.AppliedVersion == ContentVersion && (waitingForUndo
                     ? selection == undo.SelectionBeforeUndo && undo.SelectionAfterUndo == Native.SelectionRevision
                     : selection == Native.SelectionRevision);
+            // A user move or edit before F3 can invalidate the automatic
+            // positioning. In that case only the origin at F3 is authoritative.
+            if (waitingForCaret && command.SelectionAfterPositioning == null)
+                return version == ContentVersion && selection == Native.SelectionRevision;
             if (ContentVersion != (command.PublishedVersion ?? command.Version)) return false;
             // A second zero-width Replace can first select a match in the
             // opposite direction. Only that verified transition is internal.
             var expected = command.EmptyMatchAdvance is { } move && selection == move.Before ? move.After : selection;
-            return command.PublishedVersion == null ? expected == Native.SelectionRevision :
-                expected == command.SelectionBeforeEdit && command.SelectionAfterEdit == Native.SelectionRevision;
+            if (command.PublishedVersion == null) return expected == Native.SelectionRevision;
+            // Navigation requested after publication observed the native
+            // selection, not the selection from before the edit.
+            return expected == (waitingForCaret ? command.SelectionAfterEdit : command.SelectionBeforeEdit) &&
+                (command.SelectionAfterPositioning ?? command.SelectionAfterEdit) == Native.SelectionRevision;
         };
     }
 
@@ -312,8 +344,11 @@ public sealed partial class TextEditorCore
             CaptureDocumentAdmission = captureDocumentAdmission
         };
 
-    internal Task<bool> PendingReplacement => HasPendingReplacement
-        ? (_replacement.Completion ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task : null;
+    private Task<bool> ReplacementCompletion =>
+        (_replacement.Completion ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+
+    internal Task<bool> PendingReplacement => HasPendingReplacement ? ReplacementCompletion : null;
+    internal Task<bool> UnsettledReplacement => HasUnsettledReplacement ? ReplacementCompletion : null;
 
     internal void EndReplacement(Replacement command, EditorSearchStatus status)
     {
@@ -461,7 +496,7 @@ public sealed partial class TextEditorCore
             Native.ScrollCaret();
         }
 
-        if (!_disposed) command.SelectionAfterEdit = Native.SelectionRevision;
+        if (!_disposed) command.SelectionAfterPositioning = Native.SelectionRevision;
         if (!command.SkipFollowUp && !command.SaveRequested && !_disposed && !cancellationToken.IsCancellationRequested)
         {
             try

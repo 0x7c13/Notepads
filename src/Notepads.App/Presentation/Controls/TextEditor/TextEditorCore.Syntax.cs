@@ -100,6 +100,8 @@ public sealed partial class TextEditorCore
     private Task RunNativeLexerOperationAsync(Func<Task> start) =>
         RunNativeLexerOperationAsync(async () => { await start(); return default; }, replacement: null);
 
+    partial void BeforeRegexCaretPublication(ref Task wait);
+
     private async Task<EditorSearchResult> RunNativeLexerOperationAsync(Func<Task<EditorSearchResult>> start, Replacement replacement)
     {
         ++_nativeLexerOperations; // Admit before the native factory can publish callbacks.
@@ -107,6 +109,12 @@ public sealed partial class TextEditorCore
         try
         {
             var result = await start();
+            if (replacement is { All: false, Literal: false } && result.Status == EditorSearchStatus.Found)
+            {
+                Task wait = null;
+                BeforeRegexCaretPublication(ref wait);
+                if (wait != null) await wait;
+            }
             if (replacement != null) RecordNativePublication(replacement, result);
             return result;
         }

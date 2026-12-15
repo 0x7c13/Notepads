@@ -53,6 +53,13 @@ internal static partial class SaveCloseRaceTests
         await RunCaseAsync("Picked version / unexpected provider cancellation", () => UnexpectedPickedCancellationAsync(log));
         await RunCaseAsync("Opening a file / active placeholder save", () => ActivePlaceholderSaveAsync(log));
         await RunCaseAsync("Replace All during tab changes", () => ReplacementTabTransitionsAsync(log));
+        await RunCaseAsync("Regex commit before caret positioning", () => RegexCaretPublicationAsync(log));
+        await RunCaseAsync("Background replacement without saving", () => BackgroundReplacementFailureAsync(log));
+        await RunCaseAsync("Draft picker before close", () => DraftReplacementPickerAsync(log));
+        foreach (var action in new[] { "close", "close-first", "close-other", "read-failed", "write-failed", "provider-cancel", "retry", "retry-all", "open" })
+            await RunCaseAsync("Draft replacement / " + action, () => DraftSaveTransitionAsync(log, action));
+        await RunCaseAsync("Explicit retry after a replacement save fails", () => RetryReplacementSaveAsync(log));
+        await RunCaseAsync("Single save failure notifications", () => SingleSaveWarningsAsync(log));
         await RunCaseAsync("Single replacement during tab changes", () => SingleReplacementTabTransitionsAsync(log));
         await RunCaseAsync("Save All during single replacement", () => SaveAllReplacementAsync(log));
         await RunCaseAsync("Save All after publication", () => SaveAllPublishedReplacementAsync(log));
@@ -190,6 +197,9 @@ internal static partial class SaveCloseRaceTests
             Check(!host.Page.IsEnabled, "A tab close takes page ownership away from unrelated save dialogs.");
             release.SetResult();
             await CancelInterruptedCloseAsync(save, close);
+            if (!saveAll)
+                Check(host.Page.TestStatusToast?.Content is string warning && warning.Contains(secondFile.Name),
+                    "Once the unrelated close ends, the in-place failure identifies the affected file.");
             Check(host.Page.IsEnabled && first.IsModified && second.IsModified &&
                 host.Core.GetTab(first) != null && host.Core.GetTab(second) != null,
                 "Cancel keeps both drafts and Save All does not continue prompting while another close owns the page.");

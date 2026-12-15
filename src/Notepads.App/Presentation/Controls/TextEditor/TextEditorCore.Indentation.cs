@@ -126,7 +126,7 @@ public sealed partial class TextEditorCore
 
     private void ChangeIndentation(bool remove)
     {
-        if (!CanEdit) return;
+        if (!CanEditFromKeyboard()) return;
         var startLine = Native.LineFromPosition(Native.SelectionStart);
         var endLine = Native.LineFromPosition(Native.SelectionEnd);
         var indentation = GetEffectiveIndentation();
@@ -157,7 +157,7 @@ public sealed partial class TextEditorCore
     // indentation unit stop; anywhere else it deletes as usual.
     private void DeleteBackWithUnindent()
     {
-        if (!CanEdit) return;
+        if (!CanEditFromKeyboard()) return;
         var caret = Native.CurrentPos;
         var line = Native.LineFromPosition(caret);
         var column = Native.GetLineIndentation(line);
@@ -173,6 +173,7 @@ public sealed partial class TextEditorCore
 
     private void EnterWithAutoIndentation()
     {
+        if (!CanEditFromKeyboard()) return;
         var start = Native.SelectionStart;
         var line = Native.LineFromPosition(start);
         var lineStart = Native.PositionFromLine(line);

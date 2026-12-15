@@ -1750,6 +1750,11 @@ internal static partial class BidiTests
             Check(native.Selections == (twoRows ? 4 : 2), "One visual rectangle exposes the separate logical islands on each row");
             Equal(twoRows ? "bc ג\rbc ג\r" : "bc ג\r", core.GetSelectedText(),
                 "Rectangle copy groups visual rows and excludes the unselected aleph/bet");
+            Equal(string.Empty, core.GetSearchString(), "Find must not include the gap between selected islands");
+            core.TestMoveWords(true);
+            core.TestMoveWords(false);
+            Equal(text, core.GetText(), "Word movement must not move unselected characters between islands");
+            Check(!core.CanUndo && native.Selections == (twoRows ? 4 : 2), "Keep the rectangle and undo history intact");
             native.Clear();
             Equal(twoRows ? "aאב def\raאב def" : "aאב def", core.GetText(),
                 "Rectangle deletion never removes unselected characters between logical islands");

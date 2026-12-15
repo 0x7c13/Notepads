@@ -15,6 +15,8 @@ namespace Notepads.Presentation.Controls.TextEditor;
 public sealed partial class TextEditor
 {
     internal bool HasPendingLineTransformation => TextEditorCore.HasCurrentLineTransformation;
+    private TaskCompletionSource _lineTransformationFinished;
+    internal Task PendingLineTransformation => HasPendingLineTransformation ? _lineTransformationFinished?.Task : null;
 
     internal async Task TransformSelectedLinesAsync(SelectedLineOperation operation)
     {
@@ -22,6 +24,7 @@ public sealed partial class TextEditor
         // A replacement may be queued before its native read lease starts.
         if (!CanExecuteSourceCommand || !CanChangeIndentation || ReplacementBusy() ||
             !TextEditorCore.TryBeginLineTransformation(request)) return;
+        _lineTransformationFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             await RunDocumentOperationAsync(async cancellation =>
@@ -37,6 +40,11 @@ public sealed partial class TextEditor
             LoggingService.LogError($"[{nameof(TextEditor)}] Line operation failed: {error.Message}");
             if (CanExecuteSourceCommand) NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_OperationFailed"), 3000);
         }
-        finally { TextEditorCore.EndLineTransformation(); }
+        finally
+        {
+            TextEditorCore.EndLineTransformation();
+            _lineTransformationFinished.SetResult();
+            _lineTransformationFinished = null;
+        }
     }
 }

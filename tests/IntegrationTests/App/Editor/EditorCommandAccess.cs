@@ -16,7 +16,7 @@ public sealed partial class TextEditorCore
     partial void TraceSearchStage(string stage) => SearchStageObserver?.Invoke(stage);
 
     internal bool TestHandleCoreCommand(Windows.System.VirtualKey key, Windows.System.VirtualKeyModifiers modifiers) =>
-        _keyboardCommandHandler.Handle(key, modifiers);
+        HandleEditorCommand(key, modifiers);
     internal void TestIndentation(bool remove) => ChangeIndentation(remove);
     internal void TestDeleteBack() => DeleteBackWithUnindent();
     internal void TestJoinLines() => JoinText();

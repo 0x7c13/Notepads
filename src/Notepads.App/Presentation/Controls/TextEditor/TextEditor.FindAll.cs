@@ -152,7 +152,7 @@ public sealed partial class TextEditor
         if (_markdownSearchContext != null && !SameSearchContext(context, _markdownSearchContext))
         {
             ClearMarkdownSearch();
-            if (TextEditorCore.HasPendingReplacement)
+            if (TextEditorCore.HasUnsettledReplacement)
             {
                 ++_deferredNavigation;
                 TextEditorCore.SkipReplacementFollowUp();

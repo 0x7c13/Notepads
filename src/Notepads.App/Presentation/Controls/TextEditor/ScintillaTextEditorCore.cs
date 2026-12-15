@@ -934,7 +934,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private void OnCoreUnloaded(object sender, RoutedEventArgs e)
     {
         _loadGeneration++;
-        if (!HasDocumentReplacement) _replacement?.Cancellation.Cancel();
+        if (!KeepReplacementOnViewExit()) _replacement?.Cancellation.Cancel();
     }
 
     private async Task PastePlainTextFromWindowsClipboardAsync(TextControlPasteEventArgs args, Func<bool> canExecute)
@@ -995,7 +995,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         // cases, including its queue for keys received during a lock.
         if (args.Key is VirtualKey.Back or VirtualKey.Tab or VirtualKey.Enter
             && (_view.IsComposing || _view.HasTextStoreLock)) return;
-        if (_keyboardCommandHandler.Handle(args)) args.Handled = true;
+        if (HandleEditorCommand(args.Key, KeyboardCommandHandler.GetCurrentModifiers())) args.Handled = true;
     }
 
     private void OnPointerWheelChanged(object sender, PointerRoutedEventArgs args)

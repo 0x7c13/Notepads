@@ -51,9 +51,9 @@ public sealed partial class NotepadsMainPage
         {
             foreach (var tab in NotepadsCore.GetTabs())
             {
-                if (tab.ReadyEditor is not TextEditor { PendingReplacement: { } edit }) continue;
-                pending = edit;
-                break;
+                if (tab.ReadyEditor is not TextEditor editor) continue;
+                pending = editor.PendingEditBeforeClose;
+                if (pending != null) break;
             }
         }
         return _pendingCloseWrite = pending?.WaitAsync(_activationLifetime.Token);
@@ -153,7 +153,7 @@ public sealed partial class NotepadsMainPage
                         NotepadsCore.IsClosing = false;
                         if (pausedRestoration) SessionController.ResumeRestoration();
                         else NotepadsCore.ResumeEditorPresentation();
-                        FlushReplacementFailures();
+                        FlushDeferredSaveFailures();
                         if (NotepadsCore.GetTabCount() == 0) await CreateNewTextEditorAsync(onlyIfEmpty: true);
                         if (!_viewClosed && !_isAppClosing && !_isLastTabCloseInProgress &&
                             ReferenceEquals(_windowCloseDecision, closeDecision))
@@ -510,7 +510,7 @@ public sealed partial class NotepadsMainPage
                 IsEnabled = _enabledBeforeCloseDecisions;
                 NotepadsCore.IsClosePresentationPaused = false;
                 NotepadsCore.ResumeEditorPresentation();
-                FlushReplacementFailures();
+                FlushDeferredSaveFailures();
             }
         }
         finally

@@ -113,7 +113,7 @@ public sealed partial class TextEditor
         // only and may queue behind the edit without canceling its search.
         if ((expectedFile != null || EditingFile != null) && ReplacementBusy())
             return Task.FromCanceled(new CancellationToken(canceled: true));
-        if (!HasPendingReplacement) CancelSearch();
+        if (!TextEditorCore.HasUnsettledReplacement) CancelSearch();
         return _documentOperations.RunAsync(async cancellation =>
         {
             var file = EditingFile;

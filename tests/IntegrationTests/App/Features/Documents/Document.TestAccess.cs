@@ -131,6 +131,8 @@ namespace Notepads.Presentation.Controls.TextEditor
     {
         internal Func<Task> TestBeforeLineCommit;
         partial void BeforeLineTransformationCommit(ref Task wait) => wait = TestBeforeLineCommit?.Invoke();
+        internal Func<Task> TestBeforeRegexCaret;
+        partial void BeforeRegexCaretPublication(ref Task wait) => wait = TestBeforeRegexCaret?.Invoke();
     }
 
     public sealed partial class TextEditor
@@ -178,6 +180,8 @@ namespace Notepads.Presentation.Views.MainPage
         internal Workspace.TextEditorTransfer TestCaptureTransfer(ITextEditor editor) => new(editor, _context);
         internal Task<Features.Sessions.Recovery.SessionRecoveryPlan> TestDiscoverRecoveryAsync() => _context.Sessions.DiscoverRecoveryAsync();
         internal Action<StorageFile> TestPickedVersionCaptured;
+        internal Action TestSaveDeferredByClose;
+        partial void OnSaveDeferredByClose() => TestSaveDeferredByClose?.Invoke();
         partial void OnPickedVersionCaptured(StorageFile file) => TestPickedVersionCaptured?.Invoke(file);
         internal Action TestSaveBatchCaptured;
         partial void OnSaveBatchCaptured() => TestSaveBatchCaptured?.Invoke();

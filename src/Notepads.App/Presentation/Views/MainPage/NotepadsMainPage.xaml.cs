@@ -736,7 +736,7 @@ public sealed partial class NotepadsMainPage : Page
         {
             SetupStatusBar(textEditor);
         }
-        // A successful tab must not overwrite a warning from this Save All.
+        // A local commit can succeed despite a failed edit or pending cloud sync.
         if (_saveFailures?.Message is { } warning &&
             StatusNotification is { IsOpen: true, Content: string current } && current == warning) return;
         NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileSaved"), 1500);

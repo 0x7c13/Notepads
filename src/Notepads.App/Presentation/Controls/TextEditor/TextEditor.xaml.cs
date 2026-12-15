@@ -472,7 +472,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         _sourcePresentationEpoch++;
         // Only signal here. The search continuation owns Find All cleanup
         // and must not update XAML inside the input gate property callback.
-        if (!leavingView || !TextEditorCore.HasDocumentReplacement) _searchCancellation?.Cancel();
+        if (!leavingView || !TextEditorCore.KeepReplacementOnViewExit()) _searchCancellation?.Cancel();
     }
 
     internal bool SetCachedPresentationVisible(bool visible)
@@ -941,7 +941,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             return true;
         }
         if (!CanExecuteSourceCommand) return false;
-        CancelSearch();
+        CancelSearch(dismissing: true);
         if (FindAllPanel?.Visibility == Visibility.Visible || FindAndReplacePlaceholder?.IsOpen == true)
         {
             HideFindAndReplaceControl();
@@ -1073,7 +1073,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     public void HideFindAndReplaceControl()
     {
         ClearMarkdownSearch();
-        CancelSearch();
+        CancelSearch(dismissing: true);
         ClearFindAllResults();
         FindAndReplacePlaceholder?.Dismiss();
     }
@@ -1145,9 +1145,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     private void FindAndReplacePlaceholder_Closed(object sender, InAppNotificationClosedEventArgs e)
     {
-        ClearMarkdownSearch();
-        CancelSearch();
-        ClearFindAllResults();
+        // HideFindAndReplaceControl already retired the search synchronously.
+        // The closing animation can outlive a new F3 or Replace request.
         // UnloadObject may have already cleared the lazy XAML field.
         ((InAppNotification)sender).Visibility = Visibility.Collapsed;
     }

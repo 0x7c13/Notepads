@@ -24,27 +24,29 @@ public sealed partial class TextEditor
     private long _deferredNavigation;
     private SearchContext _markdownSearchContext;
 
-    // Save All can open another tab's picker before the result is ready.
-    // Share one report across overlapping batches, scoped to this edit only.
+    // Saving can outlive the search UI. Share a single result message for
+    // this edit, even when Ctrl+S and Save All overlap.
     internal sealed class ReplacementReport
     {
         internal int Batches;
-        internal string FailureMessage;
+        internal string Message;
+        internal bool Failed;
         internal bool Reported;
         internal Action<string> Notify;
     }
 
     private ReplacementReport _replacementReport;
 
-    internal ReplacementReport ObserveBatchReplacement(Action<string> notify)
+    internal ReplacementReport ObserveReplacementForSave(Action<string> notify, bool batch)
     {
         if (_replacementReport is not { } report || !HasPendingReplacement) return null;
         report.Notify = notify;
-        report.Batches++;
+        // Only Save All defers hidden failures until its last batch finishes.
+        if (batch) report.Batches++;
         return report;
     }
 
-    private string ReplacementFailureMessage(string key) =>
+    private string ReplacementMessage(string key) =>
         $"{EditingFileName ?? FileNamePlaceholder} — {_resourceLoader.GetString(key)}";
 
     private static string SearchFailureKey(EditorSearchStatus status) => status switch
@@ -67,10 +69,12 @@ public sealed partial class TextEditor
         TextEditorCore.ClearMarkdownSearchMatch();
     }
 
-    private void CancelSearch()
+    private void CancelSearch() => CancelSearch(dismissing: false);
+
+    private void CancelSearch(bool dismissing)
     {
         _searchRequestVersion++;
-        _searchCancellation?.Cancel();
+        if (!dismissing || !TextEditorCore.KeepPublishedRegexCaret()) _searchCancellation?.Cancel();
         if (_findAllRunning) InvalidateFindAll();
     }
 
@@ -84,13 +88,17 @@ public sealed partial class TextEditor
     // Save and tab closure need the result of the admitted edit, independent
     // of whether the original search UI still owns the presentation.
     internal Task<bool> PendingReplacement => TextEditorCore.PendingReplacement;
-    internal Task<bool> PendingViewReplacement => TextEditorCore.HasDocumentReplacement ? null : PendingReplacement;
+    // A picker switch can hide a queued sort. A modal close also disables
+    // input, which cancels caret placement even after the regex write commits.
+    internal Task PendingEditBeforeSwitch =>
+        TextEditorCore.HasDocumentReplacement ? null : PendingReplacement ?? PendingLineTransformation;
+    internal Task PendingEditBeforeClose => TextEditorCore.UnsettledReplacement ?? PendingLineTransformation;
     internal bool HasPendingReplacement => TextEditorCore.HasPendingReplacement;
     internal bool HasPendingReplacementUndo => TextEditorCore.HasPendingReplacementUndo;
 
     private bool ReplacementBusy()
     {
-        if (!TextEditorCore.HasPendingReplacement) return false;
+        if (!TextEditorCore.HasUnsettledReplacement) return false;
         NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("EditorTools_ReplacementBusy"), 2000);
         return true;
     }
@@ -109,7 +117,7 @@ public sealed partial class TextEditor
                 return false;
             }
         }
-        else if (PendingReplacement is { } edit)
+        else if (TextEditorCore.UnsettledReplacement is { } edit)
         {
             // F3 and Find All supersede only navigation, never an admitted
             // write. Wait outside the coordinator so the write can run.
@@ -193,9 +201,18 @@ public sealed partial class TextEditor
             if (replacement != null)
             {
                 if (ReferenceEquals(report, _replacementReport)) _replacementReport = null;
-                if (report.Notify != null && !_disposed && !cancellation.IsCancellationRequested && version == _searchRequestVersion &&
-                    SearchFailureKey(result.Status) is { } key)
-                    report.FailureMessage = ReplacementFailureMessage(key);
+                if (!_disposed && !cancellation.IsCancellationRequested && version == _searchRequestVersion)
+                {
+                    // A Save All picker can hide this tab. Keep the miss visible
+                    // without treating a successful save of prior edits as failed.
+                    if (report.Notify != null && !replacement.SkipFollowUp && result.Status == EditorSearchStatus.NotFound)
+                        report.Message = ReplacementMessage("FindAndReplace_NotificationMsg_NotFound");
+                    else if (SearchFailureKey(result.Status) is { } key && (report.Notify != null || (all && !admitted())))
+                    {
+                        report.Message = ReplacementMessage(key);
+                        report.Failed = true;
+                    }
+                }
                 TextEditorCore.EndReplacement(replacement, result.Status);
                 // An applied Undo canceled this write, not a newer F3 waiting on it.
                 if (cancellation.IsCancellationRequested && replacement.Undo?.AppliedVersion == null &&
@@ -206,20 +223,24 @@ public sealed partial class TextEditor
                 (allResults == null || result.Status is not (EditorSearchStatus.Found or EditorSearchStatus.NotFound))) InvalidateFindAll();
         }
 
-        if (report?.FailureMessage is { } failure)
+        Task completionWait = null;
+        BeforeSearchResultPresentation(ref completionWait);
+        if (completionWait != null) await completionWait;
+
+        if (report?.Message is { } replacementMessage)
         {
             // A slow write on another tab must not delay feedback on the visible
             // editor. A batch can also finish before the edit if every picker closed.
             if (report.Batches == 0 || admitted())
             {
                 report.Reported = true;
-                report.Notify(failure);
+                if (report.Notify != null) report.Notify(replacementMessage);
+                // Replace All can finish offscreen without a save observer.
+                // Protect its warning from a concurrent save on another tab.
+                else NotificationCenter.Instance.PostSaveWarning(replacementMessage, 5000);
             }
             return false;
         }
-        Task completionWait = null;
-        BeforeSearchResultPresentation(ref completionWait);
-        if (completionWait != null) await completionWait;
         if (!admitted() || cancellation.IsCancellationRequested || version != _searchRequestVersion)
         {
             // A completed Find All still owns its running marker even when the

@@ -310,7 +310,8 @@ public sealed partial class NotepadsCore : INotepadsCore
         var placeholder = GetTabs().Length == 1 && atIndex == -1 && textEditor.EditingFile != null
             ? GetTabs()[0] : null;
         if (placeholder?.ReadyEditor is not ITextEditor empty || empty.EditingFile != null ||
-            empty.IsModified || !empty.IsDocumentEmpty || empty is TextEditor { IsFileSaveActive: true }) placeholder = null;
+            empty.IsModified || !empty.IsDocumentEmpty ||
+            empty is TextEditor editor && (editor.IsFileSaveActive || editor.HasPendingReplacement)) placeholder = null;
         OpenTab(new WorkspaceTab(textEditor), atIndex);
         if (placeholder != null) TabClosing?.Invoke(this, placeholder);
     }

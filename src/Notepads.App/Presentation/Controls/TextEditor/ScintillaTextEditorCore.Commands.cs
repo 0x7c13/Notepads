@@ -29,11 +29,11 @@ public sealed partial class TextEditorCore
             new(VirtualKeyModifiers.Control, VirtualKey.Z, () => Undo()),
             new(VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.Z, () => Redo()),
             new(VirtualKeyModifiers.Control, VirtualKey.C, () => { if (CanSelect) CopyTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
-            new(VirtualKeyModifiers.Control, VirtualKey.X, () => { if (CanEdit) CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
+            new(VirtualKeyModifiers.Control, VirtualKey.X, () => { if (CanEditFromKeyboard()) CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
             new(VirtualKeyModifiers.Control, VirtualKey.V, () => PasteFromKeyboardCommand()),
             new(VirtualKeyModifiers.Shift, VirtualKey.Insert, () => PasteFromKeyboardCommand()),
             new(VirtualKeyModifiers.Control, VirtualKey.Insert, () => { if (CanSelect) CopyTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
-            new(VirtualKeyModifiers.Shift, VirtualKey.Delete, () => { if (CanEdit) CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
+            new(VirtualKeyModifiers.Shift, VirtualKey.Delete, () => { if (CanEditFromKeyboard()) CutSelectedTextToWindowsClipboardRequested?.Invoke(this, EventArgs.Empty); }),
             new(VirtualKeyModifiers.Menu, VirtualKey.Z, () => ToggleWordWrapFromCommand()),
             new(VirtualKeyModifiers.Control, VirtualKey.L, () => SetReadingOrderFromCommand(false)),
             new(VirtualKeyModifiers.Control, VirtualKey.R, () => SetReadingOrderFromCommand(true)),
@@ -45,13 +45,13 @@ public sealed partial class TextEditorCore
             new(VirtualKeyModifiers.Control, VirtualKey.NumberPad0, () => ResetFontSizeToDefault()),
             new(VirtualKeyModifiers.None, VirtualKey.F5, InsertDateTime),
             new(VirtualKeyModifiers.Control, VirtualKey.E, async () => await SearchInWebAsync()),
-            new(VirtualKeyModifiers.Control, VirtualKey.D, () => { if (CanEdit) Native.SelectionDuplicate(); }),
+            new(VirtualKeyModifiers.Control, VirtualKey.D, () => { if (CanEditFromKeyboard()) Native.SelectionDuplicate(); }),
             new(VirtualKeyModifiers.Control, VirtualKey.J, () => JoinText()),
             new(VirtualKeyModifiers.None, VirtualKey.Tab, () => ChangeIndentation(false)),
             new(VirtualKeyModifiers.Shift, VirtualKey.Tab, () => ChangeIndentation(true)),
             new(VirtualKeyModifiers.None, VirtualKey.Back, () => DeleteBackWithUnindent()),
-            new(VirtualKeyModifiers.Menu, VirtualKey.Up, () => { if (CanEdit) Native.MoveSelectedLinesUp(); }),
-            new(VirtualKeyModifiers.Menu, VirtualKey.Down, () => { if (CanEdit) Native.MoveSelectedLinesDown(); }),
+            new(VirtualKeyModifiers.Menu, VirtualKey.Up, () => { if (CanEditFromKeyboard()) Native.MoveSelectedLinesUp(); }),
+            new(VirtualKeyModifiers.Menu, VirtualKey.Down, () => { if (CanEditFromKeyboard()) Native.MoveSelectedLinesDown(); }),
             new(VirtualKeyModifiers.Menu, VirtualKey.Left, () => MoveWords(false)),
             new(VirtualKeyModifiers.Menu, VirtualKey.Right, () => MoveWords(true)),
             new(VirtualKeyModifiers.None, VirtualKey.Enter, () => EnterWithAutoIndentation()),
@@ -59,15 +59,36 @@ public sealed partial class TextEditorCore
         ]);
     }
 
+    private bool HandleEditorCommand(VirtualKey key, VirtualKeyModifiers modifiers)
+    {
+        if (_keyboardCommandHandler.Handle(key, modifiers)) return true;
+        // Ordinary typing and Delete belong to the native editor. Explain
+        // a blocked edit without handling the key or replaying it later.
+        if (_replacement != null && (modifiers is VirtualKeyModifiers.None or VirtualKeyModifiers.Shift) &&
+            (key is VirtualKey.Delete or VirtualKey.Space ||
+             (int)key >= (int)VirtualKey.A && (int)key <= (int)VirtualKey.Z ||
+             (int)key >= (int)VirtualKey.Number0 && (int)key <= (int)VirtualKey.Number9) &&
+            !_view.IsComposing && !_view.HasTextStoreLock)
+            CanEditFromKeyboard();
+        return false;
+    }
+
+    private bool CanEditFromKeyboard()
+    {
+        if (CanEdit) return true;
+        if (CanSelect && (HasPendingReplacement || _replacement is { RegexActive: true }) && Native.ReadOnly)
+            NotificationCenter.Instance.PostNotification(ResourceLoader.GetForCurrentView().GetString("EditorTools_ReplacementBusy"), 2000);
+        return false;
+    }
+
     private void InsertDateTime()
     {
-        if (CanEdit) TypeText(DateTime.Now.ToString(CultureInfo.CurrentCulture));
-        else if (CanSelect && HasPendingReplacement && Native.ReadOnly)
-            NotificationCenter.Instance.PostNotification(ResourceLoader.GetForCurrentView().GetString("EditorTools_ReplacementBusy"), 2000);
+        if (CanEditFromKeyboard()) TypeText(DateTime.Now.ToString(CultureInfo.CurrentCulture));
     }
 
     private void PasteFromKeyboardCommand()
     {
+        if (!CanEditFromKeyboard()) return;
         var work = PastePlainTextFromWindowsClipboardForCommandAsync(CaptureOwnerCommandAdmission?.Invoke());
         ObservePasteCommandTask(work);
     }
@@ -83,7 +104,7 @@ public sealed partial class TextEditorCore
 
     private void JoinText()
     {
-        if (!CanEdit) return;
+        if (!CanEditFromKeyboard()) return;
         var first = Native.LineFromPosition(Native.SelectionStart);
         var last = Native.LineFromPosition(Native.SelectionEnd);
         if (last > first && Native.SelectionEnd == Native.PositionFromLine(last)) last--;
@@ -98,7 +119,9 @@ public sealed partial class TextEditorCore
 
     private void MoveWords(bool right)
     {
-        if (!CanEdit) return;
+        // A rectangle can span disjoint runs even on one bidi line. Its
+        // bounding range includes text the user did not select.
+        if (!CanEditFromKeyboard() || Native.Selections != 1) return;
         var start = Native.SelectionStart;
         var end = Native.SelectionEnd;
         if (start == end)
