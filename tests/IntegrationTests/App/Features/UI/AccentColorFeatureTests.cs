@@ -86,9 +86,13 @@ internal static class AccentColorFeatureTests
 
                 editor.ShowFindAndReplaceControl(false);
                 var find = Named<FindAndReplaceControl>(editor, "FindAndReplaceControl");
-                Named<TextBox>(find, "FindBar").Text = "selection";
+                var query = Named<TextBox>(find, "FindBar");
+                query.Text = "selection";
                 var command = Named<MenuFlyoutItem>(find, "FindAllButton");
-                await UntilAsync(() => command.IsEnabled, "Find All is ready for the accent fixture.");
+                // Wait for the opening focus transfer before submitting. A later change
+                // of focus intentionally cancels automatic selection of the first result.
+                await UntilAsync(() => query.IsLoaded && query.FocusState != FocusState.Unfocused && command.IsEnabled,
+                    "The accent fixture can submit Find All from the focused query.");
                 Invoke(command);
                 var list = Named<ListView>(editor, "FindAllList");
                 await UntilAsync(() => list.ContainerFromIndex(0) is ListViewItem item && item.IsLoaded && item.IsSelected,
