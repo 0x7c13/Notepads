@@ -1678,6 +1678,7 @@ internal static partial class EditorSuite
             }
             await CheckContainerJournalContractsAsync(folder);
             await CheckFaultedJournalRecoveryAsync(folder);
+            await CheckHistoryJournalFailureAsync(folder);
             await CheckJournalFlushFormatAndImportAsync(folder);
         }
         finally
@@ -1719,6 +1720,54 @@ internal static partial class EditorSuite
             using (var checkpoint = editor.AcquireJournalCheckpoint()) await checkpoint.FlushAsync();
             // The retired writer's earlier failure must not fault shutdown.
             await editor.StopJournalAsync();
+        }
+        finally
+        {
+            await editor.StopJournalAsync();
+            GC.KeepAlive(fixture);
+        }
+    }
+
+    private static async Task CheckHistoryJournalFailureAsync(StorageFolder folder)
+    {
+        var fixture = new WinUIEditor.EditorBaseControl();
+        var editor = fixture.Editor;
+        try
+        {
+            // Undo restores a suffix spanning two journal frames, then removes
+            // its disjoint prefix. Only the shifted source is still in bounds.
+            var suffix = new string('x', 65537);
+            editor.PasteText("gap" + suffix);
+            editor.BeginUndoAction();
+            editor.InsertText(0, "prefix");
+            editor.DeleteRange(9, suffix.Length);
+            editor.EndUndoAction();
+            var file = await folder.CreateFileAsync("history-failure.npj");
+            editor.StartJournal(file.Path, 0);
+            editor.ModEventMask = WinUIEditor.ModificationFlags.EventMaskAll;
+            var injected = false;
+            WinUIEditor.ModifiedHandler failWriter = (sender, change) =>
+            {
+                if ((change.ModificationType & (int)WinUIEditor.ModificationFlags.BeforeDelete) != 0)
+                    injected = sender.PrivateLexerCall(0x4e500010, 0) == 1;
+            };
+            editor.Modified += failWriter;
+            try { editor.Undo(); }
+            finally { editor.Modified -= failWriter; }
+            Check(injected && editor.JournalFaulted && editor.DocumentSequence == 1,
+                "A mid-batch writer failure faults recovery without splitting the undo.");
+            Equal("gap" + suffix, editor.GetText(editor.Length + 1), "Undo completes after a history append fails.");
+            var rejected = false;
+            try { using (editor.AcquireJournalCheckpoint()) { } }
+            catch (Exception) { rejected = true; }
+            Check(rejected, "A partial history batch must never become a checkpoint.");
+            var baseline = await folder.CreateFileAsync("history-rebased.npj");
+            await editor.RotateJournalAsync(baseline.Path, editor.DocumentSequence);
+            editor.Redo();
+            Equal("prefixgap", editor.GetText(editor.Length + 1), "Redo survives journal recovery.");
+            using var checkpoint = editor.AcquireJournalCheckpoint();
+            await checkpoint.FlushAsync();
+            Check(!editor.JournalFaulted && checkpoint.CommittedSequence == 2, "Redo commits once after rotation.");
         }
         finally
         {

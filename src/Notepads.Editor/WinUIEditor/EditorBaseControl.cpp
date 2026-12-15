@@ -1121,6 +1121,14 @@ namespace winrt::WinUIEditor::implementation
 	Scintilla::sptr_t EditorBaseControl::PublicWndProc(Scintilla::Message iMessage, Scintilla::uptr_t wParam, Scintilla::sptr_t lParam)
 	{
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+		if (iMessage == Scintilla::Message::PrivateLexerCall && wParam == 0x4e500010)
+		{
+			RequireLiveControl();
+			auto file = ActiveJournalFile();
+			if (!file || file->Faulted()) return 0;
+			file->RecordFailure(HRESULT_FROM_WIN32(ERROR_DISK_FULL));
+			return 1;
+		}
 		if (iMessage == Scintilla::Message::PrivateLexerCall && wParam == 0x4e50000c)
 		{
 			if (lParam == 0)

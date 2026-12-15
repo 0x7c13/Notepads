@@ -448,6 +448,9 @@ namespace WinUIEditor
 		}
 		void AppendRange(Scintilla::Internal::SplitView text, size_t source, size_t start, uint64_t removed, size_t inserted)
 		{
+			// The replay position can differ from the live source after a disjoint edit.
+			if (source > text.length || inserted > text.length - source)
+				winrt::throw_hresult(E_UNEXPECTED);
 			if (removed)
 				Append(JournalFrameKind::Delete, start, removed);
 			while (inserted)
@@ -959,6 +962,9 @@ namespace WinUIEditor
 		}
 		catch (...)
 		{
+			// A failed append can leave the pending range in pre-edit coordinates.
+			// Never retry it against the changed document in FinishHistory.
+			_historyBatch.reset();
 			_file->RecordFailure(winrt::to_hresult());
 			_operation = true;
 		}
