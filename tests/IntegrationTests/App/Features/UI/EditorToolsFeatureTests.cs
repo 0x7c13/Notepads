@@ -34,7 +34,13 @@ internal static class EditorToolsFeatureTests
 {
     internal static async Task RunAsync(StringBuilder log)
     {
-        await AppOperationBoundaryTests.RunAsync(log);
+        // Changing the snapshot option creates a new revision even when restoring
+        // the same Boolean. Restore both keys and the cache after the host exits.
+        var snapshot = SnapshotSettingState.Capture();
+        try { await AppOperationBoundaryTests.RunAsync(log); }
+        finally { snapshot.Restore(); }
+        Check(SnapshotSettingState.Capture().Matches(snapshot),
+            "Editor command tests must preserve the snapshot keys, revision and cached intent.");
         await using var host = await FeatureTestHost.CreateAsync();
         var editor = (TextEditor)host.Core.GetSelectedTab().ReadyEditor;
         var core = editor.TestNativeCore;

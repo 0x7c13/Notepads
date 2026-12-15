@@ -6,6 +6,8 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using Notepads.Features.Preferences;
+using Notepads.Infrastructure.Settings;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Views.MainPage;
 using Notepads.Presentation.Views.Settings;
@@ -17,6 +19,44 @@ using Windows.UI.Xaml.Controls;
 using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
 namespace NotepadsIntegrationTests;
+
+internal readonly record struct SnapshotSettingState(
+    bool HasEnabled, object EnabledValue,
+    bool HasRevision, object RevisionValue,
+    SessionSnapshotSetting Cached)
+{
+    internal static SnapshotSettingState Capture()
+    {
+        var values = ApplicationData.Current.LocalSettings.Values;
+        var hasEnabled = values.TryGetValue(SettingsKey.EditorEnableSessionBackupAndRestoreBool, out var enabled);
+        var hasRevision = values.TryGetValue(SettingsKey.EditorSessionSnapshotRevisionStr, out var revision);
+        return new(hasEnabled, enabled, hasRevision, revision, ApplicationPreferences.CurrentSessionSnapshotSetting);
+    }
+
+    internal static SnapshotSettingState Seed(bool? enabled, Guid? revision)
+    {
+        if (enabled.HasValue) ApplicationSettingsStore.Write(SettingsKey.EditorEnableSessionBackupAndRestoreBool, enabled.Value);
+        else ApplicationSettingsStore.Remove(SettingsKey.EditorEnableSessionBackupAndRestoreBool);
+        if (revision.HasValue) ApplicationSettingsStore.Write(SettingsKey.EditorSessionSnapshotRevisionStr, revision.Value.ToString("N"));
+        else ApplicationSettingsStore.Remove(SettingsKey.EditorSessionSnapshotRevisionStr);
+        ApplicationPreferences.RefreshSessionSnapshotSetting();
+        return Capture();
+    }
+
+    internal void Restore()
+    {
+        if (HasEnabled) ApplicationSettingsStore.Write(SettingsKey.EditorEnableSessionBackupAndRestoreBool, EnabledValue);
+        else ApplicationSettingsStore.Remove(SettingsKey.EditorEnableSessionBackupAndRestoreBool);
+        if (HasRevision) ApplicationSettingsStore.Write(SettingsKey.EditorSessionSnapshotRevisionStr, RevisionValue);
+        else ApplicationSettingsStore.Remove(SettingsKey.EditorSessionSnapshotRevisionStr);
+        ApplicationPreferences.TestRestoreSessionSnapshotSetting(Cached);
+    }
+
+    internal bool Matches(SnapshotSettingState other) =>
+        HasEnabled == other.HasEnabled && Equals(EnabledValue, other.EnabledValue) &&
+        HasRevision == other.HasRevision && Equals(RevisionValue, other.RevisionValue) &&
+        Cached == other.Cached;
+}
 
 internal static class FeatureUI
 {
