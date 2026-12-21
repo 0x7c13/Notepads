@@ -14,6 +14,8 @@ using NotepadsIntegrationTests;
 using Windows.Foundation;
 using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
+using Windows.UI.Xaml.Automation.Peers;
+using Windows.UI.Xaml.Automation.Provider;
 using Windows.UI.Xaml.Controls;
 using WinUIEditor;
 using static NotepadsEditorTests.EditorTestLayout;
@@ -36,6 +38,7 @@ internal static partial class LongLineScrollPerformanceTests
             await CheckVisibleCaretReflowAsync(log);
             await CheckPreviewCaretReflowAsync(log);
             await CheckReplacementPanAsync(log);
+            await CheckLargeAutomationValueAsync(log);
             await CheckLongUtf8HitTestingAsync(log);
             await CheckLongSegmentCollisionsAsync(log);
             await CheckImplicitRestoreRepairsAsync(log, prefix);
@@ -250,6 +253,40 @@ internal static partial class LongLineScrollPerformanceTests
         }
         Window.Current.Content = null;
         log.AppendLine("PASS: literal and regex replacement clamp obsolete pan and preserve a valid one.");
+    }
+
+    private static async Task CheckLargeAutomationValueAsync(StringBuilder log)
+    {
+        using var core = new TextEditorCore { Width = 900, Height = 180, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        core.SetText("tiny");
+        await AfterPaintAsync(view.Editor, () => Window.Current.Content = core);
+        var peer = FrameworkElementAutomationPeer.CreatePeerForElement(view);
+        var cached = (IValueProvider)peer.GetPattern(PatternInterface.Value);
+        Check(cached.Value == "tiny", "Small document Value is complete.");
+        var text = "测" + new string('a', 1024 * 1024 - 3);
+        core.SetText(text);
+        Check(cached.Value == text, "Value includes all UTF-8 bytes at the exact limit.");
+        core.SetText(text + "b");
+        Check(peer.GetPattern(PatternInterface.Value) == null, "Large documents expose ranges instead of an unbounded Value.");
+        var rejected = false;
+        try { _ = cached.Value; }
+        catch (Exception ex) when (ex.HResult == unchecked((int)0x80040204)) { rejected = true; }
+        Check(rejected, "A cached provider must reject an oversize Value after document growth.");
+        view.Editor.SetSel(3, 5);
+        var revision = view.Editor.DocumentRevision;
+        rejected = false;
+        try { cached.SetValue("unexpected"); }
+        catch (Exception ex) when (ex.HResult == unchecked((int)0x80040204)) { rejected = true; }
+        Check(rejected && view.Editor.DocumentRevision == revision && view.Editor.Anchor == 3 && view.Editor.CurrentPos == 5,
+            "An expired Value provider must not select or replace the large document.");
+        var ranges = (ITextProvider)peer.GetPattern(PatternInterface.Text);
+        Check(ranges.DocumentRange.GetText(2) == "测a", "Large document range access preserves Unicode.");
+        core.SetText("restored");
+        Check(((IValueProvider)peer.GetPattern(PatternInterface.Value)).Value == "restored",
+            "Value must return when a document shrinks.");
+        Window.Current.Content = null;
+        log.AppendLine("PASS: large-document UIA Value budget, stale provider and Unicode ranges.");
     }
 
     private static async Task CheckLongSegmentCollisionsAsync(StringBuilder log)

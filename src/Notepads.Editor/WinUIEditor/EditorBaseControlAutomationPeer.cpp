@@ -29,6 +29,11 @@ namespace winrt::WinUIEditor::implementation
 	using IRawElementProviderSimple = DUX::Automation::Provider::IRawElementProviderSimple;
 	using SupportedTextSelection = DUX::Automation::SupportedTextSelection;
 
+	// Value is a single, unbounded string. UIA clients routinely request it
+	// while inspecting a window, including when no editor text is needed.
+	// Keep Text/Text2 ranges available for documents above this byte budget.
+	static constexpr int64_t MaximumValueBytes = 1024 * 1024;
+
 	EditorBaseControlAutomationPeer::EditorBaseControlAutomationPeer(WinUIEditor::EditorBaseControl const &owner) : base_type(owner)
 	{
 		_textRevision = get_self<EditorBaseControl>(owner)->DocumentRevision();
@@ -83,7 +88,9 @@ namespace winrt::WinUIEditor::implementation
 		case PatternInterface::TextEdit:
 		case PatternInterface::Text:
 		case PatternInterface::Text2:
+			return *this;
 		case PatternInterface::Value:
+			if (RequireOwner().Editor().Length() > MaximumValueBytes) return nullptr;
 			return *this;
 		default:
 			return __super::GetPatternCore(patternInterface);
@@ -206,7 +213,10 @@ namespace winrt::WinUIEditor::implementation
 	{
 		const auto editor{ RequireOwner().Editor() };
 
-		return editor.GetText(editor.Length()); // Todo: this could potentially be gigabytes of data, so provide a maximum safeguard
+		// A client may still hold a provider obtained before the document grew.
+		const auto length = editor.Length();
+		if (length > MaximumValueBytes) winrt::throw_hresult(static_cast<HRESULT>(UIA_E_NOTSUPPORTED));
+		return editor.GetText(length);
 	}
 
 	void EditorBaseControlAutomationPeer::SetValue(hstring const &value)
@@ -216,6 +226,7 @@ namespace winrt::WinUIEditor::implementation
 
 		if (!owner.IsEnabled()) winrt::throw_hresult(static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED));
 		if (editor.ReadOnly() || owner.HasTextStoreLock()) winrt::throw_hresult(static_cast<HRESULT>(UIA_E_INVALIDOPERATION));
+		if (editor.Length() > MaximumValueBytes) winrt::throw_hresult(static_cast<HRESULT>(UIA_E_NOTSUPPORTED));
 		// Use the same counted replacement as native paste. SCI_SETTEXT is
 		// NUL-terminated and would truncate an automation-supplied value.
 		editor.SelectAll();
