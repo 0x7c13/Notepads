@@ -88,10 +88,10 @@ public sealed partial class NotepadsMainPage
         }
     }
 
-    public Task<bool> OpenFileAsync(StorageFile file, bool rebuildOpenRecentItems = true) =>
-        OpenFileAsync(file, rebuildOpenRecentItems, mayPublish: null);
+    public Task<bool> OpenFileAsync(StorageFile file) =>
+        OpenFileAsync(file, mayPublish: null);
 
-    private Task<bool> OpenFileAsync(StorageFile file, bool rebuildOpenRecentItems, Func<bool> mayPublish, Action<WorkspaceTab> opened = null)
+    private Task<bool> OpenFileAsync(StorageFile file, Func<bool> mayPublish, Action<WorkspaceTab> opened = null)
     {
         if (_viewClosed || _isAppClosing || file == null || NotepadsCore.IsClosing) return Task.FromResult(false);
         return NotepadsCore.OpenFileAsync(file, async result =>
@@ -105,8 +105,7 @@ public sealed partial class NotepadsMainPage
                         _resourceLoader.GetString("TextEditor_NotificationMsg_FileAlreadyOpened"), 2500);
                     break;
                 case WorkspaceFileOpenKind.Created:
-                    if (MRUService.TryAdd(file) && rebuildOpenRecentItems)
-                        await BuildOpenRecentButtonSubItemsAsync();
+                    MRUService.TryAdd(file);
                     TrackFileExtensionIfNotSupported(file);
                     break;
                 case WorkspaceFileOpenKind.Failed:
@@ -138,7 +137,7 @@ public sealed partial class NotepadsMainPage
         var request = ++_markdownLinkRequest;
         bool MayPublish() => request == _markdownLinkRequest && isCurrent?.Invoke() != false;
         WorkspaceTab opened = null;
-        await OpenFileAsync(file, rebuildOpenRecentItems: true, MayPublish, tab => opened = tab);
+        await OpenFileAsync(file, MayPublish, tab => opened = tab);
         if (_viewClosed || _isAppClosing || NotepadsCore.IsClosing || request != _markdownLinkRequest) return true;
 
         // Opening the target can hide the originating preview. After publication
@@ -173,15 +172,11 @@ public sealed partial class NotepadsMainPage
         {
             if (storageItem is StorageFile file)
             {
-                if (await OpenFileAsync(file, rebuildOpenRecentItems: false))
+                if (await OpenFileAsync(file))
                 {
                     successCount++;
                 }
             }
-        }
-        if (successCount > 0)
-        {
-            await BuildOpenRecentButtonSubItemsAsync();
         }
         return successCount;
     }
@@ -196,16 +191,12 @@ public sealed partial class NotepadsMainPage
         return file;
     }
 
-    private async Task SaveInternalAsync(ITextEditor textEditor, StorageFile file, bool rebuildOpenRecentItems,
+    private async Task SaveInternalAsync(ITextEditor textEditor, StorageFile file,
         DocumentFileVersion? pickedFileVersion, CancellationToken cancellation, Guid? verificationId, Func<bool> replacementCurrent)
     {
         var committedFile = await NotepadsCore.SaveContentToFileAndUpdateEditorStateAsync(textEditor, file, pickedFileVersion,
             cancellation, verificationId, replacementCurrent);
-        var success = MRUService.TryAdd(committedFile);
-        if (success && rebuildOpenRecentItems)
-        {
-            await BuildOpenRecentButtonSubItemsAsync();
-        }
+        MRUService.TryAdd(committedFile);
     }
 
     partial void OnPickedVersionCaptured(StorageFile file);
@@ -218,7 +209,7 @@ public sealed partial class NotepadsMainPage
         Task<bool> Edit, Func<bool> IsCurrent, TextEditor.ReplacementReport Report);
 
     private async Task<bool> SaveAsync(ITextEditor textEditor, bool saveAs, bool ignoreUnmodifiedDocument = false,
-        bool rebuildOpenRecentItems = true, bool allowWhileClosing = false, bool allowWhileTabClosing = false,
+        bool allowWhileClosing = false, bool allowWhileTabClosing = false,
         BatchReplacement batch = null)
     {
         if (!CanSaveEditor(textEditor, allowWhileClosing, allowWhileTabClosing) ||
@@ -374,7 +365,7 @@ public sealed partial class NotepadsMainPage
                         readPickedVersion = false;
                         if (!await CanResumeAfterIoAsync() || !await CanContinueAsync()) return false;
                     }
-                    var saving = SaveInternalAsync(textEditor, file, rebuildOpenRecentItems, pickedFileVersion, cancellation,
+                    var saving = SaveInternalAsync(textEditor, file, pickedFileVersion, cancellation,
                         verificationId, replacementCurrent);
                     ReleaseAdmission();
                     await saving;
@@ -526,7 +517,6 @@ public sealed partial class NotepadsMainPage
 
     private async Task<bool> SaveAllAsync(WorkspaceTab[] tabs)
     {
-        var success = false;
         var complete = true;
         bool CanContinueBatch() => !_viewClosed && !_isAppClosing && _closeDecisionCount == 0;
 
@@ -567,13 +557,9 @@ public sealed partial class NotepadsMainPage
                     continue;
                 }
                 replacements.TryGetValue(tab, out var batch);
-                if (await SaveAsync(textEditor, saveAs: false, ignoreUnmodifiedDocument: true,
-                    rebuildOpenRecentItems: false, batch: batch)) success = true;
-                else complete = false;
+                if (!await SaveAsync(textEditor, saveAs: false, ignoreUnmodifiedDocument: true, batch: batch))
+                    complete = false;
             }
-
-            if (success && !_viewClosed && !_isAppClosing)
-                await BuildOpenRecentButtonSubItemsAsync();
         }
         finally
         {

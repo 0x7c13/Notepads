@@ -13,7 +13,9 @@ public sealed partial class NotepadsMainPage
 {
     internal Task TestOpenPickerAsync() => OpenNewFilesAsync();
     internal Canvas TestPrintCanvas => PrintCanvas;
-    internal Task TestBuildOpenRecentAsync() => BuildOpenRecentButtonSubItemsAsync();
+    internal Task TestMainMenuOpeningAsync() => OnMainMenuOpeningAsync();
+    internal MenuFlyout TestMainFlyout => MainMenuButtonFlyout;
+    internal void TestShowMainMenu() => MainMenuButtonFlyout.ShowAt(MainMenuButton);
     internal MenuFlyoutSubItem TestOpenRecentMenu => MainMenuButtonFlyout.Items.OfType<MenuFlyoutSubItem>()
         .Single(item => item.Name == "MenuOpenRecentlyUsedFileButton");
 }

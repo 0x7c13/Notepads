@@ -3,9 +3,12 @@
 //  See LICENSE.txt in the project root for license information.
 // ---------------------------------------------------------------------------------------------
 
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Shell;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Theming;
@@ -54,10 +57,17 @@ public sealed partial class NotepadsMainPage
             MenuPrintSeparator.Visibility = Visibility.Collapsed;
         }
 
-        MainMenuButtonFlyout.Opening += MainMenuButtonFlyout_Opening;
+        MainMenuButtonFlyout.Opening += async (sender, args) => await OnMainMenuOpeningAsync();
+        MainMenuButtonFlyout.Closed += (sender, args) => _recentRead?.Cancel();
     }
 
-    private void MainMenuButtonFlyout_Opening(object sender, object e)
+    private Task OnMainMenuOpeningAsync()
+    {
+        UpdateMainMenuCommands();
+        return RefreshRecentFilesAsync();
+    }
+
+    private void UpdateMainMenuCommands()
     {
         var selectedTextEditor = NotepadsCore.GetSelectedReadyEditor();
         // Match Ctrl+S while a clean editor has an admitted, unpublished edit.
@@ -80,7 +90,7 @@ public sealed partial class NotepadsMainPage
         MenuPrintAllButton.IsEnabled = PrintManager.IsSupported() && NotepadsCore.HasPrintableTabs();
     }
 
-    private long _openRecentRequest;
+    private CancellationTokenSource _recentRead;
 
     internal static string GetRecentFileLabel(HashSet<string> paths, string path, string name)
     {
@@ -89,67 +99,79 @@ public sealed partial class NotepadsMainPage
         return paths.Add(path) ? path : null;
     }
 
-    private async Task BuildOpenRecentButtonSubItemsAsync()
+    private static async Task<List<(StorageFile File, string Label)>> ReadRecentFilesAsync(CancellationToken cancellation)
     {
-        if (_viewClosed) return;
-        var request = ++_openRecentRequest;
-        var recent = await MRUService.GetMostRecentlyUsedListAsync(top: 10);
-        if (_viewClosed || request != _openRecentRequest) return;
-        var openRecentSubItem = new MenuFlyoutSubItem
-        {
-            Text = _resourceLoader.GetString("MainMenu_Button_Open_Recent/Text"),
-            Icon = new FontIcon { Glyph = "\xE81C" },
-            Name = "MenuOpenRecentlyUsedFileButton",
-        };
-
+        var recent = await MRUService.GetMostRecentlyUsedListAsync(top: 10, cancellation);
+        var files = new List<(StorageFile, string)>();
         var paths = new HashSet<string>();
-
         foreach (var item in recent)
         {
-            if (item is StorageFile file)
+            cancellation.ThrowIfCancellationRequested();
+            if (item is not StorageFile file) continue;
+            try
             {
-                // Both getters may cross the storage broker. Only pathless
-                // providers need the fallback name.
+                // Both getters may cross the storage broker. Only pathless providers need the name.
                 var path = file.Path;
                 var label = GetRecentFileLabel(paths, path, string.IsNullOrWhiteSpace(path) ? file.Name : null);
-                if (label == null) continue;
-                var newItem = new MenuFlyoutItem { Text = label };
-                ToolTipService.SetToolTip(newItem, label);
-                newItem.Click += async (sender, args) => { await OpenFileAsync(file); };
-                openRecentSubItem.Items?.Add(newItem);
+                if (label != null) files.Add((file, label));
+            }
+            catch (Exception)
+            {
+                // A provider may disappear between resolving its token and reading its label.
+                AnalyticsService.TrackEvent("MRUService_FailedToReadLabel");
             }
         }
+        return files;
+    }
 
-        if (_viewClosed || request != _openRecentRequest) return;
-        var oldOpenRecentSubItem = MainMenuButtonFlyout.Items?.FirstOrDefault(i => i.Name == openRecentSubItem.Name);
-        if (oldOpenRecentSubItem != null)
+    private async Task RefreshRecentFilesAsync()
+    {
+        if (_viewClosed) return;
+        // The OS list is shared by all processes. Only resolve it on a real menu opening,
+        // never on a tab switch or in the critical path of a file open/save.
+        _recentRead?.Cancel();
+        using var read = CancellationTokenSource.CreateLinkedTokenSource(_activationLifetime.Token);
+        _recentRead = read;
+        var menu = MenuOpenRecentlyUsedFileButton;
+        try
         {
-            MainMenuButtonFlyout.Items.Remove(oldOpenRecentSubItem);
-        }
+            menu.IsEnabled = false;
+            menu.Items.Clear();
+            var token = read.Token;
+            var files = await Task.Run(() => ReadRecentFilesAsync(token), token);
+            if (token.IsCancellationRequested || _viewClosed || files.Count == 0) return;
 
-        openRecentSubItem.IsEnabled = false;
-        if (openRecentSubItem.Items?.Count > 0)
-        {
-            openRecentSubItem.Items?.Add(new MenuFlyoutSeparator());
+            foreach (var (file, label) in files)
+            {
+                var command = new MenuFlyoutItem { Text = label };
+                ToolTipService.SetToolTip(command, label);
+                command.Click += async (sender, args) => await OpenFileAsync(file);
+                menu.Items.Add(command);
+            }
 
-            var clearRecentlyOpenedSubItem = new MenuFlyoutItem()
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var clear = new MenuFlyoutItem
             {
                 Text = _resourceLoader.GetString("MainMenu_Button_Open_Recent_ClearRecentlyOpenedSubItem_Text")
             };
-
-            clearRecentlyOpenedSubItem.Click += async (sender, args) =>
+            clear.Click += (sender, args) =>
             {
-                MRUService.ClearAll();
-                await BuildOpenRecentButtonSubItemsAsync();
+                if (!MRUService.TryClearAll()) return;
+                _recentRead?.Cancel();
+                menu.IsEnabled = false;
+                menu.Items.Clear();
             };
-            openRecentSubItem.Items?.Add(clearRecentlyOpenedSubItem);
-            openRecentSubItem.IsEnabled = true;
+            menu.Items.Add(clear);
+            menu.IsEnabled = true;
         }
-
-        if (MainMenuButtonFlyout.Items != null)
+        catch (OperationCanceledException) when (read.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            var indexToInsert = MainMenuButtonFlyout.Items.IndexOf(MenuOpenFileButton) + 1;
-            MainMenuButtonFlyout.Items.Insert(indexToInsert, openRecentSubItem);
+            AnalyticsService.TrackError(ex);
+        }
+        finally
+        {
+            if (_recentRead == read) _recentRead = null;
         }
     }
 }

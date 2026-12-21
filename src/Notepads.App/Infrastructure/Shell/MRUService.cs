@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
 using Windows.Storage;
@@ -30,7 +31,7 @@ public static class MRUService
         }
     }
 
-    public static async Task<IList<IStorageItem>> GetMostRecentlyUsedListAsync(int top = 10)
+    public static async Task<IList<IStorageItem>> GetMostRecentlyUsedListAsync(int top = 10, CancellationToken cancellation = default)
     {
         IList<IStorageItem> items = new List<IStorageItem>();
         if (top <= 0) return items;
@@ -43,11 +44,11 @@ public static class MRUService
             var tokens = mru.Entries.Select(entry => entry.Token).ToArray();
             foreach (var token in tokens)
             {
-                if (items.Count >= top) break;
+                if (items.Count >= top || cancellation.IsCancellationRequested) break;
 
                 try
                 {
-                    items.Add(await mru.GetItemAsync(token, AccessCacheOptions.SuppressAccessTimeUpdate));
+                    items.Add(await mru.GetItemAsync(token, AccessCacheOptions.SuppressAccessTimeUpdate).AsTask(cancellation));
                 }
                 catch (Exception)
                 {
@@ -65,15 +66,17 @@ public static class MRUService
         return items;
     }
 
-    public static void ClearAll()
+    public static bool TryClearAll()
     {
         try
         {
             Windows.Storage.AccessCache.StorageApplicationPermissions.MostRecentlyUsedList.Clear();
+            return true;
         }
         catch (Exception)
         {
             AnalyticsService.TrackEvent("MRUService_FailedToClearMRU");
+            return false;
         }
     }
 }

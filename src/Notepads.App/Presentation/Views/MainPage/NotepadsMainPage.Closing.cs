@@ -242,7 +242,7 @@ public sealed partial class NotepadsMainPage
                 if (editor == null && NotepadsCore.ContainsTab(tab))
                     NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 3500);
                 if (editor == null || !await SaveAsync(editor, saveAs: false, ignoreUnmodifiedDocument: true,
-                    rebuildOpenRecentItems: false, allowWhileClosing: true))
+                    allowWhileClosing: true))
                 {
                     savedAll = false;
                     break;
@@ -250,7 +250,6 @@ public sealed partial class NotepadsMainPage
             }
             if (_viewClosed) return;
             closeApproved = savedAll && !NotepadsCore.HasTabsRequiringSave();
-            if (!closeApproved) await BuildOpenRecentButtonSubItemsAsync();
         }
     }
 

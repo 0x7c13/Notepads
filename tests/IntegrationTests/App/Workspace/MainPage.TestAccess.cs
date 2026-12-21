@@ -62,7 +62,7 @@ public sealed partial class NotepadsMainPage
     internal Task TestEnteredBackgroundAsync() => SaveSessionOnEnteredBackgroundAsync();
     internal bool TestLastTabCloseInProgress => _isLastTabCloseInProgress;
     internal Task<bool> TestSaveSelectedAsAsync() => SaveAsync(NotepadsCore.GetSelectedReadyEditor(), saveAs: true);
-    internal void TestRefreshMenu() => MainMenuButtonFlyout_Opening(MainMenuButtonFlyout, null);
+    internal void TestRefreshMenu() => UpdateMainMenuCommands();
     internal bool TestSaveAsEnabled => MenuSaveAsButton.IsEnabled;
     internal bool TestFindEnabled => MenuFindButton.IsEnabled;
     internal string TestStatusPath => PathIndicator?.Text;

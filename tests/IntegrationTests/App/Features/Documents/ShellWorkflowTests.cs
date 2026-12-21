@@ -192,14 +192,32 @@ internal static class ShellWorkflowTests
                 NotepadsMainPage.GetRecentFileLabel(paths, " ", "  ") == null &&
                 NotepadsMainPage.GetRecentFileLabel(paths, null, null) == null && paths.Count == 0,
                 "Providers with neither a usable path nor a name must not create blank menu entries.");
-            MRUService.ClearAll();
-            await host.Page.TestBuildOpenRecentAsync();
+            MRUService.TryClearAll();
+            await host.Page.TestMainMenuOpeningAsync();
             Check(!host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0,
                 "An empty recent-file list must not offer an enabled empty submenu.");
             var unopened = await host.Folder.CreateFileAsync("recent-unopened.txt");
             await FileIO.WriteTextAsync(unopened, "opened from recent Ω");
+            // Simulate another process saving a file while this window has an empty menu.
+            // Exercise the actual flyout subscription, not just the projection helper.
             MRUService.SeedForTest(second, host.Folder, unopened, first, first);
-            await host.Page.TestBuildOpenRecentAsync();
+            var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Closed(object sender, object args) => closed.TrySetResult(true);
+            var flyout = host.Page.TestMainFlyout;
+            flyout.Closed += Closed;
+            try
+            {
+                host.Page.TestShowMainMenu();
+                await UntilAsync(() => host.Page.TestOpenRecentMenu.IsEnabled,
+                    "Opening the main menu must pick up files added by another window.");
+                flyout.Hide();
+                await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                flyout.Closed -= Closed;
+                flyout.Hide();
+            }
             var recent = host.Page.TestOpenRecentMenu;
             var commands = recent.Items.OfType<MenuFlyoutItem>().ToArray();
             Check(recent.IsEnabled && commands.Length == 4 &&
@@ -208,8 +226,11 @@ internal static class ShellWorkflowTests
             var count = host.Core.GetTabCount();
             FeatureUI.Invoke(commands.Single(item => item.Text == unopened.Path));
             await UntilAsync(() => host.Core.GetSelectedReadyEditor()?.EditingFile?.IsEqual(unopened) == true &&
-                host.Page.TestOpenRecentMenu.Items.OfType<MenuFlyoutItem>().FirstOrDefault()?.Text == unopened.Path,
-                "The actual recent-file command must open its scoped file and refresh recent ordering.");
+                MRUService.MostRecent is StorageFile latest && latest.IsEqual(unopened),
+                "The actual recent-file command must open and record its scoped file.");
+            await host.Page.TestMainMenuOpeningAsync();
+            Check(host.Page.TestOpenRecentMenu.Items.OfType<MenuFlyoutItem>().FirstOrDefault()?.Text == unopened.Path,
+                "The next menu opening must reflect the newly opened file first.");
             Check(host.Core.GetTabCount() == count + 1 && host.Core.GetSelectedReadyEditor().GetText() == "opened from recent Ω",
                 "Opening an unopened recent file must create one ready tab with the file's content.");
             FeatureUI.Invoke(host.Page.TestOpenRecentMenu.Items.OfType<MenuFlyoutItem>().Single(item => item.Text == first.Path));
@@ -217,27 +238,41 @@ internal static class ShellWorkflowTests
                 "A recent-file command for an existing document must select its existing tab.");
             Check(host.Core.GetTabCount() == count + 1 && host.Core.GetSelectedReadyEditor().GetText() == "first",
                 "Reopening a recent document must preserve the workspace count and existing content.");
-            FeatureUI.Invoke(host.Page.TestOpenRecentMenu.Items.OfType<MenuFlyoutItem>().Last());
+            var clear = recent.Items.OfType<MenuFlyoutItem>().Last();
+            MRUService.FailNextClear = true;
+            FeatureUI.Invoke(clear);
+            await UntilAsync(() => !MRUService.FailNextClear, "The Clear command must reach the system list.");
+            Check(recent.IsEnabled && recent.Items.Contains(clear) && recent.Items.OfType<MenuFlyoutItem>().Any(item => item.Text == unopened.Path),
+                "A failed Clear must keep recent files and the retry command available.");
+            FeatureUI.Invoke(clear);
             await UntilAsync(() => !host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0,
                 "Clear Recently Opened must rebuild the actual menu as disabled and empty.");
             Check((await MRUService.GetMostRecentlyUsedListAsync()).Count == 0 && host.Core.GetTabCount() == count + 1,
                 "Clearing recents must clear the declared list boundary without closing document tabs.");
             MRUService.SeedForTest(first, second);
-            await host.Page.TestBuildOpenRecentAsync();
+            await host.Page.TestMainMenuOpeningAsync();
+            var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<IList<IStorageItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task older = null;
             try
             {
-                MRUService.ReadOverride = _ =>
+                MRUService.ReadOverride = cancellation =>
                 {
-                    MRUService.ReadOverride = null;
+                    started.TrySetResult(cancellation);
                     return release.Task;
                 };
-                older = host.Page.TestBuildOpenRecentAsync();
-                Check(!older.IsCompleted, "The older menu rebuild must be held inside the declared MRU read boundary.");
-                FeatureUI.Invoke(host.Page.TestOpenRecentMenu.Items.OfType<MenuFlyoutItem>().Last());
-                await UntilAsync(() => !host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0,
-                    "A newer Clear command must publish the empty recent menu while the old read is held.");
+                host.Page.TestRefreshMenu();
+                Check(recent.IsEnabled && !started.Task.IsCompleted,
+                    "Updating tab commands must leave the recent menu alone.");
+                older = host.Page.TestMainMenuOpeningAsync();
+                var olderToken = await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Check(!older.IsCompleted && !recent.IsEnabled && recent.Items.Count == 0,
+                    "A delayed read must not leave stale file commands available.");
+                MRUService.ReadOverride = null;
+                MRUService.TryClearAll();
+                await host.Page.TestMainMenuOpeningAsync();
+                Check(olderToken.IsCancellationRequested && !recent.IsEnabled && recent.Items.Count == 0,
+                    "Reopening the menu must cancel the old read and see another window's Clear.");
                 release.TrySetResult(new IStorageItem[] { first, second });
                 await older.WaitAsync(TimeSpan.FromSeconds(10));
                 Check(!host.Page.TestOpenRecentMenu.IsEnabled && host.Page.TestOpenRecentMenu.Items.Count == 0 &&
@@ -251,9 +286,9 @@ internal static class ShellWorkflowTests
                 if (older != null) await older;
             }
             log.AppendLine("PASS: shell/open-recent filters ordered file entries, opens/reuses actual tabs and clears only the recent list.");
-            log.AppendLine("PASS: a held older MRU rebuild cannot overwrite the menu published by a newer Clear command.");
+            log.AppendLine("PASS: the main flyout observes cross-window additions and clears, even after a delayed older read.");
         }
-        finally { MRUService.ClearAll(); }
+        finally { MRUService.FailNextClear = false; MRUService.TryClearAll(); }
     }
 
     internal static async Task RunOutboundAsync(StringBuilder log)

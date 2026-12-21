@@ -149,7 +149,7 @@ public sealed partial class NotepadsMainPage : Page
         ApplicationPreferences.OnSessionBackupAndRestoreOptionChanged += OnSessionBackupAndRestoreOptionChanged;
 
         Windows.UI.Core.Preview.SystemNavigationManagerPreview.GetForCurrentView().CloseRequested += MainPage_CloseRequested;
-        // Startup may wait on recovery, external-file dialogs or MRU I/O. Window
+        // Startup may wait on recovery or external-file dialogs. Window
         // lifecycle changes must already be observed during those awaits.
         BindApplicationLifecycleEvents();
     }
@@ -250,7 +250,7 @@ public sealed partial class NotepadsMainPage : Page
             new(VirtualKeyModifiers.None, VirtualKey.F1, () => { if (_context.IsPrimaryInstance) RootSplitView.IsPaneOpen = !RootSplitView.IsPaneOpen; }),
             new(VirtualKeyModifiers.None, VirtualKey.F2, async () => await RenameFileAsync(NotepadsCore.GetSelectedReadyEditor())),
             // Ctrl+Alt letter chords also generate AltGr text (for example Polish Ł).
-            new(VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.F12, async () => { await OpenFileAsync(LoggingService.GetLogFile(), rebuildOpenRecentItems: false); }),
+            new(VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.F12, async () => { await OpenFileAsync(LoggingService.GetLogFile()); }),
         ]);
     }
 
@@ -458,9 +458,6 @@ public sealed partial class NotepadsMainPage : Page
         // Not awaited: collects what crashes, terminal saves and snapshot-off sessions left behind.
         _ = SessionController.RunStartupMaintenanceAsync();
         _ = CleanupInactiveWindowMovesAsync();
-
-        await BuildOpenRecentButtonSubItemsAsync();
-        if (!await CanContinueAfterCloseAsync()) return;
 
         ReconcileSessionBackupTimer();
     }
@@ -695,7 +692,7 @@ public sealed partial class NotepadsMainPage : Page
     {
         if (tab != NotepadsCore.GetSelectedTab()) return;
         SetupSelectedTabStatus();
-        MainMenuButtonFlyout_Opening(null, null);
+        UpdateMainMenuCommands();
     }
 
     private void RestoreEditorFocus()
