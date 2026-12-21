@@ -108,7 +108,10 @@ public sealed partial class NotepadsMainPage
         {
             if (item is StorageFile file)
             {
-                var label = GetRecentFileLabel(paths, file.Path, file.Name);
+                // Both getters may cross the storage broker. Only pathless
+                // providers need the fallback name.
+                var path = file.Path;
+                var label = GetRecentFileLabel(paths, path, string.IsNullOrWhiteSpace(path) ? file.Name : null);
                 if (label == null) continue;
                 var newItem = new MenuFlyoutItem { Text = label };
                 ToolTipService.SetToolTip(newItem, label);
