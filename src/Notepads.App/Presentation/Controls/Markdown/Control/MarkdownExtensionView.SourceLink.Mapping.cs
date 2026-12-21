@@ -70,6 +70,16 @@ public sealed partial class MarkdownExtensionView
                 if (token.IsCancellationRequested || !LinkContextCurrent(context)) return;
                 if (work.Operation == MarkdownFollowOperation.Caret)
                 {
+                    // At a block boundary the preceding side of a preview
+                    // marker can be the empty separator line in the source.
+                    // Resolve against the new block without reading the whole
+                    // displayed string or changing range/viewport affinity.
+                    if (!source && work.Offset < context.View.DisplayedTextLength &&
+                        context.Editor.MarkdownIsEmptyLineByte(checked((long)mapped.SourceByteOffset)))
+                    {
+                        mapped = await MapLinkPosition(context, work.Offset, false, MarkdownPositionAffinity.After, token);
+                        if (token.IsCancellationRequested || !LinkContextCurrent(context)) return;
+                    }
                     Task publicationWait = null;
                     OnLinkCaretMapped(work, ref publicationWait);
                     if (publicationWait != null) await publicationWait.WaitAsync(token);

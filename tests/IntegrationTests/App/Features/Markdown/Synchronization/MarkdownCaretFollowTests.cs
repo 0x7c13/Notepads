@@ -19,6 +19,25 @@ namespace NotepadsIntegrationTests;
 
 internal static partial class MarkdownFeatureTests
 {
+    private static async Task TaskMarkerCaretAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var editor = await OpenAsync(host, "tasks.md", Encoding.UTF8.GetBytes("# 发布计划\n\n- [ ] 中文任务\n- [x] 备份\n"));
+        var native = editor.TestNativeCore.TestFeatureNative;
+        editor.ShowHideContentPreview();
+        var extension = await CurrentAsync(editor);
+        extension.FollowSource = true;
+        var preview = extension.PreviewView;
+        Check(preview.Focus(Windows.UI.Xaml.FocusState.Programmatic), "The task preview accepts focus.");
+        var identity = preview.GetSelection();
+        var marker = preview.DisplayedText.IndexOf('\ufffc');
+        Check(marker >= 0, "The preview contains a task marker.");
+        preview.SelectRange(identity.DocumentId, identity.Revision, identity.TextGeneration, (ulong)marker, 0);
+        await UntilAsync(() => native.LineFromPosition(native.CurrentPos) == 2,
+            "The leading edge of the first task maps to its source line, not the blank separator.");
+        log.AppendLine("PASS: Markdown.TaskMarkerCaret");
+    }
+
     private static async Task ScrollProgressFollowAsync(StringBuilder log)
     {
         await using var host = await FeatureTestHost.CreateAsync();

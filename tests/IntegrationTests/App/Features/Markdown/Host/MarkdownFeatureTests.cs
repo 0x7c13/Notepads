@@ -97,6 +97,7 @@ internal static partial class MarkdownFeatureTests
         await RunPixelGeometryAsync(log);
         await EditingAsync(log);
         await WrappedViewportAsync(log);
+        await TaskMarkerCaretAsync(log);
         await CaretScrollArbitrationAsync(log);
         await ScrollProgressFollowAsync(log);
         await WindowMoveMappingAsync(log);

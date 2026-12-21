@@ -99,6 +99,13 @@ public sealed partial class TextEditorCore
     internal bool MarkdownIsLineStartByte(long position) => position > 0 &&
         position == Native.PositionFromLine(Native.LineFromPosition(position));
 
+    internal bool MarkdownIsEmptyLineByte(long position)
+    {
+        if (position < 0 || position >= Native.Length) return false;
+        var line = Native.LineFromPosition(position);
+        return Native.PositionFromLine(line) == position && Native.GetLineEndPosition(line) == position;
+    }
+
     internal long MarkdownViewportByte => _view.ViewportSourceByte;
 
     internal (double Progress, double Extent, double ViewportHeight) MarkdownScrollMetrics =>

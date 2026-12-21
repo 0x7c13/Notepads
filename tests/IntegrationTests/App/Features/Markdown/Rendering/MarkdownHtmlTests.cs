@@ -328,6 +328,10 @@ internal static partial class MarkdownFeatureTests
                     {
                         await CurrentAsync(editor);
                         await TabDragTestHost.FrameAsync();
+                        // The resize or edit may invalidate preview geometry during
+                        // this frame. Recheck reading availability before acquiring
+                        // the range, with no intervening dispatcher turn.
+                        await CurrentAsync(editor);
                         var peer = FrameworkElementAutomationPeer.FromElement(preview) ??
                             FrameworkElementAutomationPeer.CreatePeerForElement(preview);
                         var provider = (ITextProvider)peer.GetPattern(PatternInterface.Text);
