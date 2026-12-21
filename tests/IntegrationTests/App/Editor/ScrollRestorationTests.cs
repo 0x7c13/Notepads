@@ -53,6 +53,23 @@ internal static class ScrollRestorationTests
             await CheckLogAppendAsync(log, wrapping, pending: false);
         }
         await CheckLogAppendAsync(log, TextWrapping.NoWrap, pending: true, resetWidth: true);
+        using (var journal = Create(TextWrapping.NoWrap))
+        {
+            foreach (var source in new[] { ".LOGICAL_SETTINGS=1\rlevel=warn", ".LOGGER", ".LOG\0x", ".LOG 标题", ".log" })
+            {
+                journal.SetText(source);
+                journal.TryInsertNewLogEntry();
+                Check(!journal.TestHasAddedLogEntry && journal.GetText() == source,
+                    "A configuration key or ordinary prefix must not opt into timestamp insertion");
+            }
+            journal.SetText(".LOG");
+            journal.TryInsertNewLogEntry();
+            var once = journal.GetText();
+            journal.TryInsertNewLogEntry();
+            Check(journal.TestHasAddedLogEntry && once.StartsWith(".LOG\r", StringComparison.Ordinal) && journal.GetText() == once,
+                "A standalone marker at EOF still inserts exactly one timestamp");
+        }
+        log.AppendLine("PASS: standalone .LOG marker and ordinary configuration prefixes.");
         await CheckBlockedLogAppendAsync(log, readOnly: true);
         await CheckBlockedLogAppendAsync(log, readOnly: false);
     }

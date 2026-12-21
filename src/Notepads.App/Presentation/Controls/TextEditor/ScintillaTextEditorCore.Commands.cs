@@ -160,7 +160,9 @@ public sealed partial class TextEditorCore
     public void TryInsertNewLogEntry()
     {
         if (!CanEdit) return;
-        if (_hasAddedLogEntry || Native.Length < 4 || Native.GetCharAt(0) != '.'
+        // Only a standalone first line opts into automatic edits.
+        // Configuration keys such as .LOGICAL_SETTINGS are ordinary text.
+        if (_hasAddedLogEntry || Native.GetLineEndPosition(0) != 4 || Native.GetCharAt(0) != '.'
             || Native.GetCharAt(1) != 'L' || Native.GetCharAt(2) != 'O' || Native.GetCharAt(3) != 'G')
         {
             return;

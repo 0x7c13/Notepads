@@ -583,7 +583,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (!_presentationLogPending || !TextEditorCore.IsInputEnabled) return;
         _presentationLogPending = false;
 
-        // Insert "Legacy Windows Notepad" style date and time if document starts with ".LOG"
+        // Insert "Legacy Windows Notepad" style date and time when the first line is exactly ".LOG"
         if (_windowMoveActive) _deferredMoveLogEntry = true;
         else
         {
