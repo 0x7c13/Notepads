@@ -1309,7 +1309,7 @@ namespace winrt::WinUIEditor::implementation
 				_scintilla->PointerReleased({0, 0}, 0, VirtualKeyModifiers::None);
 				_scintilla->PointerWheelChanged(-120, false, VirtualKeyModifiers::None);
 				_scintilla->DpiChanged();
-				_scintilla->SizeChanged();
+				_scintilla->SizeChanged(width, height);
 				_scintilla->RestoreViewport(0, 0, 0, 0, false);
 				if (_scintilla->IsViewportRestorePending()) return 0;
 				_scintilla->SetVerticalViewport(0, 0);
@@ -1670,12 +1670,15 @@ namespace winrt::WinUIEditor::implementation
 		int width, height;
 		if (!TryConvertDipSizeToPixels(size, _dpiScale, width, height)) return;
 		_viewportGeometryDirty = true;
-		if (width != _wrapper->Width() || height != _wrapper->Height())
+		const auto oldWidth = _wrapper->Width(), oldHeight = _wrapper->Height();
+		if (width != oldWidth || height != oldHeight)
 		{
 			check_hresult(_vsisNative->Resize(width, height));
+			// The old viewport is still available until the wrapper is updated.
+			if (width != oldWidth) _scintilla->BeforeWidthChange();
 			_wrapper->Width(width);
 			_wrapper->Height(height);
-			_scintilla->SizeChanged();
+			_scintilla->SizeChanged(oldWidth, oldHeight);
 		}
 	}
 

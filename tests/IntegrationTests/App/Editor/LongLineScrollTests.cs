@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
 using NotepadsIntegrationTests;
 using Windows.Foundation;
@@ -32,6 +33,9 @@ internal static partial class LongLineScrollPerformanceTests
         try
         {
             log.AppendLine("Long-line correctness uses generated data only; no external input or performance threshold is required.");
+            await CheckVisibleCaretReflowAsync(log);
+            await CheckPreviewCaretReflowAsync(log);
+            await CheckReplacementPanAsync(log);
             await CheckLongUtf8HitTestingAsync(log);
             await CheckLongSegmentCollisionsAsync(log);
             await CheckImplicitRestoreRepairsAsync(log, prefix);
@@ -66,6 +70,186 @@ internal static partial class LongLineScrollPerformanceTests
             NativeMethods.PauseWorkers(0);
             Window.Current.Content = previous;
         }
+    }
+
+    private static async Task CheckPreviewCaretReflowAsync(StringBuilder log)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 900, Height = 180, FontSize = 14, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        core.SetText(MakeDistinctLines(3, 80 * 1024));
+        var start = editor.PositionFromLine(1);
+        NativeMethods.PauseWorkers(1);
+        try
+        {
+            using var painted = new CorrectPaintLatch(editor, 0, 3);
+            await AfterPaintAsync(editor, () => Window.Current.Content = core, actionBeginning: painted.Begin);
+            await EnsureWindowVisibleAsync(view);
+            await WaitForCorrectPreviewsAsync(log, "line-start-reflow", editor, 0, painted.RequestQpc, 3, painted);
+            // SetEmptySelection before first paint can force exact layout.
+            // Move only the selection once the pending previews are visible.
+            editor.SetSelection(start, start);
+            var state = NativeMethods.LeadingPaintState(editor.DirectPointer, 1);
+            Check(state == 3, $"Wrapping must start from a painted second-row preview, state={state}.");
+            await AfterPaintAsync(editor, () => core.TextWrapping = TextWrapping.Wrap, TimeSpan.FromSeconds(60));
+            await SettleAsync();
+            var y = editor.PointYFromPosition(start);
+            Check(editor.CurrentPos == start && y >= 0 && y + editor.TextHeight(1) <= view.ActualHeight * view.XamlRoot.RasterizationScale,
+                "Wrapping the first row must keep the visible second-row preview caret on screen.");
+        }
+        finally { NativeMethods.PauseWorkers(0); Window.Current.Content = null; }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckVisibleCaretReflowAsync(StringBuilder log)
+    {
+        using var core = new TextEditorCore { Width = 900, Height = 180, FontSize = 14, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        core.SetText(string.Concat(Enumerable.Repeat("图a🌿 " + new string('b', 80) + " ", 1024)) + "WRAP-END");
+        await AfterPaintAsync(editor, () => Window.Current.Content = core);
+        _ = editor.PointXFromPosition(0);
+        var zoomTrace = EditorUiTrace.Start();
+        try
+        {
+            core.FontSize = 15;
+            var firstZoom = CountLayouts(zoomTrace.Drain());
+            core.FontSize = 14;
+            var secondZoom = CountLayouts(zoomTrace.Drain());
+            Check(firstZoom.Rebuilds == 0 && secondZoom.Rebuilds == 0,
+                $"Consecutive zoom at the origin rebuilt intermediate layouts {firstZoom.Rebuilds},{secondZoom.Rebuilds}");
+        }
+        finally { zoomTrace.Stop(); }
+        var end = editor.Length;
+        await AfterPaintAsync(editor, () => editor.GotoPos(end));
+        void CheckEnd(string step)
+        {
+            var x = editor.PointXFromPosition(end);
+            var y = editor.PointYFromPosition(end);
+            var scale = view.XamlRoot.RasterizationScale;
+            log.AppendLine($"Reflow {step} x={x} y={y} pan={editor.XOffset} row={editor.FirstVisibleLine} end={editor.CurrentPos}");
+            Check(editor.CurrentPos == end && x > 0 && x < view.ActualWidth * scale &&
+                y >= 0 && y + editor.TextHeight(0) <= view.ActualHeight * scale &&
+                editor.PositionFromPointClose(x, y + editor.TextHeight(0) / 2) == end,
+                $"The original caret must remain visible and hit-testable after {step}.");
+        }
+
+        CheckEnd("initial End");
+        await AfterPaintAsync(editor, () => core.FontSize = 16);
+        CheckEnd("zoom in");
+        await AfterPaintAsync(editor, () => core.TextWrapping = TextWrapping.Wrap);
+        CheckEnd("wrap on");
+        await Task.Delay(100);
+        CheckEnd("wrap on after scrollbar layout");
+        await AfterPaintAsync(editor, () => core.FontSize = 18);
+        CheckEnd("wrapped zoom");
+        var wideRows = editor.WrapCount(0);
+        await AfterPaintAsync(editor, () => core.Width = 340);
+        Check(editor.WrapCount(0) > wideRows + editor.LinesOnScreen,
+            "The narrow fixture must move the last row beyond the original viewport.");
+        CheckEnd("wrapped resize narrower");
+        await AfterPaintAsync(editor, () => core.Width = 900);
+        CheckEnd("wrapped resize wider");
+        await AfterPaintAsync(editor, () => editor.FirstVisibleLine = 0);
+        await AfterPaintAsync(editor, () => core.Width = 340);
+        Check(editor.FirstVisibleLine == 0 && editor.CurrentPos == end,
+            "Resizing must not pull a reader back to a manually hidden caret.");
+        await AfterPaintAsync(editor, () => core.Width = 900);
+        await AfterPaintAsync(editor, () => editor.GotoPos(end));
+        await AfterPaintAsync(editor, () => core.TextWrapping = TextWrapping.NoWrap);
+        CheckEnd("wrap off");
+        var firstX = editor.PointXFromPosition(end);
+        await Task.Delay(100);
+        CheckEnd("wrap off after scrollbar layout");
+        Check(Math.Abs(editor.PointXFromPosition(end) - firstX) <= 24 * view.XamlRoot.RasterizationScale,
+            "Revealing the end must not pan by more than the scrollbar allowance after the first paint.");
+        await AfterPaintAsync(editor, () => core.FontSize = 14);
+        CheckEnd("zoom out");
+        await AfterPaintAsync(editor, () => editor.XOffset = 0);
+        await AfterPaintAsync(editor, () => core.FontSize = 17);
+        Check(editor.XOffset == 0 && editor.CurrentPos == end, "Zoom must not jump back to a manually hidden caret.");
+        await AfterPaintAsync(editor, () => editor.GotoPos(end));
+        await AfterPaintAsync(editor, () => { core.FontSize = 15; editor.XOffset = 0; });
+        Check(editor.XOffset == 0 && editor.CurrentPos == end, "Explicit navigation before paint must supersede zoom.");
+        // The first line alone exhausts the visible wrapping budget. The
+        // last line still has to publish its height before revealing End.
+        var wide = new string('a', 2 * 1024 * 1024 + 1);
+        // Exercise repeated scrollbar transitions with a short final row.
+        foreach (var tail in new[] { 32000, 30, 31, 29 })
+        {
+            if (core.TextWrapping != TextWrapping.NoWrap)
+                await AfterPaintAsync(editor, () => core.TextWrapping = TextWrapping.NoWrap);
+            var text = wide + "\r" + wide + "\r" + new string('z', tail);
+            await AfterPaintAsync(editor, () => core.SetText(text), TimeSpan.FromSeconds(60));
+            end = editor.Length;
+            await AfterPaintAsync(editor, () => editor.GotoPos(end));
+            CheckEnd($"initial End after two large rows, tail={tail}");
+            await AfterPaintAsync(editor, () => core.TextWrapping = TextWrapping.Wrap, TimeSpan.FromSeconds(60));
+            CheckEnd($"wrap past the visible budget, tail={tail}");
+            // A low priority dispatcher turn may precede the first idle timer.
+            var waiting = Stopwatch.StartNew();
+            while ((NativeMethods.ActivityState(editor.DirectPointer) & 1024) != 0)
+            {
+                Check(waiting.Elapsed < TimeSpan.FromSeconds(60), "Timed out waiting for idle wrapping.");
+                await Task.Delay(16);
+            }
+            await SettleAsync();
+            CheckEnd($"wrap past the visible budget after layout, tail={tail}");
+        }
+        Window.Current.Content = null;
+        log.AppendLine("PASS: zoom and wrap follow visible carets and respect explicit scrolling.");
+    }
+
+    private static async Task CheckReplacementPanAsync(StringBuilder log)
+    {
+        using var core = new TextEditorCore { Width = 640, Height = 180, FontSize = 14, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var word = new string('A', 256);
+        await AfterPaintAsync(editor, () => Window.Current.Content = core);
+        async Task CheckPanAsync(string step, int expected)
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.Elapsed < TimeSpan.FromSeconds(5) &&
+                (view.IsViewportRestorePending || editor.XOffset != expected ||
+                (NativeMethods.ActivityState(editor.DirectPointer) & (8 | 16)) != 0))
+                await Task.Delay(15);
+            Check(!view.IsViewportRestorePending && editor.XOffset == expected,
+                $"{step}: expected horizontal offset {expected}, got {editor.XOffset}.");
+        }
+        // The small literal edit publishes in place. Forty adjacent matches
+        // exhaust the inline callback budget and swap the document instead.
+        foreach (var (matches, regex) in new[] { (1, false), (40, false), (1, true) })
+        {
+            var search = new SearchContext(word, matchCase: true, useRegex: regex);
+            var row = string.Concat(Enumerable.Repeat(word, matches));
+            foreach (var keepWideRow in new[] { false, true })
+            {
+                // Regex replacement resets the selection and viewport to zero.
+                if (regex && keepWideRow) continue;
+                var tail = keepWideRow ? new string('W', 600) : "last";
+                await AfterPaintAsync(editor, () => core.SetText("first\r" + row + "\r" + tail));
+                await AfterPaintAsync(editor, () => editor.GotoPos(6 + word.Length));
+                var pan = editor.XOffset;
+                Check(pan > 0, "The match must start with a horizontally scrolled view.");
+                var result = await core.ReplaceAllAsync(search, "b");
+                Check(result.MatchCount == (ulong)matches && core.GetText() == "first\r" + new string('b', matches) + "\r" + tail,
+                    "The replacement must shorten precisely the middle row.");
+                await CheckPanAsync($"Replace All matches={matches} regex={regex} wide={keepWideRow}", keepWideRow ? pan : 0);
+                if (keepWideRow) continue;
+                await AfterPaintAsync(editor, () => editor.Undo());
+                editor.GotoPos(6 + word.Length);
+                Check(editor.XOffset > 0, "Undo must restore a scrollable long line.");
+                await AfterPaintAsync(editor, () => editor.Redo());
+                await CheckPanAsync($"Redo regex={regex}", 0);
+            }
+        }
+        Window.Current.Content = null;
+        log.AppendLine("PASS: literal and regex replacement clamp obsolete pan and preserve a valid one.");
     }
 
     private static async Task CheckLongSegmentCollisionsAsync(StringBuilder log)

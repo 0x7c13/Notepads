@@ -103,8 +103,48 @@ internal static class ScrollPerformanceTests
             // hosts can supply a matching before/after comparison.
             foreach (var rtl in new[] { false, true }) await CheckHorizontalAsync(log, rtl);
             await CjkScrollPerformanceTests.RunAsync(log);
+            await MeasureReflowAsync(log);
         }
         finally { Window.Current.Content = previous; }
+    }
+
+    private static async Task MeasureReflowAsync(StringBuilder log)
+    {
+        using var core = new TextEditorCore { Width = 900, Height = 240, FontSize = 14, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        core.SetText(string.Concat(Enumerable.Repeat("图a🌿 " + new string('b', 80) + " ", 1024)) + "WRAP-END");
+        await AfterPaintAsync(editor, () => Window.Current.Content = core);
+        using var process = Process.GetCurrentProcess();
+        const int frames = 24;
+        foreach (var wrap in new[] { false, true })
+        {
+            double elapsed = 0, calls = 0;
+            var misses = 0;
+            var cpu = process.TotalProcessorTime;
+            for (var i = 0; i < frames; i++)
+            {
+                // Also measure the scroll back to the caret when comparing
+                // versions which lose it. Every trial starts at the same End.
+                editor.GotoPos(editor.Length);
+                var start = Stopwatch.GetTimestamp();
+                await AfterPaintAsync(editor, () =>
+                {
+                    if (wrap) core.TextWrapping = i % 2 == 0 ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                    else core.FontSize = i % 2 == 0 ? 16 : 14;
+                    calls += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                });
+                elapsed += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                var x = editor.PointXFromPosition(editor.Length);
+                var y = editor.PointYFromPosition(editor.Length);
+                if (editor.PositionFromPointClose(x, y + editor.TextHeight(0) / 2) != editor.Length) misses++;
+            }
+            var cpuMs = (process.TotalProcessorTime - cpu).TotalMilliseconds;
+            log.AppendLine(string.Create(CultureInfo.InvariantCulture,
+                $"REFLOW-PERF wrap={wrap} frames={frames} misses={misses} elapsedMs={elapsed:F3} callMs={calls:F3} cpuMs={cpuMs:F3}"));
+        }
+        Window.Current.Content = null;
     }
 
     private static async Task CheckHorizontalAsync(StringBuilder log, bool rtl)

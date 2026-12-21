@@ -88,7 +88,8 @@ namespace Scintilla::Internal {
 		ScintillaWinUI &operator=(const ScintillaWinUI &) = delete;
 		ScintillaWinUI &operator=(ScintillaWinUI &&) = delete;
 		void DpiChanged();
-		void SizeChanged();
+		void BeforeWidthChange();
+		void SizeChanged(int oldWidth, int oldHeight);
 		void RestoreViewport(double horizontalOffset, int64_t documentLine, int64_t subLine, double verticalOffset, bool preservePreferredColumn);
 		void SetDisplayViewport(int64_t row, double leadingOffset, double verticalOffset);
 		void SetVerticalViewport(int64_t row, double offset);
@@ -341,6 +342,10 @@ namespace Scintilla::Internal {
 		winrt::Windows::UI::ViewManagement::UISettings _scrollSettings{nullptr};
 		void CancelSmoothScroll() noexcept;
 		void CancelReplacementRestore() noexcept;
+		void RememberVisibleCaret();
+		void KeepCaretRowVisible(int oldWidth, int oldHeight);
+		bool _revealCaretAfterReflow{};
+		bool _skipOriginReflow{};
 		Sci::Position TopDocumentPosition(const ReplacementBounds &bounds) const noexcept;
 		void RestoreWrappedAnchor(Sci::Position anchor, double offset) override;
 		bool BeginScrollInteraction(bool horizontal = false, bool vertical = true);

@@ -35,6 +35,7 @@ internal static class ScrollRestorationTests
         await CheckRtlHistoricalCanvasAsync(log, panned: true);
         foreach (var wrapping in new[] { TextWrapping.NoWrap, TextWrapping.Wrap })
         {
+            await CheckHeightOnlyResizeAsync(log, wrapping);
             await CheckFirstPaintAsync(log, wrapping);
             await CheckFirstPaintAsync(log, wrapping, rightToLeft: true);
         }
@@ -73,8 +74,30 @@ internal static class ScrollRestorationTests
         return (line, row - native.VisibleFromDocLine(line), native.XOffset);
     }
 
-    private static Task WaitForWrapAsync(WinUIEditor.Editor native) => UntilFrameAsync(
-        () => native.VisibleFromDocLine(native.LineCount) == native.LineCount * native.WrapCount(0));
+    private static async Task WaitForWrapAsync(WinUIEditor.Editor native, string scenario, StringBuilder log)
+    {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        long frames = 0, rows = 0, target = 0, lastChange = 0, lastFrame = 0;
+        try
+        {
+            await UntilFrameAsync(() =>
+            {
+                frames++;
+                lastFrame = elapsed.ElapsedMilliseconds;
+                var count = native.LineCount;
+                var current = native.VisibleFromDocLine(count);
+                if (rows != current) lastChange = lastFrame;
+                rows = current;
+                target = count * native.WrapCount(0);
+                return rows == target;
+            });
+        }
+        finally
+        {
+            log.AppendLine($"Wrap wait {scenario}, ms={elapsed.ElapsedMilliseconds}, frames={frames}, " +
+                $"rows={rows}/{target}, lastChangeMs={lastChange}, lastFrameMs={lastFrame}, visible={Window.Current.Visible}");
+        }
+    }
 
     private static async Task CheckDetachedDocumentLoadAsync(StringBuilder log)
     {
@@ -387,7 +410,8 @@ internal static class ScrollRestorationTests
                 Window.Current.Content = original;
                 Window.Current.Activate();
             });
-            await WaitForWrapAsync(native);
+            await EditorTestLayout.EnsureWindowVisibleAsync(original);
+            await WaitForWrapAsync(native, scenario + " source", log);
             if (wrapping == TextWrapping.NoWrap)
             {
                 var bar = FindNamed<ScrollBar>(View(original), "HorizontalScrollBar");
@@ -440,7 +464,8 @@ internal static class ScrollRestorationTests
         try
         {
             await EditorTestLayout.AfterPaintAsync(editor, () => Window.Current.Content = restored);
-            await WaitForWrapAsync(editor);
+            await EditorTestLayout.EnsureWindowVisibleAsync(restored);
+            await WaitForWrapAsync(editor, scenario + " restore", log);
             await UntilFrameAsync(() => !View(restored).IsViewportRestorePending);
             if (shortTarget)
             {
@@ -486,7 +511,7 @@ internal static class ScrollRestorationTests
         try
         {
             await EditorTestLayout.AfterPaintAsync(native, () => Window.Current.Content = core);
-            await WaitForWrapAsync(native);
+            await WaitForWrapAsync(native, "transition", log);
             var positions = new List<(long Line, long SubLine, long X)>();
             void Painted(WinUIEditor.Editor sender, WinUIEditor.PaintedEventArgs args) => positions.Add(Position(sender));
             native.Painted += Painted;
@@ -604,6 +629,102 @@ internal static class ScrollRestorationTests
         var viewportHeight = Math.Round(surface.ActualHeight * scale, MidpointRounding.AwayFromZero);
         return y >= 0 && y + native.TextHeight(0) <= viewportHeight &&
             x >= 0 && x < surface.ActualWidth * scale;
+    }
+
+    private static async Task CheckHeightOnlyResizeAsync(StringBuilder log, TextWrapping wrapping)
+    {
+        using var core = Create(wrapping);
+        core.Padding = new Thickness(6, 6, 10, 6);
+        var view = View(core);
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var wrap = wrapping == TextWrapping.Wrap;
+        var paragraph = string.Concat(Enumerable.Repeat("中文 Emoji 🌿\t34.6 ", 320));
+        core.SetText(wrap ? "TOP\r" + paragraph + "\rfoot" :
+            string.Join('\r', Enumerable.Repeat("entry", 160)) + "\r" + new string('x', 180) + "foot");
+        try
+        {
+            await EditorTestLayout.AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EditorTestLayout.EnsureWindowVisibleAsync(view);
+            var surface = FindNamed<Border>(view, "ImageTarget");
+            var scale = view.XamlRoot.RasterizationScale;
+            foreach (var zoom in new[] { 100, 125 })
+            {
+                // Cover a caret inside the wrapped paragraph itself as well
+                // as a separate short line following that paragraph.
+                if (wrap && zoom == 125)
+                    await EditorTestLayout.AfterPaintAsync(editor, () => core.SetText(paragraph + "foot"));
+                // GotoPos must use the new wrap metrics, not those of the
+                // preceding frame. Wait for the zoom paint before navigating.
+                if (zoom != 100)
+                    await EditorTestLayout.AfterPaintAsync(editor, () => core.SetFontZoomFactor(zoom));
+                await EditorTestLayout.AfterPaintAsync(editor, () => editor.GotoPos(editor.Length));
+                string Geometry() => $"{wrapping} {zoom}% pos={editor.CurrentPos}/{editor.Length}, " +
+                    $"xy={editor.PointXFromPosition(editor.Length)},{editor.PointYFromPosition(editor.Length)}, " +
+                    $"line={editor.TextHeight(0)}, viewport={surface.ActualWidth * scale}x{surface.ActualHeight * scale}";
+                Check(CaretVisible(core), $"EOF should be visible after navigation. {Geometry()}");
+                // Maximize first expands the viewport, then settles at the
+                // same width with six fewer DIPs of usable height.
+                await EditorTestLayout.AfterPaintAsync(editor, () =>
+                {
+                    core.Width = wrap ? 720 : 600;
+                    core.Height = 382;
+                });
+                Check(CaretVisible(core), $"Caret should remain visible after expanding the viewport. {Geometry()}");
+                var x = editor.XOffset;
+                var height = surface.ActualHeight;
+                var before = editor.PointYFromPosition(editor.Length);
+                await EditorTestLayout.AfterPaintAsync(editor, () => core.Height -= 6);
+                var y = editor.PointYFromPosition(editor.Length);
+                var delta = (height - surface.ActualHeight) * scale;
+                Check(delta > 0 && Math.Abs(before - y - delta) <= 1 && CaretVisible(core) &&
+                    editor.CurrentPos == editor.Length && editor.XOffset == x &&
+                    editor.PositionFromPointClose(editor.PointXFromPosition(editor.Length), y + editor.TextHeight(0) / 2) == editor.Length,
+                    $"{wrapping} {zoom}% final height change must preserve the whole last row, hit testing and pan. Y={before}->{y}, delta={delta}");
+                // Ignore outstanding paints for the old size. Accept the
+                // first paint at the requested height regardless of caret state.
+                await EditorTestLayout.AfterPaintAsync(editor, () => core.Height = 194,
+                    acceptsPaint: () => Math.Abs(core.ActualHeight - core.Height) <= 1);
+                Check(CaretVisible(core) && editor.XOffset == x,
+                    $"A larger vertical shrink must keep the caret in view. {Geometry()}, pan={x}->{editor.XOffset}");
+                // Scroll up by one physical pixel, crossing a row boundary
+                // if needed. A partially hidden caret is not a follow request.
+                var offset = view.DisplayVerticalOffset + (editor.TextHeight(0) - 1) / scale;
+                await EditorTestLayout.AfterPaintAsync(editor, () => view.SetVerticalViewport(editor.FirstVisibleLine - 1, offset));
+                var partialY = editor.PointYFromPosition(editor.Length);
+                Check(!CaretVisible(core), "The fixture must clip the last row before resizing.");
+                if (wrap && zoom == 100)
+                {
+                    await EditorTestLayout.AfterPaintAsync(editor, () => core.Width -= 1);
+                    Check(editor.PointYFromPosition(editor.Length) == partialY,
+                        "A width adjustment without changed breaks must preserve the deliberately clipped caret.");
+                }
+                await EditorTestLayout.AfterPaintAsync(editor, () => core.Height -= 3);
+                Check(editor.PointYFromPosition(editor.Length) == partialY, "A user-selected partial row must not snap to the bottom.");
+                await EditorTestLayout.AfterPaintAsync(editor, () => editor.FirstVisibleLine = 2);
+                await EditorTestLayout.AfterPaintAsync(editor, () => core.Height -= 6);
+                Check(editor.FirstVisibleLine == 2 && editor.CurrentPos == editor.Length,
+                    "Resizing must not follow a caret the reader has scrolled away from.");
+                if (!wrap)
+                {
+                    await EditorTestLayout.AfterPaintAsync(editor, () => editor.GotoPos(editor.Length));
+                    await EditorTestLayout.AfterPaintAsync(editor, () => editor.XOffset = 0);
+                    var hiddenY = editor.PointYFromPosition(editor.Length);
+                    Check(editor.PointXFromPosition(editor.Length) >= surface.ActualWidth * scale &&
+                        hiddenY + editor.TextHeight(0) <= surface.ActualHeight * scale + 1,
+                        $"Only horizontal panning should hide the caret. {Geometry()}");
+                    await EditorTestLayout.AfterPaintAsync(editor, () => core.Height -= 40);
+                    Check(editor.PointYFromPosition(editor.Length) == hiddenY && editor.XOffset == 0 &&
+                        hiddenY + editor.TextHeight(0) > surface.ActualHeight * scale,
+                        "Shrinking the viewport must not chase a horizontally hidden caret.");
+                }
+            }
+        }
+        finally
+        {
+            Window.Current.Content = null;
+        }
+        log.AppendLine($"PASS: {wrapping} two-stage maximize preserves the full final row, pan and manual scrolling.");
     }
 
     private static async Task CheckLogAppendAsync(StringBuilder log, TextWrapping wrapping, bool pending, bool resetWidth = false)

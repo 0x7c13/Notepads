@@ -288,6 +288,14 @@ void Editor::InvalidateTrackedScrollWidth(bool metrics) noexcept {
 	}
 }
 
+void Editor::ClampPanAfterEdit() noexcept {
+	// Deletion already scheduled a width measurement. Like a font change,
+	// replacement and history navigation may invalidate the old pixel pan.
+	// Reuse that pass rather than laying out the document during the edit.
+	if (xOffset > 0 && pendingWidthMeasure == WidthMeasure::content && !Wrapping() && !BidirectionalR2L())
+		pendingWidthMeasure = WidthMeasure::metrics;
+}
+
 void Editor::EnsureWidthTicker() noexcept {
 	try {
 		if (!FineTickerRunning(TickReason::widen))
@@ -514,13 +522,14 @@ SelectionPosition Editor::ClampPositionIntoDocument(SelectionPosition sp) const 
 	}
 }
 
-Point Editor::LocationFromPosition(SelectionPosition pos, PointEnd pe) {
+Point Editor::LocationFromPosition(SelectionPosition pos, PointEnd pe,
+	std::shared_ptr<IParagraphLayout> *paragraph) {
 	PrepareBidiCanvas();
 	const PRectangle rcClient = GetTextRectangle();
 	RefreshStyleData();
 	AutoSurface surface(this);
 	const XYPOSITION previousWidth = BidiLayoutWidth();
-	Point result = view.LocationFromPosition(surface, *this, pos, topLine, vs, pe, rcClient);
+	Point result = view.LocationFromPosition(surface, *this, pos, topLine, vs, pe, rcClient, paragraph);
 	result.y -= VerticalOffsetPixels();
 	// An offscreen position may discover a wider canvas. Return its coordinates
 	// in the published viewport, just like subsequent caret and UIA queries.
@@ -1594,11 +1603,16 @@ slop | strict | jumps | even | Caret can go to the margin                 | When
 */
 
 Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &range,
-	const XYScrollOptions options, CaretPolicies policies) {
+	const XYScrollOptions options, CaretPolicies policies, bool revealInput, const Point *knownCaret) {
 	const PRectangle rcClient = GetTextRectangle();
 	const Point ptOrigin = GetVisibleOriginInMain();
-	const Point pt = LocationFromPosition(range.caret) + ptOrigin;
-	const Point ptAnchor = range.caret == range.anchor ? pt : LocationFromPosition(range.anchor) + ptOrigin;
+	// Large lines can bypass the page cache. Use the paragraph from the
+	// last endpoint query instead of looking it up or laying it out again.
+	std::shared_ptr<IParagraphLayout> paragraph;
+	const Point pt = (knownCaret && !revealInput ? *knownCaret :
+		LocationFromPosition(range.caret, PointEnd::start, revealInput ? &paragraph : nullptr)) + ptOrigin;
+	const Point ptAnchor = range.caret == range.anchor ? pt :
+		LocationFromPosition(range.anchor, PointEnd::start, &paragraph) + ptOrigin;
 	const Point ptBottomCaret(pt.x, pt.y + vs.lineHeight - 1);
 
 	XYScrollPosition newXY(xOffset, topLine, verticalOffset);
@@ -1608,7 +1622,9 @@ Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &ran
 
 	// Vertical positioning
 	if (FlagSet(options, XYScrollOptions::vertical) &&
-		(pt.y < rcClient.top || ptBottomCaret.y >= rcClient.bottom || FlagSet(policies.y.policy, CaretPolicy::Strict))) {
+		(pt.y < rcClient.top || ptBottomCaret.y >= rcClient.bottom ||
+			ptAnchor.y < rcClient.top || ptAnchor.y + vs.lineHeight - 1 >= rcClient.bottom ||
+			FlagSet(policies.y.policy, CaretPolicy::Strict))) {
 		const Sci::Line lineCaret = DisplayFromPosition(range.caret);
 		const Sci::Line linesOnScreen = LinesOnScreen();
 		const Sci::Line halfScreen = std::max(linesOnScreen - 1, static_cast<Sci::Line>(2)) / 2;
@@ -1697,13 +1713,14 @@ Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &ran
 		}
 		if (!(range.caret == range.anchor)) {
 			const Sci::Line lineAnchor = DisplayFromPosition(range.anchor);
+			const Sci::Line span = std::max<Sci::Line>(0, linesOnScreen - 1);
 			if (lineAnchor < lineCaret) {
 				// Shift up to show anchor or as much of range as possible
 				newXY.topLine = std::min(newXY.topLine, lineAnchor);
-				newXY.topLine = std::max(newXY.topLine, lineCaret - LinesOnScreen());
+				newXY.topLine = std::max(newXY.topLine, lineCaret - span);
 			} else {
 				// Shift down to show anchor or as much of range as possible
-				newXY.topLine = std::max(newXY.topLine, lineAnchor - LinesOnScreen());
+				newXY.topLine = std::max(newXY.topLine, lineAnchor - span);
 				newXY.topLine = std::min(newXY.topLine, lineCaret);
 			}
 		}
@@ -1830,6 +1847,31 @@ Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &ran
 				newXY.xOffset = std::max(newXY.xOffset, minOffset);
 				newXY.xOffset = std::min(newXY.xOffset, maxOffset);
 			}
+			if (paragraph)
+				newXY.xOffset = ParagraphRangeOffset(*paragraph, range, rcClient, pt, ptAnchor, newXY.xOffset);
+		} else if (revealInput && paragraph) {
+			// An RTL run within LTR text can grow to the right of a stationary
+			// trailing caret. Leave room for the current input and its context.
+			const Sci::Position pos = range.caret.Position();
+			const Sci::Position start = pdoc->LineStart(pdoc->SciLineFromPosition(pos));
+			if (pos > start && static_cast<size_t>(pos - start) <= paragraph->Length()) {
+				const auto previous = pdoc->NextPosition(pos, -1);
+				const auto leading = paragraph->CaretPoint({ static_cast<size_t>(previous - start), false });
+				const auto trailing = paragraph->CaretPoint({ static_cast<size_t>(pos - start), true });
+				if (leading.x > trailing.x) {
+					// At millions of pixels, logical advance accumulation can
+					// undershoot the visual run origins. Clamp to a hit-tested
+					// edge rather than the paragraph's intrinsic width.
+					const float context = std::min<float>(static_cast<float>(vs.lineHeight * 6),
+						static_cast<float>(rcClient.Width() / 2));
+					const float limit = trailing.x + context;
+					const auto edge = paragraph->CaretPoint(paragraph->HitTest(limit, trailing.y, false));
+					const double right = std::min(limit, std::max(leading.x, edge.x));
+					const double offset = std::ceil(vs.TextStart(false) + ptOrigin.x + right - rcClient.right + 1);
+					if (offset > newXY.xOffset && offset <= std::numeric_limits<int>::max())
+						newXY.xOffset = static_cast<int>(offset);
+				}
+			}
 		}
 		if (newXY.xOffset < 0) {
 			newXY.xOffset = 0;
@@ -1837,6 +1879,62 @@ Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &ran
 	}
 
 	return newXY;
+}
+
+// Logical endpoints can share one visual edge of a directional run.
+// Keep the selection and the caret in view if both fit. The endpoint
+// queries already prepared this line. Never start another layout here.
+int Editor::ParagraphRangeOffset(const IParagraphLayout &paragraph, const SelectionRange &range, PRectangle client,
+	Point caretPoint, Point anchor, int proposed) {
+	if (!BidirectionalEnabled())
+		return proposed;
+	const Sci::Position first = range.Start().Position();
+	const Sci::Position last = range.End().Position();
+	if (first < 0 || last <= first || last > pdoc->Length())
+		return proposed;
+	const Sci::Line line = pdoc->SciLineFromPosition(first);
+	if (last > pdoc->LineEnd(line))
+		return proposed;
+
+	const Sci::Position start = pdoc->LineStart(line);
+	if (static_cast<size_t>(last - start) > paragraph.Length())
+		return proposed;
+	const double origin = vs.TextStart(BidirectionalR2L()) + GetVisibleOriginInMain().x;
+	// At a bidi boundary the leading caret can be an entire run away
+	// from the selected glyph. Prefer the actual selection in that case.
+	double left = std::numeric_limits<double>::max();
+	double right = std::numeric_limits<double>::lowest();
+	// Bound temporary hit-test storage for very large matches.
+	for (Sci::Position pos = first; pos < last;) {
+		const Sci::Position end = last - pos > 4096 ?
+			std::min(last, pdoc->MovePositionOutsideChar(pos + 4096, 1)) : last;
+		for (const auto &rect : paragraph.RangeRectangles(pos - start, end - start)) {
+			left = std::min(left, origin + rect.left);
+			right = std::max(right, origin + rect.left + rect.width);
+			if (right - left >= client.Width())
+				return proposed;
+		}
+		pos = end;
+	}
+	if (right < left) return proposed;
+	const auto include = [&](double x) {
+		x += xOffset;
+		if (std::max(right, x) - std::min(left, x) <= client.Width() - 2) {
+			left = std::min(left, x);
+			right = std::max(right, x);
+		}
+	};
+	include(caretPoint.x);
+	include(anchor.x);
+	// A match flush with the physical origin cannot have a left inset.
+	// Drop the optional margin before giving up on a nearly full row.
+	const double low = std::ceil(right - client.right);
+	const double high = std::floor(left - client.left);
+	const double inset = high - low >= 2 ? 1 : 0;
+	const double minimum = std::max(0.0, low + inset);
+	const double maximum = std::max(0.0, high - inset);
+	return minimum <= maximum && minimum <= std::numeric_limits<int>::max() ?
+		static_cast<int>(std::clamp<double>(proposed, minimum, maximum)) : proposed;
 }
 
 void Editor::SetXYScroll(XYScrollPosition newXY) {
@@ -1866,6 +1964,31 @@ void Editor::SetXYScroll(XYScrollPosition newXY) {
 
 void Editor::ScrollRange(SelectionRange range) {
 	SetXYScroll(XYScrollToMakeVisible(range, XYScrollOptions::all, caretPolicies));
+}
+
+void Editor::RevealInputCaret() {
+	// On a right-aligned canvas an LTR run can grow to the left while
+	// its trailing caret stays at the same visible pixel. The normal
+	// out-of-bounds test then never reveals the newly inserted glyphs.
+	if (BidirectionalR2L() && !Wrapping() && sel.Empty() && !posDrag.IsValid() &&
+		sel.CaretForDisplay().TrailingEdge()) {
+		auto policies = caretPolicies;
+		policies.x = { CaretPolicy::Slop | CaretPolicy::Even | CaretPolicy::Strict,
+			// Include the current IME syllable and nearby context. XYScrollToMakeVisible
+			// limits this inset to half the viewport on narrow windows.
+			std::max(1, vs.lineHeight * 6) };
+		auto reveal = XYScrollToMakeVisible(SelectionRange(sel.CaretForDisplay()), XYScrollOptions::all, policies);
+		const int right = std::max(0, static_cast<int>(std::ceil(BidiLayoutWidth() - GetTextRectangle().Width())));
+		reveal.xOffset = std::min(reveal.xOffset, right);
+		SetXYScroll(reveal);
+	} else if (BidirectionalEnabled() && !Wrapping() && sel.Empty() && !posDrag.IsValid() &&
+		sel.CaretForDisplay().TrailingEdge() && sel.MainCaret() > 0) {
+		// An ASCII neutral can belong to an RTL run too. Use the actual
+		// resolved edges; LocationFromPosition already owns the paragraph.
+		SetXYScroll(XYScrollToMakeVisible(SelectionRange(sel.CaretForDisplay()), XYScrollOptions::all, caretPolicies, true));
+	} else {
+		EnsureCaretVisible();
+	}
 }
 
 void Editor::EnsureCaretVisible(bool useMargin, bool vert, bool horiz) {
@@ -2087,7 +2210,7 @@ bool Editor::WrapBlock(Surface *surface, Sci::Line lineToWrap, Sci::Line lineToW
 // wsVisible: wrap currently visible lines
 // wsIdle: wrap one page + 100 lines
 // Return true if wrapping occurred.
-bool Editor::WrapLines(WrapScope ws) {
+bool Editor::WrapLines(WrapScope ws, SelectionPosition priorityCaret) {
 	Sci::Line goodTopLine = topLine;
 	bool wrapOccurred = false;
 	if (!Wrapping()) {
@@ -2156,8 +2279,12 @@ bool Editor::WrapLines(WrapScope ws) {
 		const Sci::Line lineEndNeedWrap = std::min(wrapPending.end, pdoc->LinesTotal());
 		lineToWrapEnd = std::min(lineToWrapEnd, lineEndNeedWrap);
 
-		// Ensure all lines being wrapped are styled.
-		pdoc->EnsureStyledTo(pdoc->LineStart(lineToWrapEnd));
+		// A previously visible caret may be past the visible byte budget.
+		// Publish its height before computing the scroll range, without
+		// synchronously wrapping every intervening line.
+		const auto priorityLine = priorityCaret.IsValid() ? pdoc->SciLineFromPosition(priorityCaret.Position()) : Sci::invalidPosition;
+		const bool wrapExtra = priorityLine >= lineToWrapEnd && priorityLine < lineEndNeedWrap;
+		pdoc->EnsureStyledTo(pdoc->LineStart(wrapExtra ? priorityLine + 1 : lineToWrapEnd));
 
 		if (lineToWrap < lineToWrapEnd) {
 
@@ -2169,6 +2296,29 @@ bool Editor::WrapLines(WrapScope ws) {
 //Platform::DebugPrintf("Wraplines: scope=%0d need=%0d..%0d perform=%0d..%0d\n", ws, wrapPending.start, wrapPending.end, lineToWrap, lineToWrapEnd);
 
 				wrapOccurred = WrapBlock(surface, lineToWrap, lineToWrapEnd);
+				if (wrapExtra) {
+					std::shared_ptr<LineLayout> layout;
+					wrapOccurred |= WrapOneLine(surface, priorityLine, &layout);
+					// A short final row also needs the top of its viewport
+					// resolved. Otherwise idle wrapping can push it offscreen.
+					if (layout && priorityLine > lineToWrapEnd) {
+						const auto offset = priorityCaret.Position() - pdoc->LineStart(priorityLine);
+						auto rows = layout->paragraph ? static_cast<Sci::Line>(layout->paragraph->CaretLine(
+							{static_cast<size_t>(offset), priorityCaret.TrailingEdge()})) :
+							layout->SubLineFromPosition(static_cast<int>(offset), PointEnd::start);
+						layout.reset();
+						const auto screen = LinesOnScreen();
+						for (auto previous = priorityLine; rows < screen && previous > lineToWrapEnd;) {
+							// Folded rows retain a height but occupy no display rows.
+							if (!pcs->GetVisible(--previous)) {
+								previous = pcs->DocFromDisplay(pcs->DisplayFromDoc(previous) - 1);
+								if (previous < lineToWrapEnd) break;
+							}
+							wrapOccurred |= WrapOneLine(surface, previous);
+							rows += pcs->GetHeight(previous);
+						}
+					}
+				}
 
 				goodTopLine = pcs->DisplayFromDocSub(lineScrollTo.lineDoc, lineScrollTo.subLine);
 			}
@@ -3111,6 +3261,7 @@ void Editor::RestoreSelection(SelectionPosition newPos, UndoRedo history) {
 	if (newPos.IsValid())
 		SetEmptySelection(newPos);
 	EnsureCaretVisible();
+	ClampPanAfterEdit();
 }
 
 void Editor::Undo() {
@@ -6350,7 +6501,9 @@ void Editor::TickFor(TickReason reason) {
 					scrollWidth = std::max({scrollWidth, previousPublishedWidth, xOffset + textWidth});
 				} else if (metrics) {
 					// A pixel offset from the previous font size can lie beyond the narrower text.
-					const int maxOffset = std::max(0, scrollWidth - textWidth);
+					// WinUI's horizontal scroll range includes the last pixel. A
+					// delayed zoom measurement must not undo a legal EOF pan.
+					const int maxOffset = std::max(0, scrollWidth - std::max(1, textWidth) + 1);
 					if (xOffset > maxOffset)
 						HorizontalScrollTo(maxOffset);
 				} else if (xOffset > 0) {

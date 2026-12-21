@@ -336,6 +336,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void InvalidateStyleData() noexcept;
 	void EnsureWidthTicker() noexcept;
 	void InvalidateTrackedScrollWidth(bool metrics = false) noexcept;
+	void ClampPanAfterEdit() noexcept;
 	void ResetTrackedScrollWidth() noexcept;
 	int MeasureVisibleLineWidth(bool allowLeadingLayout = false); // -1 when no measurement surface is available.
 	void PrepareBidiCanvas();
@@ -362,7 +363,8 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	Sci::Line LinesToScroll() const;
 	Sci::Line MaxScrollPos() const;
 	SelectionPosition ClampPositionIntoDocument(SelectionPosition sp) const;
-	Point LocationFromPosition(SelectionPosition pos, PointEnd pe=PointEnd::start);
+	Point LocationFromPosition(SelectionPosition pos, PointEnd pe=PointEnd::start,
+		std::shared_ptr<IParagraphLayout> *paragraph = nullptr);
 	Point LocationFromPosition(Sci::Position pos, PointEnd pe=PointEnd::start);
 	TextPositionX TextXFromPosition(SelectionPosition sp);
 	TextPositionX CapturePreferredTextX(XYPOSITION x) const;
@@ -466,8 +468,11 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 		}
 	};
 	XYScrollPosition XYScrollToMakeVisible(const SelectionRange &range,
-		const XYScrollOptions options, CaretPolicies policies);
+		const XYScrollOptions options, CaretPolicies policies, bool revealInput = false, const Point *knownCaret = nullptr);
+	int ParagraphRangeOffset(const IParagraphLayout &paragraph, const SelectionRange &range,
+		PRectangle client, Point caret, Point anchor, int proposed);
 	void SetXYScroll(XYScrollPosition newXY);
+	void RevealInputCaret();
 	void EnsureCaretVisible(bool useMargin=true, bool vert=true, bool horiz=true);
 	void ScrollRange(SelectionRange range);
 	void ShowCaretAtCurrentPosition();
@@ -482,7 +487,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	bool WrapOneLine(Surface *surface, Sci::Line lineToWrap, std::shared_ptr<LineLayout> *wrapped = nullptr);
 	bool WrapBlock(Surface *surface, Sci::Line lineToWrap, Sci::Line lineToWrapEnd);
 	enum class WrapScope {wsAll, wsVisible, wsIdle};
-	bool WrapLines(WrapScope ws);
+	bool WrapLines(WrapScope ws, SelectionPosition priorityCaret = {});
 	void LinesJoin();
 	void LinesSplit(int pixelWidth);
 

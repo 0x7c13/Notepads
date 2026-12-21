@@ -405,7 +405,8 @@ namespace Scintilla::Internal {
 		return (view.backgroundLayoutGeneration << 32) | (view.RetainsVisibleLayouts() ? 1U : 0U) | (_idleSuspended ? 2U : 0U) | (_idleFinalized ? 4U : 0U) |
 			(pendingWidthMeasure == WidthMeasure::metrics ? 8U : 0U) | (pendingWidthMeasure == WidthMeasure::content ? 16U : 0U) |
 			(view.repaintLeadingLayouts ? 32U : 0U) | (_displayViewport ? 64U : 0U) | (_viewportRestore ? 128U : 0U) |
-			(view.llc.HasDiscardedLeadingLayouts() ? 256U : 0U) | (_layoutTimer.IsEnabled() ? 512U : 0U);
+			(view.llc.HasDiscardedLeadingLayouts() ? 256U : 0U) | (_layoutTimer.IsEnabled() ? 512U : 0U) |
+			(wrapPending.NeedsWrap() ? 1024U : 0U);
 	}
 	void ScintillaWinUI::BenchmarkLeadingLayout(int64_t line, unsigned int threads, bool reuseTypography, uint64_t *results) {
 		if (line < 0 || line >= pdoc->LinesTotal()) winrt::throw_hresult(E_INVALIDARG);
@@ -7167,13 +7168,81 @@ namespace Scintilla::Internal {
 		InvalidateStyleRedraw();
 	}
 
-	void ScintillaWinUI::SizeChanged()
+	void ScintillaWinUI::BeforeWidthChange()
+	{
+		// A hidden host releases its visible layouts. Querying an offscreen
+		// caret there can rebuild an entire uncached paragraph on every resize.
+		if (!_idleFinalized && Wrapping() && view.RetainsVisibleLayouts()) RememberVisibleCaret();
+	}
+
+	void ScintillaWinUI::SizeChanged(int oldWidth, int oldHeight)
 	{
 		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		_layoutScrollBars = _mainWrapper->ScrollBarVisibility();
 		ChangeSize();
-		if (_viewportRestore) Redraw();
+		if (_viewportRestore || _revealCaretAfterReflow) Redraw();
+		// Maximizing can finish with a second, height-only layout pass.
+		// When rows have not reflowed the previous vertical position is still
+		// valid, but the shorter viewport may cut through the caret row.
+		else if (oldHeight > _mainWrapper->Height() && oldWidth > 0 &&
+			(oldWidth == _mainWrapper->Width() || !Wrapping()))
+			KeepCaretRowVisible(oldWidth, oldHeight);
+	}
+
+	void ScintillaWinUI::KeepCaretRowVisible(int oldWidth, int oldHeight)
+	{
+		const int height = _mainWrapper->Height();
+		if (_displayViewport || _idleSuspended || !view.RetainsVisibleLayouts() ||
+			!_mainWrapper->IsDrawingVisible() || !pdoc->Length() || height < vs.lineHeight) return;
+
+		// Reject lines outside the newly clipped strip before asking for a
+		// wrapped subline or checking horizontal visibility.
+		const auto position = sel.CaretForDisplay();
+		const auto line = pdoc->SciLineFromPosition(position.Position());
+		const auto first = pcs->DisplayFromDoc(line);
+		if (!pcs->GetVisible(line) || first > DisplayRowFromY(oldHeight - 1, vs.lineHeight) ||
+			pcs->DisplayLastFromDoc(line) < DisplayRowFromY(height, vs.lineHeight)) return;
+		const auto row = Wrapping() && pcs->GetHeight(line) > 1 ? DisplayFromPosition(position) : first;
+		const double bottom = DisplayRowY(row, vs.lineHeight) + vs.lineHeight;
+		// Preserve a deliberately scrolled-away caret, including partial rows.
+		if (bottom <= height || bottom > oldHeight) return;
+		if (!Wrapping()) {
+			auto client = GetClientRectangle();
+			client.right = client.left + oldWidth;
+			const auto rect = vs.TextRectangle(client, BidirectionalR2L());
+			// GotoPos can cause the horizontal scrollbar to appear before the
+			// new caret row has painted. Query short rows directly, without
+			// rebuilding the RTL canvas for the new viewport.
+			const auto start = pdoc->LineStart(line);
+			double x;
+			if (pdoc->LineStart(line + 1) - start < 64 * 1024) {
+				AutoSurface surface(this);
+				if (!surface) return;
+				x = view.LocationFromPosition(surface, *this, position, topLine, vs, PointEnd::start, rect).x;
+			} else {
+				// Don't synchronously shape a long paragraph on resize.
+				const auto &visible = view.llc.VisibleLayouts();
+				const auto found = visible.find(line);
+				if (found == visible.end() || !found->second) return;
+				const auto &layout = *found->second;
+				const auto index = position.Position() - start;
+				double localX = 0;
+				if (layout.leadingLayout) {
+					if (!layout.leadingLayout->preview || index || BidirectionalR2L()) return;
+				} else {
+					if (layout.validity < LineLayout::ValidLevel::positions ||
+						index < 0 || index > layout.numCharsBeforeEOL) return;
+					localX = layout.paragraph ?
+						layout.paragraph->CaretPoint({static_cast<size_t>(index), position.TrailingEdge()}).x :
+						layout.GetPosition(index);
+				}
+				x = localX + vs.TextStart(BidirectionalR2L()) - xOffset +
+					position.VirtualSpaceWidth(vs.spaceWidth) * (BidirectionalR2L() ? -1 : 1);
+			}
+			if (x < rect.left || x >= rect.right) return;
+		}
+		ScrollToPosition(ScrollGeometry().Add({topLine, verticalOffset}, (bottom - height) / viewportScale));
 	}
 
 	void ScintillaWinUI::FocusChanged(bool focused)
@@ -7281,8 +7350,46 @@ namespace Scintilla::Internal {
 		}
 	}
 
+	void ScintillaWinUI::RememberVisibleCaret()
+	{
+		// A metric change must not pull a reader back to an offscreen caret.
+		// Preserve the first observation across a burst of zoom requests.
+		if (_revealCaretAfterReflow || _viewportRestore || _displayViewport || _idleSuspended ||
+			!_mainWrapper->IsDrawingVisible() || !pdoc->Length()) return;
+		const auto rect = GetTextRectangle();
+		if (rect.Empty()) return;
+		const auto line = pdoc->SciLineFromPosition(sel.CaretForDisplay().Position());
+		const auto [first, end] = VisibleDisplayRows(rect, vs.lineHeight);
+		if (first >= end || !pcs->GetVisible(line) || pcs->DisplayLastFromDoc(line) < first || pcs->DisplayFromDoc(line) >= end) return;
+		// The start of a painted LTR preview has known geometry without
+		// synchronously shaping the entire row in the old font.
+		if (!BidirectionalR2L() && sel.MainCaret() == pdoc->LineStart(line) &&
+			view.CanDeferLeadingLayout(*this, vs, line)) {
+			// A zoom burst can invalidate the first layout before the next
+			// paint. Do not shape an intermediate font to rediscover the origin.
+			const bool origin = line == 0 && topLine == 0 && xOffset == 0;
+			if (origin && _skipOriginReflow) return;
+			const auto &visible = view.llc.VisibleLayouts();
+			const auto it = visible.find(line);
+			if (it != visible.end() && it->second && !it->second->paragraph &&
+				(it->second->leadingLayout || (origin && it->second->validity >= LineLayout::ValidLevel::positions))) {
+				_skipOriginReflow = origin;
+				if (!origin && xOffset == 0 && it->second->leadingLayout && it->second->leadingLayout->preview) {
+					const auto y = DisplayRowY(pcs->DisplayFromDoc(line), vs.lineHeight);
+					_revealCaretAfterReflow = y >= rect.top && y + vs.lineHeight <= rect.bottom;
+				}
+				return;
+			}
+		}
+		const auto point = PointMainCaret();
+		_revealCaretAfterReflow = point.x >= rect.left && point.x < rect.right &&
+			point.y >= rect.top && point.y + vs.lineHeight <= rect.bottom;
+	}
+
 	void ScintillaWinUI::CancelReplacementRestore() noexcept
 	{
+		_revealCaretAfterReflow = false;
+		_skipOriginReflow = false;
 		if (_viewportRestore && _viewportRestore->fromReplacement) _viewportRestore.reset();
 	}
 
@@ -7387,6 +7494,7 @@ namespace Scintilla::Internal {
 
 	bool ScintillaWinUI::BeginScrollInteraction(bool horizontal, bool vertical)
 	{
+		_revealCaretAfterReflow = false;
 		// Input owns the current selection before any reentrant observer runs.
 		MarkSelectionFromScroll();
 		const auto revision = _scrollAnimationRevision;
@@ -7645,6 +7753,8 @@ namespace Scintilla::Internal {
 			} reset{ paintState, paintingAllText, redrawPendingText, redrawPendingMargin };
 
 			view.UpdateVisibleLineLayouts(*this, vs.lineHeight, GetTextRectangle());
+			_skipOriginReflow = false;
+			if (_viewportRestore || _displayViewport) _revealCaretAfterReflow = false;
 			if (!PrepareViewportRestore()) return S_OK;
 			// Prepare before collecting dirty tiles: a later wide row must repaint
 			// untouched tiles containing shorter paragraphs at the previous edge.
@@ -7656,8 +7766,58 @@ namespace Scintilla::Internal {
 					(bidiWidthsInvalid || _mainWrapper->ScrollBarVisibility() != _layoutScrollBars)) return S_OK;
 			}
 
+			bool wrappedHeightChanged = false;
+			if (_revealCaretAfterReflow) {
+				// Wrap mode resets xOffset and font changes invalidate the line
+				// metrics. Interior and RTL carets are positioned relative to the
+				// final viewport edge. Projecting against the old scrollbar width
+				// can leave them displaced even after the viewport grows.
+				const auto atLineEnd = [this] {
+					const auto position = sel.CaretForDisplay().Position();
+					return !BidirectionalR2L() && position == pdoc->LineEnd(pdoc->SciLineFromPosition(position));
+				};
+				// Even an LTR line end needs final row heights when the
+				// vertical bar changes the wrap width. Otherwise an idle
+				// wrap between paints can move it off the reported page.
+				const auto canRevealEarly = [this, &atLineEnd](const auto &bars) {
+					return atLineEnd() && (!Wrapping() || bars.second == _layoutScrollBars.second);
+				};
+				const auto beforeWrap = _mainWrapper->ScrollBarVisibility();
+				if (beforeWrap != _layoutScrollBars && !canRevealEarly(beforeWrap)) return S_OK;
+				RefreshStyleData();
+				wrappedHeightChanged = WrapLines(WrapScope::wsVisible, sel.CaretForDisplay());
+				if (_revealCaretAfterReflow) {
+					// Wrapping can itself make the vertical bar appear.
+					const auto afterWrap = _mainWrapper->ScrollBarVisibility();
+					_revealCaretAfterReflow = afterWrap != _layoutScrollBars;
+					if (_revealCaretAfterReflow && !canRevealEarly(afterWrap)) return S_OK;
+					const bool lineEndCaret = atLineEnd();
+					auto policies = caretPolicies;
+					const auto displayCaret = sel.CaretForDisplay();
+					// Align an offscreen end to the right. Centering it would
+					// overscroll half a page until the measured width clamps X.
+					if (!Wrapping() && lineEndCaret)
+						policies.x = { CaretPolicy::Jumps, 0 };
+					SetXYScroll(XYScrollToMakeVisible(SelectionRange(displayCaret),
+						XYScrollOptions::vertical | XYScrollOptions::horizontal, policies));
+					CaptureHorizontalViewport();
+					lastXChosen.reset();
+				}
+			}
+
 			ULONG drawingBoundsCount = 0;
 			winrt::check_hresult(_mainWrapper->VsisNative()->GetUpdateRectCount(&drawingBoundsCount));
+			// Editor::Paint normally abandons a partial paint when wrapping
+			// changes row heights. If caret preparation already did that wrap,
+			// take the same full repaint path once instead of laying out and
+			// drawing the new viewport separately for each compositor tile.
+			// Even a single dirty tile can cover only part of the shifted rows.
+			if (wrappedHeightChanged && drawingBoundsCount != 0) {
+				paintState = PaintState::painting;
+				paintingAllText = true;
+				DrawBit(RECT{ 0, 0, _mainWrapper->Width(), _mainWrapper->Height() });
+				return S_OK;
+			}
 			std::unique_ptr<RECT[]> drawingBounds{ std::make_unique<RECT[]>(drawingBoundsCount) };
 			winrt::check_hresult(_mainWrapper->VsisNative()->GetUpdateRects(drawingBounds.get(), drawingBoundsCount));
 			paintState = PaintState::painting;
@@ -7902,6 +8062,8 @@ namespace Scintilla::Internal {
 		// visible line must not move an RTL caret offscreen after X is calculated.
 		PrepareBidiCanvas();
 		if (BidirectionalR2L() && !Wrapping() && bidiWidthsInvalid) return false;
+		const bool clampReplacement = request.fromReplacement && trackLineWidth &&
+			!Wrapping() && !BidirectionalR2L() && request.horizontalOffset > 0;
 		if (trackLineWidth && !Wrapping()) {
 			const auto multipleLongRows = [this] {
 				const auto [first, end] = VisibleDisplayRows(GetTextRectangle(), vs.lineHeight);
@@ -7928,7 +8090,12 @@ namespace Scintilla::Internal {
 			const auto measured = BidirectionalR2L() ? std::max(bidiContentWidth, view.lineWidthMaxSeen) :
 				MeasureVisibleLineWidth(allowLeading);
 			if (measured < 0) return false;
-			scrollWidth = std::max(scrollWidth, measured);
+			// Retrying after a scrollbar layout can leave the provisional
+			// extent from an earlier preview larger than the final measurement.
+			if (clampReplacement && !view.HasPendingLeadingLayouts())
+				scrollWidth = std::max({1, measured, view.lineWidthMaxSeen});
+			else
+				scrollWidth = std::max(scrollWidth, measured);
 		}
 		// Without a document anchor, make the current caret visible on both axes.
 		int x = 0;
@@ -7966,14 +8133,22 @@ namespace Scintilla::Internal {
 				x = static_cast<int>(std::min<double>(INT_MAX / 2, std::round(request.horizontalOffset * scale)));
 			}
 		}
-		// LTR positions remain absolute while lazy measurement discovers the
-		// extent. An anchored RTL restore instead clamps to its current canvas.
+		// A replacement can remove the entire horizontal extent. A prefix
+		// preview is not proof of a shorter row: defer that clamp to the
+		// existing width reconciliation after the full layout arrives.
+		const bool deferClamp = clampReplacement && view.HasPendingLeadingLayouts();
+		if (clampReplacement && !deferClamp) {
+			// Use the same inclusive maximum as the deferred metrics pass.
+			const auto range = GetHorizontalScrollRange();
+			x = std::min(x, std::max(0, range.documentWidth - std::max(1, range.pageWidth) + 1));
+		}
+		// Independent session restores retain their absolute LTR position.
 		if (trackLineWidth && !Wrapping() && (request.documentLine < 0 || !BidirectionalR2L())) {
 			if (x > 0) scrollWidth = std::max(scrollWidth, x + GetHorizontalScrollRange().pageWidth);
 		}
 		// This explicit saved offset supersedes the pre-load font/DPI width
 		// measurement, including while awaiting scrollbar layout.
-		pendingWidthMeasure = WidthMeasure::none;
+		pendingWidthMeasure = deferClamp ? WidthMeasure::metrics : WidthMeasure::none;
 		SetScrollBars();
 		// Scrollbars occupy an Auto row/column. Wait for their layout before
 		// wrapping or clamping against the final text width and height.
@@ -8954,6 +9129,8 @@ namespace Scintilla::Internal {
 		return 0;
 
 		case Message::SetDocPointer:
+			_skipOriginReflow = false;
+			_revealCaretAfterReflow = false;
 			return OnSetDocPointer(wParam, lParam);
 
 		case Message::ClearSelections:
@@ -9006,7 +9183,12 @@ namespace Scintilla::Internal {
 			}
 			return __super::WndProc(iMessage, wParam, lParam);
 
+		case Message::StyleSetSizeFractional:
+			if (wParam == StyleDefault && vs.styles[StyleDefault].size != lParam) RememberVisibleCaret();
+			return __super::WndProc(iMessage, wParam, lParam);
+
 		case Message::SetWrapMode:
+			if (wParam != static_cast<uptr_t>(vs.wrap.state)) RememberVisibleCaret();
 			if (wParam != static_cast<uptr_t>(Wrap::None)) {
 				_displayViewport.reset();
 				_horizontalViewport.reset();
@@ -9674,6 +9856,7 @@ namespace Scintilla::Internal {
 		RetireReplacementGesture();
 		const bool redrawLine = finishBatch();
 		if (_idleFinalized) return;
+		if (!_displayViewport && !_viewportRestore) ClampPanAfterEdit();
 		NOTEPADS_EDITOR_TRACE(finalize, InlineFinalize);
 		if (redrawLine && !redrawPendingText) {
 			NOTEPADS_EDITOR_TRACE(redraw, InlineRedraw);

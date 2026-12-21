@@ -372,8 +372,9 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     private void ApplyFont()
     {
         if (_disposed || _view == null) return;
-        Native.StyleSetFont((int)StylesCommon.Default, FontFamily.Source);
+        // Capture caret visibility while the previous line layout is still valid.
         Native.StyleSetSizeFractional((int)StylesCommon.Default, ToNativeFontSize(_fontSize));
+        Native.StyleSetFont((int)StylesCommon.Default, FontFamily.Source);
         Native.StyleSetItalic((int)StylesCommon.Default, FontStyle != FontStyle.Normal);
         Native.StyleSetWeight((int)StylesCommon.Default, (WinUIEditor.FontWeight)FontWeight.Weight);
         // StyleClearAll copies the new default font to every style.
