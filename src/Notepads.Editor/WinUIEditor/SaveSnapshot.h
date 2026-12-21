@@ -16,34 +16,57 @@ namespace winrt::WinUIEditor::implementation
 	{
 		using Document = Scintilla::Internal::Document;
 		using Position = Sci::Position;
+		using Batch = std::shared_ptr<const Scintilla::Internal::JoinedLines>;
 		struct Range
 		{
 			Position start;
 			Position length;
 			std::unique_ptr<char[]> copy;
 			Position consumed{};
+			Batch batch{};
+			bool joined{};
+			bool Stored() const noexcept { return copy || batch; }
 		};
 
 		Document &_document;
 		std::list<Range> _ranges;
+		std::vector<char> _rendered;
+		std::weak_ptr<const Scintilla::Internal::JoinedLines> _renderedBatch;
 		Position _position{};
 		Position _retained{};
 		HRESULT _failure{S_OK};
 
 		void SplitAt(Position point)
 		{
-			for (auto it = _ranges.begin(); it != _ranges.end(); ++it)
+			// Only borrowed ranges are ordered by current document offset.
+			// A forward join usually splits the final borrowed range.
+			for (auto it = _ranges.rbegin(); it != _ranges.rend(); ++it)
 			{
-				if (it->copy) continue;
-				if (point <= it->start) break;
+				if (it->Stored() || point < it->start) continue;
+				if (point == it->start) return;
 				const auto left = point - it->start;
 				if (left < it->length)
 				{
-					if (_ranges.size() >= 4096) throw_hresult(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA));
-					_ranges.insert(std::next(it), Range{point, it->length - left, {}});
-					it->length = left;
-					break;
+					// Each replaced separator can cost two nodes even when
+					// just one byte is retained. Bound metadata separately.
+					constexpr size_t maximumRanges = 16 * 1024;
+					if (_ranges.size() >= maximumRanges) throw_hresult(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA));
+					auto &range = *it; // Inserting at base() changes what the reverse iterator refers to.
+					_ranges.insert(it.base(), Range{point, range.length - left, {}});
+					range.length = left;
 				}
+				// All earlier borrowed intervals end at or before this one.
+				return;
+			}
+		}
+
+		void ShiftFrom(Position point, Position delta) noexcept
+		{
+			for (auto it = _ranges.rbegin(); it != _ranges.rend(); ++it)
+			{
+				if (it->Stored()) continue;
+				if (it->start < point) break;
+				it->start += delta;
 			}
 		}
 
@@ -91,7 +114,26 @@ namespace winrt::WinUIEditor::implementation
 				if (_ranges.empty()) throw_hresult(E_UNEXPECTED);
 				auto &range = _ranges.front();
 				const auto take = std::min<Position>(count - written, range.length);
-				if (range.copy)
+				if (range.batch)
+				{
+					// Undo deletes the joined form. Render only the block
+					// currently being streamed, never borrow replay scratch.
+					// Edits undone before the join can split one batch into
+					// thousands of ranges. Reuse its bytes across those ranges
+					// without pinning a consumed batch for the rest of the save.
+					const bool render = range.joined && !range.batch->breaks.empty();
+					if (render && !range.consumed && _renderedBatch.lock() != range.batch)
+					{
+						_rendered.resize(range.batch->original.size());
+						range.batch->Render(_rendered.data());
+						_renderedBatch = range.batch;
+					}
+					const auto bytes = render ? _rendered.data() :
+						range.joined ? range.batch->replacement.data() : range.batch->original.data();
+					memcpy(result.data() + written, bytes + range.start + range.consumed, static_cast<size_t>(take));
+					range.consumed += take;
+				}
+				else if (range.copy)
 				{
 					memcpy(result.data() + written, range.copy.get() + range.consumed, static_cast<size_t>(take));
 					range.consumed += take;
@@ -126,20 +168,30 @@ namespace winrt::WinUIEditor::implementation
 				{
 					SplitAt(pos);
 					SplitAt(end);
-					for (auto &range : _ranges)
-						if (!range.copy && range.start >= pos && range.start < end) Preserve(range);
+					const auto batch = _document.DeletingJoin(change);
+					for (auto it = _ranges.rbegin(); it != _ranges.rend(); ++it)
+					{
+						if (it->Stored()) continue;
+						if (it->start < pos) break;
+						if (it->start >= end) continue;
+						if (batch)
+						{
+							it->batch = batch;
+							it->start -= pos;
+							it->joined = FlagSet(change.modificationType, ModificationFlags::Undo);
+						}
+						else Preserve(*it);
+					}
 				}
 				else if (FlagSet(change.modificationType, ModificationFlags::InsertText))
 				{
 					// Offsets still describe the pre-insert view. No text is read here.
 					SplitAt(pos);
-					for (auto &range : _ranges)
-						if (!range.copy && range.start >= pos) range.start += change.length;
+					ShiftFrom(pos, change.length);
 				}
 				else if (FlagSet(change.modificationType, ModificationFlags::DeleteText))
 				{
-					for (auto &range : _ranges)
-						if (!range.copy && range.start >= end) range.start -= change.length;
+					ShiftFrom(end, -change.length);
 				}
 			}
 			catch (...)

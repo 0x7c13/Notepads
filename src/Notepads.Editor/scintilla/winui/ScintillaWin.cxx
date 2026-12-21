@@ -1121,6 +1121,19 @@ namespace Scintilla::Internal {
 				changed = valid && TextStoreConversions::TryAcp(owner.DocPositionToAcp(document->Length()), change.acpNewEnd);
 			} catch (...) { owner.errorStatus = Status::Failure; }
 		}
+		template <typename Edit>
+		void RunBatch(Edit edit)
+		{
+			const auto revision = owner._documentRevision;
+			BeginBatch();
+			try { edit(); }
+			catch (...) {
+				// Undo or a join may have applied some edits before failing.
+				if (owner._documentRevision != revision) CommitBatch();
+				throw;
+			}
+			if (owner._documentRevision != revision) CommitBatch();
+		}
 		void Record(const TextStoreConversions::DocumentTextChange &next, Sci::Position position) noexcept
 		{
 			if (batch) return;
@@ -1206,15 +1219,7 @@ namespace Scintilla::Internal {
 			notification.deferSelection = true;
 			return replay();
 		}
-		const auto revision = _documentRevision;
-		notification.BeginBatch();
-		try { replay(); }
-		catch (...) {
-			// A failed undo may still have changed part of the document.
-			if (_documentRevision != revision) notification.CommitBatch();
-			throw;
-		}
-		if (_documentRevision != revision) notification.CommitBatch();
+		notification.RunBatch(replay);
 	}
 
 	void ScintillaWinUI::ProcessCharacterReceivedMessage(char16_t character)
@@ -8732,6 +8737,7 @@ namespace Scintilla::Internal {
 			{
 			case Message::SetUndoCollection:
 			case Message::EmptyUndoBuffer:
+			case Message::AddUndoAction:
 			case Message::SetUndoCurrent:
 			case Message::PushUndoActionType:
 			case Message::ChangeLastUndoActionText:
@@ -8982,6 +8988,23 @@ namespace Scintilla::Internal {
 				ClaimSelection();
 			return result;
 		}
+
+		case Message::LinesJoin:
+			// A sparse join may remove thousands of separators. Keep each
+			// document event for the journal, but avoid asking the input
+			// service to remeasure the growing paragraph at every step.
+			if (_shouldNotifyTsf && !_textInputNotification && _lock == NONE && IsUnicodeMode() &&
+				(_tsfCore || (_tfTextStoreACPSink && (_textStoreSinkMask & TS_AS_TEXT_CHANGE))) &&
+				targetRange.start.Position() >= 0 && targetRange.end.Position() <= pdoc->Length() &&
+				targetRange.end.Position() > targetRange.start.Position() &&
+				targetRange.end.Position() - targetRange.start.Position() > 64 * 1024 &&
+				pdoc->SciLineFromPosition(targetRange.end.Position()) -
+					pdoc->SciLineFromPosition(targetRange.start.Position()) > 4) {
+				TextInputNotification notification(*this);
+				notification.RunBatch([this] { LinesJoin(); });
+				return 0;
+			}
+			return __super::WndProc(iMessage, wParam, lParam);
 
 		case Message::SetWrapMode:
 			if (wParam != static_cast<uptr_t>(Wrap::None)) {

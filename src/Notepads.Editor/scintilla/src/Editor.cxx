@@ -2194,21 +2194,151 @@ bool Editor::WrapLines(WrapScope ws) {
 }
 
 void Editor::LinesJoin() {
-	if (!RangeContainsProtected(targetRange.start.Position(), targetRange.end.Position())) {
-		UndoGroup ug(pdoc);
-		const Sci::Line line = pdoc->SciLineFromPosition(targetRange.start.Position());
-		for (Sci::Position pos = pdoc->LineEnd(line); pos < targetRange.end.Position(); pos = pdoc->LineEnd(line)) {
-			const char chPrev = pdoc->CharAt(pos - 1);
-			const Sci::Position widthChar = pdoc->LenChar(pos);
-			targetRange.end.Add(-widthChar);
-			pdoc->DeleteChars(pos, widthChar);
-			if (chPrev != ' ') {
-				// Ensure at least one space separating previous lines
-				const Sci::Position lengthInserted = pdoc->InsertString(pos, " ", 1);
-				targetRange.end.Add(lengthInserted);
-			}
+	const Sci::Position start = targetRange.start.Position();
+	const Sci::Position end = targetRange.end.Position();
+	if (start < 0 || end <= start || end > pdoc->Length())
+		return;
+	const Sci::Line first = pdoc->SciLineFromPosition(start);
+	const Sci::Position from = pdoc->LineEnd(first);
+	if (from >= end)
+		return;
+	Sci::Line last = pdoc->SciLineFromPosition(end);
+	if (pdoc->LineEnd(last) < end)
+		++last; // An endpoint inside CRLF still covers the full line break.
+	const Sci::Position until = pdoc->LineStart(last);
+	if (RangeContainsProtected(std::min(start, from), std::max(end, until)))
+		return;
+
+	SelectionSegment result = targetRange;
+	// A target starting on the LF of a CRLF consumes both bytes.
+	if (start > from)
+		result.start.SetPosition(from);
+
+	// A peer's selection must follow the original text. An InsertCheck
+	// callback may replace or reject the space, never the intervening text.
+	// Don't copy large untouched spans into both undo payloads and
+	// the recovery journal for a handful of line breaks.
+	constexpr Sci::Position largeSpan = 64 * 1024;
+	constexpr Sci::Position batchBytes = 8 * 1024 * 1024;
+	const Sci::Position span = until - from;
+	const Sci::Line breaks = last - first;
+	// Copying a row puts it in both undo payloads and the recovery journal.
+	// Keep substantial rows in place. Dense short rows still need batching
+	// to avoid hundreds of thousands of notifications and undo actions.
+	const Sci::Position copyLimit = span > batchBytes ? 1024 : span > 1024 * 1024 ? 4096 : largeSpan;
+	// Even a small target can exhaust an outstanding save's remaining
+	// copy budget. A few separators never need the intervening rows.
+	const bool sparse = breaks <= 64 || span / breaks >= copyLimit;
+	// Replacing the whole batch would collapse selections inside its
+	// retained text. The usual command spans the first and last lines,
+	// so neither endpoint falls inside the replaced region.
+	const auto inside = [from, until](Sci::Position position) noexcept {
+		return position > from && position < until;
+	};
+	bool preserveSelection = false;
+	bool separateLast = false;
+	for (size_t i = 0; i < sel.Count(); ++i) {
+		const auto &range = sel.Range(i);
+		// An endpoint after the last separator stays before its replacement.
+		separateLast |= range.anchor.Position() == until || range.caret.Position() == until;
+		if (inside(range.anchor.Position()) || inside(range.caret.Position())) {
+			preserveSelection = true;
+			break;
 		}
 	}
+	// Freeze the insertion policy for the entire command. A deletion
+	// callback may enable InsertCheck for the next edit. Peer views have
+	// their own masks, so continue offering them each separator.
+	const bool checkInsertion = FlagSet(modEventMask, ModificationFlags::InsertCheck) || pdoc->HasOtherView(this);
+	// Replacing an entire batch would delete indicators on unchanged
+	// characters. Only affected ranges need individual separator edits.
+	const auto &indicators = pdoc->decorations->View();
+	const bool marked = std::any_of(indicators.begin(), indicators.end(), [from, until](const IDecoration *indicator) {
+		return indicator->ValueAt(from) != 0 || indicator->EndRun(from) < until;
+	});
+	if (sparse || preserveSelection || checkInsertion || marked) {
+		UndoGroup ug(pdoc);
+		Sci::Position pos = from;
+		Sci::Position resultEnd = std::max(end, until);
+		for (Sci::Line remaining = last - first; remaining > 0; --remaining) {
+			const auto line = pdoc->SciLineFromPosition(pos);
+			const auto next = pdoc->LineStart(line + 1);
+			const auto width = next - pos;
+			const auto nextBreak = pdoc->LineEnd(line + 1);
+			const bool addSpace = pdoc->CharAt(pos - 1) != ' ';
+			if (width <= 0) break;
+			pdoc->ReserveReplacementUndo(pos, width, addSpace ? 1 : 0);
+			if (!pdoc->DeleteChars(pos, width)) break;
+			const auto inserted = addSpace ? pdoc->InsertString(pos, " ", 1, checkInsertion) : 0;
+			resultEnd += inserted - width;
+			pos = nextBreak + inserted - width;
+		}
+		result.end.SetPosition(resultEnd);
+		targetRange = result;
+		return;
+	}
+
+	// CoreText may remeasure the growing line after every edit. Batch
+	// nearby separators, but never copy a long intervening row into the
+	// undo history just because short rows brought down the average.
+	UndoGroup ug(pdoc);
+	Sci::Position resultEnd = std::max(end, until);
+	std::string joined;
+	joined.reserve(static_cast<size_t>(std::min(span, largeSpan)));
+	// Wide rows use a separator map to reconstruct the joined text.
+	// Short rows keep both forms in a single immutable undo batch.
+	const bool mapBreaks = span / breaks >= JoinedLines::minimumMappedRowBytes && pdoc->IsCollectingUndo();
+	// Even near the threshold the two replay buffers together should
+	// occupy about a quarter of the target, not two full 8 MiB batches.
+	const Sci::Position limit = mapBreaks ? std::clamp(span / 8, largeSpan, batchBytes) : batchBytes;
+	while (last > first) {
+		const Sci::Position begin = pdoc->LineEnd(first);
+		joined.clear();
+		auto batch = mapBreaks ? std::make_unique<JoinedLines>() : nullptr;
+		Sci::Line line = first;
+		while (line < last) {
+			const char previous = joined.empty() ? pdoc->CharAt(begin - 1) : joined.back();
+			if (batch) {
+				const auto pos = pdoc->LineEnd(line);
+				batch->Add(pos - begin, pdoc->LineStart(line + 1) - pos, previous != ' ');
+			}
+			if (previous != ' ') joined.push_back(' ');
+			if (++line == last || (separateLast && line == last - 1)) break;
+			const auto lineStart = pdoc->LineStart(line);
+			const auto length = pdoc->LineEnd(line) - lineStart;
+			// When a space precedes a run of empty rows, all their
+			// separators were deleted at the same position. Undo coalesces
+			// those deletions but must not include the following row's text.
+			// The run can span batches while still deleting at 'from'.
+			if (begin == from && (length || !joined.empty())) break;
+			// Stop at a separator. The next batch starts at the end of the
+			// untouched row. Leave space for its following separator.
+			// Empty rows can add no output at all. Bound both the input and
+			// the separator count before packing another relative offset.
+			if (length >= copyLimit || joined.size() + static_cast<size_t>(length) >= static_cast<size_t>(limit) ||
+				pdoc->LineStart(line + 1) - begin > limit ||
+				(batch && batch->breaks.size() >= static_cast<size_t>(limit) / sizeof(uint32_t))) break;
+			if (length > 0) {
+				const size_t offset = joined.size();
+				joined.resize(offset + static_cast<size_t>(length));
+				pdoc->GetCharRange(joined.data() + offset, lineStart, length);
+			}
+		}
+
+		const auto removed = pdoc->LineStart(line) - begin;
+		// A lone separator has no intervening text. Otherwise a pending
+		// save must be able to retain the batch even for very short rows.
+		if (line == first + 1 || joined.empty())
+			batch.reset();
+		else if (pdoc->IsCollectingUndo() && (!batch || batch->breaks.size() * sizeof(uint32_t) >= joined.size()))
+			batch = std::make_unique<JoinedLines>();
+		const auto inserted = pdoc->ApplyJoin(begin, removed, joined, std::move(batch));
+		if (inserted < 0) break;
+		resultEnd += inserted - removed;
+		last -= line - first;
+	}
+	result.end.SetPosition(resultEnd);
+	targetRange = result;
 }
 
 void Editor::LinesSplit(int pixelWidth) {

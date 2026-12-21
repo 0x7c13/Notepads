@@ -34,6 +34,25 @@ public:
 	virtual void RemoveLine(Sci::Line line)=0;
 };
 
+// An immutable batch shared by a join's delete/insert actions and any
+// pending save readers. Offsets are local to a bounded (8 MiB) batch.
+struct JoinedLines {
+	// A row ending in a space needs only a 24-byte action header and
+	// one deleted CR. At 13 bytes per row that can beat storing both
+	// forms. A batch starts at the first separator, omitting one row.
+	static constexpr int minimumMappedRowBytes = 12;
+	std::string original;
+	// For dense short rows the complete output costs less than a
+	// separator map and replay buffers. Share both forms with save readers.
+	std::string replacement;
+	std::vector<uint32_t> breaks;
+	void Add(size_t offset, size_t width, bool space) {
+		breaks.push_back(static_cast<uint32_t>((offset << 3) | ((width - 1) << 1) | (space ? 1U : 0U)));
+	}
+	[[nodiscard]] bool Covers(size_t removed, size_t inserted) const noexcept;
+	void Render(char *output) const noexcept;
+};
+
 class UndoHistory;
 class ChangeHistory;
 class LiteralSearch;
@@ -237,14 +256,16 @@ public:
 	[[nodiscard]] Sci::Line LineFromPositionIndex(Sci::Position pos, Scintilla::LineCharacterIndexType lineCharacterIndex) const noexcept;
 	void InsertLine(Sci::Line line, Sci::Position position, bool lineStart);
 	void RemoveLine(Sci::Line line);
-	const char *InsertString(Sci::Position position, const char *s, Sci::Position insertLength, bool &startSequence);
+	const char *InsertString(Sci::Position position, const char *s, Sci::Position insertLength, bool &startSequence,
+		const std::shared_ptr<const JoinedLines> &join = {});
 
 	/// Setting styles for positions outside the range of the buffer is safe and has no effect.
 	/// @return range where style of characters changed.
 	ChangedRange SetStyles(Sci::Position position, const char *styles, Sci::Position length) noexcept;
 	ChangedRange SetStyleFor(Sci::Position position, Sci::Position length, char value) noexcept;
 
-	const char *DeleteChars(Sci::Position position, Sci::Position deleteLength, bool &startSequence);
+	const char *DeleteChars(Sci::Position position, Sci::Position deleteLength, bool &startSequence,
+		const std::shared_ptr<const JoinedLines> &join = {});
 
 	[[nodiscard]] bool IsReadOnly() const noexcept;
 	void SetReadOnly(bool set) noexcept;

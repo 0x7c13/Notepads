@@ -58,7 +58,6 @@ class EditorStateWriter {
     Scintilla::Internal::Document &_document;
     std::vector<uint8_t> _prefix;
     std::array<uint8_t, 24> _actionHeader{};
-    std::string_view _actionText;
     size_t _prefixOffset = 0;
     size_t _actionOffset = 0;
     int _action = 0;
@@ -66,9 +65,22 @@ class EditorStateWriter {
     uint64_t _length = 0;
     uint64_t _written = 0;
     bool _actionLoaded = false;
+    // Oversized streams only. Emit the original separator edits in place
+    // of a paired batch, without copying the intervening document text.
+    struct SeparatorEdit {
+        int source;
+        uint32_t position;
+        uint32_t offset;
+        uint8_t width; // Zero denotes insertion of one space.
+        bool last;
+    };
+    std::vector<SeparatorEdit> _edits;
+    size_t _edit = 0;
+    void FitJoinedHistory(uint64_t byteLimit, uint64_t actionLimit);
 public:
     EditorStateWriter(Scintilla::Internal::Document &document, uint64_t sequence,
-        const EditorViewState &view);
+        const EditorViewState &view, uint64_t byteLimit = MaximumEditorStateBytes,
+        uint64_t actionLimit = MaximumEditorStateActions);
     uint64_t Length() const noexcept { return _length; }
     size_t Read(std::span<uint8_t> output);
 };

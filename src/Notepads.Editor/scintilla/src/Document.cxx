@@ -665,6 +665,20 @@ Sci::Position Document::UndoActionPosition(int action) const noexcept {
 	return cb.UndoActionPosition(action);
 }
 
+size_t Document::UndoActionLength(int action) const noexcept {
+	return static_cast<size_t>(cb.uh->Length(action));
+}
+
+const JoinedLines *Document::UndoJoinPair(int action) const noexcept {
+	const auto &batch = cb.uh->JoinAt(action);
+	if (!batch || batch->breaks.empty() || cb.uh->JoinAt(action + 1) != batch ||
+		UndoActionPosition(action) != UndoActionPosition(action + 1) ||
+		UndoActionType(action) != (static_cast<int>(ActionType::remove) | 0x100) ||
+		(UndoActionType(action + 1) & ~0x100) != static_cast<int>(ActionType::insert))
+		return nullptr;
+	return batch.get();
+}
+
 std::string_view Document::UndoActionText(int action) const noexcept {
 	return cb.UndoActionText(action);
 }
@@ -1980,6 +1994,50 @@ void Document::TrimReplacement(std::string_view &text, Range &range) const noexc
 // Document only modified by gateways DeleteChars, InsertString, Undo, Redo, and SetStyleAt.
 // SetStyleAt does not change the persistent state of a document
 
+void Document::ReserveReplacementUndo(Sci::Position position, Sci::Position removed, size_t inserted) {
+	// A notification can still borrow bytes from the existing undo stack.
+	if (!enteredModification && !cb.IsReadLeaseActive() && cb.IsCollectingUndo() && !cb.IsReadOnly())
+		cb.uh->ReserveReplacement(static_cast<size_t>(position), static_cast<size_t>(removed), inserted);
+}
+
+Sci::Position Document::ApplyJoin(Sci::Position position, Sci::Position removed, std::string_view text,
+	std::unique_ptr<JoinedLines> batch) {
+	if (enteredModification || joining || cb.IsReadOnly() || position < 0 ||
+		removed <= 0 || position > LengthNoExcept() - removed) return -1;
+	if (batch && cb.IsCollectingUndo() && (batch->breaks.empty() || batch->Covers(static_cast<size_t>(removed), text.size()))) {
+		// Reserve the batch before modifying the document. The original
+		// bytes are also the stable source of any concurrent save reader.
+		cb.uh->ReserveJoin(static_cast<size_t>(position), static_cast<size_t>(removed), text.size(), !batch->breaks.empty());
+		if (batch->breaks.empty()) batch->replacement.assign(text);
+		batch->original.resize(static_cast<size_t>(removed));
+		GetCharRange(batch->original.data(), position, removed);
+		joining = std::move(batch);
+	} else {
+		ReserveReplacementUndo(position, removed, text.size());
+	}
+	struct ResetJoin {
+		std::shared_ptr<const JoinedLines> &active;
+		~ResetJoin() { active.reset(); }
+	} reset {joining};
+	if (!DeleteChars(position, removed)) return -1;
+	// InsertCheck enabled by DeleteText must never rewrite retained rows.
+	return InsertString(position, text.data(), static_cast<Sci::Position>(text.size()), false);
+}
+
+std::shared_ptr<const JoinedLines> Document::DeletingJoin(const DocModification &change) noexcept {
+	if (joining) return joining;
+	const bool undo = FlagSet(change.modificationType, ModificationFlags::Undo);
+	if (!undo && !FlagSet(change.modificationType, ModificationFlags::Redo)) return {};
+	const auto &batch = cb.uh->JoinAt(UndoCurrent() - (undo ? 1 : 0));
+	// History can have been repositioned or collection temporarily disabled.
+	// Borrow it only if it still describes the actual bytes being deleted.
+	if (batch && change.text && change.position >= 0 && change.length >= 0 &&
+		change.position <= LengthNoExcept() - change.length &&
+		std::memcmp(cb.RangePointer(change.position, change.length), change.text, static_cast<size_t>(change.length)) == 0)
+		return batch;
+	return {};
+}
+
 bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 	if (cb.IsReadLeaseActive()) return false;
 	if (pos < 0)
@@ -2006,7 +2064,7 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 		const Sci::Line prevLinesTotal = LinesTotal();
 		const bool startSavePoint = cb.IsSavePoint();
 		bool startSequence = false;
-		const char *text = cb.DeleteChars(pos, len, startSequence);
+		const char *text = cb.DeleteChars(pos, len, startSequence, joining);
 		if (startSavePoint && cb.IsCollectingUndo())
 			NotifySavePoint(false);
 		if ((pos < LengthNoExcept()) || (pos == 0))
@@ -2027,7 +2085,7 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 /**
  * Insert a string with a length.
  */
-Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci::Position insertLength) {
+Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci::Position insertLength, bool checkInsertion, Sci::Position leadingSpaces) {
 	if (cb.IsReadLeaseActive()) return 0;
 	if (insertLength <= 0) {
 		return 0;
@@ -2043,16 +2101,30 @@ Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci:
 	enteredModification++;
 	insertionSet = false;
 	insertion.clear();
-	NotifyModified(
-		DocModification(
-			ModificationFlags::InsertCheck,
-			position, insertLength,
-			0, s));
-	if (insertionSet) {
-		if (insertion.empty()) {
+	if (checkInsertion) {
+		NotifyModified(
+			DocModification(
+				ModificationFlags::InsertCheck,
+				position, insertLength,
+				0, s));
+	}
+	if (insertionSet && insertion.empty()) {
+		enteredModification--;
+		return 0;
+	}
+	// Virtual drops must be atomic. Check only the payload, then publish
+	// padding and accepted bytes together so all views see the same columns.
+	if (leadingSpaces > 0) {
+		try {
+			if (!insertionSet) insertion.assign(s, static_cast<size_t>(insertLength));
+			insertion.insert(0, static_cast<size_t>(leadingSpaces), ' ');
+			insertionSet = true;
+		} catch (...) {
 			enteredModification--;
-			return 0;
+			throw;
 		}
+	}
+	if (insertionSet) {
 		s = insertion.c_str();
 		insertLength = insertion.length();
 	}
@@ -2068,7 +2140,7 @@ Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci:
 	const Sci::Line prevLinesTotal = LinesTotal();
 	const bool startSavePoint = cb.IsSavePoint();
 	bool startSequence = false;
-	const char *text = cb.InsertString(position, s, insertLength, startSequence);
+	const char *text = cb.InsertString(position, s, insertLength, startSequence, joining);
 	if (startSavePoint && cb.IsCollectingUndo())
 		NotifySavePoint(false);
 	ModifiedAt(position);
@@ -3876,8 +3948,15 @@ void Document::ObserveSnapshot(const std::shared_ptr<SnapshotObserver> &observer
 	snapshotObservers.emplace_back(observer);
 }
 
+bool Document::HasOtherView(const DocWatcher *view) const noexcept {
+	return std::any_of(watchers.begin(), watchers.end(), [view](const WatcherWithUserData &entry) {
+		return !entry.beforeViews && entry.watcher != view;
+	});
+}
+
 bool Document::AddWatcher(DocWatcher *watcher, void *userData, bool beforeViews) {
-	const WatcherWithUserData wwud(watcher, userData);
+	WatcherWithUserData wwud(watcher, userData);
+	wwud.beforeViews = beforeViews;
 	const std::vector<WatcherWithUserData>::iterator it =
 		std::find(watchers.begin(), watchers.end(), wwud);
 	if (it != watchers.end())

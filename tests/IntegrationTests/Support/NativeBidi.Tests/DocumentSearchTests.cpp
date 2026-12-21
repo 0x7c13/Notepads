@@ -1286,6 +1286,53 @@ size_t CheckDocumentSearchBounds() {
         document.Redo();
         joined();
     }
+    for (const auto index : {LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32,
+            LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32}) {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(index);
+        document.InsertString(0, "abcXYZ\r\nend");
+        std::string rows;
+        for (int i = 0; i < 300; ++i) rows += "0123456789abcdef\r\n";
+        document.InsertString(3, rows);
+        const auto verify = [&] {
+            require(document.LinesTotal() == 302, "Interior ASCII insertion lost a batch of lines.");
+            for (Sci::Line i = 0; i <= document.LinesTotal(); ++i) {
+                for (const auto type : {LineCharacterIndexType::Utf16, LineCharacterIndexType::Utf32}) {
+                    if (FlagSet(index, type))
+                        require(document.IndexLineStart(i, type) == document.LineStart(i),
+                            "ASCII insertion must shift each active index and its sentinel.");
+                }
+            }
+        };
+        verify();
+        document.Undo();
+        require(document.LinesTotal() == 2 && document.LineStart(1) == 8, "Undo the interior ASCII insertion.");
+        document.Redo();
+        verify();
+    }
+    // Large middle deletion with a longer surviving prefix. End inside
+    // CRLF, so its LF must retain a boundary after both undo and redo.
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        const auto prefix = std::string(8192, 'a') + "\xf0\x9f\x98\x80";
+        const auto removed = std::string("\r\n") + std::string(4096, 'b') + "\n\xc3\xa9\r";
+        document.InsertString(0, prefix + removed + "\nz");
+        const auto verify = [&] {
+            require(document.LinesTotal() == 2 && document.LineStart(1) == 8197 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 8195 &&
+                document.IndexLineStart(1, LineCharacterIndexType::Utf32) == 8194,
+                "Large deletion ending before LF lost the retained line boundary.");
+        };
+        document.DeleteChars(static_cast<Sci::Position>(prefix.size()), static_cast<Sci::Position>(removed.size()));
+        verify();
+        document.Undo();
+        require(document.LinesTotal() == 4, "Undo restores the embedded line breaks.");
+        document.Redo();
+        verify();
+    }
     for (const auto &middle : {std::string("x"), std::string("x\ny"), std::string(4096, 'x') + "\ny"}) {
         Document document(DocumentOption::StylesNone);
         document.SetDBCSCodePage(CpUtf8);

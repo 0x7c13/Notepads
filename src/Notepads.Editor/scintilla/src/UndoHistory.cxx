@@ -89,12 +89,25 @@ constexpr SizeMax ElementForValue(size_t value) noexcept {
 	return { i, maxN };
 }
 
-void ScaledVector::SetValueAt(size_t index, size_t value) {
+// Repeated joins append two actions at a time. Reserving the exact new
+// size on every join defeats the normal amortized growth of the vectors.
+template <typename Buffer>
+static void ReserveForAppend(Buffer &buffer, size_t required) {
+	const size_t capacity = buffer.capacity();
+	if (required <= capacity) return;
+	const size_t growth = std::min(capacity / 2, buffer.max_size() - capacity);
+	buffer.reserve(std::max(required, capacity + growth));
+}
+
+void ScaledVector::Reserve(size_t count, size_t value) {
 	// Check if value fits, if not then expand
 	if (value > element.maxValue) {
 		const SizeMax elementForValue = ElementForValue(value);
 		const size_t length = bytes.size() / element.size;
-		std::vector<uint8_t> bytesNew(elementForValue.size * length);
+		if (std::max(count, length) > bytes.max_size() / elementForValue.size) throw std::bad_alloc();
+		std::vector<uint8_t> bytesNew;
+		bytesNew.reserve(elementForValue.size * std::max(count, length));
+		bytesNew.resize(elementForValue.size * length);
 		for (size_t i = 0; i < length; i++) {
 			const uint8_t *source = bytes.data() + (i * element.size);
 			uint8_t *destination = bytesNew.data() + ((i+1) * elementForValue.size) - element.size;
@@ -102,7 +115,14 @@ void ScaledVector::SetValueAt(size_t index, size_t value) {
 		}
 		std::swap(bytes, bytesNew);
 		element = elementForValue;
+	} else {
+		if (count > bytes.max_size() / element.size) throw std::bad_alloc();
+		ReserveForAppend(bytes, count * element.size);
 	}
+}
+
+void ScaledVector::SetValueAt(size_t index, size_t value) {
+	if (value > element.maxValue) Reserve(Size(), value);
 	WriteValue(bytes.data() + (index * element.size), element.size, value);
 }
 
@@ -161,6 +181,7 @@ intptr_t UndoActions::SSize() const noexcept {
 }
 
 void UndoActions::Create(size_t index, ActionType at_, Sci::Position position_, Sci::Position lenData_, bool mayCoalesce_) {
+	types[index].joined = false;
 	types[index].at = at_;
 	types[index].mayCoalesce = mayCoalesce_;
 	positions.SetValueAt(index, position_);
@@ -177,7 +198,7 @@ bool UndoActions::AtStart(size_t index) const noexcept {
 size_t UndoActions::LengthTo(size_t index) const noexcept {
 	size_t sum = 0;
 	for (size_t act = 0; act < index; act++) {
-		sum += lengths.ValueAt(act);
+		sum += StoredLength(act);
 	}
 	return sum;
 }
@@ -192,6 +213,11 @@ Sci::Position UndoActions::Length(int action) const noexcept {
 void ScrapStack::Clear() noexcept {
 	stack.clear();
 	current = 0;
+}
+
+void ScrapStack::Reserve(size_t extra) {
+	if (extra > stack.max_size() - current) throw std::bad_alloc();
+	ReserveForAppend(stack, current + extra);
 }
 
 const char *ScrapStack::Push(const char *text, size_t length) {
@@ -287,9 +313,101 @@ void ScrapStack::CopyFrom(const ScrapStack &other, const std::function<void()> &
 	current = other.current;
 }
 
+bool JoinedLines::Covers(size_t removed, size_t inserted) const noexcept {
+	// Validate both spans once, before relying on them for noexcept replay.
+	size_t start = 0, written = 0;
+	for (const uint32_t entry : breaks) {
+		const size_t offset = entry >> 3;
+		if (offset < start || offset >= removed) return false;
+		written += offset - start + (entry & 1);
+		start = offset + 1 + ((entry >> 1) & 3);
+	}
+	return start == removed && written == inserted;
+}
+
+void JoinedLines::Render(char *output) const noexcept {
+	size_t start = 0;
+	for (const uint32_t entry : breaks) {
+		const size_t offset = entry >> 3;
+		const size_t length = offset - start;
+		if (length) {
+			std::memcpy(output, original.data() + start, length);
+			output += length;
+		}
+		if (entry & 1) *output++ = ' ';
+		start = offset + 1 + ((entry >> 1) & 3);
+	}
+	assert(start == original.size());
+}
+
+const std::shared_ptr<const JoinedLines> &UndoHistory::JoinAt(int action) const noexcept {
+	static const std::shared_ptr<const JoinedLines> none;
+	if (action < 0 || action >= Actions() || !actions.types[action].joined) return none;
+	const auto found = std::lower_bound(joins.begin(), joins.end(), action,
+		[](const JoinedAction &entry, int index) { return entry.index < index; });
+	assert(found != joins.end() && found->index == action);
+	return found->lines;
+}
+
+const char *UndoHistory::JoinedText(int action, JoinBuffer &buffer) const noexcept {
+	const auto &lines = JoinAt(action);
+	if (actions.types[action].at == ActionType::remove)
+		return lines->original.data();
+	if (lines->breaks.empty())
+		return lines->replacement.data();
+	if (buffer.index != action) {
+		lines->Render(buffer.text.data());
+		buffer.index = action;
+	}
+	return buffer.text.data();
+}
+
+void UndoHistory::TruncateJoins(int count, bool keepBuffers) noexcept {
+	if (joins.empty()) return;
+	while (!joins.empty() && joins.back().index >= count)
+		joins.pop_back();
+	if (replay.index >= count) replay.index = -1;
+	if (query.index >= count) query.index = -1;
+	if (joins.empty() && !keepBuffers) {
+		query = {};
+		replay = {};
+	}
+}
+
+void UndoHistory::ReserveJoin(size_t position, size_t removed, size_t inserted, bool needsReplay) {
+	const size_t count = static_cast<size_t>(currentAction) + 2;
+	ReserveForAppend(actions.types, count);
+	actions.positions.Reserve(count, position);
+	actions.lengths.Reserve(count, std::max(removed, inserted));
+	ReserveForAppend(joins, joins.size() + 2);
+	if (!needsReplay) return;
+	// Replay and history queries are noexcept. Allocate before deleting.
+	// A slightly larger second batch should not grow each buffer by 50%.
+	// Reserve explicitly, rounding up to avoid repeated near-equal allocations.
+	for (auto *buffer : { &replay, &query }) {
+		if (buffer->text.size() < inserted) {
+			constexpr size_t granularity = 64 * 1024;
+			buffer->text.reserve((inserted + granularity - 1) / granularity * granularity);
+			buffer->text.resize(inserted);
+		}
+	}
+}
+
 size_t UndoHistory::MemoryUsage(bool forAppend) const noexcept {
 	const size_t count = forAppend ? currentAction : actions.types.size();
-	return count * sizeof(UndoActionType) + actions.positions.PrefixBytes(count) +
+	size_t shared = 0, longest = 0;
+	for (const auto &entry : joins) {
+		if (static_cast<size_t>(entry.index) >= count) break;
+		shared += sizeof(JoinedAction);
+		// Append preparation only budgets the clone's additional allocations.
+		if (!forAppend && actions.types[entry.index].at == ActionType::remove)
+			shared += entry.lines->original.capacity() + entry.lines->replacement.capacity() +
+				entry.lines->breaks.capacity() * sizeof(uint32_t);
+		if (!entry.lines->breaks.empty() && actions.types[entry.index].at == ActionType::insert)
+			longest = std::max(longest, static_cast<size_t>(actions.Length(entry.index)));
+	}
+	const size_t buffers = forAppend ? 2 * longest : replay.text.capacity() + query.text.capacity();
+	return shared + buffers + count * sizeof(UndoActionType) + actions.positions.PrefixBytes(count) +
 		actions.lengths.PrefixBytes(count) + (forAppend ? scraps->CurrentOffset() : scraps->MemoryUsage());
 }
 
@@ -301,6 +419,15 @@ std::unique_ptr<UndoHistory> UndoHistory::Clone(const std::function<void()> &che
 	CopyChecked(copy->actions.types, actions.types, count, check);
 	copy->actions.positions.CopyFrom(actions.positions, count, check);
 	copy->actions.lengths.CopyFrom(actions.lengths, count, check);
+	size_t longest = 0;
+	for (const auto &entry : joins) {
+		if (static_cast<size_t>(entry.index) >= count) break;
+		copy->joins.push_back(entry);
+		if (!entry.lines->breaks.empty() && actions.types[entry.index].at == ActionType::insert)
+			longest = std::max(longest, static_cast<size_t>(actions.Length(entry.index)));
+	}
+	copy->query.text.resize(longest);
+	copy->replay.text.resize(longest);
 	copy->currentAction = currentAction;
 	copy->undoSequenceDepth = undoSequenceDepth;
 	copy->savePoint = savePoint;
@@ -313,6 +440,14 @@ std::unique_ptr<UndoHistory> UndoHistory::Clone(const std::function<void()> &che
 	return copy;
 }
 
+void UndoHistory::ReserveReplacement(size_t position, size_t removed, size_t inserted) {
+	const size_t count = static_cast<size_t>(currentAction) + 2;
+	scraps->Reserve(removed + inserted);
+	ReserveForAppend(actions.types, count);
+	actions.positions.Reserve(count, position);
+	actions.lengths.Reserve(count, std::max(removed, inserted));
+}
+
 UndoHistory::AppendMark UndoHistory::MarkAppend() const noexcept {
 	assert(!CanRedo() && !UndoSequenceDepth() && !TentativeActive());
 	// TentativeUndo can truncate the action list while leaving unused
@@ -323,6 +458,7 @@ UndoHistory::AppendMark UndoHistory::MarkAppend() const noexcept {
 
 void UndoHistory::RollBackAppend(AppendMark mark) noexcept {
 	// Each vector may have grown independently before a failed append.
+	TruncateJoins(mark.action);
 	actions.Truncate(mark.action);
 	scraps->Truncate(mark.payload);
 	currentAction = mark.action;
@@ -334,7 +470,7 @@ void UndoHistory::RollBackAppend(AppendMark mark) noexcept {
 }
 
 const char *UndoHistory::AppendAction(ActionType at, Sci::Position position, const char *data, Sci::Position lengthData,
-	bool &startSequence, bool mayCoalesce) {
+	bool &startSequence, bool mayCoalesce, const std::shared_ptr<const JoinedLines> &join) {
 	//Platform::DebugPrintf("%% %d action %d %d %d\n", at, position, lengthData, currentAction);
 	//Platform::DebugPrintf("^ %d action %d %d\n", actions[currentAction - 1].at,
 	//	actions[currentAction - 1].position, actions[currentAction - 1].lenData);
@@ -404,13 +540,21 @@ const char *UndoHistory::AppendAction(ActionType at, Sci::Position position, con
 	if ((currentAction > 0) && startSequence) {
 		actions.types[PreviousAction()].mayCoalesce = false;
 	}
-	const char *dataNew = lengthData ? scraps->Push(data, lengthData) : nullptr;
+	const char *dataNew = join ? data : lengthData ? scraps->Push(data, lengthData) : nullptr;
+	if (CanRedo()) {
+		TruncateJoins(currentAction, join != nullptr);
+		memory.reset();
+	}
 	if (currentAction >= actions.SSize()) {
 		actions.PushBack();
 	} else {
 		actions.Truncate(currentAction+1);
 	}
 	actions.Create(currentAction, at, position, lengthData, mayCoalesce);
+	if (join) {
+		joins.push_back({currentAction, join});
+		actions.types[currentAction].joined = true;
+	}
 	currentAction++;
 	return dataNew;
 }
@@ -452,6 +596,9 @@ void UndoHistory::DropUndoSequence() noexcept {
 
 void UndoHistory::DeleteUndoHistory() noexcept {
 	actions.Clear();
+	joins.clear();
+	query = {};
+	replay = {};
 	currentAction = 0;
 	savePoint = 0;
 	tentativePoint = -1;
@@ -554,6 +701,7 @@ bool UndoHistory::Validate(intptr_t lengthDocument) const noexcept {
 }
 
 void UndoHistory::SetCurrent(int action, intptr_t lengthDocument) {
+	if (action < 0 || action > Actions()) throw std::out_of_range("Undo cursor outside history");
 	// Find position in scraps for action
 	memory = {};
 	const size_t lengthSum = actions.LengthTo(action);
@@ -585,8 +733,7 @@ Sci::Position UndoHistory::Length(int action) const noexcept {
 }
 
 std::string_view UndoHistory::Text(int action) noexcept {
-	// Assumes first call after any changes is for action 0.
-	// TODO: may need to invalidate memory in other circumstances
+	if (action < 0 || action >= Actions()) return {};
 	if (action == 0) {
 		memory = {};
 	}
@@ -597,10 +744,10 @@ std::string_view UndoHistory::Text(int action) noexcept {
 		position = memory->position;
 	}
 	for (; act < action; act++) {
-		position += actions.Length(act);
+		position += actions.StoredLength(act);
 	}
 	const size_t length = actions.Length(action);
-	const char *scrap = scraps->TextAt(position);
+	const char *scrap = actions.types[action].joined ? JoinedText(action, query) : scraps->TextAt(position);
 	memory = {action, position};
 	return {scrap, length};
 }
@@ -612,7 +759,7 @@ void UndoHistory::PushUndoActionType(int type, Sci::Position position) {
 }
 
 void UndoHistory::ChangeLastUndoActionText(size_t length, const char *text) {
-	if (actions.SSize() == 0 || (!text && length != 0)) return;
+	if (actions.SSize() == 0 || actions.types.back().joined || (!text && length != 0)) return;
 	const auto action = actions.SSize() - 1;
 	assert(actions.lengths.ValueAt(action) == 0);
 	actions.lengths.SetValueAt(action, length);
@@ -620,13 +767,76 @@ void UndoHistory::ChangeLastUndoActionText(size_t length, const char *text) {
 }
 
 void UndoHistory::AppendLastUndoActionText(std::string_view text) {
-	assert(actions.SSize() > 0);
+	if (!actions.SSize() || actions.types.back().joined)
+		throw std::logic_error("No writable import action");
 	const size_t action = static_cast<size_t>(actions.SSize() - 1);
 	const size_t length = actions.lengths.ValueAt(action);
 	if (text.size() > static_cast<size_t>(PTRDIFF_MAX) - length)
 		throw std::length_error("Undo action text exceeds the position range.");
 	scraps->Push(text.data(), text.size());
 	actions.lengths.SetValueAt(action, length + text.size());
+}
+
+// A later transfer may need to emit individual separators to fit its
+// byte limit. Recover the map only if every retained byte and space matches.
+static bool MapImportedJoin(JoinedLines &pair, std::string_view output, bool leadingSpace) {
+	const std::string_view input = pair.original;
+	pair.breaks.clear();
+	for (size_t start = 0; start < input.size();) {
+		// Keep the same short-row representation as LinesJoin.
+		if (pair.breaks.size() >= input.size() / JoinedLines::minimumMappedRowBytes) return false;
+		const size_t at = input.find_first_of("\r\n", start);
+		const auto row = input.substr(start, at - start);
+		if (!output.starts_with(row)) return false;
+		output.remove_prefix(row.size());
+		const bool space = start == 0 ? leadingSpace : !row.empty() && row.back() != ' ';
+		if (space) {
+			if (!output.starts_with(' ')) return false;
+			output.remove_prefix(1);
+		}
+		const size_t width = input.substr(at).starts_with("\r\n") ? 2 : 1;
+		pair.Add(at, width, space);
+		start = at + width;
+	}
+	return output.empty();
+}
+
+void UndoHistory::ShareImportedReplacement() {
+	// The transfer format represents a joined batch as two ordinary
+	// actions. Restore shared ownership for multiline replacement pairs
+	// so a concurrent save can keep either form during undo and redo.
+	const int insert = Actions() - 1;
+	const int remove = insert - 1;
+	if (remove < 0 || actions.types[insert].at != ActionType::insert ||
+		actions.types[remove].at != ActionType::remove || !actions.types[remove].mayCoalesce ||
+		actions.types[remove].joined || actions.types[insert].joined ||
+		actions.Position(remove) != actions.Position(insert)) return;
+	const size_t removed = actions.Length(remove);
+	const size_t inserted = actions.Length(insert);
+	// A batched join starts and ends on a separator and never grows.
+	// Leave individual separator edits and ordinary typing in scraps.
+	if (removed < 3 || removed > 8 * 1024 * 1024 || !inserted || inserted > removed ||
+		removed + inserted > scraps->CurrentOffset()) return;
+	const size_t start = scraps->CurrentOffset() - removed - inserted;
+	const auto bytes = scraps->TextAt(start);
+	const auto eol = [](char ch) { return ch == '\r' || ch == '\n'; };
+	if (!eol(bytes[0]) || !eol(bytes[removed - 1])) return;
+	auto pair = std::make_shared<JoinedLines>();
+	pair->original.assign(bytes, removed);
+	const std::string_view output(bytes + removed, inserted);
+	// The byte before the first separator is outside the batch. Check
+	// both possible leading-space choices against the actual wire text.
+	if (!MapImportedJoin(*pair, output, false) &&
+		!(output.front() == ' ' && MapImportedJoin(*pair, output, true))) {
+		std::vector<uint32_t>().swap(pair->breaks);
+		pair->replacement.assign(output);
+	}
+	ReserveJoin(actions.Position(remove), removed, inserted, !pair->breaks.empty());
+	joins.push_back({remove, pair});
+	joins.push_back({insert, pair});
+	actions.types[remove].joined = actions.types[insert].joined = true;
+	scraps->Truncate(start);
+	memory.reset();
 }
 
 void UndoHistory::SetTentative(int action) noexcept {
@@ -644,7 +854,9 @@ void UndoHistory::TentativeStart() noexcept {
 void UndoHistory::TentativeCommit() noexcept {
 	tentativePoint = -1;
 	// Truncate undo history
+	TruncateJoins(currentAction);
 	actions.Truncate(currentAction);
+	memory.reset();
 }
 
 bool UndoHistory::TentativeActive() const noexcept {
@@ -688,13 +900,13 @@ Action UndoHistory::GetUndoStep() const noexcept {
 		actions.Length(previousAction)
 	};
 	if (acta.lenData) {
-		acta.data = scraps->CurrentText() - acta.lenData;
+		acta.data = actions.types[previousAction].joined ? JoinedText(previousAction, replay) : scraps->CurrentText() - acta.lenData;
 	}
 	return acta;
 }
 
 void UndoHistory::CompletedUndoStep() noexcept {
-	scraps->MoveBack(actions.Length(PreviousAction()));
+	scraps->MoveBack(actions.StoredLength(PreviousAction()));
 	currentAction--;
 }
 
@@ -731,13 +943,13 @@ Action UndoHistory::GetRedoStep() const noexcept {
 		actions.Length(currentAction)
 	};
 	if (acta.lenData) {
-		acta.data = scraps->CurrentText();
+		acta.data = actions.types[currentAction].joined ? JoinedText(currentAction, replay) : scraps->CurrentText();
 	}
 	return acta;
 }
 
 void UndoHistory::CompletedRedoStep() noexcept {
-	scraps->MoveForward(actions.Length(currentAction));
+	scraps->MoveForward(actions.StoredLength(currentAction));
 	currentAction++;
 }
 

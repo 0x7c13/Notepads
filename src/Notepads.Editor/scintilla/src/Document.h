@@ -387,6 +387,7 @@ public:
 	/** Used to pair watcher pointer with user data. */
 	struct WatcherWithUserData {
 		DocWatcher *watcher = nullptr;
+		bool beforeViews = false;
 		void *userData = nullptr;
 		WatcherWithUserData(DocWatcher *watcher_, void *userData_) noexcept :
 			watcher(watcher_), userData(userData_) {
@@ -443,6 +444,7 @@ private:
 	}
 	void NotifyTransactionAborted() noexcept;
 	std::vector<std::weak_ptr<SnapshotObserver>> snapshotObservers;
+	std::shared_ptr<const JoinedLines> joining;
 
 	// ldSize is not real data - it is for dimensions and loops
 	enum lineData { ldMarkers, ldLevels, ldState, ldMargin, ldAnnotation, ldEOLAnnotation, ldSize };
@@ -537,7 +539,7 @@ public:
 	void CheckReadOnly();
 	void TrimReplacement(std::string_view &text, Range &range) const noexcept;
 	bool DeleteChars(Sci::Position pos, Sci::Position len);
-	Sci::Position InsertString(Sci::Position position, const char *s, Sci::Position insertLength);
+	Sci::Position InsertString(Sci::Position position, const char *s, Sci::Position insertLength, bool checkInsertion = true, Sci::Position leadingSpaces = 0);
 	Sci::Position InsertString(Sci::Position position, std::string_view sv);
 	void ChangeInsertion(const char *s, Sci::Position length);
 	int SCI_METHOD AddData(const char *data, Sci_Position length) override;
@@ -560,11 +562,17 @@ public:
 		return cb.SetUndoCollection(collectUndo);
 	}
 	bool IsCollectingUndo() const noexcept { return cb.IsCollectingUndo(); }
+	void ReserveReplacementUndo(Sci::Position position, Sci::Position removed, size_t inserted);
+	Sci::Position ApplyJoin(Sci::Position position, Sci::Position removed, std::string_view text,
+		std::unique_ptr<JoinedLines> batch);
+	[[nodiscard]] std::shared_ptr<const JoinedLines> DeletingJoin(const DocModification &change) noexcept;
 	void BeginUndoAction(bool coalesceWithPrior=false) noexcept { cb.BeginUndoAction(coalesceWithPrior); }
 	void EndUndoAction() noexcept;
 	int UndoSequenceDepth() const noexcept;
 	bool AfterUndoSequenceStart() const noexcept { return cb.AfterUndoSequenceStart(); }
-	void AddUndoAction(Sci::Position token, bool mayCoalesce) { cb.AddUndoAction(token, mayCoalesce); }
+	void AddUndoAction(Sci::Position token, bool mayCoalesce) {
+		if (!enteredModification) cb.AddUndoAction(token, mayCoalesce);
+	}
 	void SetSavePoint();
 	bool IsSavePoint() const noexcept { return cb.IsSavePoint(); }
 
@@ -586,6 +594,8 @@ public:
 	void ReplaceUndoHistory(std::unique_ptr<UndoHistory> history, bool collectUndo);
 	int UndoActionType(int action) const noexcept;
 	Sci::Position UndoActionPosition(int action) const noexcept;
+	size_t UndoActionLength(int action) const noexcept;
+	[[nodiscard]] const JoinedLines *UndoJoinPair(int action) const noexcept;
 	std::string_view UndoActionText(int action) const noexcept;
 	void PushUndoActionType(int type, Sci::Position position);
 	void ChangeLastUndoActionText(size_t length, const char *text);
@@ -785,6 +795,7 @@ public:
 	void EOLAnnotationClearAll();
 
 	void ObserveSnapshot(const std::shared_ptr<SnapshotObserver> &observer);
+	bool HasOtherView(const DocWatcher *view) const noexcept;
 	bool AddWatcher(DocWatcher *watcher, void *userData, bool beforeViews=false);
 	bool RemoveWatcher(DocWatcher *watcher, void *userData) noexcept;
 

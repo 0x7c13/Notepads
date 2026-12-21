@@ -31,6 +31,7 @@ public:
 	[[nodiscard]] size_t Size() const noexcept;
 	[[nodiscard]] size_t ValueAt(size_t index) const noexcept;
 	[[nodiscard]] intptr_t SignedValueAt(size_t index) const noexcept;
+	void Reserve(size_t count, size_t value);
 	void SetValueAt(size_t index, size_t value);
 	void ClearValueAt(size_t index) noexcept;
 	void Clear() noexcept;
@@ -47,10 +48,13 @@ public:
 	[[nodiscard]] size_t PrefixBytes(size_t count) const noexcept { return count * element.size; }
 };
 
+struct JoinedLines;
+
 class UndoActionType {
 public:
 	ActionType at : 4;
 	bool mayCoalesce : 1;
+	bool joined : 1 = false;
 	UndoActionType() noexcept;
 };
 
@@ -66,6 +70,9 @@ struct UndoActions {
 	[[nodiscard]] intptr_t SSize() const noexcept;
 	void Create(size_t index, ActionType at_, Sci::Position position_, Sci::Position lenData_, bool mayCoalesce_);
 	[[nodiscard]] bool AtStart(size_t index) const noexcept;
+	[[nodiscard]] size_t StoredLength(size_t index) const noexcept {
+		return types[index].joined ? 0 : lengths.ValueAt(index);
+	}
 	[[nodiscard]] size_t LengthTo(size_t index) const noexcept;
 	[[nodiscard]] Sci::Position Position(int action) const noexcept;
 	[[nodiscard]] Sci::Position Length(int action) const noexcept;
@@ -76,6 +83,7 @@ class ScrapStack {
 	size_t current = 0;
 public:
 	void Clear() noexcept;
+	void Reserve(size_t extra);
 	const char *Push(const char *text, size_t length);
 	void SetCurrent(size_t position) noexcept;
 	[[nodiscard]] size_t CurrentOffset() const noexcept { return current; }
@@ -104,6 +112,22 @@ class UndoHistory {
 	std::unique_ptr<ScrapStack> scraps;
 	struct actPos { int act; size_t position; };
 	std::optional<actPos> memory;
+	// Only large joins have entries here. Ordinary edits still use the
+	// contiguous scrap stack. A query during replay must not clobber the
+	// data pointer currently being dispatched to document observers.
+	struct JoinedAction {
+		int index;
+		std::shared_ptr<const JoinedLines> lines;
+	};
+	std::vector<JoinedAction> joins;
+	struct JoinBuffer {
+		std::vector<char> text;
+		int index = -1;
+	};
+	mutable JoinBuffer replay;
+	JoinBuffer query;
+	[[nodiscard]] const char *JoinedText(int action, JoinBuffer &buffer) const noexcept;
+	void TruncateJoins(int count, bool keepBuffers = false) noexcept;
 
 	[[nodiscard]] int PreviousAction() const noexcept;
 
@@ -123,6 +147,9 @@ public:
 			(currentAction > 32768 && (count > actions.types.capacity() ||
 				actions.positions.NeedsGrowth(count, position) || actions.lengths.NeedsGrowth(count, length)));
 	}
+	void ReserveReplacement(size_t position, size_t removed, size_t inserted);
+	void ReserveJoin(size_t position, size_t removed, size_t inserted, bool needsReplay);
+	[[nodiscard]] const std::shared_ptr<const JoinedLines> &JoinAt(int action) const noexcept;
 	[[nodiscard]] AppendMark MarkAppend() const noexcept;
 	void RollBackAppend(AppendMark mark) noexcept;
 
@@ -131,7 +158,8 @@ public:
 	std::unique_ptr<UndoHistory> Clone(const std::function<void()> &check = {}, size_t appendBytes = 0) const;
 	[[nodiscard]] size_t MemoryUsage(bool forAppend = false) const noexcept;
 
-	const char *AppendAction(ActionType at, Sci::Position position, const char *data, Sci::Position lengthData, bool &startSequence, bool mayCoalesce=true);
+	const char *AppendAction(ActionType at, Sci::Position position, const char *data, Sci::Position lengthData, bool &startSequence, bool mayCoalesce=true,
+		const std::shared_ptr<const JoinedLines> &join = {});
 
 	void BeginUndoAction(bool mayCoalesce=false) noexcept;
 	void EndUndoAction() noexcept;
@@ -171,6 +199,7 @@ public:
 	void ChangeLastUndoActionText(size_t length, const char *text);
 	// Streaming import appends bounded chunks to a detached history candidate.
 	void AppendLastUndoActionText(std::string_view text);
+	void ShareImportedReplacement();
 
 	// Tentative actions are used for input composition so that it can be undone cleanly
 	void SetTentative(int action) noexcept;

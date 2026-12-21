@@ -111,9 +111,11 @@ void CheckReplay(const UndoHistory &undo, int current, uint64_t documentLength) 
 }
 
 EditorStateWriter::EditorStateWriter(Scintilla::Internal::Document &document, uint64_t sequence,
-    const EditorViewState &view) : _document(document), _actions(document.UndoActions()) {
+    const EditorViewState &view, uint64_t byteLimit, uint64_t actionLimit) :
+    _document(document), _actions(document.UndoActions()) {
+    Require(byteLimit <= MaximumEditorStateBytes && actionLimit <= MaximumEditorStateActions);
     const auto length = static_cast<uint64_t>(document.Length());
-    Require(length <= INT32_MAX && _actions >= 0 && static_cast<uint64_t>(_actions) <= MaximumEditorStateActions &&
+    Require(length <= INT32_MAX && _actions >= 0 && static_cast<uint64_t>(_actions) <= actionLimit &&
         document.UndoSequenceDepth() == 0 && !document.TentativeActive());
     ValidateView(view, length);
     const auto current = document.UndoCurrent();
@@ -134,11 +136,127 @@ EditorStateWriter::EditorStateWriter(Scintilla::Internal::Document &document, ui
     for (size_t i = 0; i < view.selections.size(); ++i) PutRange(_prefix, HeaderWords + i * RangeWords, view.selections[i]);
     _length = _prefix.size();
     for (int i = 0; i < _actions; ++i) {
-        const auto text = document.UndoActionText(i);
-        ValidateAction(document.UndoActionType(i), static_cast<uint64_t>(document.UndoActionPosition(i)), text.size());
-        Require(text.size() + _actionHeader.size() <= MaximumEditorStateBytes - _length);
-        _length += _actionHeader.size() + text.size();
+        const auto bytes = document.UndoActionLength(i);
+        ValidateAction(document.UndoActionType(i), static_cast<uint64_t>(document.UndoActionPosition(i)), bytes);
+        _length += _actionHeader.size() + bytes;
     }
+    if (_length > byteLimit) FitJoinedHistory(byteLimit, actionLimit);
+}
+
+void EditorStateWriter::FitJoinedHistory(uint64_t byteLimit, uint64_t actionLimit) {
+    // Keep the existing wire format and its quotas. Map history boundaries
+    // to the expanded sequence, never split a pair containing a cursor.
+    const int current = _document.UndoCurrent();
+    const int save = _document.UndoSavePoint();
+    const int detach = _document.UndoDetach();
+    // Plan before emitting. Short rows early in the document can otherwise
+    // consume all the actions needed to fit a later, much wider batch.
+    struct Candidate { int index; uint64_t extra; uint64_t saved; };
+    std::vector<Candidate> candidates;
+    for (int i = 0; i < _actions; ++i) {
+        const auto *batch = _document.UndoJoinPair(i);
+        if (!batch || i + 1 == current || i + 1 == save || i + 1 == detach) continue;
+        const uint64_t pairBytes = 2 * _actionHeader.size() + _document.UndoActionLength(i) +
+            _document.UndoActionLength(i + 1);
+        uint64_t edits = 0, bytes = 0;
+        for (const uint32_t entry : batch->breaks) {
+            const uint32_t space = entry & 1;
+            edits += 1 + space;
+            bytes += (1 + space) * _actionHeader.size() + 1 + ((entry >> 1) & 3) + space;
+        }
+        if (bytes < pairBytes && edits >= 2 && edits - 2 <= actionLimit - _actions)
+            candidates.push_back({i, edits - 2, pairBytes - bytes});
+        ++i;
+    }
+    std::vector<bool> expand(_actions);
+    const auto fits = [&]() {
+        uint64_t remaining = actionLimit - _actions;
+        uint64_t needed = _length - byteLimit;
+        for (const auto &item : candidates) {
+            if (item.extra > remaining) continue;
+            expand[item.index] = true;
+            if (item.saved >= needed) return true;
+            needed -= item.saved;
+            remaining -= item.extra;
+        }
+        return false;
+    };
+    // Preserve existing successes in source order. On quota pressure,
+    // prioritize bytes saved per extra action, with free savings first.
+    if (!fits()) {
+        std::fill(expand.begin(), expand.end(), false);
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+            return a.saved * b.extra > b.saved * a.extra;
+        });
+        if (!fits()) {
+            // Whole batches are indivisible. Two lower-ratio choices may
+            // fit where the first choice strands the remaining actions.
+            // Bound the table on the UI thread (one bit per decision plus
+            // one savings row), even for an untransferable history.
+            uint64_t possible = 0;
+            for (const auto &item : candidates) possible += item.saved;
+            const auto needed = _length - byteLimit;
+            const size_t columns = static_cast<size_t>(actionLimit - _actions) + 1;
+            constexpr size_t maxDecisions = 8 * 1024 * 1024;
+            Require(possible >= needed && candidates.size() <= maxDecisions / columns);
+            std::vector<bool> take(candidates.size() * columns);
+            std::vector<uint64_t> best(columns);
+            for (size_t row = 0; row < candidates.size(); ++row) {
+                const auto &item = candidates[row];
+                const auto cost = static_cast<size_t>(item.extra);
+                for (size_t room = columns; room-- > cost;) {
+                    const auto saved = best[room - cost] + item.saved;
+                    if (saved > best[room]) {
+                        best[room] = saved;
+                        take[row * columns + room] = true;
+                    }
+                }
+            }
+            Require(best.back() >= needed);
+            size_t room = columns - 1;
+            for (size_t row = candidates.size(); row-- > 0;) {
+                const auto &item = candidates[row];
+                expand[item.index] = take[row * columns + room];
+                if (expand[item.index]) room -= static_cast<size_t>(item.extra);
+            }
+        }
+    }
+    uint64_t count = 0;
+    _length = _prefix.size();
+    for (int i = 0; ; ++i) {
+        if (i == current) Put(_prefix, 5, count);
+        if (i == save) Put(_prefix, 6, count + 1);
+        if (i == detach) Put(_prefix, 7, count + 1);
+        if (i == _actions) break;
+        if (!expand[i]) {
+            _length += _actionHeader.size() + _document.UndoActionLength(i);
+            ++count;
+        } else {
+            const auto *batch = _document.UndoJoinPair(i);
+            Require(batch && !batch->breaks.empty());
+            uint64_t position = static_cast<uint64_t>(_document.UndoActionPosition(i));
+            uint32_t start = 0;
+            for (const uint32_t entry : batch->breaks) {
+                const uint32_t offset = entry >> 3;
+                const auto width = static_cast<uint8_t>(1 + ((entry >> 1) & 3));
+                const bool space = (entry & 1) != 0;
+                position += offset - start;
+                const uint32_t at = Bounded(position, INT32_MAX);
+                count += 1 + space;
+                Require(count <= actionLimit);
+                _edits.push_back({i, at, offset, width, false});
+                if (space) _edits.push_back({i, at, 0, 0, false});
+                _length += (1 + space) * _actionHeader.size() + width + space;
+                start = offset + width;
+                position += space;
+            }
+            _edits.back().last = true;
+            ++i;
+        }
+        Require(count <= actionLimit && _length <= byteLimit);
+    }
+    Require(_length <= byteLimit);
+    Put(_prefix, 4, count);
 }
 
 size_t EditorStateWriter::Read(std::span<uint8_t> output) {
@@ -151,11 +269,21 @@ size_t EditorStateWriter::Read(std::span<uint8_t> output) {
     };
     if (_prefixOffset < _prefix.size()) _prefixOffset += copy(std::span(_prefix).subspan(_prefixOffset));
     while (!output.empty() && _action < _actions) {
+        // Another reader may have used the joined-action buffer between chunks.
+        const auto *edit = _edit < _edits.size() && _edits[_edit].source == _action ? &_edits[_edit] : nullptr;
+        auto actionText = _document.UndoActionText(_action);
+        if (edit) actionText = edit->width ? actionText.substr(edit->offset, edit->width) : std::string_view(" ");
         if (!_actionLoaded) {
-            _actionText = _document.UndoActionText(_action);
-            Put(_actionHeader, 0, static_cast<uint64_t>(_document.UndoActionType(_action)));
-            Put(_actionHeader, 1, static_cast<uint64_t>(_document.UndoActionPosition(_action)));
-            Put(_actionHeader, 2, _actionText.size());
+            int type = _document.UndoActionType(_action);
+            if (edit) {
+                // Preserve the end of the original undo group, including
+                // batches whose last separator needed no space.
+                type = static_cast<int>(edit->width ? ActionType::remove : ActionType::insert);
+                type |= edit->last ? (_document.UndoActionType(_action + 1) & 0x100) : 0x100;
+            }
+            Put(_actionHeader, 0, static_cast<uint64_t>(type));
+            Put(_actionHeader, 1, edit ? edit->position : static_cast<uint64_t>(_document.UndoActionPosition(_action)));
+            Put(_actionHeader, 2, actionText.size());
             _actionOffset = 0;
             _actionLoaded = true;
         }
@@ -163,10 +291,16 @@ size_t EditorStateWriter::Read(std::span<uint8_t> output) {
             _actionOffset += copy(std::span(_actionHeader).subspan(_actionOffset));
         if (_actionOffset >= _actionHeader.size()) {
             const auto offset = _actionOffset - _actionHeader.size();
-            const auto data = std::span(reinterpret_cast<const uint8_t *>(_actionText.data()), _actionText.size());
+            const auto data = std::span(reinterpret_cast<const uint8_t *>(actionText.data()), actionText.size());
             _actionOffset += copy(data.subspan(offset));
         }
-        if (_actionOffset == _actionHeader.size() + _actionText.size()) { ++_action; _actionLoaded = false; }
+        if (_actionOffset == _actionHeader.size() + actionText.size()) {
+            if (edit) {
+                ++_edit;
+                if (edit->last) _action += 2;
+            } else ++_action;
+            _actionLoaded = false;
+        }
     }
     const auto count = capacity - output.size();
     _written += count;
@@ -244,7 +378,11 @@ void EditorStateReader::Feed(std::span<const uint8_t> input) {
             const auto count = static_cast<size_t>(std::min<uint64_t>(input.size(), _textRemaining));
             _state.undo->AppendLastUndoActionText({reinterpret_cast<const char *>(input.data()), count});
             _textRemaining -= count; _received += count; input = input.subspan(count);
-            if (!_textRemaining) { ++_action; NextAction(); }
+            if (!_textRemaining) {
+                _state.undo->ShareImportedReplacement();
+                ++_action;
+                NextAction();
+            }
         } else {
             const size_t size = _part == Part::Header ? HeaderWords * 8 : _part == Part::Selection ? RangeWords * 8 : 24;
             const auto count = std::min(size - _recordOffset, input.size());

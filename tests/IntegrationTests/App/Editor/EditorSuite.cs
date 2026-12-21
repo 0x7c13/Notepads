@@ -6,6 +6,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security.Cryptography;
@@ -2375,6 +2376,224 @@ internal static partial class EditorSuite
             core.SetTextSelectionPosition(0, 4);
             core.TestJoinLines();
             Equal("one\rtwo\rthree", core.GetText(), "join excludes an unselected final line");
+
+            foreach (var (source, expected) in new[]
+            {
+                ("a\r\rb", "a b"),
+                ("a \r\rb", "a b"),
+                ("\r\rabc", " abc"),
+                ("one\r  two \rthree", "one   two three"),
+                ("a\r東\0京\r🌿\rאב", "a 東\0京 🌿 אב"),
+            })
+            {
+                core.SetText(source);
+                native.SetSel(native.Length, 0);
+                core.TestJoinLines();
+                Equal(expected, core.GetText(), "reverse join preserves separators and embedded NUL");
+                Check(native.SelectionStart == 0 && native.SelectionEnd == Encoding.UTF8.GetByteCount(expected),
+                    "joined range is measured in UTF-8 bytes");
+                core.Undo();
+                Equal(source, core.GetText(), "join restores every original break in one undo");
+                core.Redo();
+                Equal(expected, core.GetText(), "redo joins the same lines");
+            }
+            core.SetText("A \r\rBB\rCC");
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            core.TestJoinLines();
+            Equal("A BB CC", core.GetText(), "A run of empty rows must reuse the existing space");
+            core.Undo();
+            Check(core.GetText() == "A \r\rBB\rCC" && native.CurrentPos == 4,
+                "Undo must stop after adjacent removed separators without crossing the next nonempty line");
+
+            var emptyPrefix = "A " + new string('\r', 16385);
+            var acrossBatches = emptyPrefix +
+                string.Concat(System.Linq.Enumerable.Repeat(new string('x', 50000) + "\r", 5)) + "AAA";
+            core.SetText(acrossBatches);
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            core.TestJoinLines();
+            core.Undo();
+            Check(core.GetText() == acrossBatches && native.CurrentPos == emptyPrefix.Length,
+                "Undo stops after the empty rows even when the first batch ends inside that run");
+
+            var untouched = new string('z', 128 * 1024);
+            core.SetText("A\r" + untouched + "\rB");
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            core.TestJoinLines();
+            Check(native.UndoActions == 4 && core.GetText() == "A " + untouched + " B",
+                "Sparse joins must edit only the two separators without recording the whole middle row.");
+            core.Undo();
+            Check(core.GetText() == "A\r" + untouched + "\rB", "Sparse join must still undo in one step.");
+
+            var sparseRows = string.Join("\r", System.Linq.Enumerable.Repeat(untouched, 64));
+            core.SetText("A\r" + sparseRows + "\rB");
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            core.TestJoinLines();
+            Check(native.UndoActions == 130 && core.GetText() == "A " + sparseRows.Replace('\r', ' ') + " B",
+                "Sparse joins beyond 64 breaks must not duplicate long rows into undo history.");
+            core.Undo();
+            Check(core.GetText() == "A\r" + sparseRows + "\rB", "A large sparse join must undo in one step.");
+
+            // An unread save snapshot retains only deleted bytes, with a
+            // 16 MiB limit. Exercise both that limit and >4096 snapshot ranges.
+            const int wideRows = 2400;
+            var nearLimit = string.Join("\r", Enumerable.Repeat(new string('q', 8 * 1024), wideRows));
+            core.SetText(nearLimit);
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            using (var pendingSave = core.AcquireSaveReader())
+            {
+                core.TestJoinLines();
+                Check(native.UndoActions == (wideRows - 1) * 2 && core.GetText() == nearLimit.Replace('\r', ' '),
+                    "Join below-threshold wide rows by editing only separators");
+                var offset = 0;
+                while (offset < nearLimit.Length)
+                {
+                    var chunk = (await pendingSave.ReadAsync(offset, 256 * 1024)).ToArray();
+                    Check(chunk.Length != 0 && Encoding.UTF8.GetString(chunk).AsSpan().SequenceEqual(
+                        nearLimit.AsSpan(offset, chunk.Length)), "A concurrent save reads the entire pre-join revision");
+                    offset += chunk.Length;
+                }
+            }
+            core.Undo();
+            Check(core.GetText() == nearLimit, "Restore wide rows and their original breaks in one undo");
+
+            // Exercise multiple shared batches beyond the 16 MiB copy budget.
+            // Each reader must survive a partial read and the history's release.
+            var compactRows = string.Join("\r", Enumerable.Range(0, 30000)
+                .Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture).PadRight(599, 'm')));
+            var compactText = compactRows.Replace('\r', ' ');
+            async Task CheckJoinSnapshotAsync(string expected, Action change)
+            {
+                using var reader = core.AcquireSaveReader();
+                var offset = 0;
+                while (offset < expected.Length)
+                {
+                    var bytes = (await reader.ReadAsync(offset, 193 * 1024)).ToArray();
+                    Check(bytes.Length > 0 && Encoding.UTF8.GetString(bytes).AsSpan().SequenceEqual(
+                        expected.AsSpan(offset, bytes.Length)), "A partial save preserves the exact pre-edit revision");
+                    if (offset == 0) change();
+                    offset += bytes.Length;
+                }
+            }
+            // Leave only 8 KiB for a join smaller than 64 KiB. The three
+            // separators fit, but a copy of the unchanged 40 KB row would not.
+            const int spent = 16 * 1024 * 1024 - 8192;
+            var smallRows = "A\rB\r" + new string('c', 40000) + "\rZ";
+            var beforeSmall = new string('p', spent) + smallRows;
+            core.SetText(beforeSmall);
+            native.EmptyUndoBuffer();
+            using (var pendingSave = core.AcquireSaveReader())
+            {
+                native.DeleteRange(0, spent);
+                native.SetSel(0, native.Length);
+                core.TestJoinLines();
+                var offset = 0;
+                while (offset < beforeSmall.Length)
+                {
+                    var chunk = (await pendingSave.ReadAsync(offset, 256 * 1024)).ToArray();
+                    Check(chunk.Length > 0 && Encoding.UTF8.GetString(chunk).AsSpan().SequenceEqual(
+                        beforeSmall.AsSpan(offset, chunk.Length)), "A small join preserves the unread snapshot");
+                    offset += chunk.Length;
+                }
+            }
+            Check(core.GetText() == smallRows.Replace('\r', ' '), "Join three separators with a pending save");
+            core.Undo();
+            Check(core.GetText() == smallRows, "Undo the small join without restoring the earlier deletion");
+
+            // Dense short rows used to copy all the unchanged characters into
+            // the save reader. Only 8 KiB remain for this 12 KiB batch.
+            var shortRows = string.Concat(Enumerable.Repeat("abcdefghijk\r", 1024)) + "Z";
+            var joinedShort = shortRows.Replace('\r', ' ');
+            var denseOriginal = new string('p', spent) + shortRows;
+            core.SetText(denseOriginal);
+            native.EmptyUndoBuffer();
+            using (var pendingSave = core.AcquireSaveReader())
+            {
+                native.DeleteRange(0, spent);
+                native.SetSel(0, native.Length);
+                core.TestJoinLines();
+                Check(native.UndoActions < 10 && core.GetText() == joinedShort,
+                    "Dense rows stay batched during a save");
+                core.Undo();
+                Check(core.GetText() == shortRows, "Undo a dense join while saving");
+                core.Redo();
+                Check(core.GetText() == joinedShort, "Redo a dense join while saving");
+                native.EmptyUndoBuffer();
+                var offset = 0;
+                while (offset < denseOriginal.Length)
+                {
+                    var chunk = (await pendingSave.ReadAsync(offset, 256 * 1024)).ToArray();
+                    Check(chunk.Length > 0 && Encoding.UTF8.GetString(chunk).AsSpan().SequenceEqual(
+                        denseOriginal.AsSpan(offset, chunk.Length)), "The dense snapshot outlives the undo history");
+                    offset += chunk.Length;
+                }
+            }
+            // Leave the joined bytes unread when undo deletes them. Ensure
+            // the snapshot still owns the replacement after history release.
+            var padding = new string('p', 256 * 1024) + "\r";
+            core.SetText(padding + shortRows);
+            native.EmptyUndoBuffer();
+            native.SetSel(padding.Length, native.Length);
+            core.TestJoinLines();
+            await CheckJoinSnapshotAsync(padding + joinedShort, () => { core.Undo(); native.EmptyUndoBuffer(); });
+            Check(core.GetText() == padding + shortRows, "Restore dense rows during a partial save");
+
+            // Deleting 9 MiB has already spent most of the snapshot's 16 MiB
+            // copy budget. A medium dense join must share the retained rows.
+            var mediumRows = string.Join("\r", Enumerable.Repeat(new string('a', 3999), 1900));
+            const int deleted = 9 * 1024 * 1024;
+            var prior = new string('b', deleted) + mediumRows;
+            core.SetText(prior);
+            native.EmptyUndoBuffer();
+            await CheckJoinSnapshotAsync(prior, () =>
+            {
+                native.DeleteRange(0, deleted);
+                native.SetSel(0, native.Length);
+                core.TestJoinLines();
+            });
+            Check(core.GetText() == mediumRows.Replace('\r', ' '), "Join the medium batch during an outstanding save");
+            core.Undo();
+            Check(core.GetText() == mediumRows && native.CurrentPos == 4000,
+                "Undo must return to the first restored line break, independent of join batch size");
+            core.Redo();
+            Check(core.GetText() == mediumRows.Replace('\r', ' '), "Redo the medium batch");
+            core.SetText(compactRows);
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            await CheckJoinSnapshotAsync(compactRows, core.TestJoinLines);
+            Check(native.UndoActions is > 2 and < 20 && core.GetText() == compactText,
+                "Large joins must keep bounded batches and exact text");
+            await CheckJoinSnapshotAsync(compactText, core.Undo);
+            Check(core.GetText() == compactRows, "Restore every dense row with one undo");
+            await CheckJoinSnapshotAsync(compactRows, () => { core.Redo(); native.EmptyUndoBuffer(); });
+            Check(core.GetText() == compactText, "Redo does not depend on the save cursor");
+            core.SetText(compactRows);
+            native.SetSel(0, native.Length);
+            core.TestJoinLines();
+            await CheckJoinSnapshotAsync(compactText, () => { core.Undo(); native.InsertText(0, "!"); });
+            Check(!native.CanRedo() && core.GetText() == "!" + compactRows, "A new branch retires the joined redo tail");
+
+            var denseTail = string.Concat(System.Linq.Enumerable.Repeat("b\r", 128));
+            var uneven = "A\r" + untouched + "\r" + denseTail + "Z";
+            core.SetText(uneven);
+            native.EmptyUndoBuffer();
+            native.SetSel(0, native.Length);
+            core.TestJoinLines();
+            Check(native.UndoActions == 4 && core.GetText() == uneven.Replace('\r', ' '),
+                "Batch the short separators on each side of a long row without copying the row itself.");
+            core.Undo();
+            Check(uneven == core.GetText(), "Undo joined runs on both sides of an untouched row");
+
+            native.SetText("prefix\r\nAA\r\nB \r\nC\r\ntail");
+            native.SetSel(8, 19);
+            core.TestJoinLines();
+            Equal("prefix\r\nAA B C\r\ntail", core.GetText(), "join leaves surrounding CRLF intact");
+            Equal("AA B C", core.GetSelectedText(), "join selection excludes the untouched suffix");
+
         }
         finally { ApplicationPreferences.EditorDefaultTabIndents = previousIndent; }
     }
