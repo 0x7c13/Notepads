@@ -189,8 +189,16 @@ internal static class IndentationTests
         core.TypeText("X");
         Check(native.SelectionMode == WinUIEditor.SelectionMode.Thin && core.GetText() == "\t Xabc\r\t Xdef",
             "Typing in a real rectangle produces the native thin-column selection fixture.");
-        // Paste advances the per-row carets independently of the retained
-        // rectangle corners; conversion must preserve both sets of positions.
+        Check(native.RectangularSelectionAnchor == 3 && native.RectangularSelectionCaret == 10 &&
+            native.GetSelectionNCaret(0) == 3 && native.GetSelectionNCaret(1) == 10,
+            "Paste advances both corners to the insertion carets.");
+        // Recreate a legacy selection explicitly. Indentation conversion must
+        // preserve independent corners even though paste now synchronizes them.
+        native.SetSelectionSerialized("T#1,2-8");
+        native.SetSelectionNAnchor(0, 3);
+        native.SetSelectionNCaret(0, 3);
+        native.SetSelectionNAnchor(1, 10);
+        native.SetSelectionNCaret(1, 10);
         Check(native.RectangularSelectionAnchor == 2 && native.RectangularSelectionCaret == 8 &&
             native.GetSelectionNCaret(0) == 3 && native.GetSelectionNCaret(1) == 10,
             "The thin fixture has distinct rectangular bounds and per-row insertion carets.");

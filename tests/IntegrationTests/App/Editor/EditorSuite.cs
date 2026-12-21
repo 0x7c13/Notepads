@@ -2221,6 +2221,143 @@ internal static partial class EditorSuite
             core.Redo();
             Equal("a\rb\rc\ra\rb\rc\rTAIL", core.GetText(), "Redo restores the stream at the intended drop position");
 
+            core.SetText("abc\rTAIL");
+            native.SetSel(0, 2);
+            var dragMask = native.ModEventMask;
+            // Deletion itself collapses this range at zero. Move to a
+            // distinct position so the callback actually redirects the caret.
+            var dragRedirected = false;
+            WinUIEditor.ModifiedHandler redirectDrag = (sender, _) =>
+            {
+                dragRedirected = true;
+                sender.SetEmptySelection(sender.Length);
+            };
+            native.ModEventMask = WinUIEditor.ModificationFlags.DeleteText;
+            native.Modified += redirectDrag;
+            try { await DragAsync(24, "Move even if an observer redirects the selection."); }
+            finally
+            {
+                native.Modified -= redirectDrag;
+                native.ModEventMask = dragMask;
+            }
+            Equal("c\rabTAIL", core.GetText(), "A redirected move must not strand the removed bytes");
+            Check(dragRedirected && native.CurrentPos == native.Length && native.SelectionEmpty,
+                $"The observer keeps its caret after a move. Redirected={dragRedirected}, position={native.CurrentPos}/{native.Length}.");
+            core.Undo();
+            Equal("abc\rTAIL", core.GetText(), "A redirected move is one undo unit");
+
+            // Two carets share one padding insertion. Its byte offsets must
+            // stay aligned even if a filter rewrites a pair of ordinary spaces.
+            core.SetText("abc");
+            native.SetSelectionSerialized("3v1,3v2");
+            var payloadChecks = 0;
+            WinUIEditor.ModifiedHandler filterPadding = (sender, modification) =>
+            {
+                if ((modification.ModificationType & (int)WinUIEditor.ModificationFlags.InsertCheck) == 0) return;
+                if (modification.Text == "  ") sender.ChangeInsertion(4, "\u00a0\u00a0");
+                if (modification.Text == "X") payloadChecks++;
+            };
+            native.ModEventMask = dragMask | WinUIEditor.ModificationFlags.InsertCheck;
+            native.Modified += filterPadding;
+            try { native.PasteText("X"); }
+            finally
+            {
+                native.Modified -= filterPadding;
+                native.ModEventMask = dragMask;
+            }
+            var paddingBytes = string.Join(" ", Enumerable.Range(3, (int)native.Length - 3)
+                .Select(i => (native.GetCharAt(i) & 0xff).ToString("X2")));
+            Check(paddingBytes == "20 58 20 58" && payloadChecks == 2,
+                $"Virtual padding preserves UTF-8 boundaries. Bytes={paddingBytes}, payload checks={payloadChecks}");
+            core.Undo();
+            Equal("abc", core.GetText(), "Undo filtered virtual paste and both columns of padding");
+
+            core.SetText("xyz");
+            var oldVirtualSpace = native.VirtualSpaceOptions;
+            var rejectedDrops = 0;
+            WinUIEditor.ModifiedHandler rejectDrop = (sender, modification) =>
+            {
+                if ((modification.ModificationType & (int)WinUIEditor.ModificationFlags.InsertCheck) == 0 ||
+                    modification.Text != "b") return;
+                rejectedDrops++;
+                sender.ChangeInsertion(0, string.Empty);
+            };
+            try
+            {
+                native.VirtualSpaceOptions = WinUIEditor.VirtualSpace.UserAccessible;
+                native.ModEventMask = dragMask | WinUIEditor.ModificationFlags.InsertCheck;
+                native.Modified += rejectDrop;
+                try { await DragAsync(30, "Rejected external drop cannot return a Move receipt"); }
+                finally { native.Modified -= rejectDrop; }
+                Check(rejectedDrops == 1 && core.GetText() == "xyz", "A rejected external drop leaves no virtual padding");
+                await DragAsync(31, "Accept an external move into virtual space");
+                Equal("xyz  b", core.GetText(), "Pad only the accepted drop");
+                Equal("b", core.GetSelectedText(), "Only the dropped text is selected");
+                core.Undo();
+                Equal("xyz", core.GetText(), "Undo drops the padding with the payload");
+
+                var sharedView = new WinUIEditor.EditorBaseControl();
+                var shared = sharedView.Editor;
+                WinUIEditor.ModifiedHandler rewriteDrop = (sender, modification) =>
+                {
+                    if ((modification.ModificationType & (int)WinUIEditor.ModificationFlags.InsertCheck) != 0 &&
+                        modification.Text == "b") sender.ChangeInsertion(3, "中");
+                };
+                try
+                {
+                    shared.DocPointer = native.DocPointer;
+                    shared.SetSelectionSerialized("3v1,3v3");
+                    native.Modified += rewriteDrop;
+                    try { await DragAsync(31, "A filtered external drop preserves peer UTF-8 positions"); }
+                    finally { native.Modified -= rewriteDrop; }
+                    Equal("xyz  中", core.GetText(), "A virtual drop inserts padding before accepted text");
+                    Check(shared.GetSelectionNCaret(0) == 4 && shared.GetSelectionNCaret(1) == 8,
+                        "Peer carets must land inside the padding or after the complete UTF-8 scalar");
+                    shared.MainSelection = 0;
+                    shared.ReplaceSel("X");
+                    Equal("xyz X 中", core.GetText(), "A peer edit cannot split the dropped scalar");
+                }
+                finally
+                {
+                    shared.DocPointer = 0;
+                    shared.PrivateLexerCall(0x4e50000b, 0);
+                    GC.KeepAlive(sharedView);
+                }
+            }
+            finally
+            {
+                native.ModEventMask = dragMask;
+                native.VirtualSpaceOptions = oldVirtualSpace;
+            }
+
+            // A local move relocates bytes already accepted by the document.
+            // A copy still inserts new content and must run InsertCheck.
+            foreach (var copy in new[] { false, true })
+            {
+                core.SetText("abc\rTAIL");
+                native.SetSel(1, 2);
+                var checks = 0;
+                WinUIEditor.ModifiedHandler checkDrag = (sender, modification) =>
+                {
+                    if ((modification.ModificationType & (int)WinUIEditor.ModificationFlags.InsertCheck) == 0) return;
+                    checks++;
+                    if (copy) sender.ChangeInsertion(1, "X");
+                    else sender.ChangeInsertion(0, string.Empty);
+                };
+                native.ModEventMask = dragMask | WinUIEditor.ModificationFlags.InsertCheck;
+                native.Modified += checkDrag;
+                try { await DragAsync(copy ? 25UL : 24UL, "Drop with an insertion filter."); }
+                finally
+                {
+                    native.Modified -= checkDrag;
+                    native.ModEventMask = dragMask;
+                }
+                Equal(copy ? "abc\rXTAIL" : "ac\rbTAIL", core.GetText(), $"Respect insertion filters for copies only, copy={copy}");
+                Check(checks == (copy ? 1 : 0), "Only drag copies request new text");
+                core.Undo();
+                Equal("abc\rTAIL", core.GetText(), "Undo the filtered drop as one edit");
+            }
+
             core.SetText("A\0Ω😀tail\rEND");
             native.SetSel(0, 8);
             Equal("A Ω😀", core.GetSelectedText(), "The public clipboard text remains safe for NUL-terminated readers");

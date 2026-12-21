@@ -48,5 +48,24 @@ size_t CheckSelectionDisplayCaret() {
         "Thin rectangle uses its already projected main-row caret without consulting the old corner");
     selection.selType = Selection::SelTypes::lines;
     require(selection.CaretForDisplay() == projected, "Line selection retains the main caret");
+    for (const bool reverse : {false, true}) {
+        for (const bool indexed : {false, true}) {
+            Selection thin;
+            thin.selType = Selection::SelTypes::thin;
+            thin.SetSelection(SelectionRange(reverse ? 2 : 0));
+            thin.AddSelectionWithoutTrim(SelectionRange(reverse ? 0 : 2));
+            thin.Rectangular() = SelectionRange(thin.RangeMain().caret, thin.Range(0).anchor);
+            if (indexed) {
+                ReplacementSelection mapped(thin, true);
+                mapped.Replace(0, 0, 2);
+                mapped.Finish();
+            } else {
+                thin.MovePositions(true, 0, 2, false, "x\r");
+            }
+            require(thin.Rectangular().Start().Position() == 0 && thin.Rectangular().End().Position() == 4 &&
+                thin.Rectangular().anchor == thin.Range(0).anchor && thin.Rectangular().caret == thin.RangeMain().caret,
+                "Inserting at a thin rectangle's first caret must keep both corners on their row carets");
+        }
+    }
     return checks;
 }

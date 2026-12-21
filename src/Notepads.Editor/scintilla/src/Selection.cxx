@@ -5,6 +5,9 @@
 // Copyright 2009 by Neil Hodgson <neilh@scintilla.org>
 // The License.txt file describes the conditions under which this software may be distributed.
 
+// Modifications Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
+// See LICENSE.txt in the project root for the Notepads modifications.
+
 #include <cstddef>
 #include <cstdlib>
 
@@ -24,6 +27,7 @@
 
 #include "Position.h"
 #include "Selection.h"
+#include "UniConversion.h"
 
 using namespace Scintilla::Internal;
 
@@ -50,40 +54,34 @@ SelectionPosition::SelectionPosition(std::string_view &sv) : position(0) {
 		sv.remove_prefix(1);
 		ValueFromString(sv, virtualSpace);
 	}
+	if (position < 0 || virtualSpace < 0 || virtualSpace >= 800000000)
+		throw std::runtime_error("Invalid selection position.");
 }
 
-void SelectionPosition::MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length, bool moveForEqual) noexcept {
-	// Editing at this edge changes the adjacent cluster. An affinity inherited
-	// from the deleted text must not place the next caret on an unrelated run.
-	if (insertion ? position == startChange :
-		(position >= startChange && position <= startChange + length))
-		trailingEdge = false;
-	if (insertion) {
-		if (position == startChange) {
-			// Always consume virtual space
-			const Sci::Position virtualLengthRemove = std::min(length, virtualSpace);
-			virtualSpace -= virtualLengthRemove;
-			position += virtualLengthRemove;
-			if (moveForEqual) {
-				const Sci::Position lengthAfterVirtualRemove = length - virtualLengthRemove;
-				position += lengthAfterVirtualRemove;
-			}
-		} else if (position > startChange) {
-			position += length;
-		}
-	} else {
-		if (position == startChange) {
-			virtualSpace = 0;
-		}
-		if (position > startChange) {
-			const Sci::Position endDeletion = startChange + length;
-			if (position > endDeletion) {
-				position -= length;
-			} else {
-				position = startChange;
-				virtualSpace = 0;
-			}
-		}
+void SelectionPosition::MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length, bool moveForEqual, const char *utf8) noexcept {
+	if (position < startChange) return;
+	if (!insertion) {
+		if (position > startChange + length)
+			position -= length;
+		else
+			SetPosition(startChange);
+		return;
+	}
+	if (position > startChange) {
+		position += length;
+		return;
+	}
+
+	// An edit at the endpoint invalidates the previous visual affinity.
+	trailingEdge = false;
+	const auto consumed = std::min(length, virtualSpace);
+	virtualSpace -= consumed;
+	position += moveForEqual ? length : consumed;
+	// Only a virtual endpoint can land inside inserted UTF-8 bytes.
+	if (consumed && !moveForEqual && utf8) {
+		for (Sci::Position i = consumed; i < length && i - consumed < UTF8MaxBytes - 1 &&
+			UTF8IsTrailByte(utf8[i]); ++i)
+			++position;
 	}
 }
 
@@ -134,7 +132,7 @@ Sci::Position SelectionRange::Length() const noexcept {
 	return std::abs(anchor.Position() - caret.Position());
 }
 
-void SelectionRange::MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length) noexcept {
+void SelectionRange::MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length, const char *utf8) noexcept {
 	// For insertions that occur at the start of the selection move both the start
 	// and end of the selection to preserve the selected length.
 	// The end will automatically move since it is after the insertion, so determine
@@ -144,8 +142,8 @@ void SelectionRange::MoveForInsertDelete(bool insertion, Sci::Position startChan
 	const bool caretStart = caret.Position() < anchor.Position();
 	const bool anchorStart = anchor.Position() < caret.Position();
 
-	caret.MoveForInsertDelete(insertion, startChange, length, caretStart);
-	anchor.MoveForInsertDelete(insertion, startChange, length, anchorStart);
+	caret.MoveForInsertDelete(insertion, startChange, length, caretStart, utf8);
+	anchor.MoveForInsertDelete(insertion, startChange, length, anchorStart, utf8);
 }
 
 bool SelectionRange::Contains(Sci::Position pos) const noexcept {
@@ -279,7 +277,7 @@ Selection::Selection() : mainRange(0), moveExtends(false), tentativeMain(false),
 	AddSelection(SelectionRange(SelectionPosition(0)));
 }
 
-Selection::Selection(std::string_view sv) : mainRange(0), moveExtends(false), tentativeMain(false), selType(SelTypes::stream) {
+Selection::Selection(std::string_view sv, size_t *rectangularMain) : Selection() {
 	if (sv.empty()) {
 		return;
 	}
@@ -314,11 +312,15 @@ Selection::Selection(std::string_view sv) : mainRange(0), moveExtends(false), te
 		// Remainder is list of ranges
 		if (selType == SelTypes::rectangle || selType == SelTypes::thin) {
 			rangeRectangular = SelectionRange(sv);
-			// Ensure enough ranges exist for mainRange to be in bounds
-			for (size_t i = 0; i <= mainRange; i++) {
-				ranges.emplace_back(SelectionPosition(0));
-			}
+			if (!sv.empty()) throw std::runtime_error("Unexpected rectangular selection suffix.");
+			if (rectangularMain) *rectangularMain = mainRange;
+			// SetRectangularRange rebuilds the rows from the endpoints.
+			// A serialized main index is not a count of rows to allocate.
+			mainRange = 0;
 		} else {
+			// Keep the default range alive even if parsing the first
+			// position fails. Clear() and Truncate() require a main range.
+			ranges.front() = SelectionRange(sv);
 			while (!sv.empty()) {
 				if (sv.front() == ',') {
 					sv.remove_prefix(1);
@@ -474,7 +476,26 @@ void Selection::FlushHistory() const noexcept {
 	historyBlocks.clear();
 }
 
-void Selection::MoveHistory(bool insertion, Sci::Position startChange, Sci::Position length) noexcept {
+// Keep the common translations out of the per-endpoint UTF-8 and virtual
+// space path. Equality at either boundary normally needs affinity handling.
+inline void Selection::MoveRange(SelectionRange &range, bool insertion, Sci::Position start, Sci::Position length, const char *utf8) noexcept {
+	auto &caret = range.caret;
+	auto &anchor = range.anchor;
+	if (caret.position < start && anchor.position < start) return;
+	const auto end = insertion ? start : start + length;
+	if (caret.position > end && anchor.position > end) {
+		const auto delta = insertion ? length : -length;
+		caret.position += delta;
+		anchor.position += delta;
+	} else if (caret.position == start && anchor.position == start &&
+		!caret.virtualSpace && !anchor.virtualSpace) {
+		caret.trailingEdge = anchor.trailingEdge = false;
+	} else {
+		range.MoveForInsertDelete(insertion, start, length, utf8);
+	}
+}
+
+void Selection::MoveHistory(bool insertion, Sci::Position startChange, Sci::Position length, const char *utf8) noexcept {
 	const auto endChange = insertion ? startChange : startChange + length;
 	const auto delta = insertion ? length : -length;
 	for (size_t b = 0; b < historyBlocks.size(); ++b) {
@@ -495,7 +516,7 @@ void Selection::MoveHistory(bool insertion, Sci::Position startChange, Sci::Posi
 		const size_t end = std::min(ranges.size(), first + blockSize);
 		for (size_t i = first; i < end; ++i) {
 			auto &range = ranges[i];
-			range.MoveForInsertDelete(insertion, startChange, length);
+			MoveRange(range, insertion, startChange, length, utf8);
 			const auto low = range.Start().Position();
 			const auto high = range.End().Position();
 			block.low = i == first ? low : std::min(block.low, low);
@@ -504,7 +525,7 @@ void Selection::MoveHistory(bool insertion, Sci::Position startChange, Sci::Posi
 	}
 }
 
-void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep) noexcept {
+void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep, const char *utf8) noexcept {
 	if (multiStep && ranges.size() >= 2 * blockSize) {
 		if (historyBlocks.empty()) {
 			try {
@@ -517,21 +538,27 @@ void Selection::MovePositions(bool insertion, Sci::Position startChange, Sci::Po
 		FlushHistory();
 	}
 	if (!historyBlocks.empty()) {
-		MoveHistory(insertion, startChange, length);
+		MoveHistory(insertion, startChange, length, utf8);
 	} else {
 		for (SelectionRange &range : ranges)
-			range.MoveForInsertDelete(insertion, startChange, length);
+			MoveRange(range, insertion, startChange, length, utf8);
 	}
-	if (selType == SelTypes::rectangle) {
-		rangeRectangular.MoveForInsertDelete(insertion, startChange, length);
+	// A peer edit has no local paste/delete completion to refresh corners.
+	// Track thin rectangles here too, including at a UTF-8 boundary.
+	if (selType == SelTypes::thin && insertion && rangeRectangular.Start().Position() == startChange && Empty()) {
+		// The two corners describe independent empty row carets. A peer
+		// inserting at the first one must not move it past the new text.
+		rangeRectangular.anchor.MoveForInsertDelete(true, startChange, length, false, utf8);
+		rangeRectangular.caret.MoveForInsertDelete(true, startChange, length, false, utf8);
+	} else if (IsRectangular()) {
+		rangeRectangular.MoveForInsertDelete(insertion, startChange, length, utf8);
 	}
 }
 
 ReplacementSelection::ReplacementSelection(Selection &selection_, bool indexEndpoints) : selection(selection_) {
 	// Keep ordinary searches allocation-free. For many ranges, visit
 	// each endpoint once instead of visiting every range at every hit.
-	// Ordinary typing intentionally retains thin rectangle corners.
-	// Replacement must map them too, even with only a few rows.
+	// Indexed replacement maps corners too, even with only a few rows.
 	if (!indexEndpoints && selection.Count() <= 8 && selection.selType != Selection::SelTypes::thin) return;
 	endpoints.reserve(2 * (selection.Count() + selection.IsRectangular()));
 	const auto add = [this](SelectionRange &range) {
@@ -539,7 +566,14 @@ ReplacementSelection::ReplacementSelection(Selection &selection_, bool indexEndp
 		endpoints.push_back({&range.anchor, &range.caret, range.anchor.Position(), range.caret.Position()});
 	};
 	for (size_t i = 0; i < selection.Count(); ++i) add(selection.Range(i));
-	if (selection.IsRectangular()) add(selection.Rectangular());
+	if (selection.selType == Selection::SelTypes::thin && selection.Empty()) {
+		// Keep the same empty-caret affinity in the indexed Replace All path.
+		auto &corners = selection.Rectangular();
+		for (auto *point : {&corners.caret, &corners.anchor})
+			endpoints.push_back({point, point, point->Position(), point->Position()});
+	} else if (selection.IsRectangular()) {
+		add(selection.Rectangular());
+	}
 	std::sort(endpoints.begin(), endpoints.end(), [](const Endpoint &a, const Endpoint &b) {
 		return a.original < b.original;
 	});
@@ -722,48 +756,80 @@ void Selection::Clear() noexcept {
 	selType = SelTypes::stream;
 }
 
-void Selection::CoalesceRectangularRanges() {
+void Selection::CoalesceRanges(bool caretsOnly) noexcept {
 	if (ranges.size() < 2) return;
 	FlushHistory();
-	const auto main = ranges[mainRange];
-	if (std::is_sorted(ranges.begin(), ranges.end()) || std::is_sorted(ranges.rbegin(), ranges.rend())) {
-		// Ordinary rectangular input stays linear and allocation-free.
+	const auto merge = [caretsOnly](const SelectionRange &range) noexcept {
+		return !caretsOnly || range.Empty();
+	};
+	const bool ordered = std::is_sorted(ranges.begin(), ranges.end()) || std::is_sorted(ranges.rbegin(), ranges.rend());
+	if (ordered && (!caretsOnly || Empty())) {
+		const auto main = ranges[mainRange];
 		const auto end = std::unique(ranges.begin(), ranges.end());
 		if (end == ranges.end()) return;
 		ranges.erase(end, ranges.end());
-	} else {
-		// Bidi islands need not follow the drag direction. Keep visual
-		// order and leave the original selection intact if allocation fails.
-		std::set<SelectionRange> seen;
-		Ranges distinct;
-		distinct.reserve(ranges.size());
-		for (const auto &range : ranges) {
-			if (seen.insert(range).second)
-				distinct.push_back(range);
-		}
-		if (distinct.size() == ranges.size()) return;
-		ranges.swap(distinct);
+		mainRange = static_cast<size_t>(std::find(ranges.begin(), ranges.end(), main) - ranges.begin());
+		ranges[mainRange] = main;
+		return;
 	}
-	mainRange = static_cast<size_t>(std::find(ranges.begin(), ranges.end(), main) - ranges.begin());
-	ranges[mainRange] = main; // Keep the main caret's visual affinity.
+	if (!ordered && ranges.size() >= 16) {
+		// Bidi islands need not follow the drag direction. Keep visual
+		// order and leave the original ranges intact if allocation fails.
+		try {
+			std::set<SelectionRange> seen;
+			Ranges distinct;
+			distinct.reserve(ranges.size());
+			size_t main = 0;
+			for (size_t i = 0; i < ranges.size(); ++i) {
+				const auto &range = ranges[i];
+				if (!merge(range) || seen.insert(range).second) {
+					if (i == mainRange) main = distinct.size();
+					distinct.push_back(range);
+				} else if (i == mainRange) {
+					const auto it = std::find(distinct.begin(), distinct.end(), range);
+					main = static_cast<size_t>(it - distinct.begin());
+					*it = range; // Preserve the main caret's visual affinity.
+				}
+			}
+			if (distinct.size() != ranges.size()) {
+				ranges.swap(distinct);
+				mainRange = main;
+			}
+			return;
+		} catch (const std::bad_alloc &) {
+			// Fall back to an in-place scan.
+		}
+	}
+
+	// In either sorted direction, only the preceding survivor can be
+	// equal. Keep duplicate non-empty stream selections independent.
+	size_t kept = 1;
+	for (size_t i = 1; i < ranges.size(); ++i) {
+		const auto &range = ranges[i];
+		if (merge(range)) {
+			const auto end = ranges.begin() + kept;
+			const auto duplicate = std::find(ordered ? end - 1 : ranges.begin(), end, range);
+			if (duplicate != end) {
+				if (i == mainRange) {
+					*duplicate = range;
+					mainRange = static_cast<size_t>(duplicate - ranges.begin());
+				}
+				continue;
+			}
+		}
+		if (i == mainRange) mainRange = kept;
+		if (kept != i) ranges[kept] = range;
+		++kept;
+	}
+	ranges.erase(ranges.begin() + kept, ranges.end());
+}
+
+void Selection::CoalesceRectangularRanges() {
+	CoalesceRanges(false);
 }
 
 void Selection::RemoveDuplicates() noexcept {
-	FlushHistory();
-	for (size_t i=0; i<ranges.size()-1; i++) {
-		if (ranges[i].Empty()) {
-			size_t j=i+1;
-			while (j<ranges.size()) {
-				if (ranges[i] == ranges[j]) {
-					ranges.erase(ranges.begin() + j);
-					if (mainRange >= j)
-						mainRange--;
-				} else {
-					j++;
-				}
-			}
-		}
-	}
+	CoalesceRanges(true);
 }
 
 void Selection::RotateMain() noexcept {

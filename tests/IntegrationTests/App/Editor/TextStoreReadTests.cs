@@ -272,13 +272,13 @@ internal static class TextStoreReadTests
                 core.TypeText("X");
                 Check(core.GetText() == "CX\rdogX",
                     $"Each row inserts at its own start. Got '{core.GetText()}' with {wrap}, mainFirst={mainFirst}.");
-                // Paste advances the row carets but retains the thin rectangle
-                // bounds established after deleting the two spans ("C\rdog").
+                // Each row keeps its own mapped column. Navigation and history
+                // must use the post-paste corners, including the earlier row's shift.
                 Check(native.SelectionMode == WinUIEditor.SelectionMode.Thin && native.Selections == 2 &&
                     native.MainSelection == (mainFirst ? top : bottom) &&
                     native.GetSelectionNCaret(top) == 2 && native.GetSelectionNCaret(bottom) == 7 &&
-                    native.RectangularSelectionAnchor == (mainFirst ? 5 : 1) &&
-                    native.RectangularSelectionCaret == (mainFirst ? 1 : 5),
+                    native.RectangularSelectionAnchor == (mainFirst ? 7 : 2) &&
+                    native.RectangularSelectionCaret == (mainFirst ? 2 : 7),
                     $"Check independent bounds and row carets. Got {native.RectangularSelectionAnchor}/{native.RectangularSelectionCaret}, main={native.MainSelection}, carets={native.GetSelectionNCaret(0)}/{native.GetSelectionNCaret(1)}, {wrap}, mainFirst={mainFirst}.");
                 core.Undo();
                 Check(core.GetText() == "Cfoo\rdogbar", "One undo removes the rectangular input alone.");

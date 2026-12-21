@@ -802,6 +802,29 @@ size_t CheckDocumentSearchBounds() {
             selection.Range(2).caret.VirtualSpace() == 1,
             "Merge repeated physical carets without losing virtual columns, order or main affinity.");
     }
+    // A single non-empty selection must not change which empty carets
+    // coalesce. Repeated non-empty ranges keep their own main index.
+    for (const bool shuffled : {false, true}) {
+        std::vector<SelectionRange> input;
+        for (int i = 0; i < 128; ++i) {
+            const int at = shuffled ? (i * 13) % 128 : i;
+            const SelectionRange range(at, at + (at == 13));
+            input.push_back(range);
+            input.push_back(range);
+        }
+        for (const size_t index : {size_t{1}, size_t{3}, size_t{27}, size_t{255}}) {
+            Selection selection;
+            selection.SetRanges(input);
+            selection.SetMain(index);
+            selection.RangeMain().caret.SetTrailingEdge(true);
+            selection.RemoveDuplicates();
+            const auto pair = index / 2;
+            const size_t main = pair + (pair >= (shuffled ? 1U : 13U) ? 1U : 0U);
+            require(selection.Count() == 129 && selection.Main() == main &&
+                selection.RangeMain() == input[index] && selection.RangeMain().caret.TrailingEdge(),
+                "Mixed selections retain order, main identity and visual affinity.");
+        }
+    }
     // Exhaust all forward, reversed and collapsed endpoints around
     // adjacent hits. Compare with individual Scintilla notifications.
     for (const auto inserted : {0, 1, 4}) {

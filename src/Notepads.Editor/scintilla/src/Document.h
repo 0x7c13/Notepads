@@ -612,7 +612,8 @@ public:
 	Sci::Position GapPosition() const noexcept { return cb.GapPosition(); }
 
 	int SCI_METHOD GetLineIndentation(Sci_Position line) override;
-	Sci::Position SetLineIndentation(Sci::Line line, Sci::Position indent);
+	Sci::Position SetLineIndentation(Sci::Line line, Sci::Position indent,
+		Sci::Position limit = Sci::invalidPosition);
 	Sci::Position GetLineIndentPosition(Sci::Line line) const noexcept;
 	Sci::Position GetColumn(Sci::Position pos) const noexcept;
 	Sci::Position CountCharacters(Sci::Position startPos, Sci::Position endPos) const noexcept;

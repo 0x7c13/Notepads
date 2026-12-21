@@ -64,15 +64,22 @@ void ModelState::ForgetSelectionForUndo() noexcept {
 	historyForUndo.indexCurrent = -1;
 }
 
-void ModelState::RememberSelectionOntoStack(int index, Sci::Line topLine) {
+void ModelState::RememberSelectionOntoStack(int index, Sci::Line topLine, const Selection &sel) {
 	if ((historyForUndo.indexCurrent >= 0) && (index == historyForUndo.indexCurrent + 1)) {
 		// Don't overwrite initial selection save if most recent action was coalesced
-		historyForUndo.stack[index] = { historyForUndo.ssCurrent, topLine };
+		auto &saved = historyForUndo.stack[index];
+		saved = { historyForUndo.ssCurrent, topLine };
+		// A multiline paste can leave gaps between thin rows. Capture
+		// them once at the group boundary, before MovePositions runs.
+		if (sel.selType == Selection::SelTypes::thin && saved.selection == sel.ToString())
+			saved.RememberRectangle(sel);
 	}
 }
 
 void ModelState::RememberSelectionForRedoOntoStack(int index, const Selection &sel, Sci::Line topLine) {
-	historyForRedo.stack[index] = { sel.ToString(), topLine };
+	auto &saved = historyForRedo.stack[index];
+	saved = { sel.ToString(), topLine };
+	if (sel.selType == Selection::SelTypes::thin) saved.RememberRectangle(sel);
 }
 
 SelectionWithScroll ModelState::SelectionFromStack(int index, UndoRedo history) const {

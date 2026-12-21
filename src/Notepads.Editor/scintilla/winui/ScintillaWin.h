@@ -262,6 +262,8 @@ namespace Scintilla::Internal {
 		std::vector<std::shared_ptr<WinUIEditor::NativeJournalFile>> _retiringJournals;
 		uint64_t _documentSequence{};
 		uint64_t _documentRevision{};
+		// Byte range of an already scanned run of regional indicators.
+		mutable std::pair<int32_t, int32_t> _regionalRun{};
 		uint64_t _documentAttachmentGeneration{};
 		bool _settingDocumentPointer{};
 		bool _committingDocumentPointer{};
@@ -564,6 +566,7 @@ namespace Scintilla::Internal {
 		bool SetIdle(bool enabled) override;
 		void QueueLeadingLayoutWork() override;
 		void OnLayoutTimerTick(winrt::Windows::Foundation::IInspectable const &, winrt::Windows::Foundation::IInspectable const &);
+		Sci::Position CharacterStep(Sci::Position position, int direction) const noexcept override;
 		void QueueIdleWork(WorkItems items, Sci::Position upTo = 0) override;
 		void IdleWork() override;
 		void OnIdleTimerTick(winrt::Windows::Foundation::IInspectable const &sender, winrt::Windows::Foundation::IInspectable const &args);

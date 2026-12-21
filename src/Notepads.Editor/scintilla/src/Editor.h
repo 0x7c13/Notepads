@@ -397,7 +397,10 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void SetRectangularRange();
 	virtual bool HasRectangularPreeditRanges() const noexcept { return false; }
 	enum class RectangularReplacement { unchanged, prepared, unavailable };
-	RectangularReplacement PrepareRectangularReplacement(std::vector<bool> *replacedSelections = nullptr);
+	enum class ReplacementTarget { start, mainCaret };
+	using ReplacementAnchors = std::vector<Sci::Position>;
+	RectangularReplacement PrepareRectangularReplacement(std::vector<bool> *replacedSelections = nullptr,
+		ReplacementAnchors *anchors = nullptr, ReplacementTarget target = ReplacementTarget::start);
 	void ThinRectangularRange();
 	void InvalidateSelection(SelectionRange newMain, bool invalidateWholeSelection=false);
 	void InvalidateWholeSelection();
@@ -506,20 +509,22 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void ChangeSize();
 
 	void FilterSelections();
-	Sci::Position RealizeVirtualSpace(Sci::Position position, Sci::Position virtualSpace);
+	Sci::Position RealizeVirtualSpace(Sci::Position position, Sci::Position virtualSpace, bool preserveIndent = false);
 	SelectionPosition RealizeVirtualSpace(const SelectionPosition &position);
 	void AddChar(char ch);
 	virtual void InsertCharacter(std::string_view sv, Scintilla::CharacterSource charSource);
 	void ClearSelectionRange(SelectionRange &range);
 	void ClearBeforeTentativeStart();
-	void InsertPaste(std::string_view text);
+	void CompleteInterruptedReplacement(ReplacementAnchors &anchors, std::string_view text);
+	void InsertPaste(std::string_view text, ReplacementAnchors *anchors = nullptr);
 	[[deprecated]] void InsertPaste(const char *text, Sci::Position len);
 	enum class PasteShape { stream=0, rectangular = 1, line = 2 };
 	void InsertPasteShape(std::string_view text, PasteShape shape);
 	[[deprecated]] void InsertPasteShape(const char *text, Sci::Position len, PasteShape shape);
 	// False means rectangular geometry was unavailable; callers must stop any
 	// dependent insertion rather than treating the selection as cleared.
-	bool ClearSelection(bool retainMultipleSelections = false);
+	bool ClearSelection(bool retainMultipleSelections = false, ReplacementAnchors *anchors = nullptr,
+		ReplacementTarget target = ReplacementTarget::start);
 	void ClearAll();
 	void ClearDocumentStyle();
 	virtual void Cut();
@@ -535,6 +540,17 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	void RestoreSelection(SelectionPosition newPos, UndoRedo history);
 	virtual void Undo();
 	virtual void Redo();
+	Sci::Position DeletionStep(Sci::Position position, int direction) const noexcept;
+	struct CharacterEdit {
+		Sci::Position step;
+		size_t owner;
+		bool applied = false;
+		int indentTarget = -1;
+	};
+	std::vector<size_t> SelectionOrder(bool backwards = false) const;
+	std::vector<CharacterEdit> PrepareCharacterSteps(int direction, const std::vector<size_t> &order, bool merge = true) const;
+	void FinishCharacterSteps(const std::vector<CharacterEdit> &steps);
+	bool DeleteCharacter(Sci::Position position, Sci::Position step);
 	void DelCharBack(bool allowLineStartDeletion);
 	virtual void ClaimSelection() = 0;
 
@@ -593,6 +609,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	Sci::Position VCHomeWrapPosition(Sci::Position position);
 	Sci::Position LineEndWrapPosition(Sci::Position position);
 	Sci::Position WordPositionMove(Scintilla::Message message, Sci::Position position, int direction) const;
+	virtual Sci::Position CharacterStep(Sci::Position, int direction) const noexcept { return direction; }
 	SelectionPosition PositionMove(Scintilla::Message iMessage, SelectionPosition spCaretNow);
 	std::optional<SelectionPosition> BidiPositionMove(Scintilla::Message iMessage, SelectionPosition caret);
 	SelectionRange SelectionMove(Scintilla::Message iMessage, size_t r);

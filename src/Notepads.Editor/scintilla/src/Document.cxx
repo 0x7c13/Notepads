@@ -2379,18 +2379,20 @@ int SCI_METHOD Document::GetLineIndentation(Sci_Position line) {
 	return indent;
 }
 
-Sci::Position Document::SetLineIndentation(Sci::Line line, Sci::Position indent) {
-	const int indentOfLine = GetLineIndentation(line);
+Sci::Position Document::SetLineIndentation(Sci::Line line, Sci::Position indent, Sci::Position limit) {
+	// A simultaneous backspace can expose spaces which were not part of
+	// the indentation. Only rewrite the surviving original prefix.
+	const auto indentOfLine = limit == Sci::invalidPosition ? GetLineIndentation(line) : GetColumn(limit);
 	indent = std::max<Sci::Position>(indent, 0);
 	if (indent != indentOfLine) {
 		const std::string linebuf = CreateIndentation(indent, tabInChars, !useTabs);
 		const Sci::Position thisLineStart = LineStart(line);
-		const Sci::Position indentPos = GetLineIndentPosition(line);
+		const Sci::Position indentPos = limit == Sci::invalidPosition ? GetLineIndentPosition(line) : limit;
 		UndoGroup ug(this);
 		DeleteChars(thisLineStart, indentPos - thisLineStart);
 		return thisLineStart + InsertString(thisLineStart, linebuf);
 	}
-	return GetLineIndentPosition(line);
+	return limit == Sci::invalidPosition ? GetLineIndentPosition(line) : limit;
 }
 
 Sci::Position Document::GetLineIndentPosition(Sci::Line line) const noexcept {

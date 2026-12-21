@@ -308,6 +308,30 @@ internal static partial class BidiTests
                 Equal(Expected(string.Empty), core.GetText(), "Redo replays the exact rectangular Tab edit");
             }
 
+            foreach (var wrap in new[] { TextWrapping.NoWrap, TextWrapping.Wrap })
+            foreach (var reverse in new[] { false, true })
+            {
+                const string shortLines = "    abc\r    def";
+                await AfterPaintAsync(native, () =>
+                {
+                    core.RightToLeftReadingOrder = false;
+                    core.TextWrapping = wrap;
+                    core.SetText(shortLines);
+                    native.SetEmptySelection(0);
+                    core.UpdateLayout();
+                });
+                native.UseTabs = false;
+                native.EmptyUndoBuffer();
+                native.SelectionMode = SelectionMode.Rectangle;
+                native.RectangularSelectionAnchor = reverse ? 10 : 2;
+                native.RectangularSelectionCaret = reverse ? 2 : 10;
+                Check(native.Selections == 2 && native.SelectionEmpty, "Thin rectangle in two unwrapped indents");
+                native.Tab();
+                Equal("        abc\r        def", core.GetText(), $"Tab indents both short lines once, {wrap}, reverse={reverse}");
+                core.Undo();
+                Equal(shortLines, core.GetText(), "Undo rectangular indentation on short lines");
+            }
+
             // Wrapped rows share one physical line. Reflow during insertion
             // must not move the second row's pre-edit logical anchor.
             native.UseTabs = true;
@@ -339,6 +363,44 @@ internal static partial class BidiTests
             core.Undo();
             Equal(wrapped, core.GetText(), "Wrapped rectangular Tab is undone as one operation");
             Check(!core.CanUndo, "Wrapped Tab adds no extra undo boundary");
+
+            // Compressing leading spaces to tabs in one physical edit can
+            // otherwise move a pending wrapped row into the UTF-8 suffix.
+            var padded = new string(' ', 160) + new string('中', 80);
+            await AfterPaintAsync(native, () =>
+            {
+                core.RightToLeftReadingOrder = false;
+                core.SetText(padded);
+                native.SetEmptySelection(0);
+                core.UpdateLayout();
+            });
+            var y = native.PointYFromPosition(0);
+            var second = Enumerable.Range(1, 155).First(i => native.PointYFromPosition(i) > y);
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = second + 2;
+            native.UseTabs = false;
+            native.BackTab();
+            Equal(padded[4..], core.GetText(), "BackTab dedents one physical line once across wrapped rows");
+            core.Undo();
+            Equal(padded, core.GetText(), "Undo wrapped rectangular BackTab");
+            native.UseTabs = true;
+            native.SelectionMode = SelectionMode.Rectangle;
+            native.RectangularSelectionAnchor = 1;
+            native.RectangularSelectionCaret = second + 2;
+            var tabMask = native.ModEventMask;
+            ModifiedHandler redirectTab = (sender, _) => sender.SetEmptySelection(0);
+            native.ModEventMask = ModificationFlags.InsertText;
+            native.Modified += redirectTab;
+            try { native.Tab(); }
+            finally
+            {
+                native.Modified -= redirectTab;
+                native.ModEventMask = tabMask;
+            }
+            Equal(padded.Remove(second + 1, 1).Insert(second + 1, "\t").Remove(1, 1).Insert(1, "\t"),
+                core.GetText(), "A wrapped Tab must preserve other columns and complete characters");
+            core.Undo();
+            Equal(padded, core.GetText(), "Undo redirected wrapped Tab");
         }
         finally
         {

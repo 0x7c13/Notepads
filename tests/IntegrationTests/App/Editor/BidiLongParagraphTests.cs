@@ -63,10 +63,38 @@ internal static partial class BidiTests
                 "Returning from zero-width native fallback restores distant caret geometry");
             await AfterPaintAsync(native, () => core.TextWrapping = TextWrapping.Wrap);
             Equal(text, core.GetText(), "Native wrapped fallback retains the exact long document");
+            // A transient unwrapped RTL canvas can have the same pixel width
+            // as the new viewport. Check the published rows before toggling back.
+            Check(native.VisibleFromDocLine(native.LineCount) > 1,
+                $"Wrapped long paragraph must publish multiple rows (RTL={rtl})");
             await AfterPaintAsync(native, () => core.TextWrapping = TextWrapping.NoWrap);
-            await AfterPaintAsync(native, () => native.GotoPos(start));
+            // A visible caret follows reflow. GotoPos(start) can now be a no-op
+            // with no subsequent paint and would mask a lost viewport.
+            Check(native.CurrentPos == start, "Reflow preserves the distant logical caret");
             Check(Math.Abs(native.PointXFromPosition(start) - originalX) <= 1,
                 "Returning from wrapped fallback restores distant unwrapped geometry");
         }
+
+        var prefix = string.Concat(Enumerable.Repeat(unit, 1800)) + "MARK";
+        await LoadAsync(core, native, prefix + "-1800 אבג " + string.Concat(Enumerable.Repeat(unit, 200)), true);
+        var marker = Encoding.UTF8.GetByteCount(prefix);
+        await AfterPaintAsync(native, () => native.GotoPos(marker));
+        var x = native.PointXFromPosition(marker);
+        // Stay inside the text area: an offscreen caret would already
+        // trigger the ordinary reveal path and miss this regression.
+        var inset = native.TextHeight(0);
+        await AfterPaintAsync(native, () => native.XOffset += x - inset);
+        Check(Math.Abs(native.PointXFromPosition(marker) - inset) <= 1,
+            "The insertion starts inside the left edge of the RTL viewport");
+        foreach (var input in new[] { "下", "中", "789" })
+        {
+            await AfterPaintAsync(native, () => core.TypeText(input));
+            var left = native.PointXFromPosition(marker);
+            var right = native.PointXFromPosition(native.CurrentPos);
+            Check(left >= 0 && right > left && right < view.ActualWidth * view.XamlRoot.RasterizationScale &&
+                native.PointXFromPosition(marker - 4) >= 0,
+                $"Typed RTL run and MARK should stay on screen: start={left}, end={right}, scroll={native.XOffset}.");
+        }
+        Check(core.GetText().Contains("MARK下中789-1800", StringComparison.Ordinal), "RTL reveal preserves text order");
     }
 }

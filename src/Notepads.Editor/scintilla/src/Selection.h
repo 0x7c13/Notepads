@@ -5,6 +5,9 @@
 // Copyright 2009 by Neil Hodgson <neilh@scintilla.org>
 // The License.txt file describes the conditions under which this software may be distributed.
 
+// Modifications Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
+// See LICENSE.txt in the project root for the Notepads modifications.
+
 #ifndef SELECTION_H
 #define SELECTION_H
 
@@ -29,7 +32,7 @@ public:
 		virtualSpace = 0;
 		trailingEdge = false;
 	}
-	void MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length, bool moveForEqual) noexcept;
+	void MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length, bool moveForEqual, const char *utf8 = nullptr) noexcept;
 	[[nodiscard]] constexpr bool operator ==(const SelectionPosition &other) const noexcept {
 		return (position == other.position) && (virtualSpace == other.virtualSpace);
 	}
@@ -152,7 +155,7 @@ struct SelectionRange {
 		anchor.SetVirtualSpace(0);
 		caret.SetVirtualSpace(0);
 	}
-	void MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length) noexcept;
+	void MoveForInsertDelete(bool insertion, Sci::Position startChange, Sci::Position length, const char *utf8 = nullptr) noexcept;
 	[[nodiscard]] bool Contains(Sci::Position pos) const noexcept;
 	[[nodiscard]] bool Contains(SelectionPosition sp) const noexcept;
 	[[nodiscard]] bool ContainsCharacter(Sci::Position posCharacter) const noexcept;
@@ -189,7 +192,9 @@ class Selection {
 	mutable std::vector<HistoryBlock> historyBlocks;
 	void ApplyShift(size_t block) const noexcept;
 	void FlushHistory() const noexcept;
-	void MoveHistory(bool insertion, Sci::Position startChange, Sci::Position length) noexcept;
+	void CoalesceRanges(bool caretsOnly) noexcept;
+	static void MoveRange(SelectionRange &range, bool insertion, Sci::Position start, Sci::Position length, const char *utf8) noexcept;
+	void MoveHistory(bool insertion, Sci::Position startChange, Sci::Position length, const char *utf8) noexcept;
 	Ranges rangesSaved;
 	SelectionRange rangeRectangular;
 	size_t mainRange;
@@ -200,7 +205,7 @@ public:
 	SelTypes selType;
 
 	Selection();	// Allocates so may throw.
-	explicit Selection(std::string_view sv);
+	explicit Selection(std::string_view sv, size_t *rectangularMain = nullptr);
 
 	[[nodiscard]] bool IsRectangular() const noexcept;
 	[[nodiscard]] Sci::Position MainCaret() const noexcept;
@@ -228,7 +233,7 @@ public:
 	[[nodiscard]] bool Empty() const noexcept;
 	[[nodiscard]] SelectionPosition Last() const noexcept;
 	[[nodiscard]] Sci::Position Length() const noexcept;
-	void MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep = false) noexcept;
+	void MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep = false, const char *utf8 = nullptr) noexcept;
 	void TrimSelection(SelectionRange range) noexcept;
 	void TrimOtherSelections(size_t r, SelectionRange range) noexcept;
 	void SetSelection(SelectionRange range) noexcept;

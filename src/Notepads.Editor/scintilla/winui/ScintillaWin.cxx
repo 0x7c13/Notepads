@@ -10,6 +10,7 @@
 
 #include "pch.h"
 #include "NativeSyntax.h"
+#include "RegexText.h"
 #include "DisplayLineMap.h"
 #include "TextStoreConversions.h"
 
@@ -1320,6 +1321,7 @@ namespace Scintilla::Internal {
 		}
 		if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText))
 		{
+			_regionalRun = {};
 			const bool inserted = FlagSet(modification.modificationType, ModificationFlags::InsertText);
 			_pendingTextChange = {};
 			if (captureChange && document == pdoc && document->InAtomicReplacement() && modification.position == 0 && modification.text)
@@ -2172,7 +2174,7 @@ namespace Scintilla::Internal {
 				return true;
 			}
 			// With a single overtype caret the requested selection can
-			// extend into or past the scalar actually removed. Its far edge
+			// extend into or past the grapheme removed. Its far edge
 			// follows the primary insertion even when the deletion collapsed
 			// it to the insertion point (unlike a secondary caret).
 			if (inOverstrike && tracked >= 0 && point > primaryEnd)
@@ -4484,23 +4486,23 @@ namespace Scintilla::Internal {
 			context->selected = {};
 			++scenarios;
 		}
-		for (const bool pair : {false, true}) {
+		for (const char *source : {"abcd", "a\xf0\x9f\x98\x80" "cd", "ae\xcc\x81" "cd"}) {
 			for (const bool partial : {false, true}) {
 				_tsfCore = false;
-				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(pair ? "a\xf0\x9f\x98\x80" "cd" : "abcd"));
+				WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(source));
 				SetEmptySelection(1);
 				inOverstrike = true;
 				auto context = winrt::make_self<EditContext>();
 				_editContext = context.as<CoreTextEditContext>();
 				_tsfCore = true;
 				auto args = winrt::make_self<TextUpdate>();
-				const LONG afterC = pair ? 8 : 7;
+				const LONG afterC = static_cast<LONG>(DocPositionToAcp(pdoc->Length())) + 3;
 				args->range = {1, 1}; args->selection = {partial ? 2L : afterC, partial ? afterC - 1 : afterC}; args->text = L"x\r\ny";
 				OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
 				inOverstrike = false;
 				require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
 					AutomationText(0, pdoc->Length()) == L"ax\rycd" && sel.MainCaret() == (partial ? 4 : 5) && sel.MainAnchor() == (partial ? 2 : 5),
-					"Overtype must map an external CoreText selection through the actual deleted scalar.");
+					"Overtype must map an external CoreText selection through the actual deleted grapheme.");
 			}
 		}
 		struct MultiInput { std::wstring_view text; LONG start, end, anchor, caret; bool mainFirst = false, overtype = false; };
@@ -5453,6 +5455,16 @@ namespace Scintilla::Internal {
 		using Operation = DataPackageOperation;
 		using Modifiers = winrt::Windows::ApplicationModel::DataTransfer::DragDrop::DragDropModifiers;
 		auto lifetime = get_strong();
+		if (mode == 30 || mode == 31) {
+			// An external source asks to move a character two columns past EOL.
+			DataPackage external;
+			external.SetText(L"b");
+			const auto point = LocationFromPosition(SelectionPosition(pdoc->Length(), 2));
+			const winrt::Windows::Foundation::Point target{ static_cast<float>(point.x), static_cast<float>(point.y + vs.lineHeight / 2.0) };
+			const auto result = co_await DropAsync(target, external.GetView(), Operation::Move, Modifiers::None);
+			if (result != (mode == 30 ? Operation::None : Operation::Move)) winrt::throw_hresult(E_FAIL);
+			co_return;
+		}
 		if (sel.Empty() || _dragSource || inDragDrop != DragDrop::none || !CanMutateForDrag())
 			winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 		CaptureDragSource();
@@ -5965,10 +5977,14 @@ namespace Scintilla::Internal {
 		// preceding preedit. Never extend this to unrelated document text.
 		const bool rowInput = _tsfCore && _coreTextComposition && sel.IsRectangular() && !SelectionContainsProtected();
 		const bool continuing = rowInput && InRectangularPreedit(acpStart, acpEnd);
-		// An empty overtype range can consume one scalar of the old suffix.
-		const auto consumed = continuing && inOverstrike && acpStart == acpEnd && cch &&
-			startPos < pdoc->Length() && !pdoc->IsPositionInLineEnd(startPos) ?
-			pdoc->CountUTF16(startPos, startPos + pdoc->LenChar(startPos)) : 0;
+		// A collapsed overtype consumes one grapheme. Do not count its
+		// remaining code units as part of the untouched preedit suffix.
+		Sci::Position consumed = 0;
+		if (continuing && inOverstrike && acpStart == acpEnd && cch &&
+			startPos < pdoc->Length() && !pdoc->IsPositionInLineEnd(startPos)) {
+			const auto step = CharacterStep(startPos, 1);
+			consumed = pdoc->CountUTF16(startPos, startPos + (step == 1 ? pdoc->LenChar(startPos) : step));
+		}
 		if (continuing &&
 			(startPos != sel.RangeMain().Start().Position() || endPos != sel.RangeMain().End().Position()) &&
 			!SelectRectangularInput(startPos, endPos)) return TS_E_INVALIDPOS;
@@ -6944,14 +6960,89 @@ namespace Scintilla::Internal {
 	{
 		if (!CanPasteText()) return;
 		auto str{ EncodeWString(text) };
+		const bool revealInput = !str.empty() && sel.Count() == 1 && !sel.IsRectangular() &&
+			(sel.Empty() || !BidirectionalR2L());
 		UndoGroup ug(pdoc);
-		if (!ClearSelection(multiPasteMode == MultiPaste::Each)) return;
+		// InsertPaste replaces one independent range at a time. Clearing
+		// them all first can strand a deletion if a Modified observer moves
+		// the caret. Rectangles and touching ranges still need the shared
+		// deletion pass to project rows and coalesce duplicate anchors.
+		if (convertPastes) str = Document::TransformLineEnds(str, pdoc->eolMode);
+		ReplacementAnchors anchors;
+		const bool each = multiPasteMode == MultiPaste::Each;
+		bool prepare = sel.IsRectangular() || sel.Empty() || (!each && sel.Count() > 1);
+		bool inspectRanges = !prepare;
+		// Padding requires collapsed spans, but the first BeforeInsert or
+		// BeforeDelete then sees only the inner columns. Correct the group's
+		// existing undo entry even when an observer interrupts the paste.
+		struct PasteSelection {
+			ScintillaWinUI &owner;
+			Document *document;
+			int start;
+			std::string original;
+			~PasteSelection() noexcept {
+				if (original.empty() || owner.pdoc != document || !owner.modelState ||
+					document->UndoCurrent() <= start) return;
+				auto &stack = owner.modelState->historyForUndo.stack;
+				if (auto entry = stack.find(start + 1); entry != stack.end())
+					entry->second.selection = std::move(original);
+			}
+		} undoSelection{*this, pdoc, pdoc->UndoCurrent(), {}};
+		if (each && !sel.IsRectangular() && sel.Count() > 1) {
+			// Purely virtual spans replace at their inner column. Collapse
+			// them before padding can turn them into real selected text.
+			for (size_t i = 0; i < sel.Count(); ++i) {
+				auto &range = sel.Range(i);
+				if (!range.Length() && range.End().VirtualSpace()) {
+					if (!range.Empty() && undoSelection.original.empty() && pdoc->IsCollectingUndo() &&
+						FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled))
+						undoSelection.original = sel.ToString();
+					range.MinimizeVirtualSpace();
+					inspectRanges = true;
+				}
+			}
+		}
+		if (inspectRanges && sel.Count() > 1) {
+			const auto order = SelectionOrder();
+			for (size_t i = 0; i < order.size(); ++i) {
+				// Realizing virtual space may rewrite the entire indentation,
+				// collapsing pending ranges on the same line.
+				const auto range = sel.Range(order[i]);
+				const bool touching = i && sel.Range(order[i - 1]).End().Position() >= range.Start().Position();
+				prepare |= range.End().VirtualSpace() || touching;
+				// An insertion consumes other carets' virtual columns at
+				// the same byte, and a deletion there clears them. Pad to
+				// the outermost column once before either operation.
+				if (touching && !str.empty() && range.Empty() && range.caret.VirtualSpace()) {
+					if (i + 1 < order.size()) {
+						const auto &next = sel.Range(order[i + 1]);
+						if (next.Empty() && next.caret.Position() == range.caret.Position()) continue;
+					}
+					// Padding proceeds in ascending order, so it cannot move
+					// earlier anchors. Subsequent deletions track them together
+					// with the real ranges in ClearSelection.
+					if (anchors.empty()) anchors.reserve(order.size());
+					const auto revision = selectionRevision;
+					anchors.push_back(RealizeVirtualSpace(range.caret.Position(), range.caret.VirtualSpace(), true));
+					if (revision != selectionRevision || sel.Count() != order.size()) {
+						CompleteInterruptedReplacement(anchors, str);
+						return;
+					}
+				}
+			}
+		}
+		// Padding is already an edit even if every range is a caret. Keep
+		// its insertion anchors until the corresponding text is in place.
+		auto *pending = prepare && !str.empty() && (!anchors.empty() || !sel.Empty()) ? &anchors : nullptr;
+		if (prepare && !ClearSelection(each, pending)) {
+			CompleteInterruptedReplacement(anchors, str);
+			return;
+		}
 
 		const auto initialSel{ sel.RangeMain() }; // Intentional copy
+		InsertPaste(str, pending);
 
-		InsertPasteShape(str, PasteShape::stream);
-
-		if (multiPasteMode == MultiPaste::Each && !(initialSel == sel.RangeMain())) // No != override
+		if (!prepare || (each && !(initialSel == sel.RangeMain())))
 		{
 			ClaimSelection();
 		}
@@ -6963,7 +7054,8 @@ namespace Scintilla::Internal {
 		{
 			SetLastXChosen();
 		}
-		EnsureCaretVisible();
+		if (revealInput) RevealInputCaret();
+		else EnsureCaretVisible();
 	}
 
 	void ScintillaWinUI::ClaimSelection()
@@ -8301,6 +8393,39 @@ namespace Scintilla::Internal {
 		_inlinePaintState = InlinePaintState::available;
 	}
 
+	// A scalar boundary inside a joined emoji or base + mark can have the
+	// same X as the previous caret. Move by extended grapheme on the logical
+	// path; visual paragraph movement still uses DirectWrite's hit tests.
+	Sci::Position ScintillaWinUI::CharacterStep(Sci::Position position, int direction) const noexcept
+	{
+		const auto length = pdoc->Length();
+		if (!IsUnicodeMode() || length > INT32_MAX || position < 0 || position > length ||
+			(position == 0 && direction < 0) || (position == length && direction > 0))
+			return direction;
+		const auto next = pdoc->NextPosition(position, direction);
+		if (next <= 0 || next >= length) return direction;
+		const auto before = static_cast<unsigned char>(pdoc->CharAt(next - 1));
+		const auto after = static_cast<unsigned char>(pdoc->CharAt(next));
+		// Keep the normal ASCII, control and CRLF handling in Scintilla.
+		if ((before < 0x80 && after < 0x80) || before < 0x20 || after < 0x20) return direction;
+
+		// Borrow both sides of the gap only for this call. The ICU provider
+		// decodes small windows and reports native UTF-8 byte positions.
+		const auto gap = pdoc->GapPosition();
+		::WinUIEditor::SplitText source{
+			{pdoc->RangePointer(0, gap), static_cast<size_t>(gap)},
+			{pdoc->RangePointer(gap, length - gap), static_cast<size_t>(length - gap)}
+		};
+		// A different view may reenter navigation before this view has
+		// received its change notification. Never reuse or populate the
+		// prefix during an edit or document attachment.
+		auto *run = pdoc->ModificationInProgress() || pdoc->InAtomicReplacement() ||
+			_committingDocumentPointer ? nullptr : &_regionalRun;
+		const auto edges = ::WinUIEditor::GraphemeAt(source, static_cast<int32_t>(position), direction, run);
+		const auto boundary = direction > 0 ? edges.end : edges.start;
+		return boundary < 0 ? direction : boundary - position;
+	}
+
 	Sci::Position ScintillaWinUI::AutomationCharacterBoundary(Sci::Position position, int direction) const noexcept
 	{
 		return pdoc->MovePositionOutsideChar(std::clamp(position, Sci::Position{0}, pdoc->Length()), direction, false);
@@ -8751,6 +8876,7 @@ namespace Scintilla::Internal {
 		try
 		{
 			// CancelModes already completed before index acquisition.
+			_regionalRun = {};
 			Editor::SetDocPointer(document);
 		}
 		catch (...)
@@ -9004,7 +9130,7 @@ namespace Scintilla::Internal {
 					ButtonUpWithModifiers(Point{ 120, 32 }, 1010, KeyMod::Norm);
 					return retired && !HaveMouseCapture() && sel.RangesCopy() == ranges;
 				}
-				if ((lParam >= 24 && lParam <= 29) || (lParam >= 100 && lParam <= 107))
+				if ((lParam >= 24 && lParam <= 31) || (lParam >= 100 && lParam <= 107))
 				{
 					if (_transferProbeOperation && _transferProbeOperation.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
 						winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
@@ -9774,14 +9900,14 @@ namespace Scintilla::Internal {
 		if (!model.modelState) return;
 		model.modelState->TruncateUndo(start);
 		model.modelState->RememberSelectionForUndo(start, before);
-		model.modelState->RememberSelectionOntoStack(start + 1, beforeView.topLine);
+		model.modelState->RememberSelectionOntoStack(start + 1, beforeView.topLine, before);
 		model.modelState->RememberSelectionForRedoOntoStack(model.pdoc->UndoCurrent(), model.sel, afterView.topLine);
 		model.needRedoRemembered = false;
 		const bool scroll = FlagSet(model.undoSelectionHistoryOption, UndoSelectionHistoryOption::Scroll);
 		if (!scroll && !before.IsRectangular() && !model.sel.IsRectangular()) return;
 		const auto remember = [scroll](SelectionStack &stack, int index, ReplacementViewport viewport, const Selection &selection) {
 			if (const auto entry = stack.find(index); entry != stack.end()) {
-				entry->second.RememberRectangle(selection);
+				if (!entry->second.replacementRectangle) entry->second.RememberRectangle(selection);
 				if (!scroll) return;
 				entry->second.documentLine = viewport.documentLine;
 				entry->second.subLine = viewport.subLine;

@@ -58,7 +58,7 @@ struct ModelState : ViewState {
 	SelectionHistory historyForRedo;
 	void RememberSelectionForUndo(int index, const Selection &sel);
 	void ForgetSelectionForUndo() noexcept;
-	void RememberSelectionOntoStack(int index, Sci::Line topLine);
+	void RememberSelectionOntoStack(int index, Sci::Line topLine, const Selection &sel);
 	void RememberSelectionForRedoOntoStack(int index, const Selection &sel, Sci::Line topLine);
 	SelectionWithScroll SelectionFromStack(int index, UndoRedo history) const;
 	void TruncateUndo(int index) final;

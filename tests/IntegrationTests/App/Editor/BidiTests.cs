@@ -79,6 +79,10 @@ internal static partial class BidiTests
             await CheckUndoCaretAsync(core, native, view);
             log.AppendLine("PASS: undo/redo retain mixed-boundary caret geometry across insertion, deletion and grouped history.");
             Progress("line and word navigation");
+            await CheckPlainGraphemeNavigationAsync(core, native);
+            log.AppendLine("PASS: plain UTF-8 arrow keys and selection respect extended graphemes and CRLF.");
+            await CheckGraphemeDeletionAsync(core, native);
+            log.AppendLine("PASS: grapheme deletion, overtype, exact selection, line-start protection and unindent.");
             await CheckLineNavigationAsync(core, native);
             log.AppendLine("PASS: RTL Home/End, word movement, selection collapse and vertical navigation.");
             await CheckWordTransitionsAsync(core, native);
@@ -974,6 +978,1335 @@ internal static partial class BidiTests
         {
             native.CharLeft();
             Check(native.CurrentPos == position, "Visual movement respects combining and emoji clusters");
+        }
+    }
+
+    private static async Task CheckPlainGraphemeNavigationAsync(TextEditorCore core, Editor native)
+    {
+        // Exercise both directions across the ICU provider's UTF-16 windows.
+        var clusters = new[] { "e\u0301", "👩🏽‍💻", "👨‍👩‍👧‍👦", "🇨🇳", "🇫🇷", "🇯🇵", "🇦🇺", "🇩", "1️⃣", "中", "\t", "x", "\r\n", "a" };
+        var prefix = new string('x', 254);
+        var text = prefix + string.Concat(clusters);
+        var previous = core.TextWrapping;
+        try
+        {
+            foreach (var wrap in new[] { TextWrapping.NoWrap, TextWrapping.Wrap })
+            {
+                core.TextWrapping = wrap;
+                // Set raw CRLF directly; core.SetText normalizes all endings to CR.
+                await AfterPaintAsync(native, () =>
+                {
+                    core.RightToLeftReadingOrder = false;
+                    native.SelectionMode = SelectionMode.Stream;
+                    native.SetText(text);
+                });
+                long position = prefix.Length;
+                native.SetEmptySelection(position);
+                foreach (var cluster in clusters)
+                {
+                    long next = position + Encoding.UTF8.GetByteCount(cluster);
+                    native.CharRightExtend();
+                    Check(native.Anchor == position && native.CurrentPos == next, $"Right selects entire {cluster} at {position}");
+                    native.CharLeftExtend();
+                    Check(native.Anchor == position && native.CurrentPos == position, "Reverse extension collapses at the same boundary");
+                    native.CharRight();
+                    Check(native.CurrentPos == next && native.Anchor == next, "Right crosses exactly one grapheme");
+                    position = next;
+                }
+                foreach (var cluster in clusters.Reverse())
+                {
+                    position -= Encoding.UTF8.GetByteCount(cluster);
+                    native.CharLeft();
+                    Check(native.CurrentPos == position, "Left retraces the original grapheme boundaries");
+                }
+            }
+            const string flags = "🇫🇷🇨🇳🇨🇦🇮🇹🇩🇪";
+            native.SetText(flags);
+            native.SetEmptySelection(24);
+            native.CharRight();
+            Check(native.CurrentPos == 32, "Cache a regional indicator run");
+            native.SetText("abcd" + flags.Substring(2));
+            native.SetEmptySelection(20);
+            native.CharRight();
+            Check(native.CurrentPos == 28, "A same-length edit invalidates the previous flag pairing");
+            await LoadAsync(core, native, "a🌿b", false);
+            native.SetEmptySelection(1);
+            core.TypeText("e");
+            core.TypeText("\u0301");
+            native.CharLeft();
+            Check(native.CurrentPos == 1, "An inserted mark joins the preceding base");
+            native.CharRightExtend();
+            Check(native.Anchor == 1 && native.CurrentPos == 4, "A cluster next to the gap remains selectable");
+        }
+        finally { core.TextWrapping = previous; }
+    }
+
+    private static void CheckJoinNotifications(TextEditorCore core, Editor native)
+    {
+        const string original = "AA\rBB\rCC";
+        var previousMask = native.ModEventMask;
+        var peerView = new EditorBaseControl();
+        var peer = peerView.Editor;
+        var inserts = 0;
+        ModifiedHandler rejectSeparator = (sender, modification) =>
+        {
+            if ((modification.ModificationType & (int)ModificationFlags.InsertCheck) == 0) return;
+            inserts++;
+            sender.ChangeInsertion(0, string.Empty);
+        };
+        try
+        {
+            native.SetText(original);
+            native.ModEventMask = ModificationFlags.EventMaskAll;
+            native.Modified += rejectSeparator;
+            native.SetTargetRange(0, native.Length);
+            native.LinesJoin();
+            native.Modified -= rejectSeparator;
+            Check(inserts == 2 && core.GetText() == "AABBCC", "Rejected join spaces must preserve all intervening text");
+            core.Undo();
+            Equal(original, core.GetText(), "Join with an insertion callback is one undo step");
+
+            foreach (var down in new[] { false, true })
+            {
+                native.SetText(original);
+                native.SetSel(3, 5);
+                native.Modified += rejectSeparator;
+                try
+                {
+                    if (down) native.MoveSelectedLinesDown();
+                    else native.MoveSelectedLinesUp();
+                }
+                finally { native.Modified -= rejectSeparator; }
+                Equal(down ? "AA\rCC\rBB" : "BB\rAA\rCC", core.GetText(),
+                    "Moving existing lines must not offer the source bytes to InsertCheck");
+                core.Undo();
+                Equal(original, core.GetText(), "Undo a line move with an insertion callback");
+            }
+
+            native.ModEventMask = ModificationFlags.DeleteText;
+            native.SetText(original);
+            native.SetSel(3, 5);
+            native.SetTargetRange(0, native.Length);
+            native.LinesJoin();
+            Equal("AA BB CC", core.GetText(), "Join around an independent selection");
+            Equal("BB", core.GetSelectedText(), "Join preserves selected text between separators");
+            core.Undo();
+            Equal(original, core.GetText(), "Undo join around an independent selection");
+
+            foreach (var reverse in new[] { false, true })
+            foreach (var (start, end, expected) in new[] { (2, 6, "BB"), (0, 6, "AA BB"), (2, 8, "BB CC") })
+            {
+                native.SetText(original);
+                native.SetSel(reverse ? end : start, reverse ? start : end);
+                native.SetTargetRange(0, native.Length);
+                native.LinesJoin();
+                Equal(expected, core.GetSelectedText(), $"Join preserves boundary selection {start}..{end}");
+                Check((native.CurrentPos < native.Anchor) == reverse, "Join preserves the active edge");
+                core.Undo();
+                Equal(original, core.GetText(), "Undo join across boundary selection");
+            }
+
+            foreach (var mask in new[] { ModificationFlags.DeleteText, ModificationFlags.EventMaskAll })
+            {
+                native.ModEventMask = mask;
+                native.SetText("A \r\n");
+                native.SetTargetRange(3, 4);
+                native.LinesJoin();
+                Check(core.GetText() == "A " && native.TargetStart == 2 && native.TargetEnd == 2,
+                    "A target inside CRLF stays in bounds after consuming both bytes");
+            }
+
+            native.SetText(original);
+            native.ModEventMask = ModificationFlags.DeleteText;
+            var changedMask = false;
+            ModifiedHandler enableCheck = (sender, modification) =>
+            {
+                if ((modification.ModificationType & (int)ModificationFlags.DeleteText) == 0) return;
+                changedMask = true;
+                sender.ModEventMask = ModificationFlags.EventMaskAll;
+            };
+            native.Modified += enableCheck;
+            native.Modified += rejectSeparator;
+            try
+            {
+                native.SetTargetRange(0, native.Length);
+                native.LinesJoin();
+                Check(changedMask && core.GetText() == "AA BB CC" && inserts == 2,
+                    "A late InsertCheck cannot reject the middle of a batched join");
+                native.SetEmptySelection(0);
+                native.AddText(1, "X");
+                Check(inserts == 3 && core.GetText() == "AA BB CC", "The new mask applies to subsequent edits");
+            }
+            finally
+            {
+                native.Modified -= enableCheck;
+                native.Modified -= rejectSeparator;
+            }
+            var oldIndicator = native.IndicatorCurrent;
+            try
+            {
+                native.ModEventMask = ModificationFlags.DeleteText;
+                native.SetText(string.Join("\r", Enumerable.Repeat("abc", 66)));
+                native.SetEmptySelection(0);
+                native.IndicatorCurrent = 12;
+                native.IndicatorFillRange(41, 1);
+                native.SetTargetRange(0, native.Length);
+                native.LinesJoin();
+                Check(native.GetCharAt(41) == 'b' && native.IndicatorValueAt(12, 41) != 0,
+                    "Joining lines preserves an indicator on unchanged text between separators");
+            }
+            finally { native.IndicatorCurrent = oldIndicator; }
+            native.SetText(original);
+            native.ModEventMask = previousMask;
+            peer.DocPointer = native.DocPointer;
+            peer.SetSel(3, 5);
+            native.SetTargetRange(0, native.Length);
+            native.LinesJoin();
+            Check(core.GetText() == "AA BB CC" && native.TargetEnd == 8 &&
+                peer.SelectionStart == 3 && peer.SelectionEnd == 5, "A peer's selected middle word survives joining lines");
+        }
+        finally
+        {
+            native.Modified -= rejectSeparator;
+            native.ModEventMask = previousMask;
+            peer.DocPointer = 0;
+            peer.PrivateLexerCall(0x4e50000b, 0);
+            GC.KeepAlive(peerView);
+        }
+    }
+
+    private static async Task CheckGraphemeDeletionAsync(TextEditorCore core, Editor native)
+    {
+        var previousTyping = native.AdditionalSelectionTyping;
+        var previousUnindent = native.BackSpaceUnIndents;
+        var previousOvertype = native.Overtype;
+        try
+        {
+            native.BackSpaceUnIndents = false;
+            foreach (var cluster in new[] { "👩🏽‍💻", "👨‍👩‍👧‍👦", "🇨🇳", "e\u0301", "1️⃣", "א\u05b7", "中", "x" })
+            {
+                var text = "a" + cluster + "b";
+                await LoadAsync(core, native, text, cluster[0] == 'א');
+                native.SetEmptySelection(1 + Encoding.UTF8.GetByteCount(cluster));
+                native.DeleteBack();
+                Equal("ab", core.GetText(), "Backspace consumes one logical grapheme");
+                Check(native.CurrentPos == 1, "Backspace returns to the start of the grapheme");
+                core.Undo();
+                Equal(text, core.GetText(), "Undo restores the exact grapheme");
+                native.SetEmptySelection(1);
+                native.Clear();
+                Equal("ab", core.GetText(), "Delete consumes one logical grapheme");
+                core.Undo();
+                Equal(text, core.GetText(), "Undo restores deleted bytes");
+            }
+
+            foreach (var rtl in new[] { false, true })
+            {
+                await LoadAsync(core, native, rtl ? "א👩🏽‍💻ב\rאב" : "a👩🏽‍💻b\rab", rtl);
+                var first = rtl ? 2 : 1;
+                native.SetEmptySelection(first + Encoding.UTF8.GetByteCount("👩🏽‍💻"));
+                native.DeleteBack();
+                native.LineDown();
+                Check(native.CurrentPos == 3 * first + 1, "Down after deletion retains the new visual column");
+                native.LineUp();
+                Check(native.CurrentPos == first, "Up returns to the deletion boundary");
+            }
+
+            await LoadAsync(core, native, "ae\u0301b", false);
+            native.SetSel(2, 4);
+            native.Clear();
+            Equal("aeb", core.GetText(), "Deleting an explicit mark selection preserves its base");
+
+            native.AdditionalSelectionTyping = true;
+            foreach (var reverse in new[] { false, true })
+            {
+                foreach (var backspace in new[] { false, true })
+                {
+                    const string separated = "🇦x🇧Z";
+                    native.SetText(separated);
+                    var separator = backspace ? 5 : 4;
+                    var indicator = backspace ? 9 : 0;
+                    var first = reverse ? indicator : separator;
+                    var second = reverse ? separator : indicator;
+                    native.SetSelection(first, first);
+                    native.AddSelection(second, second);
+                    if (backspace) native.DeleteBack();
+                    else native.Clear();
+                    Equal(backspace ? "🇦Z" : "🇧Z", core.GetText(),
+                        "Deleting a separator must not expand another caret's original grapheme");
+                    core.Undo();
+                    Equal(separated, core.GetText(), "Undo restores the separated indicators");
+                }
+            }
+
+            native.SetText("a中Z");
+            native.SetSelection(0, 0);
+            native.AddSelection(0, 0);
+            native.Clear();
+            Equal("中Z", core.GetText(), "Duplicate ASCII carets must not consume part of the next scalar");
+            core.Undo();
+            Equal("a中Z", core.GetText(), "Undo restores the complete UTF-8 sequence");
+
+            native.SetText("xe\u0301Y");
+            native.SetSelection(1, 1);
+            native.AddSelection(2, 2);
+            native.StartStyling(2, 0);
+            native.SetStyling(2, 42);
+            native.StyleSetChangeable(42, false);
+            try
+            {
+                native.Clear();
+                Check(native.Selections == 2 && native.GetSelectionNCaret(0) == 1 && native.GetSelectionNCaret(1) == 2 &&
+                    core.GetText() == "xe\u0301Y", $"Protected mark must veto deletion without merging carets: {core.GetText()}, count={native.Selections}");
+            }
+            finally { native.StyleSetChangeable(42, true); }
+
+            var oldIndent = native.Indent;
+            try
+            {
+                native.Indent = 4;
+                native.BackSpaceUnIndents = true;
+                var tabIndents = native.TabIndents;
+                var indentTabs = native.UseTabs;
+                try
+                {
+                    native.TabIndents = true;
+                    native.UseTabs = false;
+                    foreach (var dedent in new[] { false, true })
+                    {
+                        var prefix = dedent ? "        " : "";
+                        native.SetText(prefix + "abcd");
+                        native.SetSelection(prefix.Length + 1, 0);
+                        native.AddSelection(prefix.Length + 3, prefix.Length + 2);
+                        if (dedent) native.LineDedent();
+                        else native.LineIndent();
+                        Equal("    abcd", core.GetText(), "Indent a line shared by two selections only once");
+                        Check(native.Selections == 1, "The selection starting at column zero also covers the full line");
+                        native.PrivateLexerCall(0x4e50000e, 23);
+                        Equal("X", core.GetText(), "Typing after indentation replaces the line once");
+                        core.Undo();
+                        core.Undo();
+                        Equal(prefix + "abcd", core.GetText(), "Undo indentation with multiple selections");
+                    }
+                    native.SetText("a\rb\rc");
+                    native.SetSelectionSerialized("5-0,3-2");
+                    native.LineIndent();
+                    Equal("    a\r    b\r    c", core.GetText(), "A nested selection cannot exclude a later line");
+                    core.Undo();
+                    Equal("a\rb\rc", core.GetText(), "Undo a nested line indentation");
+                    native.SetText("abcd");
+                    native.SetSelection(1, 1);
+                    native.AddSelection(2, 2);
+                    native.LineIndent();
+                    Check(native.Selections == 1, "Identical whole-line selections must coalesce after indentation");
+                    core.Undo();
+                    Equal("abcd", core.GetText(), "Undo indentation of coincident lines");
+                    foreach (var command in new[] { "tab", "back", "line", "dedent" })
+                    {
+                        const string indented = "        A\r        B";
+                        native.SetText(indented);
+                        native.SetSelection(2, 2);
+                        native.AddSelection(13, 13);
+                        native.AddSelection(5, 5);
+                        if (command == "tab") native.Tab();
+                        else if (command == "back") native.BackTab();
+                        else if (command == "line") native.LineIndent();
+                        else native.LineDedent();
+                        var pad = new string(' ', command is "back" or "dedent" ? 4 : 12);
+                        Equal(pad + "A\r" + pad + "B", core.GetText(), $"One change per indentation with {command}");
+                        if (command is "tab" or "back")
+                            Check(native.Selections == 2 && native.CurrentPos == pad.Length,
+                                "Carets sharing a prefix coalesce at its new end");
+                        core.Undo();
+                        Equal(indented, core.GetText(), $"Undo the entire {command} command");
+                    }
+                    const string protectedPrefix = " x y\tB";
+                    native.SetText(protectedPrefix);
+                    native.SetSelection(2, 1);
+                    native.AddSelection(4, 3);
+                    native.StartStyling(4, 0);
+                    native.SetStyling(1, 42);
+                    native.StyleSetChangeable(42, false);
+                    native.Tab();
+                    native.StyleSetChangeable(42, true);
+                    Equal(protectedPrefix, core.GetText(), "Tab must preserve protected whitespace exposed by both replacements");
+                    native.UseTabs = indentTabs;
+                    native.SetText("  B");
+                    native.SetEmptySelection(0);
+                    native.StartStyling(0, 0);
+                    native.SetStyling(1, 42);
+                    native.StyleSetChangeable(42, false);
+                    native.LineIndent();
+                    Equal("  B", core.GetText(), "LineIndent honors protected whitespace at column zero");
+                    native.StyleSetChangeable(42, true);
+                    native.LineIndent();
+                    Check(native.GetLineIndentation(0) == 6, "LineIndent at column zero targets the current line");
+                    native.SetEmptySelection(0);
+                    native.LineDedent();
+                    Check(native.GetLineIndentation(0) == 2, "LineDedent at column zero targets the current line");
+                    foreach (var (text, start, end, protect, back) in new[] {
+                        ("aXb", 1, 2, 1, false), ("    B", 2, 2, 3, true),
+                        ("  a\r  b", 0, 7, 5, true), ("   x  y", 3, 4, 5, false) })
+                    {
+                        native.SetText(text);
+                        native.SetSel(start, end);
+                        native.StartStyling(protect, 0);
+                        native.SetStyling(1, 42);
+                        native.StyleSetChangeable(42, false);
+                        if (back) native.BackTab();
+                        else native.Tab();
+                        native.StyleSetChangeable(42, true);
+                        Equal(text, core.GetText(), "Tab must not overwrite protected text or indentation");
+                    }
+                }
+                finally
+                {
+                    native.TabIndents = tabIndents;
+                    native.UseTabs = indentTabs;
+                    native.StyleSetChangeable(42, true);
+                }
+                foreach (var reverse in new[] { false, true })
+                {
+                    native.SetText("   A B");
+                    var left = reverse ? 4 : 3;
+                    var right = reverse ? 3 : 4;
+                    native.SetSelection(left, left);
+                    native.AddSelection(right, right);
+                    native.DeleteBack();
+                    Equal(" B", core.GetText(), "Unindent must not absorb spaces exposed by another caret");
+                    core.Undo();
+                    Equal("   A B", core.GetText(), "Undo of simultaneous unindent and backspace");
+                }
+                native.SetText("A\r\n    B");
+                native.SetSelection(4, 4);
+                native.AddSelection(5, 5);
+                native.StartStyling(6, 0);
+                native.SetStyling(1, 42);
+                native.StyleSetChangeable(42, false);
+                try
+                {
+                    native.DeleteBack();
+                    Check(native.Selections == 2 && native.GetSelectionNCaret(0) == 4 && native.GetSelectionNCaret(1) == 5 &&
+                        core.GetText() == "A\r\n    B", "Unindent must respect protected whitespace beyond both carets");
+                }
+                finally { native.StyleSetChangeable(42, true); }
+                native.SetSelection(6, 6);
+                native.AddSelection(7, 7);
+                native.DeleteBack();
+                Check(native.Length == 4 && native.GetCharAt(1) == 13 && native.GetCharAt(2) == 10,
+                    "Two carets in one indentation unindent once and preserve both CRLF bytes");
+                foreach (var reverse in new[] { false, true })
+                {
+                    const string original = "A\r    \u0301Y";
+                    native.SetText(original);
+                    var first = reverse ? 8 : 5;
+                    var second = reverse ? 5 : 8;
+                    native.SetSelection(first, first);
+                    native.AddSelection(second, second);
+                    native.DeleteBack();
+                    Equal("A\rY", core.GetText(), "Unindent cannot consume a break before an attached mark");
+                    core.Undo();
+                    Equal(original, core.GetText(), "Undo must restore indentation and its combining mark");
+                }
+            }
+            finally
+            {
+                native.Indent = oldIndent;
+                native.BackSpaceUnIndents = false;
+            }
+
+            {
+                var mask = native.ModEventMask;
+                const string rows = "a\rb\r中X";
+                native.SetText(rows);
+                native.RectangularSelectionAnchor = 0;
+                native.RectangularSelectionCaret = 2;
+                var redirected = false;
+                ModifiedHandler redirect = (sender, _) =>
+                {
+                    if (redirected) return;
+                    redirected = true;
+                    sender.Anchor = 1;
+                    sender.CurrentPos = 3;
+                };
+                native.ModEventMask = ModificationFlags.DeleteText;
+                native.Modified += redirect;
+                try { native.Clear(); }
+                finally
+                {
+                    native.Modified -= redirect;
+                    native.ModEventMask = mask;
+                }
+                Check(redirected && native.Length == 7 && core.GetText() == rows[1..],
+                    "Rectangular CurrentPos and Anchor writes must invalidate a frozen byte step.");
+                core.Undo();
+                Equal(rows, core.GetText(), "Undo a redirected rectangular delete");
+            }
+
+            // A synchronous client can move the second caret without changing
+            // the count. Its old one-byte step must not split the Han character.
+            foreach (var serialized in new[] { false, true })
+            {
+                var mask = native.ModEventMask;
+                native.SetText("ax中b");
+                native.SetSelection(0, 0);
+                native.AddSelection(5, 5);
+                var moved = false;
+                ModifiedHandler moveCaret = (sender, change) =>
+                {
+                    if (moved || (change.ModificationType & (int)ModificationFlags.DeleteText) == 0) return;
+                    moved = true;
+                    if (serialized) sender.SetSelectionSerialized("0,1");
+                    else
+                    {
+                        sender.SetSelectionNCaret(1, 1);
+                        sender.SetSelectionNAnchor(1, 1);
+                    }
+                };
+                native.ModEventMask = ModificationFlags.DeleteText;
+                native.Modified += moveCaret;
+                try { native.Clear(); }
+                finally
+                {
+                    native.Modified -= moveCaret;
+                    native.ModEventMask = mask;
+                }
+                Check(moved && native.Length == 5 && core.GetText() == "x中b" && native.GetSelectionNCaret(1) == 1,
+                    $"A changed selection stops the frozen deletion plan. Length={native.Length}");
+                core.Undo();
+                Equal("ax中b", core.GetText(), "Undo after changing the selection inside DeleteText");
+            }
+
+            {
+                var mask = native.ModEventMask;
+                native.SetText("ab");
+                native.SetSel(0, 1);
+                ModifiedHandler reselect = (sender, _) => sender.SetEmptySelection(0);
+                native.ModEventMask = ModificationFlags.DeleteText;
+                native.Modified += reselect;
+                try { native.PrivateLexerCall(0x4e50000e, 23); }
+                finally
+                {
+                    native.Modified -= reselect;
+                    native.ModEventMask = mask;
+                }
+                Equal("Xb", core.GetText(), "A callback cannot cancel insertion after deleting the selected text");
+
+                native.SetText("ab");
+                native.SetSel(0, 1);
+                native.ModEventMask = ModificationFlags.DeleteText;
+                native.Modified += reselect;
+                try { native.PasteText("X"); }
+                finally
+                {
+                    native.Modified -= reselect;
+                    native.ModEventMask = mask;
+                }
+                Equal("Xb", core.GetText(), "Reasserting the same caret must not drop the paste");
+                var savedTabs = native.UseTabs;
+                try
+                {
+                    native.UseTabs = false;
+                    native.SetText("   ");
+                    native.SetSelection(3, 3);
+                    native.SetSelectionNCaretVirtualSpace(0, 2);
+                    native.SetSelectionNAnchorVirtualSpace(0, 2);
+                    native.AddSelection(1, 0);
+                    native.PasteText("X");
+                    Equal("X    X", core.GetText(), "Virtual space cannot consume a pending selection");
+                    foreach (var overtype in new[] { false, true })
+                    {
+                        native.SetText("   ");
+                        native.SetSelection(3, 3);
+                        native.SetSelectionNCaretVirtualSpace(0, 2);
+                        native.SetSelectionNAnchorVirtualSpace(0, 2);
+                        native.AddSelection(1, overtype ? 0 : 1);
+                        native.Overtype = overtype;
+                        try
+                        {
+                            if (overtype) native.PrivateLexerCall(0x4e50000e, 23);
+                            else native.PasteText("X");
+                        }
+                        finally { native.Overtype = false; }
+                        Equal(overtype ? "X    X" : " X    X", core.GetText(),
+                            "Virtual padding must preserve other carets and selections within indentation");
+                        core.Undo();
+                        Equal("   ", core.GetText(), "Undo virtual padding and both insertions together");
+                    }
+                }
+                finally { native.UseTabs = savedTabs; }
+                var pasteMode = native.MultiPaste;
+                foreach (var replace in new[] { false, true })
+                foreach (var redirectDeleteTarget in new[] { false, true })
+                foreach (var mainAtEnd in new[] { false, true })
+                {
+                    native.SetText("abcd");
+                    var mainPos = mainAtEnd ? 4 : 1;
+                    native.SetSelection(mainPos, mainPos);
+                    native.AddSelection(3, 2);
+                    native.MainSelection = 0;
+                    ModifiedHandler moveAfterDelete = (sender, _) => sender.SetEmptySelection(0);
+                    try
+                    {
+                        native.MultiPaste = MultiPaste.Once;
+                        native.ModEventMask = ModificationFlags.DeleteText;
+                        if (redirectDeleteTarget) native.Modified += moveAfterDelete;
+                        if (replace) native.ReplaceSel("X");
+                        else native.PasteText("X");
+                    }
+                    finally
+                    {
+                        if (redirectDeleteTarget) native.Modified -= moveAfterDelete;
+                        native.MultiPaste = pasteMode;
+                        native.ModEventMask = mask;
+                    }
+                    Equal(mainAtEnd ? "abdX" : "aXbd", core.GetText(),
+                        $"Keep the empty main target. replace={replace}, redirect={redirectDeleteTarget}, atEnd={mainAtEnd}");
+                    core.Undo();
+                    Equal("abcd", core.GetText(), "Undo the secondary deletion and main insertion together");
+                }
+                native.SetText("abcd");
+                native.SetEmptySelection(2);
+                ModifiedHandler redirectOnce = (sender, _) => sender.SetEmptySelection(0);
+                try
+                {
+                    native.MultiPaste = MultiPaste.Once;
+                    native.ModEventMask = ModificationFlags.InsertText;
+                    native.Modified += redirectOnce;
+                    native.PasteText("X");
+                }
+                finally
+                {
+                    native.Modified -= redirectOnce;
+                    native.MultiPaste = pasteMode;
+                    native.ModEventMask = mask;
+                }
+                Check(core.GetText() == "abXcd" && native.CurrentPos == 0,
+                    "Single paste must honor a caret redirected by the insertion observer");
+                foreach (var next in new[] { 0, 1, 2 })
+                {
+                    native.SetText("abcd");
+                    native.SetSelection(1, 0);
+                    if (next != 0) native.AddSelection(next + 1, next);
+                    ModifiedHandler move = (sender, _) => sender.SetEmptySelection(1);
+                    native.ModEventMask = ModificationFlags.DeleteText;
+                    native.Modified += move;
+                    try { native.PasteText("X"); }
+                    finally
+                    {
+                        native.Modified -= move;
+                        native.ModEventMask = mask;
+                    }
+                    Equal("Xbcd", core.GetText(), "Finish the paste already started, without deleting the next range");
+                    core.Undo();
+                    Equal("abcd", core.GetText(), "Undo interrupted paste in one action");
+                }
+
+                foreach (var reverse in new[] { false, true })
+                {
+                    foreach (var clear in new[] { false, true })
+                    {
+                        var before = clear ? "abc\r\nZ" : "abc";
+                        native.SetText(before);
+                        var realAnchor = clear ? 3 : 2;
+                        native.SetSelection(3, reverse ? realAnchor : 3);
+                        native.AddSelection(3, reverse ? 3 : realAnchor);
+                        var index = reverse ? 1 : 0;
+                        native.SetSelectionNCaretVirtualSpace(index, clear ? 1 : 2);
+                        native.SetSelectionNAnchorVirtualSpace(index, clear ? 1 : 2);
+                        if (clear) native.Clear();
+                        else native.PasteText("X");
+                        Equal(clear ? "abc \r\nZ" : "abX  X", core.GetText(),
+                            $"Padding at a selection endpoint must preserve CRLF and both columns. Reverse={reverse}");
+                        core.Undo();
+                        Equal(before, core.GetText(), "Undo padding before endpoint replacement");
+                    }
+                }
+
+                // Redirect after a delete or insert. Each command must finish
+                // the original edit and leave the observer's new selection alone.
+                var savedTabIndents = native.TabIndents;
+                var savedTabWidth = native.TabWidth;
+                try
+                {
+                    native.TabIndents = false;
+                    native.TabWidth = 4;
+                    foreach (var op in new[] { "tab", "spaces", "up", "down", "last", "replace", "enter" })
+                    foreach (var notification in new[] { ModificationFlags.DeleteText, ModificationFlags.InsertText })
+                    {
+                        var rectangularTab = op is "tab" or "spaces";
+                        var lines = op is "up" or "down" or "last";
+                        var initial = rectangularTab ? "ab\rab\rab" : lines ? "a\rb\rc" : "abc";
+                        native.UseTabs = op == "tab";
+                        native.SetText(initial);
+                        native.SetEmptySelection(0);
+                        if (rectangularTab)
+                        {
+                            native.RectangularSelectionAnchor = 0;
+                            native.RectangularSelectionCaret = 7;
+                        }
+                        else if (lines) native.SetEmptySelection(op == "last" ? 4 : 2);
+                        else native.SetSel(1, 2);
+                        var redirected = false;
+                        ModifiedHandler redirectCommand = (sender, _) =>
+                        {
+                            if (redirected) return;
+                            redirected = true;
+                            sender.SetEmptySelection(0);
+                        };
+                        native.ModEventMask = notification;
+                        native.Modified += redirectCommand;
+                        try
+                        {
+                            if (rectangularTab) native.Tab();
+                            else if (op == "down") native.MoveSelectedLinesDown();
+                            else if (lines) native.MoveSelectedLinesUp();
+                            else if (op == "replace") native.ReplaceSel("X");
+                            else native.NewLine();
+                        }
+                        finally
+                        {
+                            native.Modified -= redirectCommand;
+                            native.ModEventMask = mask;
+                        }
+                        var expected = op switch
+                        {
+                            "tab" => "\tb\r\tb\r\tb",
+                            "spaces" => "    b\r    b\r    b",
+                            "up" => "b\ra\rc",
+                            "down" or "last" => "a\rc\rb",
+                            "replace" => "aXc",
+                            _ => "a\rc"
+                        };
+                        Equal(expected, core.GetText(), $"Finish {op} after {notification} redirects the selection");
+                        Check(redirected && native.Selections == 1 && native.CurrentPos == 0,
+                            $"Keep the caret set by {notification} during {op}");
+                        core.Undo();
+                        Equal(initial, core.GetText(), $"Undo interrupted {op} as one edit");
+                        core.Redo();
+                        Equal(expected, core.GetText(), $"Redo interrupted {op} as one edit");
+                    }
+                }
+                finally
+                {
+                    native.UseTabs = savedTabs;
+                    native.TabIndents = savedTabIndents;
+                    native.TabWidth = savedTabWidth;
+                }
+
+                native.SetText("abcdef");
+                foreach (var invalid in new[] { "", "!", "#1,", "L", "2,!", "-1", "2--1", "1v-2", "4v800000000", "R1-3,4", "T2-3!" })
+                {
+                    native.SetSelectionSerialized(invalid);
+                    Check(native.Selections == 1 && native.SelectionEmpty && native.CurrentPos == 0,
+                        "Invalid serialized ranges retain a usable default caret");
+                }
+                native.SetSelectionSerialized("#2,0-1,4-5,1-2");
+                native.PasteText("X");
+                Equal("XcdXf", core.GetText(), "Touching ranges share a paste position");
+                Check(native.Selections == 2 && native.CurrentPos == 1,
+                    "The main caret follows its duplicate, not the preceding unrelated range");
+                core.Undo();
+                Equal("abcdef", core.GetText(), "Touching paste is one undo step");
+
+                foreach (var spans in new[] { "3v2-3v3,3v4-3v5", "3v5-3v4,3v3-3v2" })
+                {
+                    native.SetText("abc");
+                    native.SetSelectionSerialized(spans);
+                    native.PasteText("X");
+                    Equal("abc  X  X", core.GetText(), "Virtual spans replace at their inner columns");
+                    core.Undo();
+                    Equal("abc", core.GetText(), "Undo virtual-only span paste");
+                }
+
+                foreach (var near in new[] { 2, 0 })
+                foreach (var reverse in new[] { false, true })
+                {
+                    native.SetText("abc");
+                    native.SetSelection(3, 3);
+                    native.AddSelection(3, 3);
+                    for (var i = 0; i < 2; i++)
+                    {
+                        var column = (i == 0) == reverse ? 4 : near;
+                        native.SetSelectionNCaretVirtualSpace(i, column);
+                        native.SetSelectionNAnchorVirtualSpace(i, column);
+                    }
+                    native.PasteText("X");
+                    Equal("abc" + new string(' ', near) + "X" + new string(' ', 4 - near) + "X",
+                        core.GetText(), $"Pasting at two virtual columns must preserve their spacing. Near={near}, reverse={reverse}");
+                    core.Undo();
+                    Equal("abc", core.GetText(), "One undo must remove both pasted values and all padding");
+                }
+
+                // Both carets remain empty after padding. A redirect during the
+                // first X must still finish the insertion at the padded column.
+                native.SetText("abc");
+                native.SetSelectionSerialized("3,3v2");
+                var insertedEvents = 0;
+                ModifiedHandler moveAfterPadding = (sender, _) =>
+                {
+                    if (++insertedEvents == 2) sender.SetEmptySelection(0);
+                };
+                native.ModEventMask = ModificationFlags.InsertText;
+                native.Modified += moveAfterPadding;
+                try { native.PasteText("X"); }
+                finally
+                {
+                    native.Modified -= moveAfterPadding;
+                    native.ModEventMask = mask;
+                }
+                Check(insertedEvents == 3 && native.CurrentPos == 0 && core.GetText() == "abcX  X",
+                    $"Interrupted virtual paste must not strand padding. Events={insertedEvents}, text={core.GetText()}");
+                core.Undo();
+                Equal("abc", core.GetText(), "Undo the interrupted virtual paste and its padding");
+
+                foreach (var interruptAt in new[] { 1, 2, 3 })
+                {
+                    native.SetText("abc\rdef");
+                    native.SetSelection(3, 3);
+                    native.SetSelectionNCaretVirtualSpace(0, 2);
+                    native.SetSelectionNAnchorVirtualSpace(0, 2);
+                    native.AddSelection(3, 2);
+                    native.AddSelection(7, 7);
+                    native.SetSelectionNCaretVirtualSpace(2, 2);
+                    native.SetSelectionNAnchorVirtualSpace(2, 2);
+                    native.AddSelection(7, 6);
+                    var events = 0;
+                    ModifiedHandler moveOnPadding = (sender, _) =>
+                    {
+                        if (++events == interruptAt) sender.SetEmptySelection(sender.Length);
+                    };
+                    native.ModEventMask = ModificationFlags.InsertText | ModificationFlags.DeleteText;
+                    native.Modified += moveOnPadding;
+                    try { native.PasteText("X"); }
+                    finally
+                    {
+                        native.Modified -= moveOnPadding;
+                        native.ModEventMask = mask;
+                    }
+                    var expectedText = interruptAt switch
+                    {
+                        1 => "abc  X\rdef",
+                        2 => "abc  X\rdef  X",
+                        _ => "abX  X\rdef  X"
+                    };
+                    Equal(expectedText, core.GetText(), $"Interrupted endpoint paste at event {interruptAt}");
+                    core.Undo();
+                    Equal("abc\rdef", core.GetText(), "Undo all pending endpoint insertions");
+                }
+
+                foreach (var emptyPaste in new[] { false, true })
+                {
+                    native.SetText("ab\rab\rab");
+                    native.RectangularSelectionAnchor = 0;
+                    native.RectangularSelectionCaret = 7;
+                    ModifiedHandler redirectDelete = (sender, _) => sender.SetEmptySelection(sender.Length);
+                    native.ModEventMask = ModificationFlags.DeleteText;
+                    native.Modified += redirectDelete;
+                    try
+                    {
+                        if (emptyPaste) native.PasteText("");
+                        else native.Clear();
+                    }
+                    finally
+                    {
+                        native.Modified -= redirectDelete;
+                        native.ModEventMask = mask;
+                    }
+                    Check(core.GetText() == "b\rb\rb" && native.CurrentPos == native.Length && native.Selections == 1,
+                        "Rectangular deletion must preserve the observer's selection.");
+                    core.Undo();
+                    Equal("ab\rab\rab", core.GetText(), "Undo rectangular deletion");
+                }
+
+                foreach (var reverse in new[] { false, true })
+                foreach (var interrupt in new[] { false, true })
+                {
+                    const string rows = "ab\rab\rab";
+                    native.SetText(rows);
+                    native.RectangularSelectionAnchor = reverse ? 7 : 0;
+                    native.RectangularSelectionCaret = reverse ? 0 : 7;
+                    var moved = false;
+                    ModifiedHandler reposition = (sender, _) =>
+                    {
+                        if (moved) return;
+                        moved = true;
+                        sender.SetEmptySelection(sender.Length);
+                    };
+                    native.ModEventMask = ModificationFlags.DeleteText;
+                    if (interrupt) native.Modified += reposition;
+                    try { native.ReplaceSel("X"); }
+                    finally
+                    {
+                        if (interrupt) native.Modified -= reposition;
+                        native.ModEventMask = mask;
+                    }
+                    Equal(reverse ? "Xb\rb\rb" : "b\rb\rXb", core.GetText(),
+                        $"Rectangular ReplaceSel keeps the original main row. reverse={reverse}, interrupt={interrupt}");
+                    Check(moved == interrupt, "Exercise both normal and redirected replacement");
+                    core.Undo();
+                    Equal(rows, core.GetText(), "Undo a single main-row replacement together with all deletions");
+                }
+
+                foreach (var direct in new[] { true, false })
+                foreach (var reverse in new[] { false, true })
+                foreach (var redirectAt in new[] { ModificationFlags.InsertText, ModificationFlags.DeleteText })
+                {
+                    const string rows = "ab\rab\rab";
+                    native.SetText(rows);
+                    native.RectangularSelectionAnchor = reverse ? 7 : 0;
+                    native.RectangularSelectionCaret = reverse ? 0 : 7;
+                    var redirected = false;
+                    ModifiedHandler reposition = (sender, _) =>
+                    {
+                        if (redirected) return;
+                        redirected = true;
+                        sender.SetEmptySelection(sender.Length);
+                    };
+                    native.ModEventMask = redirectAt;
+                    native.Modified += reposition;
+                    try
+                    {
+                        if (direct) native.PrivateLexerCall(0x4e50000e, 23);
+                        else native.PasteText("X");
+                    }
+                    finally
+                    {
+                        native.Modified -= reposition;
+                        native.ModEventMask = mask;
+                    }
+                    var detail = $"direct={direct}, reverse={reverse}, at={redirectAt}, pos={native.CurrentPos}/{native.Length}";
+                    Equal("Xb\rXb\rXb", core.GetText(), $"A rectangular replacement must finish all deleted rows. {detail}");
+                    Check(redirected && native.Selections == 1 && native.CurrentPos == native.Length,
+                        $"Publishing replacement carets must not overwrite a callback selection. {detail}");
+                    core.Undo();
+                    Equal(rows, core.GetText(), $"Redirected rectangular edits undo together. {detail}");
+                }
+
+                foreach (var rectangle in new[] { false, true })
+                {
+                    var original = rectangle ? "ab\rab" : "a\rb";
+                    native.SetText(original);
+                    if (rectangle)
+                    {
+                        native.RectangularSelectionAnchor = 0;
+                        native.RectangularSelectionCaret = 4;
+                    }
+                    else
+                    {
+                        native.SetSelection(1, 1);
+                        native.SetSelectionNCaretVirtualSpace(0, 1);
+                        native.SetSelectionNAnchorVirtualSpace(0, 1);
+                        native.AddSelection(3, 2);
+                    }
+                    var moved = false;
+                    ModifiedHandler move = (sender, _) =>
+                    {
+                        if (moved) return;
+                        moved = true;
+                        sender.SetEmptySelection(0);
+                    };
+                    native.ModEventMask = ModificationFlags.InsertText;
+                    native.Modified += move;
+                    try { native.PasteText("X"); }
+                    finally
+                    {
+                        native.Modified -= move;
+                        native.ModEventMask = mask;
+                    }
+                    Equal(rectangle ? "Xb\rXb" : "a X\rX", core.GetText(),
+                        "Redirected paste must finish deleted rows even after virtual padding or rectangle projection");
+                    core.Undo();
+                    Equal(original, core.GetText(), "Redirected row replacements undo together");
+                }
+
+                foreach (var duringDelete in new[] { true, false })
+                {
+                    native.SetText("abcdef");
+                    native.SetSelection(1, 0);
+                    native.AddSelection(3, 2);
+                    native.AddSelection(4, 3);
+                    var calls = 0;
+                    ModifiedHandler move = (sender, _) =>
+                    {
+                        if (++calls == (duringDelete ? 2 : 1)) sender.SetEmptySelection(0);
+                    };
+                    native.ModEventMask = duringDelete ? ModificationFlags.DeleteText : ModificationFlags.InsertText;
+                    native.Modified += move;
+                    try { native.PasteText("X"); }
+                    finally
+                    {
+                        native.Modified -= move;
+                        native.ModEventMask = mask;
+                    }
+                    Equal(duringDelete ? "XbXdef" : "XbXef", core.GetText(),
+                        "A redirected multi-paste must finish all deleted ranges, merging adjacent anchors");
+                    core.Undo();
+                    Equal("abcdef", core.GetText(), "Redirected multi-paste has one undo boundary");
+                }
+
+                native.SetText("abcd");
+                native.SetSelection(1, 0);
+                native.AddSelection(3, 2);
+                ModifiedHandler redirect = (sender, _) => sender.SetSel(0, 1);
+                native.ModEventMask = ModificationFlags.DeleteText;
+                native.Modified += redirect;
+                try { native.Clear(); }
+                finally
+                {
+                    native.Modified -= redirect;
+                    native.ModEventMask = mask;
+                }
+                Check(core.GetText() == "bcd" && native.SelectionStart == 0 && native.SelectionEnd == 1,
+                    "Multi-selection deletion must preserve the new range supplied by the observer.");
+            }
+
+            var history = native.UndoSelectionHistory;
+            try
+            {
+                native.UndoSelectionHistory = UndoSelectionHistoryOption.Enabled;
+                foreach (var spans in new[] { "#1,0-1,7v2-7v3", "7v5-7v4,7v3-7v2" })
+                {
+                    native.SetText("abc\rdef");
+                    native.SetSelectionSerialized(spans);
+                    var beforePaste = native.GetSelectionSerialized();
+                    native.PasteText("X");
+                    core.Undo();
+                    Equal("abc\rdef", core.GetText(), "Undo paste into virtual spans");
+                    Equal(beforePaste, native.GetSelectionSerialized(), "Undo restores virtual span direction and main range");
+                }
+                native.SetText("xe\u0301Y");
+                native.SetSelection(1, 1);
+                native.AddSelection(2, 2);
+                native.Clear();
+                core.Undo();
+                Check(native.Selections == 2 && native.GetSelectionNCaret(0) == 1 && native.GetSelectionNCaret(1) == 2,
+                    "Undo must restore both original carets inside the same grapheme");
+                foreach (var reverse in new[] { false, true })
+                {
+                    native.SetText("abc\rdef\rghi");
+                    native.SetEmptySelection(0);
+                    native.SelectionMode = SelectionMode.Rectangle;
+                    native.RectangularSelectionAnchor = reverse ? 9 : 1;
+                    native.RectangularSelectionCaret = reverse ? 2 : 10;
+                    Check(native.Selections == 3, "Three-row rectangular undo fixture");
+                    foreach (var mainRow in new[] { 0, 2, 1 })
+                    {
+                        native.MainSelection = mainRow;
+                        var serializedRectangle = native.GetSelectionSerialized();
+                        native.SetSelectionSerialized(serializedRectangle);
+                        Check(native.MainSelection == mainRow && native.Selections == 3 &&
+                            native.GetSelectionSerialized() == serializedRectangle,
+                            $"Rectangular selection round trip retains main row {mainRow}");
+                    }
+                    native.MainSelection = 99;
+                    Check(native.MainSelection == 1, "Ignore a main index outside the reconstructed rectangle");
+                    var intact = native.GetSelectionSerialized();
+                    native.MoveSelectedLinesUp();
+                    Equal(intact, native.GetSelectionSerialized(), "An upward move at the start preserves the rectangle");
+                    native.MoveSelectedLinesDown();
+                    Equal(intact, native.GetSelectionSerialized(), "A downward move at the end preserves the rectangle");
+                    var caret = native.CurrentPos;
+                    native.EmptyUndoBuffer();
+                    native.AppendText(1, "!");
+                    core.Undo();
+                    Check(native.SelectionMode == SelectionMode.Rectangle && native.Selections == 3 &&
+                        native.MainSelection == 1 && native.CurrentPos == caret,
+                        $"Restore the middle row of a rectangular selection, reverse={reverse}, main={native.MainSelection}");
+                    native.SelectionMode = SelectionMode.Stream;
+                }
+
+                native.SetText("aa\rbb\rcc\rdd");
+                native.SetEmptySelection(0);
+                native.RectangularSelectionAnchor = 0;
+                native.RectangularSelectionCaret = 4;
+                native.Clear();
+                native.Clear();
+                Equal("\r\rcc\rdd", core.GetText(), "Delete twice in a two-row rectangle");
+                var thinState = native.GetSelectionSerialized();
+                native.MoveSelectedLinesDown();
+                Equal("cc\r\r\rdd", core.GetText(), "Move exactly the two empty rows after repeated Delete");
+                core.Undo();
+                Equal(thinState, native.GetSelectionSerialized(), "Undo restores both updated corners");
+                native.SelectionMode = SelectionMode.Stream;
+
+                native.SetText("ae\u0301\rbb\r中");
+                native.SetEmptySelection(0);
+                native.RectangularSelectionAnchor = 6;
+                native.RectangularSelectionCaret = 0;
+                native.Clear();
+                native.Clear();
+                Equal("\r\r中", core.GetText(), "Remove a combining sequence in the first row");
+                native.CharRight();
+                Check(native.CurrentPos == 1, "Right after Delete collapses to the second row, outside the following UTF-8 text");
+                native.PasteText("X");
+                Equal("\rX\r中", core.GetText(), "Paste after rectangle collapse preserves the next multibyte character");
+
+                native.SetText("aa\rbb");
+                native.SetEmptySelection(0);
+                native.RectangularSelectionAnchor = 4;
+                native.RectangularSelectionCaret = 0;
+                var oldPaste = native.MultiPaste;
+                try { native.MultiPaste = MultiPaste.Each; native.PasteText("中"); }
+                finally { native.MultiPaste = oldPaste; }
+                Equal("中a\r中b", core.GetText(), "Paste in each row of a reverse rectangle");
+                native.CharRight();
+                Check(native.CurrentPos == 8, "Collapse to the second row after inserting multibyte text");
+                native.PasteText("X");
+                Equal("中a\r中Xb", core.GetText(), "The next paste stays on a UTF-8 boundary");
+
+                foreach (var multi in new[] { false, true })
+                {
+                    native.SetText("aa\rbb\rcc\rdd");
+                    native.SetEmptySelection(0);
+                    native.RectangularSelectionAnchor = 5;
+                    native.RectangularSelectionCaret = 1;
+                    native.Clear();
+                    Equal("a\rb\rcc\rdd", core.GetText(), "Delete the second column");
+                    var priorTyping = native.AdditionalSelectionTyping;
+                    try { native.AdditionalSelectionTyping = multi; native.DelWordLeft(); }
+                    finally { native.AdditionalSelectionTyping = priorTyping; }
+                    Equal(multi ? "\r\rcc\rdd" : "\rb\rcc\rdd", core.GetText(), "Delete one word at each active caret");
+                    Check(multi ? native.RectangularSelectionAnchor == 1 && native.RectangularSelectionCaret == 0 :
+                        native.SelectionMode == SelectionMode.Stream && native.CurrentPos == 0,
+                        "Word deletion must retire dropped rows and refresh the remaining corners");
+                    native.MoveSelectedLinesDown();
+                    Equal(multi ? "cc\r\r\rdd" : "b\r\rcc\rdd", core.GetText(),
+                        "Move only the rows still active after word deletion");
+                    native.SelectionMode = SelectionMode.Stream;
+                }
+
+                native.SetText("aa\rbb\rcc");
+                native.SetEmptySelection(0);
+                native.RectangularSelectionAnchor = 5;
+                native.RectangularSelectionCaret = 1;
+                native.Clear();
+                native.NewLine();
+                Check(native.SelectionMode == SelectionMode.Stream && native.Selections == 1 &&
+                    native.LineFromPosition(native.CurrentPos) == 1,
+                    "Enter at one remaining caret must discard the old rectangle");
+                core.Undo();
+                Check(core.GetText() == "a\rb\rcc" && native.Selections == 2 &&
+                    native.RectangularSelectionAnchor == 3 && native.RectangularSelectionCaret == 1,
+                    "Undo Enter restores both thin rows and their original corners");
+                core.Redo();
+                Check(native.SelectionMode == SelectionMode.Stream && native.Selections == 1 &&
+                    native.LineFromPosition(native.CurrentPos) == 1,
+                    "Redo Enter must only keep the primary caret");
+
+                native.SetText("aa\rbb");
+                native.SetEmptySelection(0);
+                native.RectangularSelectionAnchor = 0;
+                native.RectangularSelectionCaret = 4;
+                try { native.MultiPaste = MultiPaste.Each; native.PasteText("X\rY"); }
+                finally { native.MultiPaste = oldPaste; }
+                Equal("X\rYa\rX\rYb", core.GetText(), "Multiline paste leaves two independent insertion rows");
+                Check(native.Selections == 2, "Paste leaves two carets");
+                native.MoveSelectedLinesUp();
+                core.Undo();
+                Check(native.Selections == 2 && native.GetSelectionNCaret(0) == 3 && native.GetSelectionNCaret(1) == 8,
+                    "Undo must restore the two pasted rows without filling the gap");
+                native.SelectionMode = SelectionMode.Stream;
+
+                native.SetText("z\raa\rbb\rcc\rdd");
+                native.SetEmptySelection(0);
+                native.RectangularSelectionAnchor = 2;
+                native.RectangularSelectionCaret = 5;
+                native.Clear();
+                var otherControl = new EditorBaseControl();
+                var otherEditor = otherControl.Editor;
+                try
+                {
+                    otherEditor.DocPointer = native.DocPointer;
+                    otherEditor.InsertText(0, "x\r");
+                }
+                finally
+                {
+                    otherEditor.DocPointer = 0;
+                    otherEditor.PrivateLexerCall(0x4e50000b, 0);
+                    GC.KeepAlive(otherControl);
+                }
+                Check(native.RectangularSelectionAnchor == 4 && native.RectangularSelectionCaret == 6,
+                    "A shared insert must shift both thin rectangle corners");
+                native.MoveSelectedLinesDown();
+                Equal("x\rz\rcc\ra\rb\rdd", core.GetText(), "Move the shifted rows after a peer edit");
+                native.SelectionMode = SelectionMode.Stream;
+
+                foreach (var reverse in new[] { false, true })
+                {
+                    native.SetText("aa\rbb\rcc\rdd");
+                    native.SetEmptySelection(0);
+                    native.RectangularSelectionAnchor = reverse ? 4 : 0;
+                    native.RectangularSelectionCaret = reverse ? 0 : 4;
+                    native.Clear();
+                    var peerControl = new EditorBaseControl();
+                    var peerEditor = peerControl.Editor;
+                    try
+                    {
+                        peerEditor.DocPointer = native.DocPointer;
+                        peerEditor.InsertText(0, "x\r");
+                    }
+                    finally
+                    {
+                        peerEditor.DocPointer = 0;
+                        peerEditor.PrivateLexerCall(0x4e50000b, 0);
+                        GC.KeepAlive(peerControl);
+                    }
+                    Check(native.RectangularSelectionAnchor == (reverse ? 4 : 0) &&
+                        native.RectangularSelectionCaret == (reverse ? 0 : 4),
+                        "A shared insertion at the top caret must keep the thin rectangle aligned");
+                    native.MoveSelectedLinesDown();
+                    Equal("cc\rx\ra\rb\rdd", core.GetText(), "Move all rows between the original thin carets");
+                    native.SelectionMode = SelectionMode.Stream;
+                }
+
+                foreach (var lastRow in new[] { "", "ghi" })
+                {
+                    var source = "abc\rdef\r" + lastRow;
+                    native.SetText(source);
+                    native.SetEmptySelection(0);
+                    native.RectangularSelectionAnchor = 6;
+                    native.RectangularSelectionCaret = 8;
+                    var serialized = native.GetSelectionSerialized();
+                    native.EmptyUndoBuffer();
+                    native.MoveSelectedLinesDown();
+                    Equal(source, core.GetText(), "The final rectangle row cannot move down at EOF");
+                    Check(!native.CanUndo() && native.GetSelectionSerialized() == serialized,
+                        "A refused move preserves the rectangle and history, including a trailing empty line");
+                    native.MoveSelectedLinesUp();
+                    Equal("def\r" + lastRow + "\rabc", core.GetText(), "Move the final rectangle row up with its block");
+                    core.Undo();
+                    Equal(source, core.GetText(), "Undo last-row rectangle move");
+                    native.SelectionMode = SelectionMode.Stream;
+                }
+
+                // The lower corner of a rectangle includes its row even when
+                // the drag ends at column zero. A stream endpoint there does not.
+                foreach (var reverse in new[] { false, true })
+                foreach (var down in new[] { true, false })
+                {
+                    const string original = "aaa\rbbb\rccc\rddd";
+                    native.SetText(original);
+                    native.SetEmptySelection(0);
+                    native.SelectionMode = SelectionMode.Rectangle;
+                    native.RectangularSelectionAnchor = reverse ? 8 : 6;
+                    native.RectangularSelectionCaret = reverse ? 6 : 8;
+                    Check(native.Selections == 2 && native.GetSelectionNStart(0) != native.GetSelectionNEnd(0) &&
+                        native.GetSelectionNStart(1) != native.GetSelectionNEnd(1), "Both rectangle rows contain selected text");
+                    var rectangle = native.GetSelectionSerialized();
+                    native.EmptyUndoBuffer();
+                    if (down) native.MoveSelectedLinesDown();
+                    else native.MoveSelectedLinesUp();
+                    var moved = down ? "aaa\rddd\rbbb\rccc" : "bbb\rccc\raaa\rddd";
+                    Equal(moved, core.GetText(), $"Move both selected rows at column zero, down={down}, reverse={reverse}");
+                    core.Undo();
+                    Equal(original, core.GetText(), "Undo rectangular line move");
+                    Equal(rectangle, native.GetSelectionSerialized(), "Undo restores both rectangle corners");
+                    core.Redo();
+                    Equal(moved, core.GetText(), "Redo rectangular line move");
+                    native.SelectionMode = SelectionMode.Stream;
+
+                    native.SetText(original);
+                    native.SetSel(reverse ? 8 : 6, reverse ? 6 : 8);
+                    if (down) native.MoveSelectedLinesDown();
+                    else native.MoveSelectedLinesUp();
+                    Equal(down ? "aaa\rccc\rbbb\rddd" : "bbb\raaa\rccc\rddd", core.GetText(),
+                        "Stream selection excludes an endpoint at column zero");
+                }
+            }
+            finally { native.UndoSelectionHistory = history; }
+
+            foreach (var reverse in new[] { false, true })
+            {
+                foreach (var operation in new[] { "Delete", "Backspace", "Overtype" })
+                {
+                    const string original = "xe\u0301Y";
+                    native.SetText(original);
+                    var outer = operation == "Backspace" ? 4 : 1;
+                    var first = reverse ? 2 : outer;
+                    var second = reverse ? outer : 2;
+                    native.SetSelection(first, first);
+                    native.AddSelection(second, second);
+                    Check(native.Selections == 2, "Two distinct carets in one grapheme");
+                    if (operation == "Delete") native.Clear();
+                    else if (operation == "Backspace") native.DeleteBack();
+                    else
+                    {
+                        native.Overtype = true;
+                        Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Multi-caret overtype");
+                        native.Overtype = false;
+                    }
+                    Equal(operation == "Overtype" ? "xXY" : "xY", core.GetText(),
+                        operation + " affects an overlapping grapheme only once");
+                    core.Undo();
+                    Equal(original, core.GetText(), "One undo restores the original grapheme");
+                }
+            }
+
+            {
+                native.SetText("xe\u0301YZ");
+                native.SetSelection(1, 1);
+                native.AddSelection(2, 2);
+                native.AddSelection(6, 5);
+                native.Overtype = true;
+                Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Overtype with a separate selection");
+                native.Overtype = false;
+                Equal("xXYX", core.GetText(), "An unrelated range must not disable overlapping caret protection");
+                core.Undo();
+                Equal("xe\u0301YZ", core.GetText(), "Mixed selection overtype is one undo step");
+            }
+            {
+                const string original = "xe\u0301\u0302Y";
+                native.SetText(original);
+                native.SetSelection(1, 1);
+                native.AddSelection(4, 2);
+                native.AddSelection(4, 4);
+                Check(native.Selections == 3, "An explicit selection separates two overtype carets");
+                native.Overtype = true;
+                Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Overtype across a selected mark");
+                native.Overtype = false;
+                Equal("xXXXY", core.GetText(), "Do not coalesce overtype carets across a selected mark");
+                core.Undo();
+                Equal(original, core.GetText(), "Undo restores both marks and their base");
+            }
+            native.AdditionalSelectionTyping = previousTyping;
+            CheckJoinNotifications(core, native);
+
+            await LoadAsync(core, native, "a👩🏽‍💻b", false);
+            native.SetEmptySelection(1);
+            native.Overtype = true;
+            Check(native.PrivateLexerCall(0x4e50000e, 23) == 1, "Direct overtype input");
+            native.Overtype = false;
+            Equal("aXb", core.GetText(), "Overtype replaces a grapheme without leaving a joiner");
+            core.Undo();
+            Equal("a👩🏽‍💻b", core.GetText(), "Overtype is one undo action");
+
+            native.SetText("a\r\nb");
+            native.SetEmptySelection(3);
+            native.DeleteBackNotLine();
+            Check(native.Length == 4, "Backspace with line-start protection preserves CRLF");
+            native.DeleteBack();
+            Equal("ab", core.GetText(), "Backspace removes CRLF together");
+            core.Undo();
+            native.SetEmptySelection(1);
+            native.Clear();
+            Equal("ab", core.GetText(), "Forward deletion removes CRLF together");
+
+            native.BackSpaceUnIndents = true;
+            await LoadAsync(core, native, "\tX", false);
+            native.SetEmptySelection(1);
+            native.DeleteBack();
+            Equal("X", core.GetText(), "A single indentation tab still unindents");
+            await LoadAsync(core, native, "  e\u0301", false);
+            native.SetEmptySelection(native.Length);
+            native.DeleteBack();
+            Equal("  ", core.GetText(), "Unindent does not consume indentation after a grapheme");
+        }
+        finally
+        {
+            native.Overtype = previousOvertype;
+            native.AdditionalSelectionTyping = previousTyping;
+            native.BackSpaceUnIndents = previousUnindent;
         }
     }
 
