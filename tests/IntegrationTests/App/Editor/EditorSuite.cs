@@ -3807,6 +3807,27 @@ internal static partial class EditorSuite
         }
 
         WriteDiagnostic("Search behavior: regex selection and replacements");
+        var priorWrapping = core.TextWrapping;
+        try
+        {
+            core.TextWrapping = TextWrapping.NoWrap;
+            var across = new SearchContext("(?s)START.*?END", useRegex: true);
+            foreach (var breaks in new[] { 200, 1 })
+            {
+                core.SetText(new string('x', 600) + "START" + new string('\r', breaks) + "target END");
+                core.SetTextSelectionPosition(0, 0);
+                native.XOffset = 0;
+                Check((await core.FindAsync(across, false, false)).Status == WinUIEditor.EditorSearchStatus.Found &&
+                    native.CurrentPos == native.Length && native.XOffset == 0,
+                    $"Find keeps the short final row visible. breaks={breaks}, x={native.XOffset}");
+                core.SetTextSelectionPosition(0, 0);
+                var acrossHits = await core.FindAllAsync(across, default);
+                Check(acrossHits.Rows.Count == 1 && core.NavigateSearchResult(acrossHits, 0) &&
+                    native.CurrentPos == native.Length && native.XOffset == 0,
+                    $"Find All keeps the short final row visible. breaks={breaks}, x={native.XOffset}");
+            }
+        }
+        finally { core.TextWrapping = priorWrapping; }
         var regex = new SearchContext("^a(\\d)$", useRegex: true);
         core.SetText("a1\ra2");
         core.SetTextSelectionPosition(0, 0);

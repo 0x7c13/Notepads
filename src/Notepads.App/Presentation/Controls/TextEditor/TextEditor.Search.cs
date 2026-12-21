@@ -10,7 +10,9 @@ using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Workspace;
+using Windows.Foundation;
 using Windows.UI.Xaml;
+using Windows.UI.Xaml.Media;
 using WinUIEditor;
 
 namespace Notepads.Presentation.Controls.TextEditor;
@@ -261,6 +263,7 @@ public sealed partial class TextEditor
             case EditorSearchStatus.Found:
                 // The edit succeeded, but a newer selection owns the focus.
                 if (replacement?.LostFocus == true) _searchRequestVersion++;
+                else if (!all && replacement?.SkipFollowUp != true) RevealMatchBehindFindPanel();
                 return true;
             case EditorSearchStatus.NotFound when replacement?.SkipFollowUp == true: return false;
             case EditorSearchStatus.NotFound: resourceKey = "FindAndReplace_NotificationMsg_NotFound"; break;
@@ -282,6 +285,60 @@ public sealed partial class TextEditor
             UpdateFindAllHeader(_resourceLoader.GetString("EditorTools_FindAllErrorTitle"), request.SearchContext, message);
         NotificationCenter.Instance.PostNotification(message, 2000);
         return false;
+    }
+
+    private void RevealMatchBehindFindPanel()
+    {
+        var panel = FindAndReplacePlaceholder;
+        if (panel?.IsOpen != true || panel.Content is not FindAndReplaceControl { IsLoaded: true } find ||
+            find.ActualWidth <= 0 || find.ActualHeight <= 0) return;
+
+        // The template animates the content inside its host. Measure that
+        // content, then move only the host, leaving focus and scrolling alone.
+        var bounds = find.TransformToVisual(TextEditorCore).TransformBounds(
+            new Rect(0, 0, find.ActualWidth, find.ActualHeight));
+        // The animation's final offset can differ from VerticalOffset.
+        // A resized panel must fit even when it no longer covers the hit.
+        var previous = panel.RenderTransform as TranslateTransform;
+        if (previous != null && ((previous.Y > 0 && bounds.Bottom > TextEditorCore.ActualHeight) ||
+            (previous.X < 0 && bounds.Left < 0)))
+        {
+            bounds.X -= previous.X;
+            bounds.Y -= previous.Y;
+            previous.X = previous.Y = 0;
+        }
+        var match = TextEditorCore.SearchSelectionBounds();
+        if (match.Bottom <= bounds.Top || match.Top >= bounds.Bottom ||
+            match.Right <= bounds.Left || match.Left >= bounds.Right) return;
+
+        const double gap = 8;
+        var top = bounds.Top - (previous?.Y ?? 0);
+        var left = bounds.Left - (previous?.X ?? 0);
+        // Keep the buttons stationary across successive hits until covered
+        // again. Prefer the original location when a lower hit conflicts.
+        // Keep the two button areas disjoint. Moving back by just one
+        // row would put Replace All under a repeated click on Find Next.
+        if (match.Top >= top + bounds.Height || match.Right <= left)
+        {
+            panel.RenderTransform = new TranslateTransform();
+            return;
+        }
+        var available = TextEditorCore.ActualHeight - top - bounds.Height;
+        var minimum = match.Bottom + gap - top;
+        var shift = Math.Max(bounds.Height + gap, minimum);
+        if (shift <= available)
+            panel.RenderTransform = new TranslateTransform { Y = shift };
+        else if (minimum <= available)
+        {
+            // In a short viewport, use the remaining height and separate
+            // the button columns horizontally if the rows would overlap.
+            var commands = find.ReplacementCommandWidth;
+            var inset = available >= bounds.Height || commands == 0 ? 0 : commands + gap;
+            // If neither axis fits, keep the controls stationary to avoid
+            // putting a destructive action under a repeated click.
+            if (inset == 0 || left >= inset + gap)
+                panel.RenderTransform = new TranslateTransform { X = -inset, Y = available };
+        }
     }
 
     partial void BeforeSearchResultPresentation(ref Task wait);

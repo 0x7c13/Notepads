@@ -79,6 +79,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public event EventHandler CopyTextToWindowsClipboardRequested;
     public event EventHandler CutSelectedTextToWindowsClipboardRequested;
     public event EventHandler<TextWrapping> TextWrappingChanged;
+    internal event EventHandler TextLayoutChanged;
     public event EventHandler<double> FontSizeChanged;
     public event EventHandler<double> FontZoomFactorChanged;
 
@@ -106,6 +107,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
             Native.Bidirectional = value ? Bidirectional.R2l : Bidirectional.L2r;
             UpdateLineNumberMargin();
             HideLineNumberGlow();
+            TextLayoutChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -149,7 +151,14 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public bool DisplayLineNumbers
     {
         get => _displayLineNumbers;
-        set { if (_disposed) return; _displayLineNumbers = _diffPreview || value; UpdateLineNumberMargin(); }
+        set
+        {
+            if (_disposed) return;
+            var previous = _displayLineNumbers;
+            _displayLineNumbers = _diffPreview || value;
+            UpdateLineNumberMargin();
+            if (previous != _displayLineNumbers) TextLayoutChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     public bool DisplayLineHighlighter
@@ -281,6 +290,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     {
         _dpiScale = scale;
         UpdateLineNumberMargin();
+        TextLayoutChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private async void OnHighContrastChanged(AccessibilitySettings sender, object args) =>
@@ -379,6 +389,8 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         Native.StyleSetWeight((int)StylesCommon.Default, (WinUIEditor.FontWeight)FontWeight.Weight);
         // StyleClearAll copies the new default font to every style.
         ApplyTheme(force: true);
+        // A new base font can move a match without changing the zoom ratio.
+        TextLayoutChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void UpdateLineNumberMargin()
@@ -1035,6 +1047,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
         Native.CharAdded -= OnNativeCharAdded;
         Native.UpdateUI -= OnNativeUpdateUI;
         Native.Painted -= OnNativeMarkdownPainted;
+        AfterFindReflow(null);
         Loaded -= MarkdownViewport_Loaded;
         Unloaded -= MarkdownViewport_Unloaded;
         Unloaded -= OnCoreUnloaded;

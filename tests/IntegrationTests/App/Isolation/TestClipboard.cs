@@ -20,6 +20,7 @@ internal static class TestClipboard
     internal static bool AcceptWrites { get; set; } = true;
     internal static Exception WriteFailure { get; set; }
     internal static Exception FlushFailure { get; set; }
+    internal static Action DuringFlush { get; set; }
     internal static int FlushCount { get; private set; }
     internal static ClipboardContentOptions LastOptions { get; private set; }
     internal static DataPackage CurrentPackage => _content;
@@ -37,6 +38,7 @@ internal static class TestClipboard
     public static void Flush()
     {
         FlushCount++;
+        DuringFlush?.Invoke();
         if (FlushFailure != null) throw FlushFailure;
     }
     internal static void Reset()
@@ -45,6 +47,7 @@ internal static class TestClipboard
         UseSystemClipboard = false;
         AcceptWrites = true;
         FlushCount = 0;
+        DuringFlush = null;
         LastOptions = null;
         WriteFailure = FlushFailure = null;
     }

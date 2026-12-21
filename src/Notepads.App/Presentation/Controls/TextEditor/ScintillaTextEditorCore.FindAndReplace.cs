@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Presentation.Controls.FindAndReplace;
+using Windows.Foundation;
 using WinUIEditor;
 
 namespace Notepads.Presentation.Controls.TextEditor;
@@ -69,6 +70,100 @@ public sealed partial class TextEditorCore
     }
 
     partial void TraceSearchStage(string stage);
+
+    private Action _afterFindReflow;
+
+    internal void AfterFindReflow(Action callback)
+    {
+        if (callback == null)
+        {
+            if (_afterFindReflow != null) Native.Painted -= OnFindReflowPainted;
+        }
+        else if (_disposed) return;
+        else if (_afterFindReflow == null) Native.Painted += OnFindReflowPainted;
+        _afterFindReflow = callback;
+    }
+
+    private void OnFindReflowPainted(Editor sender, PaintedEventArgs args)
+    {
+        var callback = _afterFindReflow;
+        AfterFindReflow(null);
+        callback?.Invoke();
+    }
+
+    // Native points include scrolling and the gutter, but are in physical
+    // pixels relative to the text view. Compare in the editor's XAML space.
+    internal Rect SearchSelectionBounds()
+    {
+        var start = Native.SelectionStart;
+        var end = Native.SelectionEnd;
+        var line = Native.LineFromPosition(start);
+        var endLine = end == start ? line : Native.LineFromPosition(end);
+        var sameLine = endLine == line;
+        var height = GetSingleLineHeight() / _dpiScale;
+        // PointYFromPosition also shapes the entire line for X. Without
+        // wrapping the display row alone determines Y, even for an
+        // offscreen endpoint of a selection spanning a very long line.
+        double y, endY;
+        if (Native.WrapMode == Wrap.None)
+        {
+            var top = Native.FirstVisibleLine;
+            var offset = Math.Round(_view.DisplayVerticalOffset * _dpiScale,
+                MidpointRounding.AwayFromZero) / _dpiScale;
+            y = (Native.VisibleFromDocLine(line) - top) * height - offset;
+            endY = sameLine ? y : (Native.VisibleFromDocLine(endLine) - top) * height - offset;
+        }
+        else
+        {
+            y = Native.PointYFromPosition(start) / _dpiScale;
+            endY = start == end ? y : Native.PointYFromPosition(end) / _dpiScale;
+        }
+        if (y != endY)
+            return new Rect(0, Padding.Top + Math.Min(y, endY), ActualWidth, Math.Abs(endY - y) + height);
+
+        // A mixed-direction selection can have discontiguous visual runs.
+        // For long lines avoid multiple layout requests and a linear scan.
+        if (end != start)
+        {
+            var first = Native.PositionFromLine(line);
+            var last = Native.GetLineEndPosition(line);
+            if (!sameLine || RightToLeftReadingOrder || last - first >= 64 * 1024 ||
+                (Native.CountCharacters(first, last) != last - first &&
+                 (last - first > 4096 || !SimpleLeftToRightLine(Native.GetLine(line)))))
+                return new Rect(0, Padding.Top + y, ActualWidth, height);
+        }
+        var x = Native.PointXFromPosition(start) / _dpiScale;
+        var endX = end == start ? x : Native.PointXFromPosition(end) / _dpiScale;
+        return new Rect(Math.Min(x, endX), Padding.Top + y, Math.Max(1, Math.Abs(endX - x)), height);
+    }
+
+    // Common LTR scripts keep the usual endpoint geometry. Leave direction
+    // controls, supplementary scripts and other uncertain lines conservative.
+    internal static bool SimpleLeftToRightLine(ReadOnlySpan<char> text)
+    {
+        foreach (var c in text)
+            if (c is not (<= '\u058F' or >= '\u0900' and <= '\u1FFF' or
+                >= '\u2E80' and <= '\uD7FF' or >= '\uFF01' and <= '\uFFEF')) return false;
+        return true;
+    }
+
+    private void RevealSearchRange(long start, long end)
+    {
+        // SetSel already reveals the active end. Keep that end primary for
+        // oversized matches, but include the anchor when scrolling back.
+        if (start == end) return;
+        if (Native.WrapMode == Wrap.None)
+        {
+            var last = Native.LineFromPosition(end);
+            var first = Native.LineFromPosition(start);
+            // The start of an oversized multiline match cannot be shown
+            // with its end. Its X coordinate can pan a short final line
+            // entirely out of view. Reveal the selected final line instead.
+            if (first != last && Native.VisibleFromDocLine(last) - Native.VisibleFromDocLine(first) >= Native.LinesOnScreen)
+                start = Native.PositionFromLine(last);
+        }
+        if (start != end) Native.ScrollRange(end, start);
+    }
 
     private async Task<EditorSearchResult> FindLiteralAsync(SearchContext context, long origin, bool previous,
         bool wrap, Replacement write, CancellationToken cancellation)
@@ -182,7 +277,7 @@ public sealed partial class TextEditorCore
         TraceSearchStage("select");
         Native.SetSel(result.Start, result.End);
         TraceSearchStage("scroll");
-        Native.ScrollCaret();
+        RevealSearchRange(result.Start, result.End);
         TraceSearchStage("selected");
         // A wrapped search ran a second pass from the opposite document edge.
         var wrapped = previous ? result.End > origin : result.Start < origin;

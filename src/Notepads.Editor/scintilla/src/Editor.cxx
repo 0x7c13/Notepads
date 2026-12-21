@@ -1868,6 +1868,10 @@ Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &ran
 				const int minOffset = static_cast<int>(pt.x + xOffset - rcClient.right) + 1;
 				newXY.xOffset = std::min(newXY.xOffset, maxOffset);
 				newXY.xOffset = std::max(newXY.xOffset, minOffset);
+			} else if (ptAnchor.y < pt.y && ptAnchor.x - pt.x >= rcClient.Width() - 2) {
+				// The earlier row's anchor cannot fit beside the caret.
+				// Leave room on either side for LTR and RTL text on the final row.
+				newXY.xOffset = static_cast<int>(pt.x + xOffset - rcClient.left - halfScreen);
 			} else {
 				// Shift to right to show anchor or as much of range as possible
 				const int minOffset = static_cast<int>(ptAnchor.x + xOffset - rcClient.right) + 1;

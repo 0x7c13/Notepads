@@ -7,6 +7,7 @@ using System;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using Notepads.Presentation.Controls.FindAndReplace;
 using Notepads.Presentation.Controls.TextEditor;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation.Peers;
@@ -19,6 +20,125 @@ namespace NotepadsEditorTests;
 
 internal static partial class BidiTests
 {
+    private static async Task CheckDistantSearchAsync(TextEditorCore core, Editor native, EditorBaseControl view)
+    {
+        await LoadAsync(core, native, "needle\r" + new string('\r', 100), false);
+        native.FirstVisibleLine = 1;
+        native.SetSel(0, 7);
+        native.ScrollRange(7, 0);
+        bool RowVisible(long position)
+        {
+            var top = native.PointYFromPosition(position);
+            return top >= 0 && top + native.TextHeight(0) <= view.ActualHeight * view.XamlRoot.RasterizationScale;
+        }
+        Check(RowVisible(0), "ScrollRange must expose a match ending at the first visible row");
+        var distant = native.PositionFromLine(native.LinesOnScreen + 3);
+        native.SetSel(0, distant);
+        native.ScrollRange(distant, 0);
+        Check(RowVisible(distant),
+            "An oversized search range keeps its active row fully visible");
+
+        await LoadAsync(core, native, new string('x', 2400) + "START\r" + new string('א', 400), false);
+        var acrossRows = "START\r" + new string('א', 8);
+        await core.FindAsync(new SearchContext(acrossRows));
+        var rtlX = native.PointXFromPosition(native.PositionAfter(native.PositionFromLine(1)));
+        Check(core.GetSelectedText() == acrossRows &&
+            rtlX >= 0 && rtlX < view.ActualWidth * view.XamlRoot.RasterizationScale,
+            $"A distant first row cannot push the selected RTL text past the right edge (x={rtlX})");
+
+        foreach (var leading in new[] { "", "A" })
+        {
+            await LoadAsync(core, native, leading + new string('א', 2000) + "בZ", false);
+            await core.FindAsync(new SearchContext("ב"));
+            var selectedX = native.PointXFromPosition(native.SelectionStart);
+            Check(core.GetSelectedText() == "ב" && selectedX >= 0 && selectedX < view.ActualWidth * view.XamlRoot.RasterizationScale,
+                "A short RTL match remains visible when the following LTR caret is a full run away");
+        }
+
+        foreach (var (unit, needle, rtl) in new[]
+        {
+            ("abcdef ", "NEAR-END", false),
+            ("abc אבג 🌿 e\u0301 ", "NEAR-END", false),
+            ("abc אבג 🌿 e\u0301 ", "שלום", false),
+            ("abc אבג 🌿 e\u0301 ", "NEAR-END", true)
+        })
+        {
+            var prefix = string.Concat(Enumerable.Repeat(unit, 1800)) + "left ";
+            var text = prefix + needle + " right " + string.Concat(Enumerable.Repeat(unit, 200));
+            var start = Encoding.UTF8.GetByteCount(prefix);
+            var end = start + Encoding.UTF8.GetByteCount(needle);
+            await LoadAsync(core, native, text, rtl);
+            void CheckResult(string route)
+            {
+                Check(native.SelectionStart == start && native.SelectionEnd == end && native.CurrentPos == end,
+                    $"Search keeps the exact UTF-8 range and active end ({route}, {needle}, RTL={rtl})");
+                var width = view.ActualWidth * view.XamlRoot.RasterizationScale;
+                for (long pos = start; pos <= end; pos = native.PositionAfter(pos))
+                {
+                    var x = native.PointXFromPosition(pos);
+                    Check(x >= 0 && x < width,
+                        $"Full search match visible ({route}, {needle}, RTL={rtl}, byte={pos}, x={x}, width={width})");
+                }
+            }
+
+            var query = new SearchContext(needle);
+            native.GotoPos(native.Length);
+            await core.FindAsync(query);
+            CheckResult("wrap from end");
+            native.GotoPos(0);
+            await core.FindAsync(query);
+            CheckResult("from start");
+            native.GotoPos(native.Length);
+            await core.FindAsync(new SearchContext(needle, useRegex: true), previous: true);
+            CheckResult("previous regex");
+            var results = await core.FindAllAsync(query, default);
+            native.GotoPos(native.Length);
+            Check(core.NavigateSearchResult(results, 0), "Find All result is current");
+            CheckResult("Find All");
+        }
+
+        // A new RTL run can grow beyond the right edge while its caret stays visible.
+        var tail = string.Concat(Enumerable.Repeat("abc אבג 🌿 e\u0301 ", 38000)) + "VISIBLE-END";
+        await LoadAsync(core, native, tail + "\"}", false);
+        await AfterPaintAsync(native, () => native.GotoPos(native.Length));
+        await AfterPaintAsync(native, () => native.GotoPos(native.Length - 2));
+        await AfterPaintAsync(native, () => core.TypeText("אב"));
+        await AfterPaintAsync(native, () => core.TypeText("测试🌿"));
+        var right = view.ActualWidth * view.XamlRoot.RasterizationScale;
+        var before = native.PointXFromPosition(native.CurrentPos);
+        var edge = (int)right - native.TextHeight(0);
+        if (before < edge)
+            await AfterPaintAsync(native, () => native.XOffset += before - edge);
+        Check(native.PointXFromPosition(native.CurrentPos) >= edge - 1, "Input starts near the right edge");
+        var insertAt = native.CurrentPos;
+        await AfterPaintAsync(native, () => core.TypeText("مرحبا"));
+        Equal(tail + "אב测试🌿مرحبا\"}", core.GetText(), "Mixed typing preserves the JSON suffix");
+        for (long pos = native.CurrentPos - Encoding.UTF8.GetByteCount("مرحبا"); pos <= native.CurrentPos;
+            pos = native.PositionAfter(pos))
+        {
+            var x = native.PointXFromPosition(pos);
+            Check(x >= 0 && x < right, $"Arabic input visible at right edge (byte={pos}, x={x}, width={right})");
+        }
+
+        // A selection replacement can create the same RTL run at the edge.
+        await AfterPaintAsync(native, () => native.SetSel(insertAt, native.CurrentPos));
+        await AfterPaintAsync(native, () => core.TypeText("X"));
+        await AfterPaintAsync(native, () => native.SetSel(insertAt + 1, insertAt));
+        var xStart = native.PointXFromPosition(insertAt);
+        if (xStart < edge)
+            await AfterPaintAsync(native, () => native.XOffset += xStart - edge);
+        Check(native.PointXFromPosition(insertAt) >= edge - 1, "Replacement starts near the right edge");
+        await AfterPaintAsync(native, () => core.TypeText("مرحبا"));
+        Equal(tail + "אב测试🌿مرحبا\"}", core.GetText(), "Only the selected placeholder changes");
+        for (var pos = insertAt; pos <= native.CurrentPos; pos = native.PositionAfter(pos))
+        {
+            var x = native.PointXFromPosition(pos);
+            Check(x >= 0 && x < right, $"Arabic replacement visible at right edge (byte={pos}, x={x}, width={right})");
+        }
+        await AfterPaintAsync(native, core.Undo);
+        Equal(tail + "אב测试🌿X\"}", core.GetText(), "Undo returns the selected placeholder");
+    }
+
     private static async Task CheckLongParagraphAsync(TextEditorCore core, Editor native, EditorBaseControl view)
     {
         const string unit = "abc אבג def ";

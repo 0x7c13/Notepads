@@ -118,7 +118,7 @@ public sealed partial class TextEditorCore
         var revision = Native.DocumentRevision;
         var contentVersion = ContentVersion;
         Native.SetSel(row.Start, row.End);
-        Native.ScrollCaret();
+        RevealSearchRange(row.Start, row.End);
         var prior = index == 0 ? null : results.Rows[index - 1];
         RememberSearchMatch(results.Context, row.Start, row.End, attachment, revision,
             new(prior?.End ?? 0, false, prior != null && prior.Start == prior.End ? prior.End : -1));

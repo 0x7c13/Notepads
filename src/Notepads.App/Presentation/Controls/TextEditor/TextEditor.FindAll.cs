@@ -194,7 +194,11 @@ public sealed partial class TextEditor
     private void NavigateFindAllResult(int index)
     {
         if (!CanExecuteSourceCommand || _findAllResults == null) return;
-        if (TextEditorCore.NavigateSearchResult(_findAllResults, index)) TextEditorCore.Focus(FocusState.Programmatic);
+        if (TextEditorCore.NavigateSearchResult(_findAllResults, index))
+        {
+            RevealMatchBehindFindPanel();
+            TextEditorCore.Focus(FocusState.Programmatic);
+        }
     }
 
     private void FindAllList_PreviewKeyDown(object sender, KeyRoutedEventArgs args)
@@ -217,6 +221,7 @@ public sealed partial class TextEditor
         {
             CancelSearch();
             ClearFindAllResults();
+            RevealMatchBehindFindPanel();
             TextEditorCore.Focus(FocusState.Programmatic);
         }
     }

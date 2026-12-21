@@ -73,7 +73,7 @@ public sealed partial class FindAndReplaceControl : UserControl
 
     private SearchContext AcceptSearchContext()
     {
-        var context = new SearchContext(FindBar.Text, MatchCaseToggle.IsChecked, MatchWholeWordToggle.IsChecked, UseRegexToggle.IsChecked);
+        var context = new SearchContext(FindBar.InputText, MatchCaseToggle.IsChecked, MatchWholeWordToggle.IsChecked, UseRegexToggle.IsChecked);
         _acceptedMatchCase = context.MatchCase;
         _acceptedMatchWholeWord = context.MatchWholeWord;
         _acceptedUseRegex = context.UseRegex;
@@ -101,6 +101,10 @@ public sealed partial class FindAndReplaceControl : UserControl
     private Task UpdateAccentAsync() => this.UpdatePresentationAsync(() => !_disposed,
         () => SetSelectionHighlightColor(ThemeSettingsService.GetEffectiveAccentColor()));
 
+    internal double ReplacementCommandWidth => ReplaceBarPlaceHolder.Visibility == Visibility.Visible
+        ? FindAndReplaceRootGrid.ColumnDefinitions[2].ActualWidth + FindAndReplaceRootGrid.Padding.Right
+        : 0;
+
     public double GetHeight(bool showReplaceBar)
     {
         double rowsHeight = FindBarPlaceHolder.Height + (showReplaceBar ? ReplaceBarPlaceHolder.Height : 0);
@@ -118,7 +122,10 @@ public sealed partial class FindAndReplaceControl : UserControl
     public void Focus(string searchString, FindAndReplaceMode mode)
     {
         if (_disposed) return;
-        if (_shouldUpdateSearchString && !string.IsNullOrEmpty(searchString)) FindBar.Text = searchString;
+        if (_shouldUpdateSearchString && !string.IsNullOrEmpty(searchString))
+        {
+            FindBar.SetInput(searchString);
+        }
 
         if (mode is FindAndReplaceMode.FindOnly or FindAndReplaceMode.FindAll)
         {
@@ -139,7 +146,7 @@ public sealed partial class FindAndReplaceControl : UserControl
             ToggleReplaceModeButtonGrid.SetValue(Grid.RowSpanProperty, 2);
             ToggleReplaceModeButton.Content = new FontIcon { Glyph = "\xE011", FontSize = 12 };
             ReplaceBarPlaceHolder.Visibility = Visibility.Visible;
-            if (!string.IsNullOrEmpty(FindBar.Text))
+            if (FindBar.HasInput)
             {
                 ReplaceButton.IsEnabled = true;
                 ReplaceAllButton.IsEnabled = true;
@@ -170,8 +177,9 @@ public sealed partial class FindAndReplaceControl : UserControl
             UpdateOptionSelectionIndicator();
             SearchQueryChanged?.Invoke(this, context);
         }
-        if (FindAllButton != null) FindAllButton.IsEnabled = CanExecuteOwnerCommand() && !string.IsNullOrEmpty(FindBar.Text);
-        if (!string.IsNullOrEmpty(FindBar.Text))
+        var hasInput = FindBar.HasInput;
+        if (FindAllButton != null) FindAllButton.IsEnabled = CanExecuteOwnerCommand() && hasInput;
+        if (hasInput)
         {
             SearchForwardButton.IsEnabled = true;
             SearchBackwardButton.IsEnabled = true;
@@ -194,7 +202,11 @@ public sealed partial class FindAndReplaceControl : UserControl
 
     private bool CanExecuteUserCommand(Control command) => CanExecuteOwnerCommand() && (command == null || command.IsEnabled);
 
-    private bool CanSubmitSearch(Control command) => CanExecuteUserCommand(command) && !string.IsNullOrEmpty(FindBar.Text);
+    // Button focus can invalidate a delayed clipboard read before Click.
+    // Do not submit the previous query or replacement during that interval.
+    private bool CanSubmitSearch(Control command) => CanExecuteUserCommand(command) &&
+        FindBar.HasInput && FindBar.ReadyToSubmit() &&
+        (!(ReferenceEquals(command, ReplaceButton) || ReferenceEquals(command, ReplaceAllButton)) || ReplaceBar.ReadyToSubmit());
 
     private void SearchForwardButton_OnClick(object sender, RoutedEventArgs e)
     {
@@ -220,7 +232,7 @@ public sealed partial class FindAndReplaceControl : UserControl
 
         // Ctrl+Alt+Enter belongs to Replace All's keyboard accelerator.
         // Running the field's Enter command as well would execute two actions.
-        if (e.Key == VirtualKey.Enter && !ctrlDown && !altDown && !string.IsNullOrEmpty(FindBar.Text))
+        if (e.Key == VirtualKey.Enter && !ctrlDown && !altDown && FindBar.HasInput)
         {
             if (!CanSubmitSearch(shiftDown ? SearchBackwardButton : SearchForwardButton)) return;
             e.Handled = true;
@@ -243,8 +255,7 @@ public sealed partial class FindAndReplaceControl : UserControl
     private void FindBar_GotFocus(object sender, RoutedEventArgs e)
     {
         _shouldUpdateSearchString = false;
-        FindBar.SelectionStart = 0;
-        FindBar.SelectionLength = FindBar.Text.Length;
+        FindBar.SelectQuery();
     }
 
     private void FindBar_LostFocus(object sender, RoutedEventArgs e)
@@ -260,14 +271,14 @@ public sealed partial class FindAndReplaceControl : UserControl
         var ctrlDown = Window.Current.CoreWindow.GetKeyState(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
         var altDown = Window.Current.CoreWindow.GetKeyState(VirtualKey.Menu).HasFlag(CoreVirtualKeyStates.Down);
 
-        if (e.Key == VirtualKey.Enter && !ctrlDown && !altDown && !string.IsNullOrEmpty(FindBar.Text))
+        if (e.Key == VirtualKey.Enter && !ctrlDown && !altDown && FindBar.HasInput)
         {
             if (!CanSubmitSearch(ReplaceButton)) return;
             e.Handled = true;
             if (shiftDown)
             {
                 OnFindAndReplaceButtonClicked?.Invoke(sender,
-                    new FindAndReplaceEventArgs(AcceptSearchContext(), ReplaceBar.Text, FindAndReplaceMode.Replace, SearchDirection.Previous));
+                    new FindAndReplaceEventArgs(AcceptSearchContext(), ReplaceBar.InputText, FindAndReplaceMode.Replace, SearchDirection.Previous));
             }
             else
             {
@@ -284,8 +295,7 @@ public sealed partial class FindAndReplaceControl : UserControl
     private void ReplaceBar_GotFocus(object sender, RoutedEventArgs e)
     {
         _shouldUpdateSearchString = false;
-        ReplaceBar.SelectionStart = 0;
-        ReplaceBar.SelectionLength = ReplaceBar.Text.Length;
+        ReplaceBar.SelectQuery();
     }
 
     private void ReplaceBar_LostFocus(object sender, RoutedEventArgs e)
@@ -301,13 +311,13 @@ public sealed partial class FindAndReplaceControl : UserControl
     private void ReplaceButton_OnClick(object sender, RoutedEventArgs e)
     {
         if (!CanSubmitSearch(ReplaceButton)) return;
-        OnFindAndReplaceButtonClicked?.Invoke(sender, new FindAndReplaceEventArgs(AcceptSearchContext(), ReplaceBar.Text, FindAndReplaceMode.Replace, SearchDirection.Next));
+        OnFindAndReplaceButtonClicked?.Invoke(sender, new FindAndReplaceEventArgs(AcceptSearchContext(), ReplaceBar.InputText, FindAndReplaceMode.Replace, SearchDirection.Next));
     }
 
     private void ReplaceAllButton_OnClick(object sender, RoutedEventArgs e)
     {
         if (!CanSubmitSearch(ReplaceAllButton)) return;
-        OnFindAndReplaceButtonClicked?.Invoke(sender, new FindAndReplaceEventArgs(AcceptSearchContext(), ReplaceBar.Text, FindAndReplaceMode.ReplaceAll));
+        OnFindAndReplaceButtonClicked?.Invoke(sender, new FindAndReplaceEventArgs(AcceptSearchContext(), ReplaceBar.InputText, FindAndReplaceMode.ReplaceAll));
     }
 
     private void OptionButtonFlyout_Opening(object sender, object e) => ReconcileOptionProjection(restoreChecked: false);
@@ -368,7 +378,7 @@ public sealed partial class FindAndReplaceControl : UserControl
         MatchCaseToggle.IsEnabled = admitted;
         MatchWholeWordToggle.IsEnabled = admitted && !UseRegexToggle.IsChecked;
         UseRegexToggle.IsEnabled = admitted && !MatchWholeWordToggle.IsChecked;
-        if (FindAllButton != null) FindAllButton.IsEnabled = admitted && !string.IsNullOrEmpty(FindBar.Text);
+        if (FindAllButton != null) FindAllButton.IsEnabled = admitted && FindBar.HasInput;
         UpdateOptionSelectionIndicator();
     }
 

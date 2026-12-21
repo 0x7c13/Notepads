@@ -200,6 +200,8 @@
                                             HorizontalOffset="-22"
                                             FontWeight="Light"
                                             BorderThickness="1"
+                                            SizeChanged="FindAndReplacePlaceholder_SizeChanged"
+                                            Opened="FindAndReplacePlaceholder_Opened"
                                             Closed="FindAndReplacePlaceholder_Closed">
                     <controls:InAppNotification.Content>
                         <findAndReplace:FindAndReplaceControl x:Name="FindAndReplaceControl" 

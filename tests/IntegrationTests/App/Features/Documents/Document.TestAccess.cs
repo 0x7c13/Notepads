@@ -164,6 +164,7 @@ namespace Notepads.Presentation.Controls.TextEditor
         internal FindAndReplaceControl TestFindControl => (FindAndReplaceControl)FindAndReplacePlaceholder?.Content;
         internal GoToControl TestGoToControl => (GoToControl)GoToPlaceholder?.Content;
         internal InAppNotification TestFindNotification => FindAndReplacePlaceholder;
+        internal void TestUpdateFindPanelPlacement() => UpdateFindPanelPlacement();
         internal InAppNotification TestGoToNotification => GoToPlaceholder;
         internal bool TestFindVisible => FindAndReplacePlaceholder?.Visibility == Visibility.Visible;
         internal bool TestGoToVisible => GoToPlaceholder?.Visibility == Visibility.Visible;
@@ -198,6 +199,43 @@ namespace Notepads.Presentation.Views.MainPage
 
 namespace Notepads.Presentation.Controls.FindAndReplace
 {
+    public sealed partial class FindAndReplaceTextBox
+    {
+        internal void TestBeginOverwrite() => BeginOverwrite();
+        internal void TestUpdateOverwrite(int length) => UpdateOverwrite(0, length);
+        internal void TestEndWithoutUpdate() => EndOverwrite();
+        internal void TestInterruptInput() => InterruptInput();
+        internal bool TestCopyProjection() => CopyProjection(false);
+
+        internal void TestEndOverwrite(int length, int start = 0)
+        {
+            UpdateOverwrite(start, length);
+            EndOverwrite();
+        }
+
+        internal void TestSkipProjectionBreak(bool backwards) => SkipProjectionBreak(backwards);
+        internal bool TestMoveAcrossBreak(bool backwards, bool extend) => MoveAcrossProjectionBreak(backwards, extend);
+        internal bool TestDeleteProjectedWord(bool backwards) => DeleteProjectedWord(backwards);
+        internal bool TestMoveToProjectionEdge(Windows.System.VirtualKey key, bool extend = false) =>
+            MoveToProjectionEdge(key, extend);
+        internal bool TestProjected => _projected;
+
+        internal ScrollViewer TestViewport => GetTemplateChild("ContentElement") as ScrollViewer;
+
+        internal bool TestCutProjection() => CopyProjection(true);
+        internal bool TestPrepareEnter() => PrepareNativeKey(Windows.System.VirtualKey.Enter, 0, 0, 0);
+
+        internal Action<string> TestBeginPaste()
+        {
+            var generation = BeginPaste();
+            return text =>
+            {
+                try { ApplyPaste(generation, text); }
+                finally { EndPaste(generation); }
+            };
+        }
+    }
+
     public sealed partial class FindAndReplaceControl
     {
         internal TextBox TestFindInput => FindBar;

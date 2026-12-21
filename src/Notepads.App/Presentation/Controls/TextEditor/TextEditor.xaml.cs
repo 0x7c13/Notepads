@@ -220,6 +220,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
         LanguageChanged += PreviewLanguageChanged;
         TextEditorCore.FontZoomFactorChanged += TextEditorCore_OnFontZoomFactorChanged;
+        TextEditorCore.TextWrappingChanged += TextEditorCore_OnWrappingChanged;
+        TextEditorCore.TextLayoutChanged += TextEditorCore_OnTextLayoutChanged;
         RefreshDocumentLanguage();
     }
 
@@ -320,6 +322,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
         LanguageChanged -= PreviewLanguageChanged;
         TextEditorCore.FontZoomFactorChanged -= TextEditorCore_OnFontZoomFactorChanged;
+        TextEditorCore.TextWrappingChanged -= TextEditorCore_OnWrappingChanged;
+        TextEditorCore.TextLayoutChanged -= TextEditorCore_OnTextLayoutChanged;
 
         if (SplitPanel != null)
         {
@@ -1029,6 +1033,66 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     private void TextEditorCore_OnSizeChanged(object sender, SizeChangedEventArgs e)
     {
         UpdateFindAndReplaceWidth(e.NewSize.Width);
+        ScheduleFindPanelReflow();
+    }
+
+    private void FindAndReplacePlaceholder_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // A queued placement can still use the single-row height before layout.
+        // Recompute the offset once Replace All has its actual position.
+        if (e.NewSize.Height > e.PreviousSize.Height &&
+            FindAndReplacePlaceholder?.RenderTransform is TranslateTransform shift)
+            shift.X = shift.Y = 0;
+        UpdateFindPanelPlacement();
+    }
+
+    private void TextEditorCore_OnWrappingChanged(object sender, TextWrapping wrapping) => ScheduleFindPanelReflow();
+
+    private void TextEditorCore_OnTextLayoutChanged(object sender, EventArgs e) => ScheduleFindPanelReflow();
+
+    private void ScheduleFindPanelReflow()
+    {
+        if (_disposed || FindAndReplacePlaceholder?.IsOpen != true) return;
+        // Reflow can move the caret horizontally during native paint,
+        // after the dispatcher's low-priority queue has already drained.
+        TextEditorCore.AfterFindReflow(QueueFindPanelPlacement);
+        QueueFindPanelPlacement();
+    }
+
+    private bool _findPlacementQueued;
+
+    // Coalesce rapid reflow requests and read layout outside native callbacks.
+    private async void QueueFindPanelPlacement()
+    {
+        if (_findPlacementQueued || _disposed || FindAndReplacePlaceholder?.IsOpen != true) return;
+        _findPlacementQueued = true;
+        var started = false;
+        try
+        {
+            await Dispatcher.TryRunAsync(CoreDispatcherPriority.Low, () =>
+            {
+                // A later zoom or wrap change can queue its own placement
+                // before this operation's continuation resumes.
+                started = true;
+                _findPlacementQueued = false;
+                UpdateFindPanelPlacement();
+            });
+        }
+        catch (Exception error)
+        {
+            if (!_disposed) LoggingService.LogException(error);
+        }
+        finally { if (!started) _findPlacementQueued = false; }
+    }
+
+    private void UpdateFindPanelPlacement()
+    {
+        if (_disposed || FindAndReplacePlaceholder?.IsOpen != true || !CanExecuteSourceCommand) return;
+        // Zero-width regex matches have a caret but no selection. Recheck
+        // only a live result, not an ordinary caret after navigation.
+        if (TextEditorCore.HasSelection || FindAndReplacePlaceholder.RenderTransform is TranslateTransform { Y: > 0 } ||
+            TextEditorCore.TryGetMarkdownSearchMatch(out _))
+            RevealMatchBehindFindPanel();
     }
 
     private void UpdateFindAndReplaceWidth(double editorWidth)
@@ -1057,12 +1121,20 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         findAndReplace.OwnerCommandAdmission ??= () => CanExecuteSourceCommand && FindAndReplacePlaceholder?.IsOpen == true;
 
         UpdateFindAndReplaceWidth(TextEditorCore.ActualWidth);
+        if (!FindAndReplacePlaceholder.IsOpen && FindAndReplacePlaceholder.RenderTransform is TranslateTransform shift)
+            shift.X = shift.Y = 0;
         FindAndReplacePlaceholder.Height = findAndReplace.GetHeight(showReplaceBar);
         findAndReplace.ShowReplaceBar(showReplaceBar);
 
         if (!FindAndReplacePlaceholder.IsOpen)
         {
             FindAndReplacePlaceholder.Show();
+        }
+        else
+        {
+            // Reopening Find on a different selection at the same size
+            // raises neither Opened nor SizeChanged.
+            QueueFindPanelPlacement();
         }
 
         if (!FindAndReplacePlaceholder.IsOpen) return;
@@ -1072,6 +1144,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
 
     public void HideFindAndReplaceControl()
     {
+        TextEditorCore.AfterFindReflow(null);
         ClearMarkdownSearch();
         CancelSearch(dismissing: true);
         ClearFindAllResults();
@@ -1092,7 +1165,8 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (sender is TextBox input)
         {
             if (input.FocusState == FocusState.Unfocused) input.Focus(FocusState.Programmatic);
-            input.SelectAll();
+            if (input is FindAndReplaceTextBox query) query.SelectQuery();
+            else input.SelectAll();
         }
         else TextEditorCore.Focus(FocusState.Programmatic);
         var flyoutReturn = e.FindAndReplaceMode == FindAndReplaceMode.FindAll ? control.FindAllFocusReturnTarget : null;
@@ -1142,6 +1216,13 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
     }
 
     partial void BeforeFindControlContinuation(ref Task wait);
+
+    private void FindAndReplacePlaceholder_Opened(object sender, EventArgs e)
+    {
+        // A selection used to prefill Ctrl+F is already a visible result.
+        // Wait until the animated content has its actual on-screen bounds.
+        UpdateFindPanelPlacement();
+    }
 
     private void FindAndReplacePlaceholder_Closed(object sender, InAppNotificationClosedEventArgs e)
     {

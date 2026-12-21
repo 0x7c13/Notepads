@@ -100,6 +100,8 @@ internal static partial class BidiTests
             log.AppendLine("PASS: byte-split styles, noncharacters and truncated UTF-8 retain their bytes and complete real-control layout and paint.");
             await CheckScreenLineFontBoundariesAsync();
             log.AppendLine("PASS: LTR screen-line fonts follow conversion units across noncharacters, supplementary characters and truncated UTF-8.");
+            await CheckDistantSearchAsync(core, native, view);
+            log.AppendLine("PASS: distant literal, reverse regex and Find All selections reveal both ends and interior bidi characters.");
             await CheckLongParagraphAsync(core, native, view);
             log.AppendLine("PASS: long mixed paragraphs retain distant UIA ranges, replacement/undo geometry and wrap transitions in both directions.");
             await CheckStreamSelectionEdgesAsync(core, native, view);
