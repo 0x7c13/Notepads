@@ -97,7 +97,11 @@ internal static class SessionRecoveryCatalogRegressionTests
             {
                 if (history == ReceiverHistory.ReceiptOnly)
                 {
-                    Check(batch.Plan.Sources.Count == 0, "An untouched unacknowledged receipt was imported as an independent receiver document.");
+                    Check(batch.Plan.Sources.Count == 0,
+                        $"Expected no recovery sources for an untouched receipt (receiver {transfer.ReceiverOwner:N}). " +
+                        "Discovered scopes: " + string.Join(", ", batch.Plan.Sources
+                            .GroupBy(source => source.ExpectedStamp.ScopeId)
+                            .Select(group => $"{group.Key:N} ({group.Count()} documents)")));
                     return;
                 }
                 var prepared = batch.Documents.Single(document => document.Source.ExpectedStamp.ScopeId == transfer.ReceiverOwner);

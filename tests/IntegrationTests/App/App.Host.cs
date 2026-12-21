@@ -137,6 +137,10 @@ public sealed partial class App : Application
     private static Task RunFeatureAsync(string phase, StringBuilder log) => phase switch
     {
         "--v1-upgrade-import" or "--v1-upgrade-restart" or "--v1-upgrade-save" => V1UpgradeTests.RunAsync(phase, log),
+        "--document-content" => ContentModificationTests.RunAsync(log),
+        "--document-drafts" => SaveCloseRaceTests.RunAsync(log, SaveCloseRaceTests.Batch.Drafts),
+        "--document-save-all" => SaveCloseRaceTests.RunAsync(log, SaveCloseRaceTests.Batch.SaveAll),
+        "--document-close" => SaveCloseRaceTests.RunAsync(log, SaveCloseRaceTests.Batch.Close),
         "--documents" => DocumentWorkflowsTests.RunAsync(log),
         "--activation" => ShellWorkflowTests.RunActivationAsync(log),
         "--open-picker" => ShellWorkflowTests.RunOpenPickerAsync(log),

@@ -208,9 +208,11 @@ internal static partial class MarkdownFeatureTests
         log.AppendLine($"PASS: Markdown.WrappedViewport — one logical paragraph, source screens 2/3 advance preview anchors {initial.PreviewUtf16Offset}/{secondScreen.PreviewUtf16Offset}; reverse anchor maps to source byte {mapped.SourceByteOffset} and its actual wrapped display row without moving caret/focus.");
     }
 
-    private static async Task WindowMoveMappingAsync(StringBuilder log)
+    private static Task WindowMoveMappingAsync(StringBuilder log) =>
+        FeatureTestHost.RunWithRecoveryCleanupAsync(log, VerifyWindowMoveMappingAsync);
+
+    private static async Task VerifyWindowMoveMappingAsync(FeatureTestHost host, StringBuilder log)
     {
-        await using var host = await FeatureTestHost.CreateAsync();
         var editor = await OpenAsync(host, "preview-move.md", Encoding.UTF8.GetBytes(new string('a', 6000)));
         var tab = host.Core.GetSelectedTab();
         editor.ShowHideContentPreview();

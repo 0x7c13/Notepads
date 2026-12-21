@@ -22,7 +22,9 @@ namespace NotepadsWorkspaceTests;
 
 internal static partial class SaveCloseRaceTests
 {
-    internal static async Task RunAsync(StringBuilder log)
+    internal enum Batch { Drafts, SaveAll, Close }
+
+    internal static async Task RunAsync(StringBuilder log, Batch batch)
     {
         var failures = new List<Exception>();
         async Task RunCaseAsync(string name, Func<Task> run)
@@ -43,37 +45,46 @@ internal static partial class SaveCloseRaceTests
                 await UntilAsync(() => VisibleDialog() == null, "Fixture cleanup must release its native dialog popup.");
             }
         }
-        foreach (var confirm in new[] { false, true })
-            await RunCaseAsync($"Stale picker / explicit confirmation={confirm}", () => StalePickerAsync(log, confirm));
-        foreach (var reload in new[] { false, true })
-            await RunCaseAsync($"Stale picker / confirmed revision / reload={reload}", () => StaleConfirmedPickerAsync(log, reload));
-        await RunCaseAsync("Drag capture during active save", () => ActiveSaveTransferAsync(log));
-        await RunCaseAsync("Picked save / actual external change", () => CurrentPickedConflictAsync(log));
-        await RunCaseAsync("Confirmation / externally moved receipt", () => MovedReceiptAsync(log));
-        await RunCaseAsync("Picked version / unexpected provider cancellation", () => UnexpectedPickedCancellationAsync(log));
-        await RunCaseAsync("Opening a file / active placeholder save", () => ActivePlaceholderSaveAsync(log));
-        await RunCaseAsync("Replace All during tab changes", () => ReplacementTabTransitionsAsync(log));
-        await RunCaseAsync("Regex commit before caret positioning", () => RegexCaretPublicationAsync(log));
-        await RunCaseAsync("Background replacement without saving", () => BackgroundReplacementFailureAsync(log));
-        await RunCaseAsync("Draft picker before close", () => DraftReplacementPickerAsync(log));
-        foreach (var action in new[] { "close", "close-first", "close-other", "read-failed", "write-failed", "provider-cancel", "retry", "retry-all", "open" })
-            await RunCaseAsync("Draft replacement / " + action, () => DraftSaveTransitionAsync(log, action));
-        await RunCaseAsync("Explicit retry after a replacement save fails", () => RetryReplacementSaveAsync(log));
-        await RunCaseAsync("Single save failure notifications", () => SingleSaveWarningsAsync(log));
-        await RunCaseAsync("Single replacement during tab changes", () => SingleReplacementTabTransitionsAsync(log));
-        await RunCaseAsync("Save All during single replacement", () => SaveAllReplacementAsync(log));
-        await RunCaseAsync("Save All after publication", () => SaveAllPublishedReplacementAsync(log));
-        await RunCaseAsync("Save All behind an earlier save", () => SaveAllBehindSaveAsync(log));
-        await RunCaseAsync("Replacement save boundary", () => ReplacementSaveBoundaryAsync(log));
-        await RunCaseAsync("Replacement save versions", () => ReplacementSaveVersionsAsync(log));
-        await RunCaseAsync("Replacement navigation", () => ReplacementNavigationAsync(log));
-        await RunCaseAsync("Pending replacement / Save and Undo", () => PendingReplacementAsync(log));
-        await RunCaseAsync("Revert confirmation / window close", () => RevertConfirmationDuringCloseAsync(log));
-        foreach (var saveAll in new[] { true, false })
-            await RunCaseAsync($"Close ownership / Save All={saveAll}", () => CloseOwnershipAsync(log, saveAll));
-        foreach (var window in new[] { false, true })
-            await RunCaseAsync($"Fallback error / window close={window}", () => FallbackDuringCloseAsync(log, window));
-        await RunCaseAsync("Bulk tab close / save failure", () => BulkCloseFailureAsync(log));
+        if (batch == Batch.Drafts)
+        {
+            foreach (var confirm in new[] { false, true })
+                await RunCaseAsync($"Stale picker / explicit confirmation={confirm}", () => StalePickerAsync(log, confirm));
+            foreach (var reload in new[] { false, true })
+                await RunCaseAsync($"Stale picker / confirmed revision / reload={reload}", () => StaleConfirmedPickerAsync(log, reload));
+            await RunCaseAsync("Drag capture during active save", () => ActiveSaveTransferAsync(log));
+            await RunCaseAsync("Picked save / actual external change", () => CurrentPickedConflictAsync(log));
+            await RunCaseAsync("Confirmation / externally moved receipt", () => MovedReceiptAsync(log));
+            await RunCaseAsync("Picked version / unexpected provider cancellation", () => UnexpectedPickedCancellationAsync(log));
+            await RunCaseAsync("Opening a file / active placeholder save", () => ActivePlaceholderSaveAsync(log));
+            await RunCaseAsync("Replace All during tab changes", () => ReplacementTabTransitionsAsync(log));
+            await RunCaseAsync("Regex commit before caret positioning", () => RegexCaretPublicationAsync(log));
+            await RunCaseAsync("Background replacement without saving", () => BackgroundReplacementFailureAsync(log));
+            await RunCaseAsync("Draft picker before close", () => DraftReplacementPickerAsync(log));
+            foreach (var action in new[] { "close", "close-first", "close-other", "read-failed", "write-failed", "provider-cancel", "retry", "retry-all", "open" })
+                await RunCaseAsync("Draft replacement / " + action, () => DraftSaveTransitionAsync(log, action));
+            await RunCaseAsync("Explicit retry after a replacement save fails", () => RetryReplacementSaveAsync(log));
+            await RunCaseAsync("Single save failure notifications", () => SingleSaveWarningsAsync(log));
+        }
+        if (batch == Batch.SaveAll)
+        {
+            await RunCaseAsync("Single replacement during tab changes", () => SingleReplacementTabTransitionsAsync(log));
+            await RunCaseAsync("Save All during single replacement", () => SaveAllReplacementAsync(log));
+            await RunCaseAsync("Save All after publication", () => SaveAllPublishedReplacementAsync(log));
+            await RunCaseAsync("Save All behind an earlier save", () => SaveAllBehindSaveAsync(log));
+            await RunCaseAsync("Replacement save boundary", () => ReplacementSaveBoundaryAsync(log));
+            await RunCaseAsync("Replacement save versions", () => ReplacementSaveVersionsAsync(log));
+        }
+        if (batch == Batch.Close)
+        {
+            await RunCaseAsync("Replacement navigation", () => ReplacementNavigationAsync(log));
+            await RunCaseAsync("Pending replacement / Save and Undo", () => PendingReplacementAsync(log));
+            await RunCaseAsync("Revert confirmation / window close", () => RevertConfirmationDuringCloseAsync(log));
+            foreach (var saveAll in new[] { true, false })
+                await RunCaseAsync($"Close ownership / Save All={saveAll}", () => CloseOwnershipAsync(log, saveAll));
+            foreach (var window in new[] { false, true })
+                await RunCaseAsync($"Fallback error / window close={window}", () => FallbackDuringCloseAsync(log, window));
+            await RunCaseAsync("Bulk tab close / save failure", () => BulkCloseFailureAsync(log));
+        }
         if (failures.Count != 0) throw new AggregateException("Save/close race regressions failed.", failures);
     }
 

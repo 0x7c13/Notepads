@@ -42,9 +42,11 @@ $groups = [ordered]@{
     BidiPerformance = @{ Profile = 'App'; Arguments = @('--bidi-performance'); Default = $false; Performance = $true }
     BidiDirectionComparison = @{ Profile = 'App'; Arguments = @('--bidi-direction-comparison'); Default = $false; Performance = $true }
     ReadingOrder = @{ Profile = 'App'; Arguments = @('--reading-order'); Default = $true }
-    # Save/close races run serially in one process. Allow the full suite
-    # to finish without changing the individual dialog or operation deadlines.
-    Documents = @{ Profile = 'App'; Arguments = @('--documents'); Default = $true; DefaultTimeoutSeconds = 360 }
+    # Release each batch's XAML workspaces before starting the next set of races.
+    # Only the final workflow phase needs the brokered file fixtures.
+    Documents = @{ Profile = 'App'; Arguments = @(
+        '--document-content', '--document-drafts', '--document-save-all', '--document-close', '--documents'
+    ); Default = $true; DefaultTimeoutSeconds = 360 }
     Activation = @{ Profile = 'App'; Arguments = @('--activation'); Default = $true }
     AppLifecycle = @{ Profile = 'Lifecycle'; Default = $false }
     WindowMove = @{ Profile = 'App'; Arguments = @('--window-move'); Default = $true }

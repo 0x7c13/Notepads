@@ -6,10 +6,12 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using Notepads.Composition;
 using Notepads.Features.Sessions;
 using Notepads.Features.Sessions.Contracts;
+using Notepads.Features.Sessions.Recovery;
 using Notepads.Features.Sessions.Storage;
 using Notepads.Presentation.Views.MainPage;
 using Notepads.Presentation.Workspace;
@@ -52,6 +54,30 @@ internal sealed class FeatureTestHost : IAsyncDisposable
             return host;
         }
         catch { await host.DisposeAsync(); throw; }
+    }
+
+    // Only for self-contained fixtures. Restart and transfer tests can intentionally
+    // need their published state after a particular host has closed.
+    internal static async Task RunWithRecoveryCleanupAsync(StringBuilder log, Func<FeatureTestHost, StringBuilder, Task> run)
+    {
+        var host = await CreateAsync();
+        var owner = host._owner;
+        try { await run(host, log); }
+        finally
+        {
+            await host.DisposeAsync();
+            await NotepadsEditorTests.SessionTestProtocol.CleanupAsync(owner);
+        }
+
+        // An outstanding transfer offer alone can make a closed workspace recoverable.
+        using (await SessionRecoveryTransaction.EnterAsync())
+        {
+            var snapshot = await SessionRecoveryCatalog.ReadScopeAsync(owner, content: false);
+            if (Directory.Exists(RecoveryRootStore.CreateStore().Paths.ScopePath(owner)) ||
+                snapshot.GlobalRecords.Any(read => read.Record?.Stamp.ScopeId == owner))
+                throw new InvalidOperationException($"Test workspace {owner:N} left recovery records after disposal.");
+        }
+        log.AppendLine($"PASS: retired test workspace {owner:N} and its transfer offers after host disposal.");
     }
 
     public async ValueTask DisposeAsync()

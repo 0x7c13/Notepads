@@ -32,11 +32,11 @@ namespace NotepadsWorkspaceTests;
 
 internal static class DocumentWorkflowsTests
 {
-    internal static async Task RunAsync(StringBuilder log)
+    internal static Task RunAsync(StringBuilder log) =>
+        FeatureTestHost.RunWithRecoveryCleanupAsync(log, RunWorkflowsAsync);
+
+    private static async Task RunWorkflowsAsync(FeatureTestHost host, StringBuilder log)
     {
-        await ContentModificationTests.RunAsync(log);
-        await SaveCloseRaceTests.RunAsync(log);
-        await using var host = await FeatureTestHost.CreateAsync();
         await EncodingMenuTests.RunAsync(host, log);
         await PendingSaveRegressionTests.RunAsync(host, log);
         await EncodingAndLineEndingsAsync(host, log);
