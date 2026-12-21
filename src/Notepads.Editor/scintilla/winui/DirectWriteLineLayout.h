@@ -41,6 +41,11 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	static constexpr size_t MaximumPendingBytes = 256 * 1024 * 1024;
 	static constexpr size_t ChunkBytes = 64 * 1024;
 	static constexpr unsigned PreviewSegmentLimit = 128;
+	// Numeric pair caching can split one record into many tiny segments.
+	// Allow a bounded extension for short previews, keeping the original
+	// byte budget and the same boundaries as full measurement.
+	static constexpr unsigned ShortPreviewSegmentLimit = 1024;
+	static constexpr size_t ShortPreviewBytes = 4096;
 	static constexpr unsigned FullSegmentLimit = 64;
 	static inline std::atomic<unsigned> activeWorkers{};
 	static inline std::atomic<size_t> pendingBytes{};
@@ -544,7 +549,8 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			// requested overscan, not just the viewport at snapshot creation.
 			const auto guardedRight = std::max(request.previewRight, request.previewTarget);
 			size_t lastBefore = 0;
-			for (unsigned segment = 0; segment < PreviewSegmentLimit && measured < text.size(); ++segment) {
+			for (unsigned segment = 0; segment < ShortPreviewSegmentLimit && measured < text.size(); ++segment) {
+				if (segment >= PreviewSegmentLimit && measured >= ShortPreviewBytes) break;
 				if (cancelled.load(std::memory_order_acquire)) return;
 				const auto remaining = text.substr(measured);
 				const auto count = remaining.size() <= BreakFinder::lengthEachSubdivision ? remaining.size() :

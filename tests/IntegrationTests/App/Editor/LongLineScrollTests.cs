@@ -32,6 +32,8 @@ internal static partial class LongLineScrollPerformanceTests
         try
         {
             log.AppendLine("Long-line correctness uses generated data only; no external input or performance threshold is required.");
+            await CheckLongUtf8HitTestingAsync(log);
+            await CheckLongSegmentCollisionsAsync(log);
             await CheckImplicitRestoreRepairsAsync(log, prefix);
             await CheckImplicitCaretZeroRtlRestoreAsync(log, prefix);
             await CheckBackgroundParagraphAsync(log, prefix);
@@ -46,6 +48,7 @@ internal static partial class LongLineScrollPerformanceTests
             await CheckRestoredPreviewRangeAsync(log, prefix);
             await CheckOffscreenWidthRepairAsync(log, prefix);
             await CheckIndentedPreviewAndVisibilityAsync(log, prefix);
+            await CheckShortSegmentPreviewAsync(log, prefix);
             await CheckAllLongCaretAtStartAsync(log);
             await CheckNewRowPreviewPriorityAsync(log, prefix);
             await CheckFullFailureFallbackAsync(log, prefix);
@@ -63,6 +66,123 @@ internal static partial class LongLineScrollPerformanceTests
             NativeMethods.PauseWorkers(0);
             Window.Current.Content = previous;
         }
+    }
+
+    private static async Task CheckLongSegmentCollisionsAsync(StringBuilder log)
+    {
+        // Each subdivision is 99 UTF-8 bytes. The sampled ends and the style
+        // match, but the middle has a different glyph count and width.
+        var left = new string('a', 36);
+        var right = new string('b', 39);
+        var first = left + new string('测', 8) + right;
+        var second = left + new string('W', 24) + right;
+        using var core = new TextEditorCore { Width = 900, Height = 180, FontSize = 14, TextWrapping = TextWrapping.NoWrap };
+        var editor = ((EditorBaseControl)((Grid)core.Content).Children[0]).Editor;
+        editor.CaretPeriod = 0;
+        core.SetText("ready");
+        await AfterPaintAsync(editor, () => Window.Current.Content = core);
+
+        uint Measure(string pair)
+        {
+            core.SetText(string.Concat(Enumerable.Repeat(pair, 16)));
+            Check(NativeMethods.ReferenceLineWidth(editor.DirectPointer, 0, out var width) == 0,
+                "Measure the cache collision fixture.");
+            return width;
+        }
+
+        var a = Measure(first + first);
+        var b = Measure(second + second);
+        var mixed = Measure(first + second);
+        Check(Math.Abs((long)a - b) > 16 && Math.Abs(2L * mixed - a - b) <= 2,
+            "Colliding keys must not reuse widths when the full text differs.");
+        log.AppendLine($"PASS: matching segment ends with different interiors preserve advances ({a}, {b}, {mixed}).");
+        // A third colliding run forces eviction. Check the actual caret width
+        // against an independent measurement after repeatedly changing slots.
+        var third = left + string.Concat(Enumerable.Repeat("🌿", 6)) + right;
+        var c = Measure(third + third);
+        var expected = Measure(first + second + first + third + second + third);
+        var actual = (long)editor.PointXFromPosition(editor.Length) - editor.PointXFromPosition(0);
+        Check(Math.Abs(actual - expected) <= 2 && Math.Abs(actual - ((long)a + b + c)) <= 4,
+            "Colliding UTF-8 runs must agree with independently measured runs after eviction.");
+        Window.Current.Content = null;
+    }
+
+    private static async Task CheckLongUtf8HitTestingAsync(StringBuilder log)
+    {
+        foreach (var (token, repeats) in new[] { ("abcdabcd", 131072), ("测a试a", 131072),
+            ("a🌿bcd", 131072), ("测a🌿", 131072), ("a🌿bcd", 4096), ("e\u0301a测", 4096),
+            ("a👩🏽‍💻", 2048), ("a🇨🇳🇯🇵", 2048),
+            ("[42,\"中国\",\"café\",\"👩‍💻\"],", 4096) })
+        {
+            using var core = new TextEditorCore { Width = 900, Height = 180, FontSize = 14, TextWrapping = TextWrapping.NoWrap };
+            var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+            var editor = view.Editor;
+            editor.CaretPeriod = 0;
+            var text = "{\"data\":\"" + string.Concat(Enumerable.Repeat(token, repeats)) + "\",\"last\":\"JSON-END\"}";
+            var watch = Stopwatch.StartNew();
+            core.SetText(text);
+            var setup = watch.Elapsed.TotalMilliseconds;
+            watch.Restart();
+            await AfterPaintAsync(editor, () => Window.Current.Content = core, TimeSpan.FromSeconds(30));
+            var first = watch.Elapsed.TotalMilliseconds;
+            var end = editor.Length;
+            watch.Restart();
+            var width = (long)editor.PointXFromPosition(end) - editor.PointXFromPosition(0);
+            var query = watch.Elapsed.TotalMilliseconds;
+            // Point-to-position round trips alone can agree on a wrong coordinate.
+            // Independently measure the same subdivisions that the renderer paints.
+            watch.Restart();
+            Check(NativeMethods.ReferenceLineWidth(editor.DirectPointer, 0, out var referenceWidth) == 0,
+                "The reference line measurement must succeed.");
+            var reference = watch.Elapsed.TotalMilliseconds;
+            log.AppendLine($"UTF8-END token={token} bytes={end} paintMs={first:F2} queryMs={query:F2} caret={width} referenceWidth={referenceWidth} delta={width - referenceWidth} setupMs={setup:F2} refMs={reference:F2}");
+            Check(Math.Abs(width - referenceWidth) <= 2, $"Long UTF-8 caret and independent layout must agree for {token}.");
+
+            await AfterPaintAsync(editor, () => editor.GotoPos(end));
+            await AfterPaintAsync(editor, () => editor.SetSelection(end - 1, end));
+            var x = (int)editor.PointXFromPosition(end - 1);
+            var right = (int)editor.PointXFromPosition(end);
+            var y = (int)editor.PointYFromPosition(end) + editor.TextHeight(0) / 2;
+            Check(x > 0 && right > x && editor.CharPositionFromPointClose((x + right) / 2, y) == end - 1 &&
+                core.GetSelectedText() == "}", $"The final visible glyph must be the selected brace for {token}.");
+            // The last full UTF-8 token precedes the 20-byte ASCII suffix.
+            var lastToken = end - 20 - Encoding.UTF8.GetByteCount(token);
+            var left = (int)editor.PointXFromPosition(lastToken);
+            Check(left > 0 && editor.PositionFromPointClose(left, y) == lastToken,
+                $"A distant multibyte token must round-trip through hit testing for {token}.");
+            Window.Current.Content = null;
+        }
+    }
+
+    private static async Task CheckShortSegmentPreviewAsync(StringBuilder log, string prefix)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 1100, Height = 180, FontSize = 8, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        const string records = "{\"汉\":11111,\"meaning\":22222,\"note\":\"xxxxxx\"}," +
+                               "{\"汉\":11113,\"meaning\":22224,\"note\":\"xxxxxx\"},";
+        core.SetText(prefix + string.Concat(Enumerable.Repeat(records, 2048)) + "\n" + prefix);
+        await AfterPaintAsync(editor, () => Window.Current.Content = core);
+        await EnsureWindowVisibleAsync(view);
+        await AfterPaintAsync(editor, () => core.SetFontZoomFactor(50));
+        NativeMethods.PauseWorkers(1);
+        try
+        {
+            using var painted = new CorrectPaintLatch(editor, 64, 1);
+            var cold = await MeasureAsync(log, "numeric", "cold-restore", editor, 1, _ =>
+                view.RestoreViewport(0, 64, 0, 0, false), correctPaint: painted);
+            await WaitForCorrectPreviewsAsync(log, "numeric", editor, 64, cold.RequestQpc, 1, painted);
+            Check((NativeMethods.LeadingPaintState(editor.DirectPointer, 64) & 2) != 0,
+                "Short numeric runs must paint a verified preview before full measurement.");
+        }
+        finally
+        {
+            NativeMethods.PauseWorkers(0);
+            Window.Current.Content = null;
+        }
+        await SettleAsync();
+        log.AppendLine("PASS: short numeric segments cover a wide zoomed-out preview.");
     }
 
     private static async Task CheckColdSelectedRowsAsync(StringBuilder log, string prefix)

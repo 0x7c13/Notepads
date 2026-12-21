@@ -376,7 +376,7 @@ public:
 	const void *LayoutCacheIdentity() const noexcept override { return pIDWriteFactory; }
 	bool NeedsParagraphLayout(std::string_view text) const override;
 	std::shared_ptr<IParagraphLayout> LayoutParagraph(const IScreenLine *line, bool rightToLeft, Wrap wrap,
-		XYPOSITION leadingPadding, XYPOSITION trailingPadding) override;
+		XYPOSITION leadingPadding, XYPOSITION trailingPadding, std::shared_ptr<const ParagraphRunCache> *reuse, bool uniformText) override;
 	void DrawParagraph(IParagraphLayout &paragraph, size_t line, const Font *font, Point origin, PRectangle clip,
 		const std::vector<ParagraphColourRun> &colours) override;
 
@@ -1377,30 +1377,32 @@ bool SurfaceD2D::NeedsParagraphLayout(std::string_view text) const {
 }
 
 std::shared_ptr<IParagraphLayout> SurfaceD2D::LayoutParagraph(const IScreenLine *line, bool rightToLeft, Wrap wrap,
-	XYPOSITION leadingPadding, XYPOSITION trailingPadding) {
+	XYPOSITION leadingPadding, XYPOSITION trailingPadding, std::shared_ptr<const ParagraphRunCache> *reuse, bool uniformText) {
 	std::vector<ParagraphFontRun> fonts;
 	std::vector<ParagraphRepresentation> representations;
 	const auto text = line->Text();
-	for (size_t start = 0; start < text.size();) {
-		const Font *font = line->FontOfPosition(start);
-		size_t end = start + UTF8DrawBytes(text.data() + start, static_cast<int>(text.size() - start));
-		while (end < text.size() && line->FontOfPosition(end) == font)
-			end += UTF8DrawBytes(text.data() + end, static_cast<int>(text.size() - end));
-		fonts.push_back({ start, end - start, FontDirectWrite::Cast(font)->pTextFormat.get() });
-		start = end;
-	}
-	for (size_t i = 0; i < text.size();) {
-		const size_t count = UTF8DrawBytes(text.data() + i, static_cast<int>(text.size() - i));
-		if (const auto width = line->RepresentationWidth(i); width > 0 && text[i] != '\t')
-			representations.push_back({ i, count, static_cast<float>(width) });
-		i += count;
+	if (!uniformText) {
+		for (size_t start = 0; start < text.size();) {
+			const Font *font = line->FontOfPosition(start);
+			size_t end = start + UTF8DrawBytes(text.data() + start, static_cast<int>(text.size() - start));
+			while (end < text.size() && line->FontOfPosition(end) == font)
+				end += UTF8DrawBytes(text.data() + end, static_cast<int>(text.size() - end));
+			fonts.push_back({ start, end - start, FontDirectWrite::Cast(font)->pTextFormat.get() });
+			start = end;
+		}
+		for (size_t i = 0; i < text.size();) {
+			const size_t count = UTF8DrawBytes(text.data() + i, static_cast<int>(text.size() - i));
+			if (const auto width = line->RepresentationWidth(i); width > 0 && text[i] != '\t')
+				representations.push_back({ i, count, static_cast<float>(width) });
+			i += count;
+		}
 	}
 	const ParagraphOptions options{ static_cast<float>(line->Width()), static_cast<float>(line->Height()),
 		static_cast<float>(line->Baseline()), static_cast<float>(line->TabWidth()), rightToLeft,
 		wrap == Wrap::None ? ParagraphWrap::None : wrap == Wrap::Char ? ParagraphWrap::Character : ParagraphWrap::Word,
 		static_cast<float>(leadingPadding), static_cast<float>(trailingPadding) };
 	auto paragraph = std::make_shared<DirectWriteParagraph>(pIDWriteFactory, text,
-		FontDirectWrite::Cast(line->FontOfPosition(0))->pTextFormat.get(), fonts, representations, options);
+		FontDirectWrite::Cast(line->FontOfPosition(0))->pTextFormat.get(), fonts, representations, options, reuse);
 	winrt::check_hresult(paragraph->Status());
 	return paragraph;
 }
@@ -1737,8 +1739,10 @@ HRESULT MeasureUtf8Widths(IDWriteFactory *factory, IDWriteTextFormat *format, ID
 }
 
 void SurfaceD2D::MeasureWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) {
-	(void)MeasureUtf8Widths(pIDWriteFactory, FontDirectWrite::Cast(font_)->pTextFormat.get(), nullptr,
-		text, positions, false);
+	// On failure the output still contains the previous run's scratch
+	// widths. Propagate the error before the caller can retain them.
+	winrt::check_hresult(MeasureUtf8Widths(pIDWriteFactory, FontDirectWrite::Cast(font_)->pTextFormat.get(), nullptr,
+		text, positions, false));
 }
 
 std::shared_ptr<IBackgroundLineService> SurfaceD2D::CreateBackgroundLineService() {

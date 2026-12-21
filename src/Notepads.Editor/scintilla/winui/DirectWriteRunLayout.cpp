@@ -239,8 +239,10 @@ bool CandidateSource(std::wstring_view text) noexcept {
 
 }
 
-class DirectWriteRunLayout::Impl {
-public:
+// Retain only shaping inputs and output buffers, never the layout's visual
+// geometry, selection state, or borrowed pointers. The active paragraph and
+// the view share these arrays. Publishing another plan cannot mutate either.
+struct ParagraphRunCache {
 	struct Run {
 		UINT32 start;
 		UINT32 length;
@@ -251,25 +253,67 @@ public:
 		UINT8 level;
 		float size;
 		bool cutsContext;
+		bool mappedStart;
+		bool ordered = false;
+		DWRITE_SCRIPT_ANALYSIS script;
 		float width = 0;
 		float left = 0;
+		UINT32 visualStart = 0;
 	};
+	std::wstring source;
+	ComPtr<IDWriteFactory> factory;
+	ComPtr<IDWriteFontCollection> systemFonts;
+	ComPtr<IDWriteFontFallback> fallback;
+	Format style{};
+	std::vector<Run> runs;
+	// Layouts kept alive for paint only need these original glyph buffers.
+	// Replacing the cache releases the old text and run metadata immediately.
+	struct Buffers {
+		std::vector<ComPtr<IDWriteFontFace>> faces;
+		std::vector<UINT16> clusterMap;
+		std::vector<UINT16> glyphs;
+		std::vector<float> advances;
+		std::vector<DWRITE_GLYPH_OFFSET> offsets;
+	};
+	std::shared_ptr<const Buffers> buffers;
+
+	// The changed suffix may contain any admitted script. Retreat over the
+	// entire final non-ASCII sequence (including split surrogate prefixes,
+	// combining marks, joiners and variation selectors). Require a pair of
+	// unchanged printable ASCII units as a fence, then leave a full context
+	// for fresh mapping. RestorePrefix still verifies the newly resolved
+	// script and level of every reused unit against the whole paragraph.
+	UINT32 CommonPrefix(std::wstring_view current) const noexcept {
+		const auto printable = [](wchar_t ch) { return ch >= L' ' && ch <= L'~'; };
+		const size_t limit = std::min(current.size(), source.size());
+		size_t first = 0;
+		while (first < limit && source[first] == current[first]) ++first;
+		while (first >= DirectWriteRunLayout::MinimumLength) {
+			if (printable(source[first - 1]) && printable(source[first - 2]))
+				return static_cast<UINT32>(first - maximumContextUnits);
+			--first;
+		}
+		return 0;
+	}
+};
+
+class DirectWriteRunLayout::Impl {
+public:
+	using Run = ParagraphRunCache::Run;
 	std::wstring_view text;
 	std::vector<Format> formats;
-	std::vector<ComPtr<IDWriteFontFace>> faces;
-	std::vector<UINT16> clusterMap;
-	std::vector<UINT16> glyphs;
-	std::vector<float> advances;
-	std::vector<DWRITE_GLYPH_OFFSET> offsets;
+	std::shared_ptr<ParagraphRunCache::Buffers> plan = std::make_shared<ParagraphRunCache::Buffers>();
 	std::vector<ParagraphGlyphCluster> clusters;
 	std::vector<UINT32> visualClusters;
 	std::vector<ParagraphGlyphRun> drawRuns;
 	float width = 0;
 	float lineHeight = 0;
 	UINT32 trailingWhitespace = 0;
+	UINT32 reusedLength = 0;
 
 	HRESULT Create(IDWriteFactory *factory, std::wstring_view source, IDWriteTextFormat *defaultFormat,
-		std::span<const ParagraphFormatRange> fontRanges, const ParagraphOptions &options) {
+		std::span<const ParagraphFormatRange> fontRanges, const ParagraphOptions &options,
+		std::shared_ptr<const ParagraphRunCache> *reuse) {
 		ComPtr<IDWriteFactory2> factory2;
 		HRESULT hr = factory->QueryInterface(IID_PPV_ARGS(&factory2));
 		if (hr == E_NOINTERFACE) return S_FALSE;
@@ -300,7 +344,12 @@ public:
 		UINT32 index = 0;
 		hr = formatIndex(defaultFormat, index);
 		if (hr != S_OK) return hr;
-		{
+		if (fontRanges.size() == 1 && !fontRanges.front().start && fontRanges.front().length == source.size()) {
+			// A single full-span override has no gaps or overlapping ranges.
+			if (!fontRanges.front().format) return E_INVALIDARG;
+			hr = formatIndex(fontRanges.front().format, analysis->format);
+			if (hr != S_OK) return hr;
+		} else if (!fontRanges.empty()) {
 			// Resolve final formatting once. The admitted paragraph has one actual
 			// font; equivalent style objects never fragment analysis or shaping.
 			std::vector<UINT32> formatAt(source.size());
@@ -355,20 +404,146 @@ public:
 		lineHeight = options.lineHeight;
 		std::vector<Run> runs;
 		runs.reserve(contextCount);
-		hr = MapRuns(*analysis.Get(), fallback.Get(), runs);
+		const auto &style = analysis->formats[analysis->format];
+		// GetSystemFontFallback may return a fresh wrapper each time. Use the
+		// very same mapper for the suffix while the factory, system collection
+		// and resolved base font are unchanged. A failed identity lookup only
+		// disables reuse, never the normal full layout.
+		ComPtr<IDWriteFontCollection> systemFonts;
+		if (reuse && FAILED(factory->GetSystemFontCollection(&systemFonts, FALSE))) systemFonts.Reset();
+		if (reuse) {
+			// Consume the old cache before allocating geometry for the next
+			// frame. Any layout still being painted owns its buffers separately.
+			const auto previous = std::move(*reuse);
+			if (previous && systemFonts && previous->factory.Get() == factory && previous->systemFonts == systemFonts &&
+				previous->style.Equivalent(style) && previous->style.face == style.face) {
+				reusedLength = RestorePrefix(*previous, *analysis.Get(), runs);
+				if (reusedLength) fallback = previous->fallback;
+			}
+		}
+		hr = MapRuns(*analysis.Get(), fallback.Get(), runs, reusedLength);
 		if (hr != S_OK) return hr;
 		hr = ShapeRuns(*analysis.Get(), analyzer.Get(), runs);
 		if (hr != S_OK) return hr;
+		const UINT32 formatIndexUsed = analysis->format;
 		formats = std::move(analysis->formats);
-		return BuildGeometry(runs);
+		analysis.Reset(); // No script, level or line-break arrays needed for geometry.
+		hr = BuildGeometry(runs);
+		if (hr == S_OK && reuse) {
+			// Count the shared buffers too. An oversized or unsupported line
+			// must not pin its previous paragraph after leaving the viewport.
+			const size_t retained = source.size() * sizeof(wchar_t) + runs.capacity() * sizeof(Run) +
+				plan->clusterMap.capacity() * sizeof(UINT16) + plan->glyphs.capacity() * sizeof(UINT16) +
+				plan->advances.capacity() * sizeof(float) + plan->offsets.capacity() * sizeof(DWRITE_GLYPH_OFFSET);
+			if (systemFonts && retained <= 24 * 1024 * 1024 && plan->faces.size() <= 64) {
+				try {
+					auto cache = std::make_shared<ParagraphRunCache>();
+					cache->source = source;
+					cache->style = formats[formatIndexUsed];
+					cache->systemFonts = std::move(systemFonts);
+					cache->factory = factory;
+					cache->fallback = fallback;
+					cache->runs = std::move(runs);
+					cache->buffers = plan;
+					*reuse = std::move(cache);
+				} catch (const std::bad_alloc &) {
+					// The completed layout is usable without a retention record.
+				}
+			}
+		}
+		return hr;
 	}
 
-	HRESULT MapRuns(Analysis &analysis, IDWriteFontFallback *fallback, std::vector<Run> &runs) {
+	// Re-run script and bidi analysis over the *whole* new paragraph first.
+	// Neutral characters and brackets can change resolution far from the
+	// edit. Stop before the first changed context, at a real MapCharacters
+	// boundary. Re-shape a context cut by that boundary on both sides.
+	UINT32 RestorePrefix(const ParagraphRunCache &old, const Analysis &analysis, std::vector<Run> &runs) {
+		const UINT32 limit = old.CommonPrefix(text);
+		if (!limit) return 0;
+		size_t mapped = 0, certified = 0, complete = 0;
+		for (size_t i = 0; i < old.runs.size(); ++i) {
+			const auto &run = old.runs[i];
+			if (run.start >= limit) break;
+			if (run.mappedStart) {
+				mapped = i;
+				certified = complete;
+			}
+			const UINT32 end = run.start + run.length;
+			if (end > limit) break;
+			for (UINT32 j = run.start; j < end; ++j) {
+				const auto script = analysis.scripts[j];
+				if (analysis.levels[j] != run.level || script.script != run.script.script ||
+					script.shapes != run.script.shapes) return CopyPrefix(old, analysis, mapped, certified, runs);
+			}
+			if (!analysis.SameContext(end - 1, end) && i + 1 < old.runs.size()) {
+				const auto &next = old.runs[i + 1];
+				if (run.level != next.level || run.script.script != next.script.script ||
+					run.script.shapes != next.script.shapes) complete = i + 1;
+			}
+		}
+		return CopyPrefix(old, analysis, mapped, certified, runs);
+	}
+
+	UINT32 CopyPrefix(const ParagraphRunCache &old, const Analysis &analysis, size_t mapped, size_t certified,
+		std::vector<Run> &runs) {
+		if (!certified) return 0;
+		const UINT32 position = old.runs[mapped].start;
+		// MapRuns appends faces in order of first use. A retained run
+		// prefix therefore needs only a prefix of the face table. Do not
+		// pin fonts mapped exclusively for a discarded suffix.
+		UINT32 lastFace = 0;
+		// Leave space for the freshly mapped suffix. Otherwise the very
+		// first appended run can force a second copy of the entire prefix.
+		runs.reserve(std::min(text.size(), mapped + maximumContextUnits));
+		runs.assign(old.runs.begin(), old.runs.begin() + mapped);
+		plan->clusterMap.resize(text.size());
+		std::copy_n(old.buffers->clusterMap.begin(), old.runs[certified].start, plan->clusterMap.begin());
+		plan->glyphs.reserve(text.size());
+		plan->advances.reserve(text.size());
+		plan->offsets.reserve(text.size());
+		// The first shape pass groups runs by proof requirements. Subsequent
+		// cache hits normally have one contiguous logical prefix. Copy each
+		// contiguous block once, retaining logical glyph order in both cases.
+		for (size_t i = 0; i < certified;) {
+			const UINT32 first = runs[i].glyphStart;
+			const auto destStart = static_cast<UINT32>(plan->glyphs.size());
+			UINT32 count = 0;
+			do {
+				auto &run = runs[i++];
+				run.format = analysis.format;
+				lastFace = std::max(lastFace, run.face);
+				run.glyphStart = destStart + count;
+				count += run.glyphCount;
+			} while (i < certified && runs[i].glyphStart == first + count);
+			const auto copy = [&](auto &dest, const auto &src) {
+				const auto begin = src.data() + first;
+				dest.insert(dest.end(), begin, begin + count);
+			};
+			copy(plan->glyphs, old.buffers->glyphs);
+			copy(plan->advances, old.buffers->advances);
+			copy(plan->offsets, old.buffers->offsets);
+		}
+		for (size_t i = certified; i < mapped; ++i) {
+			auto &run = runs[i];
+			run.format = analysis.format;
+			lastFace = std::max(lastFace, run.face);
+			run.glyphCount = 0;
+			run.cutsContext = analysis.CutsContext(run.start, run.start + run.length);
+		}
+		const auto &faces = old.buffers->faces;
+		plan->faces.assign(faces.begin(), faces.begin() + lastFace + 1);
+		return position;
+	}
+
+	HRESULT MapRuns(Analysis &analysis, IDWriteFontFallback *fallback, std::vector<Run> &runs, UINT32 resume) {
 		const UINT32 length = static_cast<UINT32>(text.size());
 		HRESULT hr = S_OK;
 		// Prepare the complete font/script/BiDi plan before retaining any glyphs.
 		std::unordered_map<IDWriteFontFace *, UINT32> faceIndices;
-		for (UINT32 position = 0; position < length;) {
+		auto &faces = plan->faces;
+		for (UINT32 i = 0; i < faces.size(); ++i) faceIndices.emplace(faces[i].Get(), i);
+		for (UINT32 position = resume; position < length;) {
 			const UINT32 format = analysis.format;
 			const auto &style = analysis.formats[format];
 			const UINT32 formatEnd = length;
@@ -385,6 +560,7 @@ public:
 			const auto [entry, inserted] = faceIndices.emplace(face.Get(), static_cast<UINT32>(faces.size()));
 			if (inserted) faces.push_back(face);
 			const UINT32 faceIndex = entry->second;
+			const UINT32 mappedStart = position;
 			const UINT32 mappedEnd = position + mapped;
 			while (position < mappedEnd) {
 				const auto script = analysis.scripts[position];
@@ -393,7 +569,7 @@ public:
 				while (end < mappedEnd && analysis.scripts[end].script == script.script &&
 					analysis.scripts[end].shapes == script.shapes && analysis.levels[end] == level) ++end;
 				runs.push_back({position, end - position, 0, 0, faceIndex, format, level, style.size * scale,
-					analysis.CutsContext(position, end)});
+					analysis.CutsContext(position, end), position == mappedStart, false, script});
 				position = end;
 			}
 		}
@@ -403,6 +579,11 @@ public:
 	HRESULT ShapeRuns(Analysis &analysis, IDWriteTextAnalyzer *analyzer, std::vector<Run> &runs) {
 		const UINT32 length = static_cast<UINT32>(text.size());
 		HRESULT hr = S_OK;
+		auto &clusterMap = plan->clusterMap;
+		auto &glyphs = plan->glyphs;
+		auto &advances = plan->advances;
+		auto &offsets = plan->offsets;
+		auto &faces = plan->faces;
 		clusterMap.resize(length);
 		glyphs.reserve(length);
 		advances.reserve(length);
@@ -419,7 +600,7 @@ public:
 		// Physical buffer order never controls logical geometry or paint order.
 		for (const bool cutsContext : {true, false}) {
 			for (auto &run : runs) {
-				if (run.cutsContext != cutsContext) continue;
+				if (run.glyphCount || run.cutsContext != cutsContext) continue;
 				const auto position = run.start, count = run.length;
 				const auto script = analysis.scripts[position];
 				const auto &style = analysis.formats[run.format];
@@ -456,7 +637,8 @@ public:
 				clusterStarts.assign(clusterMap.begin() + position, clusterMap.begin() + position + count);
 				size_t groups = 1;
 				for (size_t i = 1; i < clusterStarts.size(); ++i) groups += clusterStarts[i] != clusterStarts[i - 1];
-				std::sort(clusterStarts.begin(), clusterStarts.end());
+				run.ordered = std::is_sorted(clusterStarts.begin(), clusterStarts.end());
+				if (!run.ordered) std::sort(clusterStarts.begin(), clusterStarts.end());
 				clusterStarts.erase(std::unique(clusterStarts.begin(), clusterStarts.end()), clusterStarts.end());
 				if (groups != clusterStarts.size() || clusterStarts.front() != 0 || clusterStarts.back() >= actual) return S_FALSE;
 				prefix.assign(actual + 1, 0);
@@ -479,14 +661,23 @@ public:
 	}
 
 	HRESULT BuildGeometry(std::vector<Run> &runs) {
+		auto &clusterMap = plan->clusterMap;
+		auto &glyphs = plan->glyphs;
+		auto &advances = plan->advances;
+		auto &offsets = plan->offsets;
+		auto &faces = plan->faces;
+		clusters.reserve(text.size());
 		for (UINT32 runIndex = 0; runIndex < runs.size(); ++runIndex) {
-			const auto &run = runs[runIndex];
+			auto &run = runs[runIndex];
+			const auto before = clusters.size();
 			for (UINT32 start = run.start; start < run.start + run.length;) {
 				const UINT32 first = start;
 				const UINT32 glyph = clusterMap[start];
 				while (start < run.start + run.length && clusterMap[start] == glyph) ++start;
+				if (start - first > UINT16_MAX) return S_FALSE;
 				clusters.push_back({first, start - first, runIndex, 0});
 			}
+			run.visualStart = static_cast<UINT32>(clusters.size() - before);
 			// Match native logical glyph accumulation even though proofs were
 			// prepared first and the physical buffer order can differ.
 			for (UINT32 i = 0; i < run.glyphCount; ++i) width += advances[run.glyphStart + i];
@@ -509,7 +700,12 @@ public:
 			}
 		}
 		float x = 0;
+		UINT32 visual = 0;
+		visualClusters.resize(clusters.size());
 		for (const auto runIndex : order) {
+			const UINT32 count = runs[runIndex].visualStart;
+			runs[runIndex].visualStart = visual;
+			visual += count;
 			runs[runIndex].left = x;
 			x += runs[runIndex].width;
 		}
@@ -519,6 +715,27 @@ public:
 			const auto &run = runs[clusters[first].run];
 			size_t end = first + 1;
 			while (end < clusters.size() && clusters[end].run == clusters[first].run) ++end;
+			// ShapeRuns already certified the cluster boundaries and widths.
+			// For monotone maps, walk glyphs in their original accumulation
+			// order without rebuilding a permutation and prefix array per run.
+			if (run.ordered) {
+				const bool rtl = (run.level & 1) != 0;
+				const float origin = run.left + (rtl ? run.width : 0);
+				float advance = 0;
+				UINT32 glyph = 0;
+				for (size_t i = first; i < end; ++i) {
+					const UINT32 next = i + 1 < end ? clusterMap[clusters[i + 1].start] : run.glyphCount;
+					const float before = advance;
+					while (glyph < next) advance += advances[run.glyphStart + glyph++];
+					auto &cluster = clusters[i];
+					cluster.width = advance - before;
+					cluster.left = rtl ? origin - advance : origin + before;
+					cluster.right = rtl ? origin - before : origin + advance;
+					visualClusters[run.visualStart + (rtl ? end - 1 - i : i - first)] = static_cast<UINT32>(i);
+				}
+				first = end;
+				continue;
+			}
 			glyphOrder.resize(end - first);
 			std::iota(glyphOrder.begin(), glyphOrder.end(), static_cast<UINT32>(first));
 			std::sort(glyphOrder.begin(), glyphOrder.end(), [&](UINT32 a, UINT32 b) { return clusterMap[clusters[a].start] < clusterMap[clusters[b].start]; });
@@ -526,6 +743,8 @@ public:
 			prefix.assign(run.glyphCount + 1, 0);
 			for (UINT32 i = 0; i < run.glyphCount; ++i) prefix[i + 1] = prefix[i] + advances[run.glyphStart + i];
 			for (size_t i = 0; i < glyphOrder.size(); ++i) {
+				const size_t slot = (run.level & 1) ? glyphOrder.size() - 1 - i : i;
+				visualClusters[run.visualStart + slot] = glyphOrder[i];
 				auto &cluster = clusters[glyphOrder[i]];
 				const UINT32 glyph = clusterMap[cluster.start];
 				const UINT32 next = i + 1 < glyphOrder.size() ? clusterMap[clusters[glyphOrder[i + 1]].start] : run.glyphCount;
@@ -538,15 +757,16 @@ public:
 				cluster.left = (run.level & 1) ? origin - prefix[next] : origin + prefix[glyph];
 				cluster.right = (run.level & 1) ? origin - prefix[glyph] : origin + prefix[next];
 			}
-			for (size_t i = first; i < end; ++i) {
-				const auto &cluster = clusters[i];
-				if (cluster.length > UINT16_MAX) return S_FALSE;
-			}
 			first = end;
 		}
-		visualClusters.resize(clusters.size());
-		std::iota(visualClusters.begin(), visualClusters.end(), 0);
-		std::stable_sort(visualClusters.begin(), visualClusters.end(), [&](UINT32 a, UINT32 b) { return clusters[a].left < clusters[b].left; });
+		// The run permutation and glyph order normally give the final order
+		// directly. Float rounding at distant positions can tie or invert edges.
+		// Preserve the previous stable sort's logical tie-break in that case.
+		const auto before = [&](UINT32 a, UINT32 b) {
+			return clusters[a].left < clusters[b].left || (clusters[a].left == clusters[b].left && a < b);
+		};
+		if (!std::is_sorted(visualClusters.begin(), visualClusters.end(), before))
+			std::sort(visualClusters.begin(), visualClusters.end(), before);
 		drawRuns.reserve(runs.size());
 		// DirectWrite draws callbacks in logical order. Keep that compositing
 		// order even though the retained origins were placed in visual order.
@@ -575,19 +795,21 @@ DirectWriteRunLayout::~DirectWriteRunLayout() = default;
 
 HRESULT DirectWriteRunLayout::TryCreate(IDWriteFactory *factory, std::wstring_view text,
 	IDWriteTextFormat *format, std::span<const ParagraphFormatRange> formats,
-	const ParagraphOptions &options, std::unique_ptr<DirectWriteRunLayout> &result) {
+	const ParagraphOptions &options, std::unique_ptr<DirectWriteRunLayout> &result,
+	std::shared_ptr<const ParagraphRunCache> *reuse) {
 	result.reset();
 	if (!factory || !format || text.size() > UINT32_MAX) return E_INVALIDARG;
 	// Native layout owns RTL-base alignment and its float accumulation rules.
 	// RTL runs inside an LTR-base paragraph still share the optimized geometry.
 	if (text.size() < MinimumLength || options.rtl || options.wrap != ParagraphWrap::None || !CandidateSource(text)) return S_FALSE;
 	auto candidate = std::unique_ptr<DirectWriteRunLayout>(new DirectWriteRunLayout());
-	const HRESULT hr = candidate->impl->Create(factory, text, format, formats, options);
+	const HRESULT hr = candidate->impl->Create(factory, text, format, formats, options, reuse);
 	if (hr == S_OK) result = std::move(candidate);
 	return hr;
 }
 
 float DirectWriteRunLayout::Width() const noexcept { return impl->width; }
+UINT32 DirectWriteRunLayout::ReusedLength() const noexcept { return impl->reusedLength; }
 UINT32 DirectWriteRunLayout::TrailingWhitespace() const noexcept { return impl->trailingWhitespace; }
 std::span<const ParagraphGlyphRun> DirectWriteRunLayout::GlyphRuns() const noexcept { return impl->drawRuns; }
 std::span<const ParagraphGlyphCluster> DirectWriteRunLayout::GlyphClusters() const noexcept {

@@ -185,7 +185,7 @@ public:
 	static void UpdateBidiData(const EditModel &model, const ViewStyle &vstyle, const LineLayout *ll);
 
 	Point LocationFromPosition(Surface *surface, const EditModel &model, SelectionPosition pos, Sci::Line topLine,
-		const ViewStyle &vs, PointEnd pe, const PRectangle rcClient);
+		const ViewStyle &vs, PointEnd pe, const PRectangle rcClient, std::shared_ptr<IParagraphLayout> *paragraph = nullptr);
 	static XYPOSITION TextLayoutWidth(const EditModel &model);
 	static TextPositionX CaptureTextX(const EditModel &model, const ViewStyle &vs, XYPOSITION x);
 	Range RangeDisplayLine(Surface *surface, const EditModel &model, Sci::Line lineVisible, const ViewStyle &vs);

@@ -266,9 +266,10 @@ public:
     HRESULT STDMETHODCALLTYPE DrawInlineObject(void *, FLOAT, FLOAT, IDWriteInlineObject *, BOOL, BOOL, IUnknown *) override { return E_UNEXPECTED; }
 };
 
-void CheckDispatchPixels(Environment &env, const std::string &bytes, ParagraphOptions options, bool analyzed) {
+void CheckDispatchPixels(Environment &env, const std::string &bytes, ParagraphOptions options, bool analyzed,
+    std::shared_ptr<const ParagraphRunCache> *reuse = nullptr) {
     const auto wide = Wide(bytes);
-    DirectWriteParagraph paragraph(env.factory.Get(), bytes, env.format.Get(), {}, {}, options);
+    DirectWriteParagraph paragraph(env.factory.Get(), bytes, env.format.Get(), {}, {}, options, reuse);
     CheckHR(paragraph.Status(), "Admission regression paragraph");
     Require((paragraph.Layout() == nullptr) == analyzed, "Dispatch selects the supported and worthwhile backend (RTL=" + std::to_string(options.rtl) + ", width=" +
         std::to_string(options.width) + ", utf16=" + std::to_string(wide.size()) + ")");
@@ -426,7 +427,135 @@ void CheckRunAdmission() {
     std::cout << "PASS: long-run fonts/scales, sparse islands and unsupported tails retain native geometry/pixels.\n";
 }
 
+void CheckParagraphEdits() {
+    Environment env;
+    const auto setFont = [&](float size) {
+        CheckHR(env.factory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, L"en-US", env.format.ReleaseAndGetAddressOf()), "Dense edit font");
+    };
+    setFont(18);
+    std::string prefix;
+    for (int i = 0; i < 1150; ++i)
+        prefix += "[" + std::to_string(i) + Bytes(u8",\"אב🌿 e\u0301\",\"line\"],");
+    std::shared_ptr<const ParagraphRunCache> reuse;
+    const auto options = Options(false, ParagraphWrap::None, 1000000);
+    const auto check = [&](const std::string &bytes) {
+        CheckDispatchPixels(env, bytes, options, true, &reuse);
+        Require(reuse != nullptr, "Dense editing publishes a bounded run plan");
+    };
+    const auto initial = prefix + "VISIBLE-END";
+    const auto expectReuse = [&](const std::string &bytes, bool expected) {
+        const auto wide = Wide(bytes);
+        std::unique_ptr<DirectWriteRunLayout> layout;
+        Require(DirectWriteRunLayout::TryCreate(env.factory.Get(), wide, env.format.Get(), {}, options, layout, &reuse) == S_OK &&
+            layout && (layout->ReusedLength() > 0) == expected, "Only certified font-map prefixes are reused");
+    };
+    expectReuse(initial, false);
+    expectReuse(initial + "7", true);
+    expectReuse(initial + Bytes(u8" אבג"), true);
+    expectReuse(initial, true);
+    // A replacement can share only the high surrogate with its predecessor.
+    expectReuse(initial + Bytes(u8"🌿"), true);
+    expectReuse(initial + Bytes(u8"🌴"), true);
+    // Discarded suffix fonts must not disturb retained face indices.
+    for (const auto tail : { u8"ภาษาไทย", u8"東京", u8"한글", u8"العربية", u8"" })
+        check(initial + Bytes(tail));
+    expectReuse(Bytes(u8"א") + initial, false);
+    expectReuse(initial, false);
+    setFont(20);
+    expectReuse(initial + "7", false);
+    setFont(18);
+    DirectWriteParagraph original(env.factory.Get(), initial, env.format.Get(), {}, {}, options, &reuse);
+    CheckHR(original.Status(), "Initial dense edit");
+    // A pen thousands of DIPs outside the viewport can still place ink
+    // inside it. Compare the dense path with the exact one-run renderer.
+    auto shifted = original.GlyphRuns().front();
+    auto &glyphs = shifted.glyphs;
+    std::vector<DWRITE_GLYPH_OFFSET> offsets(glyphs.glyphCount, DWRITE_GLYPH_OFFSET{4096, 0});
+    glyphs.glyphOffsets = offsets.data();
+    shifted.originX = -4096;
+    auto distant = shifted;
+    distant.originX = 1000000;
+    const auto paint = [&](size_t count, bool visible) {
+        std::vector<ParagraphGlyphRun> runs(count, distant);
+        if (visible) runs.back() = shifted;
+        RendererTarget picture(env);
+        picture.target->BeginDraw();
+        picture.target->Clear(D2D1::ColorF(D2D1::ColorF::White));
+        CheckHR(DrawParagraphGlyphRunsClipped(env.factory.Get(), picture.target.Get(), runs, options.baseline,
+            {300, 8}, D2D1::RectF(0, 0, 800, 400), picture.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT),
+            "Draw displaced glyphs");
+        CheckHR(picture.target->EndDraw(), "Finish displaced glyphs");
+        return picture.Pixels();
+    };
+    const auto expected = paint(1, true);
+    Require(DifferentPixels(expected, paint(1, false)) != 0, "Displaced reference contains ink");
+    Require(DifferentPixels(expected, paint(1024, true)) == 0, "Dense clipping retains displaced ink");
+    shifted.originX = 4096;
+    for (auto &offset : offsets) offset.advanceOffset = -4096;
+    const auto fromRight = paint(1, true);
+    Require(DifferentPixels(fromRight, paint(1, false)) != 0, "Negative offsets move ink into the clip");
+    Require(DifferentPixels(fromRight, paint(1024, true)) == 0, "Dense right clipping retains displaced ink");
+    const auto runs = original.GlyphRuns();
+    const auto rtlRun = std::find_if(runs.begin(), runs.end(), [](const auto &run) {
+        return (run.glyphs.bidiLevel & 1) && run.glyphs.glyphCount;
+    });
+    Require(rtlRun != runs.end(), "Displaced RTL fixture requires an odd embedding level");
+    shifted = *rtlRun;
+    offsets.assign(shifted.glyphs.glyphCount, DWRITE_GLYPH_OFFSET{4096, 0});
+    shifted.glyphs.glyphOffsets = offsets.data();
+    shifted.originX = 4096;
+    distant = shifted;
+    distant.originX = 1000000;
+    const auto mirrored = paint(1, true);
+    Require(DifferentPixels(mirrored, paint(1, false)) != 0, "RTL reference contains ink");
+    Require(DifferentPixels(mirrored, paint(1024, true)) == 0, "Dense RTL clipping retains displaced ink");
+    const auto point = original.CaretPoint({initial.size(), true});
+    check(initial + "7");
+    check(initial + "78");
+    check(initial);
+    check(initial.substr(0, initial.size() - 2) + "07");
+    auto changed = initial;
+    changed.replace(changed.rfind("line"), 4, "font");
+    check(changed);
+    changed.replace(changed.find("line"), 4, "word");
+    check(changed);
+    check(initial + Bytes(u8" אבג مرحبا"));
+    check(initial + Bytes(u8" אבג مرحباب"));
+    check(initial + Bytes(u8" אבג مرحباب测"));
+    check(initial + Bytes(u8"🌿"));
+    check(initial + Bytes(u8"🌴"));
+    check(initial + Bytes(u8"e\u0301"));
+    check(initial + Bytes(u8"e\u0301\u0308"));
+    check(initial + Bytes(u8" (אב)"));
+    check(initial + Bytes(u8" (אב7)"));
+    check(initial + Bytes(u8" (7)"));
+    auto inside = initial;
+    inside.insert(inside.rfind("line") + 2, Bytes(u8"中文אב"));
+    check(inside);
+    check(initial);
+    // The last admitted ASCII fence may precede a long non-Latin tail.
+    check(initial + Bytes(u8"אב🌿测试אבببب"));
+    check(initial + Bytes(u8"אב🌿测试אבبب"));
+    check(initial);
+    setFont(21);
+    check(initial + "9");
+    const auto retained = original.CaretPoint({initial.size(), true});
+    Require(point.x == retained.x && point.y == retained.y,
+        "Old layout keeps its own immutable buffers after reuse and a font change");
+    CheckDispatchPixels(env, initial + Bytes(u8"\u200c"), options, false, &reuse);
+    Require(!reuse, "Native fallback drops the previous plan");
+    check(initial);
+    CheckDispatchPixels(env, initial, Options(true), false, &reuse);
+    Require(!reuse, "RTL layout drops the LTR plan");
+    check(initial);
+    CheckDispatchPixels(env, initial, Options(false, ParagraphWrap::Word), false, &reuse);
+    Require(!reuse, "Wrapping drops the unwrapped plan");
+    std::cout << "PASS: dense edits, fallback, font, direction and wrapping match independent DirectWrite.\n";
+}
+
 void CheckRunLayout(Environment &env) {
+    CheckParagraphEdits();
     CheckAnalyzedLargeParagraph();
     CheckRunAdmission();
     for (const size_t length : {16383U, 16384U, 16385U, 32768U}) {

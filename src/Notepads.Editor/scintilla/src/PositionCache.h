@@ -48,7 +48,7 @@ enum class PointEnd {
 class BidiData {
 public:
 	std::vector<XYPOSITION> widthReprs;
-	bool plainASCII = false;
+	bool plainLtr = false;
 	void Resize(size_t maxLineLength_);
 };
 
@@ -120,6 +120,18 @@ private:
 	};
 	// Foreground and background can have different selection/indicator breaks.
 	mutable std::array<std::unique_ptr<PaintSegmentCache>, 2> paintSegments;
+	// Keep one start and end probe, including clean boundaries. Repainting a
+	// selection in a long regional-indicator run must not rescan its prefix.
+	struct SelectionBoundary {
+		int at = -1, start = -1, end = -1;
+	};
+	mutable std::array<SelectionBoundary, 2> selectionBoundaries{};
+	mutable std::pair<int, int> regionalRun{};
+	void ClearPaintCaches() noexcept {
+		paintSegments = {};
+		selectionBoundaries = {};
+		regionalRun = {};
+	}
 	std::array<int, 2> paintBraceOffsets{-1, -1};
 	unsigned char paintBraceStyle{};
 	struct ScreenLayoutEntry {
@@ -159,6 +171,7 @@ public:
 	bool paragraphRightToLeft = false;
 	bool requiresParagraph = false;
 	bool uniformParagraph = false;
+	Wrap paragraphWrap = Wrap::None;
 	void ClearParagraph() noexcept;
 
 	// Pending measurements stay off the exact geometry path until all
@@ -199,7 +212,7 @@ public:
 	void InstallStorage(BackgroundLineGeometry &geometry);
 	void Resize(int maxLineLength_);
 	void ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_);
-	void EnsureBidiData(bool plainASCII = false) const;
+	void EnsureBidiData(bool plainLtr = false) const;
 	void ClearPositions();
 	void Invalidate(ValidLevel validity_) noexcept;
 	void ClearScreenLayouts() const noexcept;
@@ -380,6 +393,8 @@ class BreakFinder {
 	const SpecialRepresentations *preprs;
 	std::optional<std::span<const TextSegment>> clippedSegments;
 	void Insert(Sci::Position val);
+	static std::span<const TextSegment> CachedPaintSegments(const LineLayout *layout, std::span<const int> breaks) noexcept;
+	std::span<const TextSegment> PaintSegments();
 	void UsePaintSegments(Interval clip);
 public:
 	// Try to make each subdivided run lengthEachSubdivision or shorter.
@@ -399,6 +414,9 @@ public:
 	void operator=(const BreakFinder &) = delete;
 	void operator=(BreakFinder &&) = delete;
 	~BreakFinder() noexcept;
+	static constexpr int minimumIndexedLength = 2000;
+	static TextSegment SegmentAt(const LineLayout *layout, int position, const Document *document,
+		const SpecialRepresentations *representations);
 	TextSegment Next();
 	bool More() const noexcept;
 	bool SetNextSingleByteWidth(const SingleByteWidths &singles) noexcept;
@@ -406,8 +424,63 @@ public:
 
 constexpr size_t positionCacheDefaultSize = 0x400;
 
+// Each foreground layout worker owns a distinct segment index. Reuse only
+// raw advances, before tab expansion, accumulation, wrapping and bidi layout.
+// Segment indices are hints: even on a hit the full bytes and style must agree.
+class CaretSegmentCache {
+	static constexpr size_t window = BreakFinder::lengthEachSubdivision;
+	struct Entry {
+		std::array<XWidth, window> widths;
+		std::array<char, window> bytes;
+		unsigned char length = 0;
+		unsigned char style = 0;
+	};
+	static constexpr size_t pageSize = 256;
+	static constexpr size_t maxPages = 64;
+	std::array<std::unique_ptr<Entry[]>, maxPages> pages;
+	size_t count = 0;
+	// Consecutive, single-style segments need no per-entry padding. Use
+	// one byte per advance while the exact values fit in a small palette.
+	static constexpr size_t maxBreaks = 256 * 1024;
+	static constexpr size_t blockSize = pageSize * window;
+	static constexpr size_t maxBytes = (maxPages - 1) * blockSize;
+	struct DensePrefix {
+		std::array<unsigned char, maxBreaks> breaks;
+		std::array<XWidth, 256> values;
+		std::unique_ptr<char[]> bytes;
+		std::unique_ptr<unsigned char[]> codes;
+		std::unique_ptr<XWidth[]> raw;
+		size_t capacity = 0;
+		size_t length = 0;
+		size_t segments = 0;
+		size_t used = 0;
+		unsigned char style = 0;
+	};
+	static_assert(sizeof(Entry) * pageSize * maxPages <= 8 * 1024 * 1024);
+	static_assert(sizeof(DensePrefix) + maxBytes * (1 + sizeof(XWidth)) <= 8 * 1024 * 1024);
+	std::unique_ptr<DensePrefix> prefix;
+public:
+	bool Empty() const noexcept { return !prefix && !count; }
+	bool UsesPackedWidths() const noexcept { return prefix && prefix->codes; }
+	size_t RestorePrefix(unsigned char style, std::string_view text, XWidth *widths,
+		std::vector<TextSegment> &segments) const;
+	void StorePrefix(unsigned char style, std::string_view text, const XWidth *widths,
+		const std::vector<TextSegment> &segments, size_t restoredBytes = 0) noexcept;
+	void Prepare(size_t segments) noexcept;
+	bool Retrieve(size_t index, unsigned char style, std::string_view text, XWidth *widths) const noexcept;
+	void Store(size_t index, unsigned char style, std::string_view text, const XWidth *widths) noexcept;
+};
+
 class IPositionCache {
 public:
+	// Short runs use the shared cache. Longer runs use the worker-local cache.
+	static constexpr int longSegmentStart = 32;
+	CaretSegmentCache caretSegments;
+	std::shared_ptr<const struct ParagraphRunCache> paragraphRuns;
+	void ClearLongLineCaches() noexcept {
+		caretSegments = {};
+		paragraphRuns.reset();
+	}
 	virtual ~IPositionCache() = default;
 	virtual void Clear() noexcept = 0;
 	virtual void SetSize(size_t size_) = 0;

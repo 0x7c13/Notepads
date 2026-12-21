@@ -3375,6 +3375,8 @@ void Editor::NotifyModified(Document *, DocModification mh, void *) {
 		view.CancelPendingLeadingLayouts();
 		if (!batchSingleLineRedraw && view.repaintLeadingLayouts) QueueLeadingLayoutWork();
 	}
+	if (FlagSet(mh.modificationType, ModificationFlags::DeleteText) && !pdoc->Length())
+		view.posCache->ClearLongLineCaches();
 	const bool inserted = FlagSet(mh.modificationType, ModificationFlags::InsertText);
 	if (inserted) bidiVisibleDirty = true;
 	// Restyling keeps widths while every style measures alike, as colour-only palettes do.
@@ -6519,6 +6521,7 @@ void Editor::SetDocPointer(Document *document) {
 	// Preview-only pattern resources retire with their document/map, without
 	// waiting for the detached view to be collected by its host.
 	view.pixmapDiffGap.reset();
+	view.posCache->ClearLongLineCaches();
 
 	// Ensure all positions within document
 	sel.Clear();

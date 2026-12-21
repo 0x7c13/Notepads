@@ -137,7 +137,7 @@ HRESULT ApplyFormat(IDWriteTextLayout *layout, IDWriteTextFormat *format,
 class DirectWriteParagraph::Impl {
 public:
 	struct Boundary {
-		size_t byte;
+		UINT32 byte;
 		UINT32 wide;
 	};
 	// Create bounds the complete input to UINT32_MAX bytes. Native line
@@ -202,7 +202,7 @@ public:
 
 	HRESULT Create(IDWriteFactory *factory, std::string_view input, IDWriteTextFormat *defaultFormat,
 		std::span<const ParagraphFontRun> fonts, std::span<const ParagraphRepresentation> representations,
-		ParagraphOptions requestedOptions) {
+		ParagraphOptions requestedOptions, std::shared_ptr<const ParagraphRunCache> *reuse) {
 		if (!factory || !defaultFormat || input.size() > std::numeric_limits<UINT32>::max() ||
 			!std::isfinite(requestedOptions.width) || requestedOptions.width <= 0 ||
 			!std::isfinite(requestedOptions.lineHeight) || requestedOptions.lineHeight <= 0 ||
@@ -215,8 +215,12 @@ public:
 		options = requestedOptions;
 		text = input;
 		wide.reserve(text.size());
+		// At most one boundary per byte plus the sentinel. Bound the hint
+		// for very large multibyte lines; input length was checked above.
+		if (text.size() >= DirectWriteRunLayout::MinimumLength)
+			boundaries.reserve(std::min<size_t>(text.size(), 1024 * 1024) + 1);
 		for (size_t i = 0; i < text.size();) {
-			boundaries.push_back({i, static_cast<UINT32>(wide.size())});
+			boundaries.push_back({static_cast<UINT32>(i), static_cast<UINT32>(wide.size())});
 			const auto character = Decode(text, i);
 			if (character.value > 0xffff) {
 				const uint32_t supplementary = character.value - 0x10000;
@@ -227,7 +231,7 @@ public:
 			}
 			i += character.length;
 		}
-		boundaries.push_back({text.size(), static_cast<UINT32>(wide.size())});
+		boundaries.push_back({static_cast<UINT32>(text.size()), static_cast<UINT32>(wide.size())});
 		// The high-level layout repeatedly moves its span vector on dense long
 		// paragraphs. Keep its exact general path for wrapping/representations;
 		// the specialized path analyzes the complete paragraph into flat arrays.
@@ -239,7 +243,7 @@ public:
 				const UINT32 start = WidePosition(font.start);
 				ranges.push_back({start, WidePosition(font.start + font.length) - start, font.format});
 			}
-			const HRESULT result = DirectWriteRunLayout::TryCreate(factory, wide, defaultFormat, ranges, options, analyzed);
+			const HRESULT result = DirectWriteRunLayout::TryCreate(factory, wide, defaultFormat, ranges, options, analyzed, reuse);
 			if (FAILED(result)) return result;
 			if (result == S_OK) {
 				textWidth = analyzed->Width();
@@ -506,9 +510,11 @@ public:
 
 DirectWriteParagraph::DirectWriteParagraph(IDWriteFactory *factory, std::string_view text,
 	IDWriteTextFormat *defaultFormat, std::span<const ParagraphFontRun> fonts,
-	std::span<const ParagraphRepresentation> representations, ParagraphOptions options) :
+	std::span<const ParagraphRepresentation> representations, ParagraphOptions options,
+	std::shared_ptr<const ParagraphRunCache> *reuse) :
 	impl(std::make_unique<Impl>()) {
-	impl->status = impl->Create(factory, text, defaultFormat, fonts, representations, options);
+	impl->status = impl->Create(factory, text, defaultFormat, fonts, representations, options, reuse);
+	if (reuse && !impl->analyzed) reuse->reset();
 	if (FAILED(impl->status)) {
 		impl->layout.Reset();
 		impl->analyzed.reset();

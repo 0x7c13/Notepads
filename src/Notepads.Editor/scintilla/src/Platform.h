@@ -152,6 +152,7 @@ public:
 };
 
 class IParagraphLayout;
+struct ParagraphRunCache;
 struct FontMeasurements;
 
 class Representation;
@@ -339,7 +340,8 @@ public:
 	virtual bool NeedsParagraphLayout(std::string_view text) const = 0;
 	// Return a complete, non-null layout; report creation failure by exception.
 	virtual std::shared_ptr<IParagraphLayout> LayoutParagraph(const IScreenLine *line, bool rightToLeft, Scintilla::Wrap wrap,
-		XYPOSITION leadingPadding, XYPOSITION trailingPadding) = 0;
+		XYPOSITION leadingPadding, XYPOSITION trailingPadding,
+		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr, bool uniformText = false) = 0;
 	// Layout and drawing use the same platform backend. Cached layouts own no
 	// drawing-target resources and survive replacement of the paint surface.
 	// The caller has installed clip in surface coordinates; the backend may use

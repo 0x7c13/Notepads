@@ -63,6 +63,10 @@
 #include "RESearch.h"
 #include "UniConversion.h"
 #include "ElapsedPeriod.h"
+#ifdef _WIN32
+#include <icu.h>
+#include "../../WinUIEditor/RegexText.h"
+#endif
 
 using namespace Scintilla;
 using namespace Scintilla::Internal;
@@ -1483,14 +1487,16 @@ void DiscardEndFragment(std::string_view &text) noexcept {
 			text.remove_suffix(1);
 		} else if (UTF8IsTrailByte(text.back())) {
 			// go back to the start of last character.
-			constexpr int UTF8MaxTrail = UTF8MaxBytes - 1;
-			const size_t maxTrail = std::max<size_t>(UTF8MaxTrail, text.length());
+			// Only an incomplete UTF-8 scalar can be carried into the
+			// next window. A malformed run of trail bytes may fill
+			// the whole window, and must still make forward progress.
+			const size_t maxTrail = std::min<size_t>(UTF8MaxBytes, text.length());
 			size_t trail = 1;
 			while (trail < maxTrail && UTF8IsTrailByte(text[text.length() - trail])) {
 				trail++;
 			}
 			const std::string_view endPortion = text.substr(text.length() - trail);
-			if (!UTF8IsValid(endPortion)) {
+			if (UTF8IsFirstByte(endPortion.front()) && UTF8BytesOfLead[static_cast<unsigned char>(endPortion.front())] > trail) {
 				text.remove_suffix(trail);
 			}
 		}
@@ -1542,7 +1548,9 @@ CharacterExtracted LastCharacter(std::string_view text) noexcept {
 		trail--;
 	const size_t start = (trail > 0) ? trail - 1 : trail;
 	const int utf8status = UTF8Classify(text.substr(start));
-	if (utf8status & UTF8MaskInvalid) {
+	// UTF8Classify checks the first scalar. A stray trailing byte after
+	// that scalar must be consumed separately when walking backwards.
+	if ((utf8status & UTF8MaskInvalid) || static_cast<size_t>(utf8status & UTF8MaskWidth) != length - start) {
 		return characterBadByte;
 	}
 	return { static_cast<unsigned int>(UnicodeFromUTF8(text.substr(start))),
@@ -1578,23 +1586,183 @@ bool Scintilla::Internal::DiscardLastCombinedCharacter(std::string_view &text) n
 	// combining character sequence = ccs-base? ccs-extend+
 	// ccs-base := [\p{L}\p{N}\p{P}\p{S}\p{Zs}]
 	// ccs-extend := [\p{M}\p{Join_Control}]
-	// Modified to move Sk (Symbol Modifier) from ccs-base to ccs-extend to preserve modified emoji
+	// Only emoji skin tones in Sk extend the preceding base. Spacing
+	// symbols such as U+00A8 may start a new wrapped row.
 	// May break before and after Control which is defined as most of ccC? but not some of ccCf and ccCn
 	// so treat ccCc, ccCs, ccCo as base for now.
 
 	std::string_view truncated = text;
-	while (truncated.length() > UTF8MaxBytes) {
-		// Give up when short
+	while (!truncated.empty()) {
+		// A base near the beginning may own marks filling the entire
+		// window. Stop only if removing it would leave no progress.
 		const CharacterExtracted ce = LastCharacter(truncated);
+		if (!ce.widthBytes || ce.widthBytes >= truncated.size()) return false;
 		const CharacterCategory cc = CategoriseCharacter(static_cast<int>(ce.character));
 		truncated.remove_suffix(ce.widthBytes);
-		if (IsBaseOfGrapheme(cc)) {
+		// Thai/Lao SARA AM and halfwidth voiced marks are letters in
+		// General_Category, but continue a grapheme (SpacingMark or Extend).
+		const bool emojiModifier = ce.character >= 0x1F3FB && ce.character <= 0x1F3FF;
+		if ((IsBaseOfGrapheme(cc) || (cc == CharacterCategory::ccSk && !emojiModifier)) &&
+			ce.character != 0x0E33 && ce.character != 0x0EB3 &&
+			ce.character != 0xFF9E && ce.character != 0xFF9F) {
 			text = truncated;
 			return true;
 		}
 	}
 	// No base character found so just leave as is
 	return false;
+}
+
+// Short recurring fields can exhaust the 128-segment leading preview
+// before it covers the viewport. Keep compact records on normal breaks.
+constexpr size_t minimumFieldPeriod = 32;
+
+// All field keys have exactly eight bytes. Read unaligned keys without
+// aliasing and compare within the bounded lookahead.
+constexpr size_t fieldContext = sizeof(uint64_t);
+static size_t FindFieldKey(std::string_view text, size_t key, size_t start) noexcept {
+	const auto read = [](const char *ptr) noexcept {
+		uint64_t word;
+		std::memcpy(&word, ptr, sizeof(word));
+		return word;
+	};
+	if (key > text.size() || text.size() - key < fieldContext) return std::string_view::npos;
+	const auto data = text.data();
+	const auto target = read(data + key);
+	for (size_t j = start; j <= text.size() - sizeof(target); ++j)
+		if (read(data + j) == target) return j;
+	return std::string_view::npos;
+}
+
+static bool FieldDelimiter(char ch) noexcept {
+	return ch == ',' || ch == '"' || ch == '}' || ch == ']';
+}
+
+// Several counters can each meet the minimum period while collectively
+// exhausting the preview budget. Only subdivide records with at most one
+// other eligible field between two occurrences, including hexadecimal IDs.
+static bool SparseFields(std::string_view text, size_t from, size_t to, bool requireOther) noexcept {
+	bool found = false;
+	for (size_t j = from + 4; j < to; ++j) {
+		if (!FieldDelimiter(text[j]) || !IsADigit(text[j-1], 16) ||
+			!IsADigit(text[j-2], 16) || !IsADigit(text[j-3], 16)) continue;
+		// Even two fields can dominate a short record. Bound their
+		// combined payload, counting the corresponding next field
+		// because the current window may begin inside a digit run.
+		if (found) return false;
+		const auto digitsBefore = [text](size_t end) noexcept {
+			size_t start = end;
+			while (start && end - start < 8 && IsADigit(text[start-1], 16)) --start;
+			return end - start;
+		};
+		if (to - from <= 64 && 4 * (digitsBefore(j) + digitsBefore(to)) >= to - from) return false;
+		found = true;
+	}
+	return found || !requireOther;
+}
+
+// A compact record may instead contain unrelated decimal or hexadecimal
+// values. Split them only if the following field repeats nearby and the
+// intervening text contains another numeric field. Keep ordinary text,
+// isolated pairs and decorated digits on the grapheme-aware path.
+static size_t RepeatedFieldBreak(std::string_view text) noexcept {
+	constexpr size_t context = fieldContext;
+	for (size_t i = 0; i + context < text.size();) {
+		if (!IsADigit(text[i], 16)) {
+			++i;
+			continue;
+		}
+		const size_t start = i;
+		bool decimal = false;
+		do {
+			decimal |= IsADigit(text[i]);
+			++i;
+		} while (i < text.size() && IsADigit(text[i], 16));
+		// Limit the pair cache optimization to short identifiers. A
+		// timestamp or a long decimal value would otherwise create up to
+		// eight TextSegments per field, replicated in each paint index.
+		if (i + context > text.size() || !FieldDelimiter(text[i]) || i - start > 8 ||
+			(start && (i - start < 3 || !decimal)))
+			continue;
+		if (start && text[start - 1] != ':' && text[start - 1] != '"') {
+			// A numeric suffix following a Han ideograph is also common.
+			// Do not separate joiners, prepends, or letters from their run.
+			const auto previous = LastCharacter(text.substr(0, start)).character;
+			if (previous < 0x4E00 || previous > 0x9FFF)
+				continue;
+		}
+		const size_t next = FindFieldKey(text, i, i + context);
+		// Constant records already hit the ordinary segment cache. Splitting
+		// their fields into digit pairs bloats the paint index and can
+		// exhaust the preview's segment budget before filling the viewport.
+		const size_t digits = i - start;
+		if (next == std::string_view::npos || next - i < minimumFieldPeriod ||
+			text.substr(next - digits, digits) == text.substr(start, digits))
+			continue;
+		if (SparseFields(text, i, next, true))
+			return start ? start : std::min<size_t>(2, i);
+	}
+	return 0;
+}
+
+// In compact records with incrementing counters, even a two-digit
+// change defeats exact width caching of an entire mixed-script window.
+// Only separate a suffix when a nearby field counts up or down by one.
+// Both measurement and drawing still shape the exact same byte strings.
+static size_t NumericFieldBreak(std::string_view text) noexcept {
+	size_t colon = text.find(':', 1);
+	while (colon != std::string_view::npos && text[colon - 1] != '"')
+		colon = text.find(':', colon + 1);
+	if (colon == std::string_view::npos) return 0;
+
+	constexpr size_t context = fieldContext;
+	bool hasDigits = false;
+	for (size_t i = 0; i < text.size();) {
+		if (!IsADigit(text[i])) {
+			++i;
+			continue;
+		}
+		hasDigits = true;
+		const size_t start = i;
+		do {
+			++i;
+		} while (i < text.size() && IsADigit(text[i]));
+		// Require a complete run, never a digit carrying a mark or keycap.
+		if (i == text.size() || !FieldDelimiter(text[i]))
+			continue;
+		// At the start of the next window only the suffix remains.
+		// Check its right context instead of blindly splitting any two
+		// leading digits in otherwise unrelated data.
+		const bool suffix = i == 2 && !start;
+		if (!suffix && (i - start < 3 || i < context + 2))
+			continue;
+		const size_t key = suffix ? i : i - 2 - context;
+		const size_t match = FindFieldKey(text, key, i + 2);
+		if (match == std::string_view::npos || match - key < minimumFieldPeriod)
+			continue;
+		const size_t next = suffix ? match - 2 : match + context;
+		if (next + 2 >= text.size() || text[next + 2] != text[i] ||
+			!IsADigit(text[next]) || !IsADigit(text[next + 1]))
+			continue;
+		const int delta = 10 * (text[next] - text[i - 2]) + text[next + 1] - text[i - 1];
+		// Only opening a new split needs the density check. Closing a
+		// leading pair cannot introduce further splits in a dense row.
+		if ((delta == 1 || delta == -1) && (suffix || SparseFields(text, i, next + 2, false)))
+			return suffix ? i : i - 2;
+	}
+	// Avoid a second scan of mixed records containing only names or prose.
+	return hasDigits ? RepeatedFieldBreak(text) : 0;
+}
+
+// GB9b applies before ordinary spaces and regional indicators too.
+static bool EndsWithPrepend(std::string_view prefix) noexcept {
+	if (prefix.empty() || UTF8IsAscii(prefix.back())) return false;
+#ifdef _WIN32
+	return u_getIntPropertyValue(LastCharacter(prefix).character, UCHAR_GRAPHEME_CLUSTER_BREAK) == U_GCB_PREPEND;
+#else
+	return prefix.size() >= 2 && static_cast<unsigned char>(prefix[prefix.size()-2]) == 0xD8 &&
+		static_cast<unsigned char>(prefix.back()) >= 0x80 && static_cast<unsigned char>(prefix.back()) <= 0x85;
+#endif
 }
 
 // Need to break text into segments near end but taking into account the
@@ -1614,18 +1782,118 @@ bool Scintilla::Internal::DiscardLastCombinedCharacter(std::string_view &text) n
 //   4) Break after whole character, this may break combining characters
 
 size_t Scintilla::Internal::SafeSegmentUtf8(std::string_view text) noexcept {
-	for (auto it = text.end() - 1; it != text.begin(); --it) {
-		if (IsBreakSpace(*it)) return it - text.begin();
+	if (text.size() < 2) return text.size();
+	// Short subdivisions can otherwise scan the same lookahead many times.
+	// Adding 95 sets bit 7 for ASCII bytes above space without carrying
+	// between lanes. Non-ASCII bytes already have that bit set.
+	constexpr uint64_t high = 0x8080808080808080ULL;
+	size_t scanEnd = text.size();
+	uint64_t byteMask = 0;
+	while (scanEnd > sizeof(uint64_t)) {
+		uint64_t word;
+		std::memcpy(&word, text.data() + scanEnd - sizeof(word), sizeof(word));
+		if (((word | ((word & ~high) + 0x5F5F5F5F5F5F5F5FULL)) & high) != high)
+			break;
+		byteMask |= word;
+		scanEnd -= sizeof(word);
 	}
+	while (scanEnd > 1) {
+		--scanEnd;
+		if (IsBreakSpace(text[scanEnd]) && (text[scanEnd] != ' ' || !EndsWithPrepend(text.substr(0, scanEnd))))
+			return scanEnd;
+		byteMask |= static_cast<unsigned char>(text[scanEnd]);
+	}
+	if ((byteMask | static_cast<unsigned char>(text.front())) & high) {
+		if (const size_t split = NumericFieldBreak(text)) return split;
+	}
+	const size_t inputLength = text.size();
 	DiscardEndFragment(text);
-	if (DiscardLastCombinedCharacter(text)) return text.length();
-	auto it = text.end() - 1;
-	const bool punctuation = IsPunctuation(*it);
-	do {
-		--it;
-		if (punctuation != IsPunctuation(*it)) return it - text.begin() + 1;
-	} while (it != text.begin());
-	return text.length() - 1;
+	if (text.size() < 2) return text.empty() ? inputLength : text.size();
+	// Both painting and local hit testing shape each window independently.
+	// Keep a joined sequence and paired regional indicators in one window
+	// when possible, without scanning beyond this bounded lookahead.
+	auto prefix = text;
+	if (DiscardLastCombinedCharacter(prefix)) {
+		// Hangul composition (GB6-8) and Indic conjuncts can cross a
+		// boundary between two bases. Only inspect possible lead bytes.
+		const auto joined = [&]() noexcept {
+			if (prefix.ends_with("\xE2\x80\x8D")) return true; // ZWJ
+			const auto lead = static_cast<unsigned char>(text[prefix.size()]);
+			if (EndsWithPrepend(prefix)) return true;
+			if ((lead == 0xE0 || lead == 0xE1 || lead == 0xEA || lead == 0xF0) && !UTF8IsAscii(prefix.back())) {
+				// A combining mark may follow the virama. Scan back
+				// only through marks in this bounded measurement window.
+				auto before = prefix;
+				while (!before.empty()) {
+					const auto previous = LastCharacter(before);
+					switch (previous.character) {
+					case 0x1039: case 0x17D2: case 0x1B44: // Myanmar, Khmer, Balinese
+					case 0x1A60: case 0x1BAB: case 0xA9C0: case 0xAAF6:
+					case 0x10A3F: case 0x11133: case 0x113D0: case 0x1193E:
+					case 0x11A47: case 0x11A99: case 0x11F42:
+					case 0x0D4E: // Malayalam dot reph (Prepend)
+					case 0x094D: case 0x09CD: case 0x0A4D: case 0x0ACD:
+					case 0x0B4D: case 0x0BCD: case 0x0C4D: case 0x0CCD: case 0x0D4D:
+						return true;
+					}
+					// Extend marks need not be in the same block as the
+					// consonants, e.g. an acute accent after a virama.
+					const auto category = CategoriseCharacter(previous.character);
+					if (previous.character != 0x200D && category != ccMn && category != ccMc && category != ccMe)
+						break;
+					before.remove_suffix(previous.widthBytes);
+				}
+				if (lead == 0xE0) return false;
+			}
+			if (lead != 0xE1 && lead != 0xEA && (lead < 0xEB || lead > 0xED))
+				return false;
+			const auto right = UnicodeFromUTF8(text.substr(prefix.size()));
+			const auto left = LastCharacter(prefix).character;
+			const auto l = [](int c) { return (c >= 0x1100 && c <= 0x115F) || (c >= 0xA960 && c <= 0xA97C); };
+			const auto v = [](int c) { return (c >= 0x1160 && c <= 0x11A7) || (c >= 0xD7B0 && c <= 0xD7C6); };
+			const auto t = [](int c) { return (c >= 0x11A8 && c <= 0x11FF) || (c >= 0xD7CB && c <= 0xD7FB); };
+			const auto syllable = [](int c) { return c >= 0xAC00 && c <= 0xD7A3; };
+			return (l(left) && (l(right) || v(right) || syllable(right))) ||
+				((v(left) || (syllable(left) && (left - 0xAC00) % 28 == 0)) && v(right)) ||
+				((v(left) || t(left) || syllable(left)) && t(right));
+		};
+		while (joined()) {
+			if (!DiscardLastCombinedCharacter(prefix)) {
+#ifdef _WIN32
+				// The conservative joiner checks can run past every
+				// real break (for example, Latin letters followed by
+				// ZWJ). Keep the final base with its unseen continuation.
+				const auto edge = ::WinUIEditor::GraphemeAt({text, {}}, static_cast<int32_t>(text.size()), -1);
+				if (edge.start > 0) return static_cast<size_t>(edge.start);
+#endif
+				return text.size();
+			}
+		}
+		const auto regionalIndicator = [](int ch) noexcept {
+			return ch >= 0x1F1E6 && ch <= 0x1F1FF;
+		};
+		if (static_cast<unsigned char>(text[prefix.size()]) == 0xF0 &&
+			regionalIndicator(UnicodeFromUTF8(text.substr(prefix.size())))) {
+			constexpr size_t bytes = 4;
+			size_t preceding = 0;
+			for (size_t end = prefix.size(); end >= bytes &&
+				regionalIndicator(UnicodeFromUTF8(prefix.substr(end - bytes, bytes))); end -= bytes)
+				++preceding;
+			if (preceding & 1) {
+				prefix.remove_suffix(bytes);
+				// Recheck the new boundary before the pair, not just
+				// the original boundary between its two indicators.
+				while (EndsWithPrepend(prefix))
+					prefix.remove_suffix(LastCharacter(prefix).widthBytes);
+				if (prefix.empty()) return text.size();
+			}
+		}
+		return prefix.size();
+	}
+	// No earlier base remains. DiscardEndFragment already removed
+	// any partial scalar. Backing off one more scalar here can split
+	// the only complete cluster in the window.
+	return text.size();
 }
 
 size_t Document::SafeSegment(std::string_view text) const noexcept {

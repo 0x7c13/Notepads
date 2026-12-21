@@ -23,6 +23,7 @@ struct IDWriteTextLayout;
 namespace Scintilla::Internal {
 
 struct ParagraphGlyphRun;
+struct ParagraphRunCache;
 
 enum class ParagraphWrap { None, Word, Character };
 
@@ -60,7 +61,8 @@ class DirectWriteParagraph final : public IParagraphLayout {
 public:
 	DirectWriteParagraph(IDWriteFactory *factory, std::string_view text,
 		IDWriteTextFormat *defaultFormat, std::span<const ParagraphFontRun> fonts,
-		std::span<const ParagraphRepresentation> representations, ParagraphOptions options);
+		std::span<const ParagraphRepresentation> representations, ParagraphOptions options,
+		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr);
 	~DirectWriteParagraph() override;
 	DirectWriteParagraph(const DirectWriteParagraph &) = delete;
 	DirectWriteParagraph &operator=(const DirectWriteParagraph &) = delete;

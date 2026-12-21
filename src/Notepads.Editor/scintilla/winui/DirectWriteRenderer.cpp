@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <new>
 #include <utility>
@@ -79,6 +80,7 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 		ComPtr<IDWriteFontFace> face;
 		ComPtr<IDWritePaintReader> reader;
 		bool outlineOnly = false;
+		double horizontalExtentEm = 0;
 	};
 
 	std::atomic<ULONG> references{1};
@@ -94,6 +96,7 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 	BOOL disableSnapping;
 	bool colourEnabled;
 	bool checkBounds;
+	bool denseRuns;
 	bool filterRow;
 	DWRITE_TEXT_RANGE row;
 	D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION bitmapSnap;
@@ -248,6 +251,16 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 			constexpr unsigned paintFormats = outlineFormats | DWRITE_GLYPH_IMAGE_FORMATS_COLR |
 				DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE;
 			bounds.outlineOnly = (formats & outlineFormats) && !(formats & ~outlineFormats);
+			if (denseRuns && bounds.outlineOnly && face->GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE) {
+				ComPtr<IDWriteFontFace5> face5;
+				if (SUCCEEDED(face->QueryInterface(IID_PPV_ARGS(&face5))) && !face5->HasVariations()) {
+					DWRITE_FONT_METRICS1 metrics{};
+					face5->GetMetrics(&metrics);
+					if (metrics.designUnitsPerEm && metrics.glyphBoxRight > metrics.glyphBoxLeft)
+						bounds.horizontalExtentEm = std::max(std::abs(static_cast<int>(metrics.glyphBoxLeft)),
+							std::abs(static_cast<int>(metrics.glyphBoxRight))) / static_cast<double>(metrics.designUnitsPerEm);
+				}
+			}
 			// An outline's black box does not bound bitmap/SVG or COLRv1 paint.
 			// Only use the paint reader when it describes the representation the
 			// system renderer will choose, and simulated outlines cannot alter it.
@@ -269,6 +282,23 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 		if (!checkBounds || run.isSideways) return true;
 		auto &bounds = BoundsForFont(run.fontFace);
 		if (bounds.outlineOnly) {
+			if (bounds.horizontalExtentEm && run.glyphAdvances && run.glyphCount <= 128 &&
+				measuringMode == DWRITE_MEASURING_MODE_NATURAL) {
+				// Bound every possible pen origin in either direction, including
+				// negative advances and placement offsets. The font-wide black
+				// box covers ink outside those origins. Keep the exact D2D check
+				// near the clip, with slack for float accumulation and snapping.
+				double distance = 0;
+				for (UINT32 i = 0; i < run.glyphCount; ++i) {
+					distance += std::abs(run.glyphAdvances[i]);
+					if (run.glyphOffsets) distance += std::abs(run.glyphOffsets[i].advanceOffset);
+				}
+				const double x = static_cast<double>(origin.x) + transform.dx;
+				const double radius = distance + bounds.horizontalExtentEm * run.fontEmSize;
+				const double slack = 2.0 / pixelsPerDip + (std::abs(origin.x) + std::abs(transform.dx) + radius) *
+					(2 * run.glyphCount + 8) * std::numeric_limits<float>::epsilon();
+				if (x + radius + slack < worldClip.left || x - radius - slack > worldClip.right) return false;
+			}
 			D2D1_RECT_F box{};
 			// This API includes the target's transform/DPI. Compare with the
 			// translated clip, never with the caller's untransformed rectangle.
@@ -387,7 +417,7 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 public:
 	ClippedTextRenderer(IDWriteFactory4 *factory_, ID2D1DeviceContext4 *target_, ID2D1DeviceContext7 *modern,
 		ID2D1Brush *brush, D2D1_MATRIX_3X2_F matrix, D2D1_RECT_F clip, float dpi,
-		D2D1_DRAW_TEXT_OPTIONS options, const DWRITE_TEXT_RANGE *row_, std::span<const ParagraphBrushRun> foreground_) noexcept :
+		D2D1_DRAW_TEXT_OPTIONS options, const DWRITE_TEXT_RANGE *row_, std::span<const ParagraphBrushRun> foreground_, bool denseRuns_) noexcept :
 		factory(factory_), target(target_), modernTarget(modern), defaultBrush(brush),
 		transform{matrix._11, matrix._12, matrix._21, matrix._22, matrix._31, matrix._32},
 		deviceTransform{matrix._11 * dpi / 96, matrix._12 * dpi / 96, matrix._21 * dpi / 96,
@@ -396,7 +426,7 @@ public:
 			clip.right + matrix._31 + 96 / dpi, clip.bottom + matrix._32 + 96 / dpi},
 		pixelsPerDip(dpi / 96), disableSnapping((options & D2D1_DRAW_TEXT_OPTIONS_NO_SNAP) != 0),
 		colourEnabled((options & D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) != 0),
-		checkBounds(Translation(matrix)), filterRow(row_ != nullptr), row(row_ ? *row_ : DWRITE_TEXT_RANGE{}),
+		checkBounds(Translation(matrix)), denseRuns(denseRuns_), filterRow(row_ != nullptr), row(row_ ? *row_ : DWRITE_TEXT_RANGE{}),
 		bitmapSnap((options & D2D1_DRAW_TEXT_OPTIONS_DISABLE_COLOR_BITMAP_SNAPPING) ?
 			D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DISABLE : D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT), foreground(foreground_) {
 		// One device pixel of outward slack covers antialiasing and aliased
@@ -533,7 +563,7 @@ HRESULT DrawParagraph(IDWriteFactory *factory, ID2D1RenderTarget *target, IDWrit
 
 		ComPtr<ClippedTextRenderer> renderer;
 		renderer.Attach(new ClippedTextRenderer(placement.Get(), context.Get(), modern.Get(), brush,
-			transform, clip, dpiX, options, row, foreground));
+			transform, clip, dpiX, options, row, foreground, !layout && runs.size() >= 1024));
 		float paintBaseline = origin.y + baseline;
 		if (!layout && !(options & D2D1_DRAW_TEXT_OPTIONS_NO_SNAP))
 			paintBaseline = SnapBaseline(paintBaseline, transform, dpiX / 96);

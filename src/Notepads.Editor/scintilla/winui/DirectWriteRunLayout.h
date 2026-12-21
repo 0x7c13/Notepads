@@ -15,6 +15,7 @@
 namespace Scintilla::Internal {
 
 struct ParagraphOptions;
+struct ParagraphRunCache;
 
 struct ParagraphFormatRange {
 	UINT32 start;
@@ -57,8 +58,11 @@ public:
 	// Allocation/COM errors remain failures, not requests for another allocation.
 	[[nodiscard]] static HRESULT TryCreate(IDWriteFactory *factory, std::wstring_view text,
 		IDWriteTextFormat *format, std::span<const ParagraphFormatRange> formats,
-		const ParagraphOptions &options, std::unique_ptr<DirectWriteRunLayout> &result);
+		const ParagraphOptions &options, std::unique_ptr<DirectWriteRunLayout> &result,
+		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr);
 	[[nodiscard]] float Width() const noexcept;
+	// UTF-16 prefix covered by the previous font map (zero on a cold layout).
+	[[nodiscard]] UINT32 ReusedLength() const noexcept;
 	[[nodiscard]] UINT32 TrailingWhitespace() const noexcept;
 	[[nodiscard]] std::span<const ParagraphGlyphRun> GlyphRuns() const noexcept;
 	// Navigation reads the same immutable coordinates as caret/hit testing;

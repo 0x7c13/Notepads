@@ -334,15 +334,12 @@ namespace Scintilla::Internal {
 		RefreshStyleData();
 		AutoSurface surface(this);
 		if (!surface) winrt::throw_hresult(E_FAIL);
-		struct RestoreWidth {
-			EditView &view;
-			int width;
-			~RestoreWidth() { view.lineWidthMaxSeen = width; }
-		} restore{view, view.lineWidthMaxSeen};
-		// A fresh layout exercises the exact synchronous path rather than
-		// querying whole-line DirectWrite caret-hit-test coordinates.
+		// A new LineLayout alone would still consult and populate the
+		// live view's retained caret widths and paragraph plans.
+		EditView independent;
+		independent.posCache->SetSize(0);
 		LineLayout reference(line, static_cast<int>(pdoc->LineStart(line + 1) - pdoc->LineStart(line)));
-		view.LayoutLine(*this, surface, vs, &reference, wrapWidth);
+		independent.LayoutLine(*this, surface, vs, &reference, wrapWidth);
 		const auto width = reference.paragraph ? reference.paragraph->WidthIncludingPadding() :
 			reference.GetPosition(reference.numCharsInLine);
 		return static_cast<uint32_t>(std::ceil(std::clamp(width, 0.0, static_cast<double>(INT_MAX))));

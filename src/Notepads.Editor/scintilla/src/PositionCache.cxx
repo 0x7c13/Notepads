@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <limits>
 
@@ -59,6 +60,9 @@
 #include "DBCS.h"
 #include "Selection.h"
 #include "PositionCache.h"
+#ifdef _WIN32
+#include "../../WinUIEditor/RegexText.h"
+#endif
 #include "ParagraphLayout.h"
 #include "../winui/NativeUiTrace.h"
 
@@ -165,7 +169,7 @@ void LineLayout::Resize(int maxLineLength_) {
 		maxLineLength_ = std::max(maxLineLength_, maxLineLength);
 		NOTEPADS_EDITOR_TRACE(storageTrace, LayoutStorageAllocate);
 		ClearScreenLayouts();
-		paintSegments = {};
+		ClearPaintCaches();
 		leadingLayout.reset();
 		const size_t lineAllocation = maxLineLength_ + 1;
 		chars = std::make_unique<char[]>(lineAllocation);
@@ -193,7 +197,7 @@ void LineLayout::InstallStorage(BackgroundLineGeometry &geometry) {
 		throw std::invalid_argument("Incomplete background line storage");
 	const auto capacity = geometry.capacity;
 	ClearScreenLayouts();
-	paintSegments = {};
+	ClearPaintCaches();
 	bidiData.reset();
 	ClearParagraph();
 	chars.swap(geometry.chars);
@@ -218,11 +222,11 @@ void LineLayout::ReSet(Sci::Line lineNumber_, Sci::Position maxLineLength_) {
 	Invalidate(ValidLevel::invalid);
 }
 
-void LineLayout::EnsureBidiData(bool plainASCII) const {
+void LineLayout::EnsureBidiData(bool plainLtr) const {
 	if (!bidiData) {
 		auto data = std::make_unique<BidiData>();
-		data->plainASCII = plainASCII;
-		if (!plainASCII) data->Resize(maxLineLength);
+		data->plainLtr = plainLtr;
+		if (!plainLtr) data->Resize(maxLineLength);
 		bidiData = std::move(data);
 	}
 }
@@ -230,7 +234,7 @@ void LineLayout::EnsureBidiData(bool plainASCII) const {
 void LineLayout::ClearPositions() {
 	NOTEPADS_EDITOR_TRACE(clearTrace, PositionStorageClear);
 	ClearScreenLayouts();
-	paintSegments = {};
+	ClearPaintCaches();
 	leadingLayout.reset();
 	bidiData.reset();
 	if (!storageDeferred) Clear(maxLineLength + 2);
@@ -259,7 +263,7 @@ void LineLayout::Invalidate(ValidLevel validity_) noexcept {
 		validity = validity_;
 	if (validity_ < ValidLevel::lines && !checkParagraph) {
 		ClearScreenLayouts();
-		paintSegments = {};
+		ClearPaintCaches();
 		ClearParagraph();
 	}
 }
@@ -484,6 +488,59 @@ void LineLayout::WrapLine(const Document *pdoc, Sci::Position posLineStart, Wrap
 		return pdoc->NextPosition(i + posLineStart, moveDir) - posLineStart;
 	};
 	lines = 0;
+#ifdef _WIN32
+	// Keep one lazy iterator per physical line. A worker can wrap a different
+	// line concurrently, and ordinary ASCII needs no ICU allocation.
+	std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> graphemes(nullptr, ubrk_close);
+	UErrorCode status = U_ZERO_ERROR;
+	const auto clusterBreak = [&](Sci::Position start, Sci::Position candidate) {
+		if (candidate <= start || candidate >= numCharsInLine || U_FAILURE(status)) return candidate;
+		if (UTF8IsAscii(chars[candidate - 1]) && UTF8IsAscii(chars[candidate])) {
+			if (chars[candidate - 1] == '\r' && chars[candidate] == '\n')
+				return candidate - 1 > start ? candidate - 1 : candidate + 1;
+			return candidate;
+		}
+		// Two ordinary bases always break. Avoid setting up a break
+		// iterator on every row of e.g. plain CJK or space-separated prose.
+		const auto boundaryClass = [&](Sci::Position at) {
+			const auto ch = UnicodeFromUTF8({chars.get() + at, static_cast<size_t>(numCharsInLine - at)});
+			return u_getIntPropertyValue(ch, UCHAR_GRAPHEME_CLUSTER_BREAK);
+		};
+		const auto left = CharacterBoundary(candidate, -1);
+		const auto beforeClass = boundaryClass(left);
+		const auto afterClass = boundaryClass(candidate);
+		if (beforeClass == U_GCB_OTHER && afterClass == U_GCB_OTHER) return candidate;
+		if (beforeClass == U_GCB_REGIONAL_INDICATOR && afterClass == U_GCB_REGIONAL_INDICATOR) {
+			// Count only the indicators on this row. With just one, ICU
+			// also handles a preceding Prepend or an oversized first flag.
+			auto first = left;
+			// All regional indicators share the first three UTF-8 bytes.
+			while (first - start >= 4 && std::memcmp(chars.get() + first - 4, chars.get() + left, 3) == 0) {
+				const auto trail = static_cast<unsigned char>(chars[first - 1]);
+				if (trail < 0xA6 || trail > 0xBF) break;
+				first -= 4;
+			}
+			if (first < left) return (candidate - first) % 8 ? left : candidate;
+		}
+		if (!graphemes) graphemes.reset(ubrk_open(UBRK_CHARACTER, "root", nullptr, 0, &status));
+		if (!graphemes || U_FAILURE(status)) return candidate;
+
+		// Each row starts at a known boundary. Slicing there keeps regional
+		// indicator lookbehind linear even for very long runs of flags.
+		UText text = UTEXT_INITIALIZER;
+		utext_openUTF8(&text, chars.get() + start, numCharsInLine - start, &status);
+		if (U_SUCCESS(status)) ubrk_setUText(graphemes.get(), &text, &status);
+		utext_close(&text);
+		if (U_FAILURE(status) || ubrk_isBoundary(graphemes.get(), static_cast<int32_t>(candidate - start)))
+			return candidate;
+		// isBoundary leaves the iterator at the following boundary. A single
+		// oversized cluster owns its row and must still make forward progress.
+		const auto after = ubrk_current(graphemes.get());
+		const auto before = ubrk_previous(graphemes.get());
+		if (before < 0 || after <= before || after > numCharsInLine - start) return candidate;
+		return start + (before ? before : after);
+	};
+#endif
 	// Calculate line start positions based upon width.
 	Sci::Position lastLineStart = 0;
 	XYPOSITION startOffset = wrapWidth;
@@ -531,6 +588,11 @@ void LineLayout::WrapLine(const Document *pdoc, Sci::Position posLineStart, Wrap
 					lastGoodBreak = CharacterBoundary(lastGoodBreak, 1);
 				}
 			}
+#ifdef _WIN32
+			if (pdoc->dbcsCodePage == CpUtf8)
+				lastGoodBreak = clusterBreak(lastLineStart, lastGoodBreak);
+#endif
+			if (lastGoodBreak >= numCharsInLine) break;
 			AddLineStart(lastGoodBreak);
 			lastLineStart = lastGoodBreak;
 			startOffset = GetPosition(lastLineStart);
@@ -575,25 +637,42 @@ XWidth LineLayout::CalculatePositions(Sci::Line line, const TabStopProvider &tsp
 	// Preserve the segment-measurement contract: hidden tabs, or tabs whose
 	// representation was cleared, keep their measured width instead of expanding.
 	const bool expandTabs = hasTabRepresentation && vstyle.tabDrawMode != TabDrawMode::ControlChar;
-	XYPOSITION widthAccurate = 0.0;
-	// Calculate accurate width of whole line
-	for (int i = 0; i < numCharsInLine; i++) {
-		const XWidth widthChar = GetValue(i);
-		widthAccurate += widthChar;
-		if (chars[i] == '\t' && expandTabs && vstyle.styles[styles[i]].visible) {
-			widthAccurate = tsp.NextTabstopPos(line, widthAccurate, vstyle.tabWidth);
+	XYPOSITION xPosition = 0;
+	// Wrapped or styled lines may still have no tabs. Only scan long
+	// lines here, and never rescan runs already classified as plain.
+	if (!expandTabs || (numCharsInLine >= 64 * 1024 && !std::memchr(chars.get(), '\t', numCharsInLine))) {
+		// A plain run needs only the advances. Keep both sums in byte order
+		// without fetching text and testing for tabs on every iteration.
+		XYPOSITION width = 0;
+		for (int i = 0; i < numCharsInLine; ++i)
+			width += GetValue(i);
+		SetWidthMean(width / (numCharsInLine ? numCharsInLine : 1));
+		for (int i = 0; i < numCharsInLine; ++i) {
+			const XWidth widthChar = GetValue(i);
+			SetPosition(i, xPosition);
+			xPosition += widthChar;
 		}
-	}
-	SetWidthMean(widthAccurate / (numCharsInLine ? numCharsInLine : 1));
+	} else {
+		const int length = numCharsInLine;
+		XYPOSITION widthAccurate = 0.0;
+		// Calculate accurate width of whole line
+		for (int i = 0; i < length; i++) {
+			const XWidth widthChar = GetValue(i);
+			widthAccurate += widthChar;
+			if (chars[i] == '\t' && vstyle.styles[styles[i]].visible) {
+				widthAccurate = tsp.NextTabstopPos(line, widthAccurate, vstyle.tabWidth);
+			}
+		}
+		SetWidthMean(widthAccurate / (numCharsInLine ? numCharsInLine : 1));
 
-	// Accumulate absolute positions from widths and expand tabs
-	XYPOSITION xPosition = 0.0;
-	for (int i = 0; i < numCharsInLine; i++) {
-		const XWidth widthChar = GetValue(i);
-		SetPosition(i, xPosition);
-		xPosition += widthChar;
-		if (chars[i] == '\t' && expandTabs && vstyle.styles[styles[i]].visible) {
-			xPosition = tsp.NextTabstopPos(line, xPosition, vstyle.tabWidth);
+		// Accumulate absolute positions from widths and expand tabs
+		for (int i = 0; i < length; i++) {
+			const XWidth widthChar = GetValue(i);
+			SetPosition(i, xPosition);
+			xPosition += widthChar;
+			if (chars[i] == '\t' && vstyle.styles[styles[i]].visible) {
+				xPosition = tsp.NextTabstopPos(line, xPosition, vstyle.tabWidth);
+			}
 		}
 	}
 	SetPosition(numCharsInLine, xPosition);
@@ -647,7 +726,7 @@ size_t ScreenLine::Length() const {
 }
 
 size_t ScreenLine::RepresentationCount() const {
-	if (ll->bidiData->plainASCII) return 0;
+	if (ll->bidiData->plainLtr) return 0;
 	return std::count_if(&ll->bidiData->widthReprs[start],
 		&ll->bidiData->widthReprs[start + len],
 		[](XYPOSITION w) noexcept { return w > 0.0f; });
@@ -674,7 +753,7 @@ const Font *ScreenLine::FontOfPosition(size_t position) const {
 }
 
 XYPOSITION ScreenLine::RepresentationWidth(size_t position) const {
-	if (ll->bidiData->plainASCII) return 0;
+	if (ll->bidiData->plainLtr) return 0;
 	return ll->bidiData->widthReprs[start + position];
 }
 
@@ -1265,6 +1344,22 @@ void BreakFinder::Insert(Sci::Position val) {
 	}
 }
 
+#ifdef _WIN32
+// A selection endpoint may be an arbitrary byte offset. Only bypass the
+// break iterator for two complete ordinary bases (e.g. adjacent Han text).
+static bool OrdinaryBoundary(std::string_view text, size_t at) noexcept {
+	if (!at || at >= text.size() || UTF8IsTrailByte(text[at])) return false;
+	size_t left = at - 1;
+	while (left && at - left < 4 && UTF8IsTrailByte(text[left])) --left;
+	const auto before = text.substr(left, at - left);
+	const auto after = text.substr(at);
+	if (UTF8Classify(before) != static_cast<int>(before.size()) || (UTF8Classify(after) & UTF8MaskInvalid))
+		return false;
+	return u_getIntPropertyValue(UnicodeFromUTF8(before), UCHAR_GRAPHEME_CLUSTER_BREAK) == U_GCB_OTHER &&
+		u_getIntPropertyValue(UnicodeFromUTF8(after), UCHAR_GRAPHEME_CLUSTER_BREAK) == U_GCB_OTHER;
+}
+#endif
+
 BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRange lineRange_, Sci::Position posLineStart,
 	XYPOSITION xStart, BreakFor breakFor, const Document *pdoc_, const SpecialRepresentations *preprs_, const ViewStyle *pvsDraw,
 	std::optional<Interval> paintClip) :
@@ -1282,7 +1377,7 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 	// display line at a time and have different subdivision boundaries.
 	const bool indexPaint = paintClip && ll->widthLine == LineLayout::wrapWidthInfinite &&
 		lineRange.First() == 0 && lineRange.Last() == ll->numCharsBeforeEOL &&
-		lineRange.Last() >= 2000;
+		lineRange.Last() >= minimumIndexedLength;
 	if (!indexPaint) {
 		if (xStart > 0.0f)
 			nextBreak = ll->FindBefore(xStart, Range(lineRange));
@@ -1296,8 +1391,36 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 		for (size_t r=0; r<psel->Count(); r++) {
 			const SelectionSegment portion = psel->Range(r).Intersect(segmentLine);
 			if (!portion.Empty()) {
-				Insert(portion.start.Position() - posLineStart);
-				Insert(portion.end.Position() - posLineStart);
+				// Isolate the whole grapheme around a partial selection so
+				// neither neighbouring run inherits its foreground colour.
+				const auto insertBoundary = [&](Sci::Position position, [[maybe_unused]] size_t slot) {
+					const auto at = position - posLineStart;
+#ifdef _WIN32
+					if (breakFor == BreakFor::ForegroundAndSelection && !ll->paragraph &&
+						encodingFamily == EncodingFamily::unicode && at > lineRange.First() && at < lineRange.Last() &&
+						(static_cast<unsigned char>(ll->chars[at]) >= 0x80 ||
+						 static_cast<unsigned char>(ll->chars[at - 1]) >= 0x80)) {
+						auto &edges = ll->selectionBoundaries[slot];
+						// Distinct selections inside the same large grapheme
+						// share both boundaries. Its endpoints are clean breaks.
+						if (edges.at != at && !(edges.start < at && at < edges.end)) {
+							const std::string_view text(ll->chars.get(), static_cast<size_t>(ll->numCharsBeforeEOL));
+							const auto bounds = OrdinaryBoundary(text, static_cast<size_t>(at)) ?
+								::WinUIEditor::GraphemeEdges{} :
+								::WinUIEditor::GraphemeAt({ text, {} }, static_cast<int32_t>(at), 0, &ll->regionalRun);
+							edges = {static_cast<int>(at), bounds.start, bounds.end};
+						}
+						if (edges.start >= lineRange.First() && edges.end <= lineRange.Last()) {
+							Insert(edges.start);
+							Insert(edges.end);
+							return;
+						}
+					}
+#endif
+					Insert(at);
+				};
+				insertBoundary(portion.start.Position(), 0);
+				insertBoundary(portion.end.Position(), 1);
 			}
 		}
 		// On the curses platform, the terminal is drawing its own caret, so add breaks around the
@@ -1336,13 +1459,21 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 
 BreakFinder::~BreakFinder() noexcept = default;
 
-void BreakFinder::UsePaintSegments(Interval clip) {
+std::span<const TextSegment> BreakFinder::CachedPaintSegments(const LineLayout *layout, std::span<const int> breaks) noexcept {
+	auto &cache = layout->paintSegments;
+	for (auto &entry : cache) {
+		if (entry && entry->braceOffsets == layout->paintBraceOffsets && entry->braceStyle == layout->paintBraceStyle &&
+			std::equal(entry->breaks.begin(), entry->breaks.end(), breaks.begin(), breaks.end())) {
+			if (&entry != &cache[0]) std::swap(cache[0], entry);
+			return cache[0]->segments;
+		}
+	}
+	return {};
+}
+
+std::span<const TextSegment> BreakFinder::PaintSegments() {
 	auto &cache = ll->paintSegments;
-	if (cache[1] && cache[1]->breaks == selAndEdge && cache[1]->braceOffsets == ll->paintBraceOffsets &&
-		cache[1]->braceStyle == ll->paintBraceStyle)
-		std::swap(cache[0], cache[1]);
-	if (!cache[0] || cache[0]->breaks != selAndEdge || cache[0]->braceOffsets != ll->paintBraceOffsets ||
-		cache[0]->braceStyle != ll->paintBraceStyle) {
+	if (CachedPaintSegments(ll, selAndEdge).empty()) {
 		NOTEPADS_EDITOR_TRACE(indexTrace, PaintIndex);
 		auto candidate = std::make_unique<LineLayout::PaintSegmentCache>();
 		candidate->breaks = selAndEdge;
@@ -1353,7 +1484,33 @@ void BreakFinder::UsePaintSegments(Interval clip) {
 		cache[1] = std::move(cache[0]);
 		cache[0] = std::move(candidate);
 	}
-	const std::span<const TextSegment> segments(cache[0]->segments);
+	return cache[0]->segments;
+}
+
+TextSegment BreakFinder::SegmentAt(const LineLayout *layout, int position, const Document *document,
+	const SpecialRepresentations *representations) {
+	const int length = layout->numCharsBeforeEOL;
+	PLATFORM_ASSERT(length >= minimumIndexedLength && position >= 0 && position <= length);
+	// A hit test has no selection breaks. Avoid constructing a vector on
+	// a cache hit. Only a fresh, full-line iterator may rebuild an evicted
+	// index: a paint iterator may already be clipped or exhausted.
+	std::span<const TextSegment> segments;
+	if (layout->edgeColumn <= 0)
+		segments = CachedPaintSegments(layout, {&length, 1});
+	if (segments.empty()) {
+		BreakFinder whole(layout, nullptr, ForwardRange(0, length), 0, 0, BreakFor::Text,
+			document, representations, nullptr);
+		segments = whole.PaintSegments();
+	}
+	// A cluster can have many bytes at the same coordinate.
+	PLATFORM_ASSERT(!segments.empty());
+	const auto after = std::upper_bound(segments.begin(), segments.end(), position,
+		[](int byte, const TextSegment &segment) { return byte < segment.start; });
+	return *std::prev(after);
+}
+
+void BreakFinder::UsePaintSegments(Interval clip) {
+	const auto segments = PaintSegments();
 	const auto first = std::lower_bound(segments.begin(), segments.end(), clip.left,
 		[this](const TextSegment &segment, XYPOSITION x) { return ll->GetPosition(segment.end()) < x; });
 	const auto end = std::upper_bound(first, segments.end(), clip.right,
@@ -1577,7 +1734,153 @@ void PositionCacheEntry::ResetClock() noexcept {
 
 PositionCache::PositionCache() = default;
 
+size_t CaretSegmentCache::RestorePrefix(unsigned char style, std::string_view text, XWidth *widths,
+	std::vector<TextSegment> &segments) const {
+	if (!prefix || style != prefix->style)
+		return 0;
+
+	const DensePrefix &saved = *prefix;
+	const size_t limit = std::min(text.size(), saved.length);
+	size_t matched = 0;
+	while (matched + window <= limit &&
+		std::memcmp(saved.bytes.get() + matched, text.data() + matched, window) == 0)
+		matched += window;
+
+	// Recompute the boundary window: a break depends on the entire lookahead.
+	size_t offset = 0;
+	// A short common prefix must not reserve the entire previous line.
+	if (matched > window && matched + window > saved.length)
+		segments.reserve(saved.segments + 16);
+	for (size_t i = 0; i < saved.segments && offset + window < matched; ++i) {
+		segments.emplace_back(static_cast<int>(offset), saved.breaks[i]);
+		offset += saved.breaks[i];
+	}
+	if (saved.raw) {
+		std::copy_n(saved.raw.get(), offset, widths);
+	} else {
+		for (size_t i = 0; i < offset; ++i)
+			widths[i] = saved.values[saved.codes[i]];
+	}
+	return offset;
+}
+
+void CaretSegmentCache::StorePrefix(unsigned char style, std::string_view text, const XWidth *widths,
+	const std::vector<TextSegment> &segments, size_t restoredBytes) noexcept {
+	if (count) {
+		pages = {};
+		count = 0;
+	}
+	const size_t length = std::min(text.size(), maxBytes);
+	// Retry packing after a style change or a large truncation, not on
+	// each keystroke of an inherently high-entropy line.
+	if (!prefix || prefix->capacity < length ||
+		(prefix->raw && (prefix->style != style || length <= prefix->length / 2))) {
+		prefix.reset();
+		prefix.reset(new (std::nothrow) DensePrefix);
+		if (!prefix) return;
+		const size_t capacity = (length + blockSize - 1) / blockSize * blockSize;
+		prefix->capacity = capacity;
+		prefix->bytes.reset(new (std::nothrow) char[capacity]);
+		prefix->codes.reset(new (std::nothrow) unsigned char[capacity]);
+		if (!prefix->bytes || !prefix->codes) {
+			prefix.reset();
+			return;
+		}
+		restoredBytes = 0;
+	}
+	DensePrefix &saved = *prefix;
+	// Only the unchanged range verified by RestorePrefix may be skipped.
+	if (saved.style != style || restoredBytes > std::min(saved.length, length))
+		restoredBytes = 0;
+	saved.style = style;
+	saved.length = length;
+	std::memcpy(saved.bytes.get() + restoredBytes, text.data() + restoredBytes, length - restoredBytes);
+	// Do not retain or reserve breaks beyond the cached byte prefix.
+	saved.segments = std::min(maxBreaks, segments.size());
+	if (text.size() > length) {
+		const auto stop = std::upper_bound(segments.begin(), segments.begin() + saved.segments, length,
+			[](size_t limit, const TextSegment &segment) { return limit < static_cast<size_t>(segment.end()); });
+		saved.segments = static_cast<size_t>(stop - segments.begin());
+	}
+	for (size_t i = 0; i < saved.segments; ++i)
+		saved.breaks[i] = static_cast<unsigned char>(segments[i].length);
+
+	if (saved.raw) {
+		std::copy(widths + restoredBytes, widths + length, saved.raw.get() + restoredBytes);
+		return;
+	}
+	// A byte predicts a likely slot, never its width. Different clusters
+	// and shaping contexts can assign different advances to the same byte.
+	std::array<unsigned char, 256> hints{};
+	if (!restoredBytes) saved.used = 0;
+	// Bound palette searches on highly variable advances.
+	size_t budget = 4 * length;
+	for (size_t i = restoredBytes; i < length; ++i) {
+		auto &code = hints[static_cast<unsigned char>(text[i])];
+		if (!saved.used || saved.values[code] != widths[i]) {
+			size_t slot = 0;
+			while (budget && slot < saved.used && saved.values[slot] != widths[i]) {
+				--budget;
+				++slot;
+			}
+			if (!budget || slot == saved.values.size()) {
+				// Entries from a deleted tail can exhaust the palette even
+				// when the current line still fits. Retry once from scratch;
+				// a full encode has restoredBytes == 0 and the same work cap.
+				if (restoredBytes && slot == saved.values.size()) {
+					StorePrefix(style, text, widths, segments, 0);
+					return;
+				}
+				// Never round or drop an advance. Bound memory even on fallback.
+				saved.codes.reset();
+				saved.raw.reset(new (std::nothrow) XWidth[saved.capacity]);
+				if (!saved.raw) {
+					prefix.reset();
+					return;
+				}
+				std::copy_n(widths, length, saved.raw.get());
+				return;
+			}
+			if (slot == saved.used)
+				saved.values[saved.used++] = widths[i];
+			code = static_cast<unsigned char>(slot);
+		}
+		saved.codes[i] = code;
+	}
+}
+
+void CaretSegmentCache::Prepare(size_t segments) noexcept {
+	prefix.reset();
+	// Bound each view to at most 8 MiB. Allocation failure leaves the
+	// uncached suffix on the ordinary measurement path.
+	while (count < segments && count < pageSize * maxPages) {
+		auto page = std::unique_ptr<Entry[]>(new (std::nothrow) Entry[pageSize]);
+		if (!page) break;
+		pages[count / pageSize] = std::move(page);
+		count += pageSize;
+	}
+}
+
+bool CaretSegmentCache::Retrieve(size_t index, unsigned char style, std::string_view text, XWidth *widths) const noexcept {
+	if (index >= count || text.empty()) return false;
+	const auto &entry = pages[index / pageSize][index % pageSize];
+	if (entry.length != text.size() || entry.style != style ||
+		std::memcmp(entry.bytes.data(), text.data(), text.size()) != 0) return false;
+	std::copy_n(entry.widths.data(), text.size(), widths);
+	return true;
+}
+
+void CaretSegmentCache::Store(size_t index, unsigned char style, std::string_view text, const XWidth *widths) noexcept {
+	if (index >= count || text.size() > window || text.empty()) return;
+	auto &entry = pages[index / pageSize][index % pageSize];
+	entry.length = static_cast<unsigned char>(text.size());
+	entry.style = style;
+	std::memcpy(entry.bytes.data(), text.data(), text.size());
+	std::copy_n(widths, text.size(), entry.widths.data());
+}
+
 void PositionCache::Clear() noexcept {
+	ClearLongLineCaches();
 	if (!allClear) {
 		for (PositionCacheEntry &pce : pces) {
 			pce.Clear();
@@ -1609,9 +1912,8 @@ void PositionCache::MeasureWidths(Surface *surface, const ViewStyle &vstyle, uns
 		}
 	}
 
-	constexpr size_t maxCachedLength = 30;
 	size_t probe = pces.size();	// Out of bounds
-	if ((!pces.empty()) && (sv.length() < maxCachedLength)) {
+	if ((!pces.empty()) && (sv.length() < longSegmentStart)) {
 		// Only store short strings in the cache so it doesn't churn with
 		// long comments with only a single comment.
 

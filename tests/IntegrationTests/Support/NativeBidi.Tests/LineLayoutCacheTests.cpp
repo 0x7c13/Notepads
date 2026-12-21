@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -603,6 +604,52 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         require(row.CachedScreenLayout(first) == stable, "Indicator-only brace changes retain geometry");
     }
 
+    // Attempt a wrap at every interior scalar, including forced
+    // progress when the entire grapheme is wider than the viewport.
+    {
+        const auto wrapAt = [](const std::string &text, Wrap mode, int limit) {
+            Document source(DocumentOption::Default);
+            source.SetDBCSCodePage(CpUtf8);
+            source.InsertString(0, text);
+            const int count = static_cast<int>(text.size());
+            LineLayout row(0, count);
+            row.numCharsInLine = row.numCharsBeforeEOL = count;
+            std::memcpy(row.chars.get(), text.c_str(), text.size() + 1);
+            std::memset(row.styles.get(), 0, count + 1);
+            row.SetValue(0, 0);
+            int width = 0;
+            for (int i = 0; i < count; ++i) {
+                if (!UTF8IsTrailByte(text[i])) width += 10;
+                row.SetValue(i + 1, static_cast<XWidth>(width));
+            }
+            row.WrapLine(&source, 0, mode, static_cast<XYPOSITION>(limit));
+            std::vector<int> starts;
+            for (int i = 0; i < row.lines; ++i) starts.push_back(row.LineStart(i));
+            return starts;
+        };
+        for (const auto mode : {Wrap::Char, Wrap::Word, Wrap::WhiteSpace}) {
+            for (const std::string glyph : {"👩‍💻", "👩🏽‍💻", "🇨🇳", "a\u0301", "각"}) {
+                const auto scalars = std::count_if(glyph.begin(), glyph.end(), [](char ch) { return !UTF8IsTrailByte(ch); });
+                for (int i = 1; i < scalars; ++i) {
+                    const auto starts = wrapAt("xx" + glyph + "zz", mode, 25 + i * 10);
+                    require(starts.size() > 1 && starts[1] == 2, "Wrap before a joined glyph, not inside it.");
+                }
+                require(wrapAt(glyph, mode, 10) == std::vector<int>{0},
+                    "An oversized grapheme occupies one row without an empty trailing row.");
+            }
+            require(wrapAt("🇨🇳🇫🇷🇨🇳", mode, 35) == std::vector<int>{0, 8, 16},
+                "Repeated flags wrap at complete pairs after each new display row.");
+            const auto spaces = wrapAt("ab \u0301cd", mode, 35);
+            require(spaces.size() > 1 && spaces[1] == 2,
+                "Whitespace breaks cannot separate a combining mark from its space.");
+            require(wrapAt("abcdef", mode, 35) == std::vector<int>{0, 3},
+                "ASCII wrapping retains the original row widths.");
+            for (const std::string mark : {"\u00A8", "\u00B4", "\u02C6"})
+                require(wrapAt("ab" + mark + "c", mode, 25) == std::vector<int>{0, 2},
+                    "An independent spacing symbol must not pull the preceding letter onto its row.");
+        }
+    }
+
     // Independent cumulative-width oracle for the compact 5.6.7 positions.
     // Include coordinates beyond float's exact integer range, tabs and an
     // empty terminal row; callers must never read a synthetic character -1.
@@ -715,6 +762,30 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
             require(row.FindPositionFromX(x, Range(0, length), false) == length,
                 "Hit testing the final edge returns the final byte");
         }
+        // Compare both accumulation loops with non-uniform UTF-8 advances.
+        // A continuation byte can share a position with its leading byte.
+        {
+            constexpr int length = 350001 * 3;
+            LineLayout plain(0, length), scanned(0, length), checked(0, length);
+            for (LineLayout *row : { &plain, &scanned, &checked }) {
+                row->numCharsInLine = row->numCharsBeforeEOL = length;
+                for (int i = 0; i < length; ++i) {
+                    row->chars[i] = "\xE4\xB8\xAD"[i % 3];
+                    row->styles[i] = 0;
+                    row->SetValue(i, i % 3 ? 0.0f : i % 5 ? 12.345f : 14.25f);
+                }
+                // Force the general path with a hidden tab of measured width zero.
+                if (row == &checked) {
+                    row->chars[length - 1] = '\t';
+                    style.styles[0].visible = false;
+                }
+                row->CalculatePositions(0, tabs, style, row != &plain);
+                style.styles[0].visible = true;
+            }
+            for (int i = 0; i <= length; ++i)
+                require(plain.GetPosition(i) == checked.GetPosition(i) && scanned.GetPosition(i) == checked.GetPosition(i),
+                    "Plain, scanned and general layouts have identical positions.");
+        }
         LineLayout italic(0, 1);
         italic.chars[0] = 'x';
         italic.styles[0] = 0;
@@ -747,6 +818,442 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
         style.tabDrawMode = TabDrawMode::ControlChar;
         tab.CalculatePositions(0, tabs, style, true);
         require(tab.GetPosition(1) == 7, "A control-symbol tab keeps its measured width");
+
+        {
+            auto metrics = CreatePositionCache();
+            auto &segments = metrics->caretSegments;
+            std::string key(100, 'q');
+            std::array<XWidth, 100> input{}, output{};
+            for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<XWidth>(i + 1);
+            segments.Prepare(257);
+            segments.Store(256, 2, key, input.data());
+            require(segments.Retrieve(256, 2, key, output.data()) && input == output,
+                "An identical segment recovers every advance across a page boundary.");
+            key[51] = 'z';
+            require(!segments.Retrieve(256, 2, key, output.data()), "Equal endpoints do not imply equal text.");
+            key[51] = 'q';
+            require(!segments.Retrieve(256, 3, key, output.data()) &&
+                !segments.Retrieve(256, 2, key + "q", output.data()) &&
+                !segments.Retrieve(65535, 2, key, output.data()), "Style, length and admission limits are respected.");
+            metrics->ClearLongLineCaches();
+            segments.Store(256, 2, key, input.data());
+            require(!segments.Retrieve(256, 2, key, output.data()), "Hiding the view releases its segment pages.");
+            segments.Prepare(257);
+            segments.Store(256, 2, key, input.data());
+            metrics->Clear();
+            segments.Prepare(257);
+            require(!segments.Retrieve(256, 2, key, output.data()), "Font changes must discard retained advances.");
+
+            // In a dense prefix, the first changed block
+            // invalidates preceding breaks whose lookahead can overlap it.
+            std::string text(30100, '1');
+            std::vector<TextSegment> measured, restored;
+            std::vector<XWidth> advances(text.size()), copy(text.size());
+            // A restore must write every advance it reports. Never let a
+            // previous successful read mask a skipped prefix or partial copy.
+            const auto freshOutput = [&] {
+                std::fill(copy.begin(), copy.end(), -1.0f);
+                return copy.data();
+            };
+            for (int i = 0; i < 30100; ++i) {
+                advances[i] = static_cast<XWidth>(i % 7);
+                if (i % 10 == 0) measured.emplace_back(i, 10);
+            }
+            segments.StorePrefix(2, text, advances.data(), measured);
+            require(!segments.RestorePrefix(3, text, freshOutput(), restored) && restored.empty(),
+                "Dense prefixes must not cross style changes.");
+            require(segments.RestorePrefix(2, std::string_view(text).substr(0, 200), freshOutput(), restored) == 100 &&
+                restored.capacity() < measured.size(), "A partial hit must not reserve the previous line's segment count.");
+            restored.clear();
+            for (const int changed : {0, 99, 100, 199}) {
+                text[changed] = ',';
+                require(!segments.RestorePrefix(2, text, freshOutput(), restored) && restored.empty(),
+                    "An edit in the first two windows leaves no reusable lookahead.");
+                text[changed] = '1';
+            }
+            text[27890] = ',';
+            const auto recovered = segments.RestorePrefix(2, text, freshOutput(), restored);
+            require(recovered == 27700 && restored.size() == 2770 && restored.back().end() == 27700 &&
+                std::equal(advances.begin(), advances.begin() + recovered, copy.begin()),
+                "Retain exact widths and only breaks with fully matched lookahead across pages.");
+            advances[27895] = 123.5f;
+            segments.StorePrefix(2, text, advances.data(), measured, recovered);
+            restored.clear();
+            require(segments.RestorePrefix(2, text, freshOutput(), restored) == 30000 &&
+                std::equal(advances.begin(), advances.begin() + 30000, copy.begin()),
+                "An incremental store must preserve earlier codes and include new advances.");
+            for (int edit = 0; edit < 300; ++edit) {
+                advances[27895] = static_cast<XWidth>(edit) + 0.25f;
+                segments.StorePrefix(2, text, advances.data(), measured, recovered);
+            }
+            restored.clear();
+            require(segments.UsesPackedWidths() &&
+                segments.RestorePrefix(2, text, freshOutput(), restored) == 30000 &&
+                std::equal(advances.begin(), advances.begin() + 30000, copy.begin()),
+                "Retired tail advances must not force an otherwise packable line into raw storage.");
+            // A live tail that genuinely overflows the palette must retain
+            // the packed prefix when retrying with full-precision storage.
+            for (size_t i = recovered; i < advances.size(); ++i)
+                advances[i] = static_cast<XWidth>(i) / 16;
+            segments.StorePrefix(2, text, advances.data(), measured, recovered);
+            restored.clear();
+            require(!segments.UsesPackedWidths() &&
+                segments.RestorePrefix(2, text, freshOutput(), restored) == 30000 &&
+                std::equal(advances.begin(), advances.begin() + 30000, copy.begin()),
+                "Incremental palette overflow must preserve every cached advance.");
+            segments.StorePrefix(2, text, advances.data(), measured, recovered);
+            restored.clear();
+            require(!segments.UsesPackedWidths() &&
+                segments.RestorePrefix(2, text, freshOutput(), restored) == 30000 &&
+                std::equal(advances.begin(), advances.begin() + 30000, copy.begin()),
+                "An unchanged raw prefix must preserve its original precision.");
+            std::fill(advances.begin(), advances.end(), 2.5f);
+            segments.StorePrefix(3, text, advances.data(), measured);
+            restored.clear();
+            require(segments.UsesPackedWidths() &&
+                segments.RestorePrefix(3, text, freshOutput(), restored) == 30000 &&
+                std::equal(advances.begin(), advances.begin() + 30000, copy.begin()),
+                "A new style with uniform widths must release the raw fallback.");
+            segments = {};
+            for (size_t i = 0; i < advances.size(); ++i)
+                advances[i] = static_cast<XWidth>(i) / 16;
+            segments.StorePrefix(2, text, advances.data(), measured);
+            restored.clear();
+            require(segments.RestorePrefix(2, text, freshOutput(), restored) == 30000 &&
+                std::equal(advances.begin(), advances.begin() + 30000, copy.begin()),
+                "More than 256 distinct advances must survive without quantization.");
+            restored.clear();
+            require(!segments.RestorePrefix(2, std::string_view(text).substr(0, 100), freshOutput(), restored),
+                "The final short segment must be recomputed after truncation.");
+            // Grow a partially restored prefix past its byte budget. Tail
+            // segments must not inflate the next full-hit reservation.
+            text.resize(2400000, 'x');
+            advances.resize(text.size(), 2.5f);
+            copy.assign(text.size(), 0);
+            for (int i = 30100; i < 2400000; i += 10) measured.emplace_back(i, 10);
+            const auto kept = segments.RestorePrefix(2, text, freshOutput(), restored);
+            require(kept == 30000, "An append still reuses the original prefix.");
+            segments.StorePrefix(2, text, advances.data(), measured, kept);
+            std::vector<TextSegment> grown;
+            const auto reused = segments.RestorePrefix(2, text, freshOutput(), grown);
+            require(reused > 30000 && reused < text.size() && grown.capacity() < measured.size() &&
+                std::equal(advances.begin(), advances.begin() + reused, copy.begin()),
+                "Cache growth must preserve exact advances without reserving the uncached tail.");
+            segments.Prepare(1);
+            require(!segments.Retrieve(0, 2, std::string(100, '1'), copy.data()),
+                "Packed blocks are not individually shaped text.");
+            segments.Store(0, 2, key, input.data());
+            require(!segments.RestorePrefix(2, text, freshOutput(), restored),
+                "Switching to ordinary segment storage invalidates the packed prefix.");
+            segments.StorePrefix(2, text, advances.data(), measured);
+            metrics->Clear();
+            require(!segments.RestorePrefix(2, text, freshOutput(), restored),
+                "Clearing widths drops dense prefixes too.");
+
+            // Variable UTF-8 segment lengths rarely line up with the 100-byte
+            // validation windows. Check both sides of the final window.
+            text.clear();
+            measured.clear();
+            for (int offset = 0; offset < 30100; offset += 7) {
+                text += "中🌿";
+                measured.emplace_back(offset, 3);
+                measured.emplace_back(offset + 3, 4);
+            }
+            advances.resize(text.size());
+            copy.resize(text.size());
+            for (size_t i = 0; i < advances.size(); ++i) advances[i] = static_cast<XWidth>(i % 7);
+            segments.StorePrefix(2, text, advances.data(), measured);
+            for (const size_t change : {29999U, 30000U, 30099U}) {
+                text[change] ^= 1;
+                restored.clear();
+                const auto bytes = segments.RestorePrefix(2, text, freshOutput(), restored);
+                const auto boundary = change / 100 * 100 - 100;
+                require(bytes >= boundary && bytes <= boundary + 3 && !restored.empty() && restored.size() <= measured.size() &&
+                    static_cast<size_t>(restored.back().start) < boundary &&
+                    static_cast<size_t>(restored.back().end()) == bytes && copy[bytes] == -1.0f &&
+                    std::equal(advances.begin(), advances.begin() + bytes, copy.begin()) &&
+                    std::equal(restored.begin(), restored.end(), measured.begin(),
+                        [](const TextSegment &a, const TextSegment &b) { return a.start == b.start && a.length == b.length; }),
+                    "A changed UTF-8 tail invalidates the overlapping window without splitting a segment.");
+                text[change] ^= 1;
+            }
+        }
+        {
+            const std::string glyph = "👩🏽‍💻";
+            const std::string text = glyph + "\t1";
+            const int count = static_cast<int>(text.size());
+            Document source(DocumentOption::Default);
+            source.SetDBCSCodePage(CpUtf8);
+            source.InsertString(0, text.data(), count);
+            LineLayout row(0, count);
+            row.numCharsInLine = row.numCharsBeforeEOL = count;
+            std::memcpy(row.chars.get(), text.c_str(), text.size() + 1);
+            std::memset(row.styles.get(), 0, count + 1);
+            SpecialRepresentations special;
+            special.SetRepresentation("\t", "TAB");
+            for (int edge : {4, 8, 11}) {
+                Selection selected;
+                selected.SetSelection(SelectionRange(edge, 0));
+                BreakFinder finder(&row, &selected, ForwardRange(0, count), 0, 0,
+                    BreakFinder::BreakFor::ForegroundAndSelection, &source, &special, &style);
+                require(finder.Next().length == static_cast<int>(glyph.size()) && selected.MainCaret() == edge,
+                    "Selection colour must not reshape a partial emoji or move the logical caret.");
+            }
+        }
+
+        // A partial match must never recolour "abc" or "def" alongside a cluster.
+        for (const std::string glyph : {"👩🏽‍💻", "e\u0301", "🇨🇳", "a\u200D"}) {
+            const std::string text = "abc" + glyph + "def";
+            const int length = static_cast<int>(text.size());
+            const int end = length - 3;
+            Document source(DocumentOption::Default);
+            source.SetDBCSCodePage(CpUtf8);
+            source.InsertString(0, text.data(), length);
+            LineLayout row(0, length);
+            row.numCharsInLine = row.numCharsBeforeEOL = length;
+            std::memcpy(row.chars.get(), text.c_str(), text.size() + 1);
+            std::memset(row.styles.get(), 0, length + 1);
+            SpecialRepresentations special;
+            const auto inside = source.NextPosition(3, 1);
+            for (const auto range : {SelectionRange(inside, 0), SelectionRange(end, inside)}) {
+                Selection selected;
+                selected.SetSelection(range);
+                BreakFinder finder(&row, &selected, ForwardRange(0, length), 0, 0,
+                    BreakFinder::BreakFor::ForegroundAndSelection, &source, &special, &style);
+                const auto before = finder.Next();
+                const auto cluster = finder.Next();
+                require(before.end() == 3 && cluster.start == 3 && cluster.end() == end && finder.Next().end() == length,
+                    "A partial selection isolates exactly the cluster, including a legal break after ZWJ.");
+                require((selected.CharacterInSelection(cluster.start) == InSelection::inMain) ==
+                    (range.Start().Position() == 0), "Only a selected base supplies the cluster foreground.");
+            }
+            if (glyph == "🇨🇳") {
+                // The same UTF-8 offset now separates two independent glyphs.
+                row.Invalidate(LineLayout::ValidLevel::invalid);
+                std::memcpy(row.chars.get() + 3, "🌿🌿", 8);
+                source.DeleteChars(3, 8);
+                source.InsertString(3, "🌿🌿", 8);
+                Selection selected;
+                // Reuse the exact start/end slots primed by the final iteration.
+                selected.SetSelection(SelectionRange(end, inside));
+                BreakFinder finder(&row, &selected, ForwardRange(0, length), 0, 0,
+                    BreakFinder::BreakFor::ForegroundAndSelection, &source, &special, &style);
+                require(finder.Next().end() == inside, "Text invalidation drops cached selection boundaries.");
+            }
+        }
+
+        // Check the rightmost break in every byte lane, including the
+        // scalar remainder, with adjacent UTF-8 bytes and embedded NUL.
+        for (size_t size = 9; size <= BreakFinder::lengthEachSubdivision; ++size) {
+            for (size_t offset = 1; offset < size; ++offset) {
+                std::string text(size, '~');
+                text[0] = ' ';
+                if (offset > 3) text.replace(offset - 3, 3, "中");
+                text[offset] = static_cast<char>(offset % 33);
+                require(SafeSegmentUtf8(text) == offset, "Preserve space and control break priority.");
+            }
+        }
+
+        // A changing counter can share exact shaped spans with the next
+        // record. Keep a decorated digit attached to its mark instead.
+        {
+            constexpr size_t window = BreakFinder::lengthEachSubdivision;
+            const std::string prefix = R"({"序号":123)";
+            const std::string suffix = R"(,"tag":"👩‍💻"},)";
+            const std::string next = prefix + "46" + suffix + std::string(window, 'x');
+            const auto first = [&](std::string_view value) {
+                return SafeSegmentUtf8(value.substr(0, window));
+            };
+            const std::string counters = prefix + "45" + suffix + next;
+            require(first(counters) == prefix.size() &&
+                first(std::string_view(counters).substr(prefix.size())) == 2,
+                "Changing suffixes should leave the common mixed-script prefix reusable.");
+            for (const std::string digit : {"5️⃣", "5\u0301", "5\uFE0F"}) {
+                const auto decorated = prefix + "4" + digit + suffix + next;
+                require(first(decorated) >= prefix.size() + 1 + digit.size(),
+                    "A decorated final digit cannot be split off as a counter suffix.");
+            }
+            const std::string unrelated = prefix + "12" + suffix + next;
+            require(first(unrelated) == window - 1 &&
+                first(std::string_view(unrelated).substr(prefix.size())) == window - 1,
+                "A shared prefix or leading pair of digits alone must not subdivide unrelated values.");
+            require(first(prefix + "47" + suffix + next) == prefix.size(),
+                "Decreasing counters can share the same prefix.");
+            const std::string record = R"({"seq":68372,"name":"東京1E45A","v":"🍎-Łódź"},)";
+            const std::string mixed = record + std::string(record).replace(7, 5, "14786") + record;
+            require(first(mixed) == 7 && first(std::string_view(mixed).substr(7)) == 2 &&
+                first(std::string_view(mixed).substr(9)) == 2 && first(std::string_view(mixed).substr(11)) == 1,
+                "Repeated compact fields may reuse exact pairs and an odd trailing digit.");
+            for (const std::string decorated : {"68372️⃣", "68372\u0301", "🌿‍68372", "abc68372x"}) {
+                const std::string sample = R"({"seq":)" + decorated + record.substr(12) + mixed;
+                require(first(sample) >= 7 + decorated.size(), "Never split inside a decorated field.");
+            }
+            for (const auto alternate : {false, true}) {
+                std::string repeated = "[";
+                for (int i = 0; i < 180790; ++i)
+                    repeated += alternate && i % 2 ? R"({"汉":11111113,"":11111113},)" : R"({"汉":11111111,"":11111111},)";
+                repeated.back() = ']';
+                std::string_view compact(repeated);
+                size_t count = 0;
+                size_t preview = 0;
+                while (compact.size() > window) {
+                    const auto bytes = first(compact);
+                    if (!bytes || bytes > window) throw std::runtime_error("Compact record subdivision made no progress.");
+                    compact.remove_prefix(bytes);
+                    if (++count == 128) preview = repeated.size() - compact.size();
+                }
+                std::cout << "Compact JSON alternate=" << alternate << " segments=" << count + 1
+                    << " preview bytes=" << preview << std::endl;
+                require(count < repeated.size() / 32 && preview > 4096,
+                    "Short fields must not fragment the paint index or starve the preview.");
+            }
+            for (int step : {1, 2, 3, 4, 5, 6}) {
+                std::string dense = "[";
+                for (int i = 0; i < 2048; ++i) {
+                    if (step == 6) {
+                        dense += i % 2 ? R"({"汉":111111,"meaning":222222,"note":"xxxxxx"},)" :
+                            R"({"汉":111113,"meaning":222224,"note":"xxxxxx"},)";
+                        continue;
+                    }
+                    const std::string id = step == 3 ? (i % 2 ? R"("AAAAAAA1")" : R"("AAAAAAA3")") :
+                        step == 4 ? (i % 2 ? "111" : "113") : std::to_string(11111111 + (i % 2) * step);
+                    dense += R"({"汉":)" + id;
+                    dense += step == 5 ? R"(,"tag":)" + id : R"(,"x":)" + id + R"(,"z":)" + id;
+                    if (step == 4) dense += R"(,"more":)" + id;
+                    dense += "},";
+                }
+                dense.back() = ']';
+                std::string_view rest(dense);
+                for (int i = 0; i < 128; ++i) rest.remove_prefix(first(rest));
+                require(dense.size() - rest.size() > 4096, "Adjacent counters must leave enough bytes for a preview.");
+            }
+
+            std::string timestamps;
+            for (int i = 0; i < 4096; ++i)
+                timestamps += R"({"汉":1234567890123456,"x":1234567890123456},)";
+            std::string_view remaining(timestamps);
+            size_t parts = 0;
+            while (remaining.size() > window) {
+                const auto bytes = first(remaining);
+                require(bytes && bytes <= window, "Timestamp subdivision must advance within its window.");
+                remaining.remove_prefix(bytes);
+                ++parts;
+            }
+            require(parts <= timestamps.size() / 32, "Long numeric fields must not be split into pairs.");
+            const std::string ascii = R"({"count":12345},{"count":12346},)" + std::string(window, 'a');
+            require(first(ascii) == window - 1, "An ASCII record keeps the ordinary subdivision.");
+        }
+
+        for (size_t length = 1; length <= BreakFinder::lengthEachSubdivision; ++length) {
+            const auto broken = std::string(length, static_cast<char>(0x80));
+            const auto split = SafeSegmentUtf8(broken);
+            require(split && split <= length, "An all-trail-byte window must advance without an empty-prefix underflow.");
+        }
+
+        for (const std::string scalar : {"é", "中", "🌿"}) {
+            constexpr size_t window = BreakFinder::lengthEachSubdivision;
+            const std::string text = std::string(window - scalar.size() - 1, 'x') + scalar + "\x80";
+            require(SafeSegmentUtf8(text) == window - 1,
+                "An isolated trail byte must not split the preceding complete UTF-8 character.");
+        }
+
+        {
+            std::string joinedPrefix;
+            for (int i = 0; i < 24; ++i) joinedPrefix += "a\u200D";
+            const std::string text = joinedPrefix + "👩‍💻";
+            require(SafeSegmentUtf8(std::string_view(text).substr(0, BreakFinder::lengthEachSubdivision)) == joinedPrefix.size(),
+                "A chain of unrelated joiners must not split the final emoji.");
+        }
+        {
+            std::string flag = "🇨🇳";
+            while (flag.size() < BreakFinder::lengthEachSubdivision) flag += "\u0301";
+            require(SafeSegmentUtf8(flag) == flag.size(), "Do not bisect the only flag and its marks.");
+            const std::string modifiers(BreakFinder::lengthEachSubdivision, '^');
+            require(SafeSegmentUtf8(modifiers) == modifiers.size() - 1,
+                "An ASCII modifier symbol can carry a following accent.");
+            std::string full = "e";
+            while (full.size() + 2 <= BreakFinder::lengthEachSubdivision) full += "\u0301";
+            const auto expected = full.size();
+            full += "中";
+            require(SafeSegmentUtf8(std::string_view(full).substr(0, BreakFinder::lengthEachSubdivision)) == expected,
+                "Keep the final mark of a cluster occupying the entire usable window.");
+        }
+        for (size_t prefix = 1; prefix <= 4; ++prefix) {
+            std::string marked(prefix, 'x');
+            marked += 'e';
+            while (marked.size() + 2 <= BreakFinder::lengthEachSubdivision) marked += "\u0301";
+            require(SafeSegmentUtf8(marked) == prefix, "Keep a base near the start with all of its marks.");
+        }
+
+        for (const int lead : {0xE0, 0xF0}) {
+            const auto text = std::string(92, 'x') + static_cast<char>(lead) + "abc123,";
+            const auto split = SafeSegmentUtf8(text);
+            require(split && split <= text.size(), "Malformed lead bytes must not stall subdivision.");
+        }
+
+        // A valid byte boundary can still split the glyph being hit-tested.
+        // Slide the end of the actual measurement window across every byte.
+        for (const std::string glyph : {"\U000111C2\U0001118F", "\U000111C2A", "\u0D4EA",
+            "\U000111C2 ", "\U000111C2🇨🇳", "\u0600\u0600🇨🇳",
+            "\u1780\u17D2\u179A", "\u1000\u1039\u1000",
+            "\u1A20\u1A60\u1A20", "\uA98F\uA9C0\uA98F", "\U00011107\U00011133\U00011107",
+            "क्\u0301ष", "क्\u200D\u0301ष", "\u1B13\u1B44\u1B22", "\u0600١", "👩🏽‍💻", "👨‍👩‍👧‍👦", "🇨🇳", "e\u0301", "🌿", "각", "각", "กำ", "ກຳ", "ｶﾞ", "ﾊﾟ", "क्ष", "क्षि", "\u0D4E\u0D15", "\u0915\u094D\u093C\u0937"}) {
+            constexpr size_t window = BreakFinder::lengthEachSubdivision;
+            for (size_t start = window - glyph.size() - 1; start < window; ++start) {
+                const std::string text = std::string(start, 'x') + glyph + "xx";
+                const auto split = SafeSegmentUtf8(std::string_view(text).substr(0, window));
+                require(split && (split <= start || split >= start + glyph.size()),
+                    "A subdivision must keep a complete joined glyph or flag together.");
+            }
+        }
+        for (size_t indicators = 1; indicators <= 25; ++indicators) {
+            const size_t start = BreakFinder::lengthEachSubdivision - indicators * 4;
+            std::string text(start, 'a');
+            for (size_t i = 0; i < indicators; ++i) text += "🇨";
+            const auto split = SafeSegmentUtf8(text);
+            require(split > 0 && split >= start && (split - start) % 8 == 0,
+                "A run of regional indicators must break between pairs.");
+        }
+
+        // Compare indexed hit testing with the renderer's independent, sequential
+        // subdivision. Every continuation byte belongs to the same shaped run.
+        constexpr const char *malformed = "12\xC0" "34\xC2" "56\xED\xA0\x80" "78\xF5" "é\x80,";
+        for (const std::string token : {malformed, "กำກຳｶﾞﾊﾟ", "测a🌿", "a🌿bcd", "e\u0301", "\u0301",
+            R"({"seq":68372,"name":"東京1E45A","v":"🍎-Łódź"},{"seq":7554,"name":"東京BC47","v":"🍎-Łódź"},)",
+            R"({"序号":12345,"x":"👩‍💻"},{"序号":12346,"x":"👩‍💻"},)"}) {
+            std::string text;
+            while (text.size() < 8192) text += token;
+            text += "JSON-END}";
+            const int count = static_cast<int>(text.size());
+            Document source(DocumentOption::Default);
+            source.SetDBCSCodePage(CpUtf8);
+            source.InsertString(0, text.data(), count);
+            LineLayout row(0, count);
+            row.numCharsInLine = row.numCharsBeforeEOL = count;
+            std::memcpy(row.chars.get(), text.c_str(), text.size() + 1);
+            std::memset(row.styles.get(), 0, count + 1);
+            SpecialRepresentations none;
+            BreakFinder sequential(&row, nullptr, ForwardRange(0, count), 0, 0,
+                BreakFinder::BreakFor::Text, &source, &none, nullptr);
+            const auto locate = [&](int position) {
+                return BreakFinder::SegmentAt(&row, position, &source, &none);
+            };
+            int offset = 0;
+            while (sequential.More()) {
+                const auto expected = sequential.Next();
+                require(expected.start == offset && expected.length > 0 &&
+                    expected.length <= BreakFinder::lengthEachSubdivision &&
+                    (token == malformed || UTF8IsValid(std::string_view(text).substr(expected.start, expected.length))),
+                    "Long runs must end on whole UTF-8 characters, even with only combining marks");
+                for (; offset < expected.end(); ++offset) {
+                    const auto located = locate(offset);
+                    require(located.start == expected.start && located.length == expected.length,
+                        "The byte index must return the actual painted run at each boundary");
+                }
+            }
+            require(offset == count && locate(count).end() == count,
+                "The document end belongs to the final painted run");
+        }
 
         const int length = 8000;
         LineLayout paintRow(0, length);
@@ -784,14 +1291,34 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
                     "Clipped paint reuses canonical text, selection and tab boundaries");
             }
         };
+        const auto checkHitIndex = [&] {
+            BreakFinder whole(&paintRow, nullptr, ForwardRange(0, length), 0, 0,
+                BreakFinder::BreakFor::Text, &document, &representations, nullptr);
+            while (whole.More()) {
+                const auto expected = whole.Next();
+                for (const int byte : {expected.start, expected.start + expected.length / 2, expected.end() - 1}) {
+                    const auto hit = BreakFinder::SegmentAt(&paintRow, byte, &document, &representations);
+                    require(hit.start == expected.start && hit.end() == expected.end(),
+                        "Hit testing must recover the complete run after paint index eviction.");
+                }
+            }
+        };
+        checkHitIndex();
         checkPaintBreaks();
         selection.SetSelection(SelectionRange(5181, 123));
         checkPaintBreaks();
+        checkHitIndex();
+        paintRow.edgeColumn = 1723;
+        checkHitIndex();
+        paintRow.edgeColumn = -1;
+        checkHitIndex();
         const Sci::Position braces[]{4318, 5161};
         paintRow.SetBracesHighlight(ForwardRange(0, length), braces, 3, 0, false);
         checkPaintBreaks();
+        checkHitIndex();
         paintRow.RestoreBracesHighlight(ForwardRange(0, length), braces, false);
         checkPaintBreaks();
+        checkHitIndex();
         selection.SetSelection(SelectionRange(2209, 2009));
         selection.AddSelection(SelectionRange(5181, 4283));
         selection.AddSelection(SelectionRange(7990, 7867));

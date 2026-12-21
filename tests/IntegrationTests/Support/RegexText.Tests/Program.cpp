@@ -138,6 +138,50 @@ int main()
 		source.append("end");
 		CheckSource(source, "Unicode/NUL");
 		CheckSource("", "empty");
+		// Regex still normalizes CR; the grapheme view of the same buffer
+		// must treat a CRLF across the gap as one cluster.
+		const WinUIEditor::SplitText split{ "a\r", "\nb" };
+		const auto edges = WinUIEditor::GraphemeAt(split, 2, 0);
+		Check(edges.start == 1 && edges.end == 3 &&
+			WinUIEditor::GraphemeAt(split, 1, 1).end == 3 &&
+			WinUIEditor::GraphemeAt(split, 3, -1).start == 1,
+			"paint and navigation preserve the raw CRLF grapheme");
+		const WinUIEditor::SplitText chinese{ "ab\xE4", "\xB8\xAD" "cd" };
+		for (int offset : {3, 4}) {
+			const auto inside = WinUIEditor::GraphemeAt(chinese, offset, 0);
+			Check(inside.start == 2 && inside.end == 5 &&
+				WinUIEditor::GraphemeAt(chinese, offset, -1).start == 2,
+				"a byte inside a UTF-8 scalar must not include the preceding letter");
+		}
+		Check(WinUIEditor::GraphemeAt({ "xe\xCC", "\x81" }, 3, -1).start == 1,
+			"a byte inside a combining mark still belongs to its base");
+		const std::string flag = "\xF0\x9F\x87\xA8\xF0\x9F\x87\xB3";
+		const std::string flagText = "x" + flag + flag + flag + flag + flag + flag + "x" + flag + flag + flag;
+		const std::string_view flagView(flagText);
+		const WinUIEditor::SplitText flags{ flagView.substr(0, 13), flagView.substr(13) };
+		std::pair<int32_t, int32_t> regionalRun{};
+		// Each pair spans 8 bytes. The runs start at 1 and 50.
+		struct Probe { int offset, start, end; };
+		constexpr Probe probes[] = {
+			{21, 17, 25}, {25, -1, -1}, {45, 41, 49}, {33, -1, -1}, {29, 25, 33},
+			{5, 1, 9}, {49, -1, -1}, {70, 66, 74}, {21, 17, 25}
+		};
+		for (const auto [offset, start, end] : probes) {
+			const auto cached = WinUIEditor::GraphemeAt(flags, offset, 0, &regionalRun);
+			Check(cached.start == start && cached.end == end,
+				"repeated paint boundaries retain parity across directions, runs and gaps");
+		}
+		// Walk a run in both directions, including a gap inside a scalar.
+		for (const size_t gap : {2U, 14U, 27U, 47U}) {
+			const WinUIEditor::SplitText splitFlags{ flagView.substr(0, gap), flagView.substr(gap) };
+			regionalRun = {};
+			for (int pos = 1; pos < 49; pos += 8)
+				Check(WinUIEditor::GraphemeAt(splitFlags, pos, 1, &regionalRun).end == pos + 8,
+					"cached forward navigation must move one flag");
+			for (int pos = 49; pos > 1; pos -= 8)
+				Check(WinUIEditor::GraphemeAt(splitFlags, pos, -1, &regionalRun).start == pos - 8,
+					"cached backward navigation must move one flag");
+		}
 		CheckMalformed();
 		CheckIcuEmptyEnumeration();
 		Check(WinUIEditor::CanonicalReplacementLiteral(L"\\r\\n") == L"\r", "one literal token folds CRLF");
