@@ -215,6 +215,24 @@ internal static class WorkspaceStartupTests
         // outer ScrollViewer's origin, is the left edge of the visible headers.
         var viewport = Descendants(scroll).OfType<FrameworkElement>()
             .Single(element => element.Name == "ScrollContentPresenter");
+        core.SwitchTo(tabs[last]);
+        core.SetTabScrollViewerHorizontalOffset(0, revealSelected: true);
+        await VisibleAcrossFramesAsync(page.TestContainer(tabs[last]), viewport, scroll, "Restore clipped last header");
+        core.SwitchTo(tabs[0]);
+        core.SetTabScrollViewerHorizontalOffset(scroll.ScrollableWidth, revealSelected: true);
+        await VisibleAcrossFramesAsync(page.TestContainer(tabs[0]), viewport, scroll, "Restore clipped first header");
+        // A loaded strip can still have no viewport on the restore pass.
+        var maximum = scroll.MaxWidth;
+        try
+        {
+            scroll.MaxWidth = 0;
+            scroll.UpdateLayout();
+            core.SwitchTo(tabs[last]);
+            core.SetTabScrollViewerHorizontalOffset(0, revealSelected: true);
+            scroll.UpdateLayout();
+        }
+        finally { scroll.MaxWidth = maximum; }
+        await VisibleAcrossFramesAsync(page.TestContainer(tabs[last]), viewport, scroll, "Restore before viewport sizing");
         // Invoke the same core commands as the MainPage keyboard bindings. This
         // tests their layout ordering, without depending on OS keyboard injection.
         var cases = new (string Name, int Start, int Target, Action Select)[]

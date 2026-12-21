@@ -105,7 +105,8 @@ internal sealed partial class SessionController
         // Discovery yields: keep the selection and scroll the user has now, not
         // the ones from before I/O. An empty startup still uses the saved state.
         var selected = _notepadsCore.GetSelectedTab();
-        var scroll = _notepadsCore.GetTabCount() == 0 ? _restorePlan.TabScrollOffset :
+        var restoringEmptyStrip = _notepadsCore.GetTabCount() == 0;
+        var scroll = restoringEmptyStrip ? _restorePlan.TabScrollOffset :
             _notepadsCore.GetTabScrollViewerHorizontalOffset();
         var admitted = _notepadsCore.GetTabs().Concat(_imports).Select(tab => tab.Id).ToHashSet();
         var missing = _restorePlan.Sources.Where(source => !admitted.Contains(source.Id)).ToArray();
@@ -113,7 +114,7 @@ internal sealed partial class SessionController
         _imports.AddRange(missing.Where(source => !source.IsOwned).Select(source => new WorkspaceTab(source)));
         // Closing pauses native promotion, but terminal capture still needs every owned row.
         _notepadsCore.OpenTabs(owned, selected?.Id ?? _restorePlan.SelectedEditorId, allowWhileClosing: true);
-        _notepadsCore.SetTabScrollViewerHorizontalOffset(scroll);
+        _notepadsCore.SetTabScrollViewerHorizontalOffset(scroll, revealSelected: restoringEmptyStrip);
         _priorityTab = RestoreSelection();
         _recoveryAdmission = RecoveryAdmission.Restored;
     }

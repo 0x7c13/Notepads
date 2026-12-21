@@ -253,7 +253,7 @@ internal static partial class SessionPerformanceTests
         });
     }
 
-    private sealed partial class PerformanceObserver : IDisposable
+    internal sealed partial class PerformanceObserver : IDisposable
     {
         private readonly MeterListener _listener = new();
         private long _reads, _readBytes, _writes, _writeBytes;

@@ -122,5 +122,5 @@ public interface INotepadsCore : IDisposable, IAsyncDisposable
 
     double GetTabScrollViewerHorizontalOffset();
 
-    void SetTabScrollViewerHorizontalOffset(double offset);
+    void SetTabScrollViewerHorizontalOffset(double offset, bool revealSelected = false);
 }

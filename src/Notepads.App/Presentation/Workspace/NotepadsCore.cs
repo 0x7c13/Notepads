@@ -602,9 +602,9 @@ public sealed partial class NotepadsCore : INotepadsCore
         return _sets.ScrollViewerHorizontalOffset;
     }
 
-    public void SetTabScrollViewerHorizontalOffset(double offset)
+    public void SetTabScrollViewerHorizontalOffset(double offset, bool revealSelected = false)
     {
-        _sets.ScrollTo(offset);
+        _sets.ScrollTo(offset, revealSelected);
     }
 
     private SetsViewItem CreateTabSetsViewItem(WorkspaceTab tab)

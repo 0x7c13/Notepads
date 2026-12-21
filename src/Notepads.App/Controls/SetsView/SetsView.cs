@@ -222,6 +222,12 @@ public partial class SetsView : ListViewBase
         // The empty scroller may load before restored headers are added.
         // Their first Loaded handler establishes the constrained header width.
         if (_setsScroller.IsLoaded && Items.Count > 0 && !_hasLoaded) return;
+        // The first loaded header need not be the restored selection. Wait
+        // for its own layout without forcing another arrange on every frame.
+        if (_setsScroller.IsLoaded && _pendingScrollOffset.HasValue &&
+            _pendingScrollItem is { } header && ReferenceEquals(header, SelectedItem) && Items.Contains(header) &&
+            (!header.IsLoaded || header.ActualWidth <= 0 || _setItemsPresenter?.IsLoaded != true ||
+             _setsScroller.ViewportWidth <= 0)) return;
         _setsScroller.LayoutUpdated -= SetsScrollViewer_PendingScrollLayoutUpdated;
         if (!_setsScroller.IsLoaded) return;
         _scrollerReady = true;
@@ -496,9 +502,9 @@ public partial class SetsView : ListViewBase
         ScrollTo(double.MaxValue);
     }
 
-    public void ScrollTo(double offset)
+    public void ScrollTo(double offset, bool revealSelected = false)
     {
-        _pendingScrollItem = null;
+        _pendingScrollItem = revealSelected ? SelectedItem as SetsViewItem : null;
         _pendingScrollOffset = offset;
         SchedulePendingScroll();
     }
@@ -536,6 +542,18 @@ public partial class SetsView : ListViewBase
                 if (!_scrollerReady || _setsScroller?.IsLoaded != true) return;
                 if (_pendingScrollOffset is double offset)
                 {
+                    // A saved pixel offset can refer to a wider window. Keep it
+                    // whenever possible, moving only enough to expose the active
+                    // header. The ItemsPresenter uses unscrolled coordinates.
+                    if (_pendingScrollItem is { IsLoaded: true, ActualWidth: > 0 } header &&
+                        _setItemsPresenter?.IsLoaded == true && _setsScroller.ViewportWidth > 0 &&
+                        ReferenceEquals(header, SelectedItem) && Items.Contains(header))
+                    {
+                        var left = header.TransformToVisual(_setItemsPresenter).TransformPoint(default).X;
+                        var right = left + header.ActualWidth;
+                        offset = Math.Clamp(offset, Math.Min(left, right - _setsScroller.ViewportWidth), left);
+                    }
+                    _pendingScrollItem = null;
                     // Preserve the requested position for checkpoints even before
                     // the asynchronous ViewChanged event publishes the actual offset.
                     _scrollViewerHorizontalOffset = Math.Clamp(offset, 0, _setsScroller.ScrollableWidth);

@@ -298,7 +298,7 @@ internal static partial class SessionControllerTests
         public bool ContainsTab(WorkspaceTab tab) => _open.Contains(tab);
         public int GetTabCount() => _open.Count;
         public double GetTabScrollViewerHorizontalOffset() { RequireUIThread(_dispatcher); return TabScrollOffset; }
-        public void SetTabScrollViewerHorizontalOffset(double offset) { RequireUIThread(_dispatcher); TabScrollOffset = offset; }
+        public void SetTabScrollViewerHorizontalOffset(double offset, bool revealSelected = false) { RequireUIThread(_dispatcher); TabScrollOffset = offset; }
 
         public async ValueTask DisposeAsync()
         {
