@@ -47,6 +47,7 @@ $groups = [ordered]@{
     Documents = @{ Profile = 'App'; Arguments = @(
         '--document-content', '--document-drafts', '--document-save-all', '--document-close', '--documents'
     ); Default = $true; DefaultTimeoutSeconds = 360 }
+    DocumentFormatPerformance = @{ Profile = 'App'; Arguments = @('--document-format-performance'); Default = $false; Performance = $true }
     Activation = @{ Profile = 'App'; Arguments = @('--activation'); Default = $true }
     AppLifecycle = @{ Profile = 'Lifecycle'; Default = $false }
     WindowMove = @{ Profile = 'App'; Arguments = @('--window-move'); Default = $true }

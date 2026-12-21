@@ -2535,6 +2535,14 @@ Assert-IsolatedTestPreservation $session
 $checks.Add('Valid owned registration, sentinel and prior data are accepted')
 
 $listedGroups = @(& (Join-Path $repo 'scripts/Test.ps1') -Suite Integration -List)
+$documents = @($listedGroups | Where-Object Group -eq 'Documents')
+$formats = @($listedGroups | Where-Object Group -eq 'DocumentFormatPerformance')
+if ($documents.Count -ne 1 -or !$documents[0].Default -or $documents[0].Performance -or
+    $documents[0].Phases -ne '--document-content, --document-drafts, --document-save-all, --document-close, --documents' -or
+    $formats.Count -ne 1 -or $formats[0].Default -or !$formats[0].Performance -or $formats[0].Phases -ne '--document-format-performance') {
+    throw 'Document correctness phases must all be present, with format performance opt-in.'
+}
+$checks.Add('Document coverage survives per-process isolation and format performance stays explicit')
 $longLines = @($listedGroups | Where-Object Group -eq 'LongLines')
 $longLinePerformance = @($listedGroups | Where-Object Group -eq 'LongLinePerformance')
 if ($longLines.Count -ne 1 -or !$longLines[0].Default -or $longLines[0].Performance -or $longLines[0].Phases -ne '--long-lines' -or
