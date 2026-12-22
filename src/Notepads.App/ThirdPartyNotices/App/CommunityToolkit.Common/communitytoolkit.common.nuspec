@@ -1,0 +1,27 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2012/06/nuspec.xsd">
+  <metadata>
+    <id>CommunityToolkit.Common</id>
+    <version>8.4.2</version>
+    <title>.NET Community Toolkit - Common</title>
+    <authors>Microsoft</authors>
+    <requireLicenseAcceptance>true</requireLicenseAcceptance>
+    <license type="expression">MIT</license>
+    <licenseUrl>https://licenses.nuget.org/MIT</licenseUrl>
+    <icon>Icon.png</icon>
+    <projectUrl>https://github.com/CommunityToolkit/dotnet</projectUrl>
+    <iconUrl>https://raw.githubusercontent.com/CommunityToolkit/dotnet/main/build/nuget.png</iconUrl>
+    <description>This package includes .NET helpers such as:
+      - IncrementalLoadingCollection: Simplifies the definition and usage of collections whose items can be loaded incrementally only when needed by the view.
+      - String extensions and array extensions: These extensions make working with string and arrays easier.</description>
+    <releaseNotes>https://github.com/CommunityToolkit/dotnet/releases</releaseNotes>
+    <copyright>(c) .NET Foundation and Contributors. All rights reserved.</copyright>
+    <tags>dotnet Community Toolkit .NET Incremental Loading Collection IncrementalLoadingCollection String Array Extensions Helpers</tags>
+    <repository type="git" url="https://github.com/CommunityToolkit/dotnet" branch="refs/heads/rel/8.4.2" commit="35dfe7b12da0e64384bfaec7ebc0883196a89f9f" />
+    <dependencies>
+      <group targetFramework="net8.0" />
+      <group targetFramework=".NETStandard2.0" />
+      <group targetFramework=".NETStandard2.1" />
+    </dependencies>
+  </metadata>
+</package>
