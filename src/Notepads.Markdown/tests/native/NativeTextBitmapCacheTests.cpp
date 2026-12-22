@@ -7,6 +7,7 @@
 #include "Rendering/NativeDocumentRenderer.h"
 #include "Rendering/NativeTextBitmapCache.h"
 #include "Control/ViewportRasterBand.h"
+#include <d2d1_3.h>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -57,6 +58,11 @@ namespace Notepads::Markdown::Native::TextBitmapCacheTests
                 winrt::check_hresult(_context->CreateBitmap(D2D1::SizeU(Width, Height), nullptr, 0, properties, _target.put()));
                 properties.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
                 winrt::check_hresult(_context->CreateBitmap(D2D1::SizeU(Width, Height), nullptr, 0, properties, _readback.put()));
+            }
+
+            bool SupportsVisibleText() const
+            {
+                return static_cast<bool>(_context.try_as<ID2D1DeviceContext7>());
             }
 
             std::vector<uint8_t> Paint(PreviewFrame const &frame, NativeTextBitmapCache *cache = nullptr,
@@ -848,6 +854,140 @@ namespace Notepads::Markdown::Native::TextBitmapCacheTests
                    L"real CPU upload/direct pixels, ready-result stability, integral block reuse and fractional block re-preparation, warm hits "
                    L"and cancellation/CPU/GPU retirement; independent 2/4/7-supplementary short-ZWJ uploads, exact warm/direct pixels, "
                    L"ordinary three-slot cap, separate dense-Emoji routing and ineligible synchronous fallback passed.";
+        }
+    }
+
+    void CheckLongParagraph(std::shared_ptr<ReadingMemory> const &memory)
+    {
+        auto cancel = std::make_shared<PreviewCancellation>(memory->ModelOwner().Get());
+        auto token = NextReadingTextToken();
+        auto reading = std::allocate_shared<ReadingSourceState>(ReadingAllocator<ReadingSourceState>{memory},
+            memory, cancel, 23, token);
+        reading->PublishMain(MainTextSnapshot::Build(memory, cancel->Get(), 23, token));
+        notepads_markdown_preview_key key{};
+        key.header = {NOTEPADS_MARKDOWN_PREVIEW_ABI_VERSION, sizeof(key)};
+        key.model = reading->Main()->Identity();
+        key.layout_generation = key.theme_generation = key.measurement_generation = 1;
+        key.width = 510.25;
+        key.indent = 24;
+        key.gap = 12;
+        std::atomic<uint64_t> latest{1};
+        bool publishedPrefix{};
+        NativeDocumentRenderer::InitialViewport initial{512, 1, latest,
+            [&](auto const &) { publishedPrefix = true; }};
+        auto renderer = NativeDocumentRenderer::Create({}, cancel, key, {}, reading, {}, {}, {}, {}, &initial);
+        auto first = renderer->CreateFrame(0, 512, 1, latest);
+        Require(!publishedPrefix && first && first->navigation, L"single paragraph opens with complete navigation");
+
+        // Compare every cached span with independent, synchronous system segmentation.
+        auto const &words = reading->wordSegments;
+        Require(words.textGeneration == token && !words.spans.empty(), L"initial word segments cached");
+        winrt::Windows::Data::Text::SelectableWordsSegmenter segmenter{words.language};
+        auto expectedWords = segmenter.GetTokens(winrt::hstring{reading->Main()->Text()});
+        Require(words.spans.size() == expectedWords.Size(), L"complete word segment count");
+        size_t wordIndex{};
+        for (auto const &word : expectedWords)
+        {
+            auto range = word.SourceTextSegment();
+            auto span = words.spans[wordIndex++];
+            Require(span.start == range.StartPosition && span.end == range.StartPosition + range.Length,
+                    L"initial word boundaries match synchronous segmentation");
+        }
+        Require(first && first->Blocks().size() == 1 && first->Blocks()[0].texts.size() == 1 &&
+                first->Blocks()[0].texts[0].longPlainParagraph, L"JSON is a single long ordinary layout");
+        // Deny just the speculative input copy. Finish must still be able
+        // to segment synchronously and yield the same complete index.
+        {
+            ReadingWordPreparation unavailable;
+            ReadingMemoryTestHooks hooks{};
+            hooks.failNextAllocate = true;
+            auto prior = ReadingMemory::SetTestHooks(&hooks);
+            try
+            {
+                unavailable.Start(*reading->Main());
+            }
+            catch (...)
+            {
+                ReadingMemory::SetTestHooks(prior);
+                throw;
+            }
+            ReadingMemory::SetTestHooks(prior);
+            Require(!hooks.failNextAllocate, L"failed the early MTA word input allocation");
+            auto const &block = first->Blocks().front();
+            auto length = reading->Main()->Length();
+            ReadingNavigationIndex fallback{memory, key, length};
+            fallback.AddText(0, 0, length, block.texts.front().layout.get(), 0, 0);
+            fallback.AddBlock(block.block);
+            fallback.Finish(*reading->Main(), nullptr, &unavailable);
+            using Unit = winrt::Windows::UI::Xaml::Automation::Text::TextUnit;
+            for (uint32_t position = 0; position < length;)
+            {
+                int32_t moved{}, expectedMoved{};
+                auto next = fallback.Move(position, Unit::Word, 1, moved);
+                auto expected = first->navigation->Move(position, Unit::Word, 1, expectedMoved);
+                Require(next > position && next == expected && moved == expectedMoved, L"word preparation fallback");
+                position = next;
+            }
+        }
+        // The first frame takes the measured paragraph. Requesting it again
+        // projects the final Rust placement and shapes a separate layout.
+        auto rebuilt = renderer->CreateFrame(0, 512, 1, latest);
+        Require(rebuilt && rebuilt->Blocks().size() == 1 && rebuilt->Blocks()[0].texts.size() == 1 &&
+                rebuilt->Blocks()[0].texts[0].layout.get() != first->Blocks()[0].texts[0].layout.get(),
+                L"reference layout is independent of the measured paragraph");
+        auto const &actual = first->Blocks()[0].block;
+        auto const &expected = rebuilt->Blocks()[0].block;
+        Require(actual.node == expected.node && actual.x == expected.x && actual.y == expected.y &&
+                actual.width == expected.width && actual.height == expected.height && actual.height > 0 &&
+                actual.logical_start == expected.logical_start && actual.logical_end == expected.logical_end,
+                L"measured paragraph matches the final placement and text range");
+        winrt::com_ptr<ID2D1Factory1> factory;
+        winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, factory.put()));
+        Raster raster{factory.get()};
+        for (auto y : {0.0, first->totalHeight / 2 + 0.25, first->totalHeight - 256})
+        {
+            auto frame = first->Reposition(y, 512);
+            Require(frame && &frame->Blocks() == &first->Blocks(), L"far scroll reuses the measured layout");
+            auto full = rebuilt->Reposition(y, 512);
+            Require(full != nullptr, L"reference frame covers the same viewport");
+            PaintState paint{144, 0.25f};
+            paint.clip = D2D1::RectF(0, 0, 640, 330);
+            auto reference = paint;
+            reference.supplyPaintClip = false;
+            auto original = raster.Paint(*full, nullptr, reference);
+            Equal(raster.Paint(*frame, nullptr, paint), original, L"visible glyphs match full DrawTextLayout");
+            if (y == 0)
+            {
+                auto selected = raster.Paint(*frame, nullptr, paint, 3, 12);
+                Require(selected != original, L"interior selection paints real ink");
+                auto selectionEffect = [&]
+                {
+                    winrt::com_ptr<IUnknown> effect;
+                    winrt::check_hresult(frame->Blocks()[0].texts[0].layout->GetDrawingEffect(3, effect.put()));
+                    return effect;
+                };
+                auto previous = selectionEffect();
+                Equal(selected, raster.Paint(*full, nullptr, reference, 3, 12),
+                      L"selected glyphs match full DrawTextLayout");
+                // Every paint creates fresh D2D brushes. Reusing the same
+                // selection range must not reuse the previous brush's color.
+                frame->theme.selectionForeground = {255, 255, 0, 0};
+                full->theme.selectionForeground = frame->theme.selectionForeground;
+                auto recolored = raster.Paint(*frame, nullptr, paint, 3, 12);
+                Require(recolored != selected, L"selection uses the current foreground");
+                if (raster.SupportsVisibleText())
+                    Require(previous && !previous.try_as<ID2D1Brush>() && previous.get() == selectionEffect().get(),
+                            L"visible renderer recolors without invalidating the layout");
+                Equal(recolored, raster.Paint(*full, nullptr, reference, 3, 12),
+                      L"unchanged selection honors the new color");
+                Equal(raster.Paint(*frame, nullptr, reference, 3, 12), recolored,
+                      L"fallback drawing replaces the cached selection marker");
+                Require(!selectionEffect(), L"fallback drawing releases its device brush");
+                auto moved = raster.Paint(*frame, nullptr, paint, 15, 24);
+                Equal(moved, raster.Paint(*full, nullptr, reference, 15, 24),
+                      L"moving the selection clears the old effect");
+                Equal(raster.Paint(*frame, nullptr, paint), original, L"selection removal restores original ink");
+            }
         }
     }
 

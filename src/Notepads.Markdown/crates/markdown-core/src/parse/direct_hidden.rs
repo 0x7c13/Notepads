@@ -466,7 +466,21 @@ impl<'id> Future<'id> {
         if range.start < self.begin || range.start >= range.end || range.end > self.end {
             return Err(w.fail(CoreError::InvalidProvenance));
         }
-        let mut a = 0;
+        // In monotone order, the next unconsumed posting is often already
+        // the lower bound (in particular after an indented soft break).
+        if pi >= order.len() {
+            return Ok(NONE);
+        }
+        let next = postings.get(growing(order, pi, w)? as usize, w)?;
+        let owner = emissions.get(next.emission as usize, w)?.owner;
+        if owner >= range.start {
+            return if owner < range.end {
+                u32::try_from(pi).map_err(|_| w.fail(CoreError::ArithmeticOverflow))
+            } else {
+                Ok(NONE)
+            };
+        }
+        let mut a = pi + 1;
         let mut b = order.len();
         while a < b {
             w.events(1)?;
@@ -478,7 +492,7 @@ impl<'id> Future<'id> {
                 b = m;
             }
         }
-        let selected = a.max(pi);
+        let selected = a;
         if selected >= order.len() {
             return Ok(NONE);
         }

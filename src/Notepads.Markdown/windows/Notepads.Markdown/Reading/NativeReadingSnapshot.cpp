@@ -59,6 +59,15 @@ namespace Notepads::Markdown::Native
         }
 #endif
 
+        void *AllocateReadingHeap(size_t total) noexcept
+        {
+#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
+            if (memoryTestHooks && std::exchange(memoryTestHooks->failNextAllocate, false))
+                return nullptr;
+#endif
+            return ::HeapAlloc(::GetProcessHeap(), 0, total);
+        }
+
         void *AllocatePrepared(notepads_markdown_core_model *model, notepads_markdown_core_cancel *flag, size_t bytes,
                                PreparedReadingAllocation &prepared)
         {
@@ -66,12 +75,7 @@ namespace Notepads::Markdown::Native
                 !prepared.bindPhysical)
                 throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_ARGUMENT};
             auto total = ReadingMemory::AllocationRequestBytes(bytes);
-#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
-            bool fail = memoryTestHooks && std::exchange(memoryTestHooks->failNextAllocate, false);
-            auto memory = fail ? nullptr : ::HeapAlloc(::GetProcessHeap(), 0, total);
-#else
-            auto memory = ::HeapAlloc(::GetProcessHeap(), 0, total);
-#endif
+            auto memory = AllocateReadingHeap(total);
             if (!memory)
                 throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_OUT_OF_MEMORY};
             auto lease = prepared.lease;
@@ -114,7 +118,7 @@ namespace Notepads::Markdown::Native
             auto error = CorePod<notepads_markdown_core_error>();
             notepads_markdown_preview_allocation *lease{};
             Check(notepads_markdown_preview_model_reserve(model, flag, total, &lease, &error));
-            auto memory = ::HeapAlloc(::GetProcessHeap(), 0, total);
+            auto memory = AllocateReadingHeap(total);
             if (!memory)
             {
                 (void)notepads_markdown_preview_allocation_destroy(lease);

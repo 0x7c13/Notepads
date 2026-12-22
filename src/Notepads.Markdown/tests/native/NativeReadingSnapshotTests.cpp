@@ -410,6 +410,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
             StaticHtmlCheckbox,
             HtmlTables,
             TextBitmap,
+            LongParagraph,
             StaticTextBitmap,
             ListMarkers,
             TablePageNavigation,
@@ -428,7 +429,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                                     Case::MultipleBatches, Case::Ownership,   Case::Math,       Case::Diagram,
                                     Case::Measurement, Case::Search, Case::Outline, Case::OutlineEmpty, Case::TaskInteraction,
                                     Case::InlineCode, Case::Scripts, Case::Ruby, Case::StaticHtmlCheckbox, Case::HtmlTables, Case::TextBitmap,
-                                    Case::StaticTextBitmap, Case::ListMarkers, Case::TablePageNavigation,
+                                    Case::LongParagraph, Case::StaticTextBitmap, Case::ListMarkers, Case::TablePageNavigation,
                                     Case::WrappedTablePageNavigation, Case::SpanningCellNavigation,
                                     Case::SpanningCellPageNavigation, Case::WrappedPointerCaret, Case::WideTableLineIndex,
                                     Case::MathFallbackLineBreak, Case::ScriptLineIndex, Case::EditImageWidths, Case::FinalSurfaceThread};
@@ -533,6 +534,20 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                                 "separator\n\n> 1. outer\n>    1. inner\n\n- [x] task\n";
                 value.expected += L"\nseparator\ncarry\ncarry\nseparator\nhigh\nhigh\nseparator\n"
                                   L"Heading\nquote\ncode\n\nseparator\nouter\ninner\n\xfffc task";
+                return value;
+            }
+            case Case::LongParagraph:
+            {
+                Fixture value{L"reading_long_json_paragraph_scroll_and_selection", "[\n", L"[ "};
+                for (int i = 0; i < 640; ++i)
+                {
+                    // Exercise repeated and changing color glyphs as well as
+                    // fallback faces interleaved with the JSON punctuation.
+                    value.source += R"({"id": 42, "name": "示例🦀🦀🌕 Alpha مرحبا é ไทย 한글 हिन्दी"})";
+                    value.expected += LR"({"id": 42, "name": "示例🦀🦀🌕 Alpha مرحبا é ไทย 한글 हिन्दी"})";
+                    value.source += i == 639 ? "\n]" : ",\n";
+                    value.expected += i == 639 ? L" ]" : L", ";
+                }
                 return value;
             }
             case Case::TextBitmap:
@@ -1126,6 +1141,26 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
             auto frame = renderer->CreateFrame(0, 4000, 1, latest);
             Require(frame && frame->navigation && frame->navigation->LineCount() > 1);
             auto const &navigation = *frame->navigation;
+            if (kind == Case::WrappedPointerCaret || kind == Case::Inline || kind == Case::LineEndings)
+            {
+                // Compare the ordered path with the full snap/sort algorithm
+                // for both single-unit stops and multi-unit Unicode clusters.
+                Require(!reading->wordSegments.spans.empty());
+                std::vector<uint32_t> expected{0, snapshot->Length()};
+                for (auto span : reading->wordSegments.spans)
+                {
+                    expected.push_back(navigation.Snap(span.start, false));
+                    expected.push_back(navigation.Snap(span.end, true));
+                }
+                std::sort(expected.begin(), expected.end());
+                expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+                for (size_t i = 1; i < expected.size(); ++i)
+                {
+                    int32_t moved{};
+                    Require(navigation.Move(expected[i - 1], RangeUnit::Word, 1, moved) == expected[i] && moved == 1);
+                    Require(navigation.Move(expected[i], RangeUnit::Word, -1, moved) == expected[i - 1] && moved == -1);
+                }
+            }
             if (kind == Case::ScriptLineIndex || kind == Case::Scripts || kind == Case::Ruby)
             {
                 auto checkVisible = [&](PreviewFrame const &candidate)
@@ -2312,6 +2347,8 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                     CheckEditImageWidths(memory, snapshot);
                 if (kind == Case::TextBitmap)
                     textBitmapDetail = TextBitmapCacheTests::Run(memory);
+                if (kind == Case::LongParagraph)
+                    TextBitmapCacheTests::CheckLongParagraph(memory);
                 if (kind == Case::StaticTextBitmap)
                     textBitmapDetail = TextBitmapCacheTests::RunStatic(memory);
                 if (kind == Case::FinalSurfaceThread)

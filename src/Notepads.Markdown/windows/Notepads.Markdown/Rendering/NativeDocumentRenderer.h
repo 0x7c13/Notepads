@@ -413,6 +413,7 @@ namespace Notepads::Markdown::Native
         bool matchesMainText{};
         bool bitmapCandidate{};
         bool prewarmCandidate{};
+        bool longPlainParagraph{};
         float x{};
         float y{};
         float width{};
@@ -698,6 +699,7 @@ namespace Notepads::Markdown::Native
         bool _measuring{};
         bool _initialViewportAttempted{};
         std::shared_ptr<PreviewFrame> _initialFrame;
+        std::optional<PreviewBlockVisual> _measuredParagraph;
         winrt::com_ptr<IDWriteFactory> _factory;
         struct TextFormatKey
         {

@@ -32,6 +32,88 @@ internal static partial class MarkdownStartupPerformanceTests
     private const string ExpectedInputSha256 = "0A0669AC84953D4C89760FB93CD9A1486B31A8B4BA5F1A4773100BCEB12C0EBF";
     private const int BaseTimeoutMs = 30000, DerivedTimeoutMs = 30000, MaximumRows = 8192;
 
+    // Use a real .json file and the same language override as the status bar.
+    // Each sample opens a new document. Do not time a cached preview reopen.
+    internal static async Task RunJsonAsync(StringBuilder log)
+    {
+        var originalWindow = Window.Current.Content;
+        try
+        {
+            foreach (var pretty in new[] { true, false })
+            {
+                // Retire the previous document and its editor before timing the next shape.
+                await using var host = await FeatureTestHost.CreateAsync();
+                var shape = pretty ? "pretty" : "compact";
+                var row = pretty
+                    ? "  {\n    \"id\": 123,\n    \"name\": \"Alice Miller\",\n    \"enabled\": true\n  }"
+                    : "{\"id\":123,\"name\":\"Alice Miller\",\"enabled\":true}";
+                var source = "[\n" + string.Join(pretty ? ",\n" : ",", Enumerable.Repeat(row, 10000)) + "\n]";
+                var bytes = Encoding.UTF8.GetBytes(source);
+                var file = await host.Folder.CreateFileAsync($"{shape}.json");
+                await FileIO.WriteBytesAsync(file, bytes);
+                if (!await host.Page.OpenFileAsync(file)) throw new InvalidOperationException("JSON open failed.");
+                var editor = (TextEditor)host.Core.GetSelectedReadyEditor();
+                await editor.TestStopFileChecksAsync();
+                await UntilAsync(() => editor.TestNativeCore.IsLoaded && editor.TestNativeCore.ActualWidth > 0,
+                    "JSON editor arranged.");
+                if (editor.DocumentLanguage.Id != "json" || editor.GetText() != source.Replace('\n', '\r'))
+                    throw new InvalidOperationException("JSON language or source mismatch.");
+                editor.SetLanguageOverride("markdown");
+                if (editor.DocumentLanguage.Id != "markdown" || editor.TestMarkdownPanelOpen)
+                    throw new InvalidOperationException("Expected Markdown with a closed preview.");
+                var item = new Case { Name = shape, Before = SourceState(editor) };
+                using var observer = new Observer(editor, item);
+                CoreValidationProbe.StartPreviewStartupTrace(false);
+                try
+                {
+                    observer.Start();
+                    editor.ShowHideContentPreview();
+                    item.ActionReturnQpc = Stopwatch.GetTimestamp();
+                    observer.BindAndObserve("action-return");
+                    await observer.WaitVisibleAsync();
+                }
+                finally
+                {
+                    try { observer.Stop(); }
+                    finally { item.NativePhases = CoreValidationProbe.StopPreviewStartupTrace(); }
+                }
+                var extension = editor.TestMarkdownPreview;
+                var session = extension.SourceSession;
+                var first = item.FirstVisible;
+                if (!first.Current || !first.Anchor || item.ObservationErrors.Count != 0 ||
+                    item.RowsOverflow || item.Before != SourceState(editor) ||
+                    session.FullSubmissions != 1 || session.CopiedBytes != bytes.Length ||
+                    first.Width <= 0 || first.Height <= 0 || !string.IsNullOrEmpty(first.RenderingError))
+                    throw new InvalidOperationException("Invalid first-frame sample or changed source.");
+                long Phase(ulong id, ulong? layout = null)
+                {
+                    for (var i = 0; i + 2 < item.NativePhases.Length; i += 3)
+                        if (item.NativePhases[i] == id && (layout == null || item.NativePhases[i + 1] == layout))
+                            return checked((long)item.NativePhases[i + 2]);
+                    throw new InvalidOperationException($"Missing native phase {id}.");
+                }
+                // Submitted to ParseObserved includes scheduling and result delivery.
+                var parseMs = Milliseconds(Phase(1), Phase(2));
+                var visibleMs = Milliseconds(item.StartQpc, item.FirstVisibleRenderQpc);
+                var surfaceMs = Milliseconds(item.StartQpc, item.FirstNativeSurfaceQpc);
+                log.AppendLine(FormattableString.Invariant($"OBS: JSON {shape} bytes={bytes.Length} sha256={Hash(bytes)} viewport={first.Width:F1}x{first.Height:F1} parseObservedMs={parseMs:F3} surfaceMs={surfaceMs:F3} visibleMs={visibleMs:F3}"));
+                // Match the visible layout generation, even if a resize superseded an earlier request.
+                var submit = Phase(1);
+                var parsed = Phase(2);
+                var measure = Phase(11, first.Layout);
+                var measured = Phase(12, first.Layout);
+                var draw = Phase(16, first.Layout);
+                var drawn = Phase(17, first.Layout);
+                log.AppendLine(FormattableString.Invariant($"OBS: Startup {shape} layout={first.Layout} toSubmitMs={Milliseconds(item.StartQpc, submit):F3} toMeasureMs={Milliseconds(parsed, measure):F3} measureMs={Milliseconds(measure, measured):F3} toDrawMs={Milliseconds(measured, draw):F3} drawMs={Milliseconds(draw, drawn):F3} toVisibleMs={Milliseconds(drawn, item.FirstVisibleRenderQpc):F3}"));
+                editor.ShowHideContentPreview();
+                await extension.SuspensionCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+                editor.TestEvictMarkdownReopenEntry();
+                await extension.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(20));
+            }
+        }
+        finally { Window.Current.Content = originalWindow; }
+    }
+
     internal static async Task RunAsync(StringBuilder log)
     {
         var root = ApplicationData.Current.LocalFolder.Path;
@@ -369,11 +451,15 @@ internal static partial class MarkdownStartupPerformanceTests
                 if (_case.ObservationErrors.Count < 8) _case.ObservationErrors.Add(error.ToString());
             }
         }
-        internal async Task WaitAsync()
+        internal async Task WaitVisibleAsync()
         {
             while (_case.FirstVisibleRenderQpc == 0 && Stopwatch.GetElapsedTime(_case.StartQpc).TotalMilliseconds < BaseTimeoutMs)
                 await Task.Delay(25);
             if (_case.FirstVisibleRenderQpc == 0) throw new TimeoutException("No visible current native surface within the bounded base observation.");
+        }
+        internal async Task WaitAsync()
+        {
+            await WaitVisibleAsync();
             var derivedStart = Stopwatch.GetTimestamp();
             var consecutiveTerminal = 0;
             while (Stopwatch.GetElapsedTime(derivedStart).TotalMilliseconds < DerivedTimeoutMs)

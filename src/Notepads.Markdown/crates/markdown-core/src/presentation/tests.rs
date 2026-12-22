@@ -913,6 +913,48 @@ fn inline_html_code_reuses_code_runs_and_retains_only_the_enclosing_link() {
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn large_json_paragraph_folds_plain_runs_without_crossing_style_or_text_boundaries() {
+    let budget = SourceBudget::preview();
+    let row = r#"{"id": 42, "name": "示例🦀"}"#;
+    let rows = vec![row; 1024];
+    let json_source = format!("[\r\n    {}\r\n]\r\n", rows.join(",\r\n    "));
+    let expected = format!("[ {} ]", rows.join(", "));
+    let config = ParseConfig::with_extensions(Profile::G3, crate::config::Extensions::ALL);
+    // Exercise public preview admission, validation and indexing on the literal
+    // path, then force the full grammar by appending a styled paragraph.
+    {
+        let model = parse_config(&budget, &json_source, config);
+        let mut op = budget.begin(CancellationToken::new());
+        let batch = project(&model, &mut op);
+        bounds(&batch);
+        assert_eq!(batch.texts().len(), 1);
+        assert_eq!(value(&batch, batch.texts()[0].value), expected);
+        assert_eq!(batch.runs().len(), 1);
+        assert_eq!(
+            batch.runs()[0].end as usize,
+            expected.encode_utf16().count()
+        );
+    }
+    let input = format!("{json_source}\nbefore\nhere **bold** [link](url) after");
+    let model = parse_config(&budget, &input, config);
+    let mut op = budget.begin(CancellationToken::new());
+    let batch = project(&model, &mut op);
+    bounds(&batch);
+    let [json, mixed] = batch.texts() else {
+        panic!("two paragraphs expected");
+    };
+    assert_eq!(value(&batch, json.value), expected);
+    assert_eq!(json.runs.len(), 1);
+    assert_eq!(batch.runs()[0].flags, 0);
+    let runs = &batch.runs()[mixed.runs.start()..];
+    assert_eq!(runs.len(), 5);
+    assert_eq!(runs[0].end, 12);
+    assert_eq!(runs[1].flags, RUN_BOLD);
+    assert_eq!(runs[3].link, Some(0));
+    assert_eq!(runs[4].link, None);
+}
+
 fn draft(model: &AcceptedModel, op: &mut Operation) -> LayoutDraft {
     let key = LayoutKey::new(
         model.identity(),

@@ -34,6 +34,7 @@ internal static class MarkdownCoreReadingTests
             "reading_static_html_checkbox_geometry_mapping_and_lifetime",
             "reading_html_table_spans_caption_geometry_and_lifetime",
             "reading_text_bitmap_cache_pixels_and_lifetime",
+            "reading_long_json_paragraph_scroll_and_selection",
             "reading_static_text_bitmap_cache_pixels_and_lifetime",
             "reading_list_marker_gutter_batch_cache_and_narrow_restore",
             "reading_table_page_navigation_document_edges",

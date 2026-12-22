@@ -42,6 +42,7 @@ namespace Notepads::Markdown::Native::TextBitmapCacheTests
     // Background-only; borrows the real reading fixture's original model.
     // One bounded WARP pixel oracle, with no window or public ABI additions.
     std::wstring Run(std::shared_ptr<ReadingMemory> const &memory);
+    void CheckLongParagraph(std::shared_ptr<ReadingMemory> const &memory);
     std::wstring RunStatic(std::shared_ptr<ReadingMemory> const &memory);
     std::wstring RunScripts(std::shared_ptr<ReadingMemory> const &memory);
     std::wstring RunImageRelayout(std::shared_ptr<ReadingMemory> const &memory);

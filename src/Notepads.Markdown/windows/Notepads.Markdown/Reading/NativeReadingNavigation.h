@@ -13,6 +13,9 @@
 #include <optional>
 #include <span>
 #include <array>
+#include <thread>
+#include <winrt/Windows.Data.Text.h>
+#include <winrt/Windows.Foundation.Collections.h>
 
 namespace Notepads::Markdown::Native
 {
@@ -37,6 +40,25 @@ namespace Notepads::Markdown::Native
         uint64_t textGeneration{};
         ReadingSpan scope;
         winrt::hstring language;
+    };
+
+    // One-shot, stack-owned by Measure. The worker never sees the mutable
+    // navigation index, reading cache or preview layout.
+    class ReadingWordPreparation final
+    {
+      public:
+        ReadingWordPreparation() = default;
+        ReadingWordPreparation(ReadingWordPreparation const &) = delete;
+        ReadingWordPreparation &operator=(ReadingWordPreparation const &) = delete;
+        void Start(MainTextSnapshot const &main);
+
+      private:
+        friend class ReadingNavigationIndex;
+        uint64_t _generation{};
+        winrt::hstring _language;
+        winrt::Windows::Foundation::Collections::IVectorView<winrt::Windows::Data::Text::SelectableWordSegment> _tokens{nullptr};
+        // Last member joins first, including when shaping throws.
+        std::jthread _worker;
     };
 
     struct ReadingSection
@@ -345,7 +367,8 @@ namespace Notepads::Markdown::Native
         void AddParagraph(uint32_t start, uint32_t end);
         void AddBlock(notepads_markdown_preview_block const &block);
         void AddTableCaretAlias(ReadingTableCaretAlias alias);
-        void Finish(MainTextSnapshot const &main, ReadingWordSegments *wordSegments = nullptr);
+        void Finish(MainTextSnapshot const &main, ReadingWordSegments *wordSegments = nullptr,
+                    ReadingWordPreparation *preparation = nullptr);
         uint32_t CanonicalCaret(uint32_t position) const;
         uint32_t SnapTextBoundary(uint32_t position, bool forward) const;
         uint32_t Snap(uint32_t position, bool forward) const;

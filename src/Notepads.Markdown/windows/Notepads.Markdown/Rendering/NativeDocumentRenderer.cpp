@@ -9,6 +9,7 @@
 #endif
 #include "Rendering/NativeDocumentRenderer.h"
 #include "Rendering/NativeTextBitmapCache.h"
+#include "Rendering/VisibleTextRenderer.h"
 #include "Text/NativeScriptLayout.h"
 #include "Text/NativeScriptFonts.h"
 #include "Reading/NativeReadingPreparation.h"
@@ -3170,9 +3171,16 @@ namespace Notepads::Markdown::Native
             float y = padding;
             for (uint64_t i = block.texts.start; i < block.texts.start + block.texts.count; ++i)
             {
-                auto text = MeasureText(batch, batch.texts[static_cast<size_t>(i)], textWidth,
+                auto const &source = batch.texts[static_cast<size_t>(i)];
+                auto text = MeasureText(batch, source, textWidth,
                                         _theme.fontSize * scale, code || htmlFallback, block.kind == 2,
                                         block.alignment, code, block.kind == 2, false, block.quote_depth != 0 && !code);
+                // A long unstyled paragraph can cover thousands of viewports.
+                // Keep decorated text and all inline objects on their existing paths.
+                text.longPlainParagraph = block.kind == 1 && text.utf16Length >= 16384 &&
+                    text.matchesMainText && text.layout && !text.scripts && text.links.empty() &&
+                    text.images.empty() && text.math.empty() && text.diagrams.empty() &&
+                    source.runs.count == 1 && !batch.runs[static_cast<size_t>(source.runs.start)].flags;
                 text.x = left;
                 text.y = y;
                 y += text.height;
@@ -3801,6 +3809,7 @@ namespace Notepads::Markdown::Native
         _navigation = std::allocate_shared<ReadingNavigationIndex>(ReadingAllocator<ReadingNavigationIndex>{memory},
                                                                    memory, _key, _main->Length(), _visibility,
                                                                    _section ? std::optional{_section->text} : std::nullopt);
+        ReadingWordPreparation words;
         bool const unfilteredSemantics = !_descriptors && _visibility && !_visibility->hidden.empty();
         if (!_descriptors)
             _semanticBuilder = std::allocate_shared<SemanticDescriptors>(ReadingAllocator<SemanticDescriptors>{memory},
@@ -3814,6 +3823,16 @@ namespace Notepads::Markdown::Native
                 break;
             {
                 auto batch = Read(summary);
+                // On a cold, single-paragraph preview, Windows segmentation and
+                // DirectWrite shaping need only the immutable text. Limit the
+                // input length while the token collection overlaps shaping.
+                if (initialViewport && initialViewport->latestToken.load(std::memory_order_acquire) == initialViewport->token &&
+                    !_section && !_reading->wordSegments.textGeneration &&
+                    !summary.start && batch.blocks.size() == 1 && batch.blocks.front().kind == 1 &&
+                    batch.texts.size() == 1 && batch.texts.front().utf16_length == _main->Length() &&
+                    batch.runs.size() == 1 && !batch.runs.front().flags &&
+                    _main->Length() >= 32768 && _main->Length() <= 1024 * 1024)
+                    words.Start(*_main);
                 std::array<notepads_markdown_preview_metric, 256> metrics{};
                 if (batch.blocks.size() > metrics.size())
                     throw PreviewFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
@@ -3825,6 +3844,11 @@ namespace Notepads::Markdown::Native
                     if (_semanticBuilder && !unfilteredSemantics)
                         CollectSemantics(batch, batch.blocks[i]);
                     metrics[i] = {batch.blocks[i].node, 0, measured.measuredHeight};
+                    // Transfer this single, fully shaped layout to the first frame.
+                    // It has no marker or resource work deferred to frame creation.
+                    if (!summary.start && summary.blocks == 1 && measured.decorations.empty() &&
+                        measured.texts.size() == 1 && measured.texts.front().longPlainParagraph)
+                        _measuredParagraph.emplace(std::move(measured));
                 }
                 Check(notepads_markdown_preview_submit(_layout, &_key, summary.start, metrics.data(),
                                         static_cast<uint32_t>(batch.blocks.size()), &error),
@@ -3866,23 +3890,39 @@ namespace Notepads::Markdown::Native
         auto error = CorePod<notepads_markdown_core_error>();
         Check(notepads_markdown_preview_finish(_layout, &_extent, &error), L"layout finish");
         ReadQuotes();
+        if (_extent.blocks != 1)
+            _measuredParagraph.reset();
         for (uint64_t start = 0; start < _extent.blocks;)
         {
             auto count = static_cast<uint32_t>(std::min<uint64_t>(256, _extent.blocks - start));
-            auto summary = PreviewPod<notepads_markdown_preview_summary>();
-            Check(notepads_markdown_preview_present(_layout, start, count, &summary, &error), L"presentation batch");
             std::array<notepads_markdown_preview_block, 256> rows{};
-            auto read = CorePod<notepads_markdown_core_read_result>();
-            Check(notepads_markdown_preview_read(_layout, NOTEPADS_MARKDOWN_PREVIEW_BLOCKS, 0, count, sizeof(notepads_markdown_preview_block), rows.data(), &read,
-                                  &error));
-            if (read.written != count)
-                throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
+            // Only y and height change after measurement. If the sole paragraph
+            // fills the final extent, there is no inset and no need to project
+            // its entire text again just to obtain the placement.
+            if (_measuredParagraph && _measuredParagraph->measuredHeight == _extent.height)
+            {
+                rows[0] = _measuredParagraph->block;
+                rows[0].y = 0;
+                rows[0].height = _extent.height;
+            }
+            else
+            {
+                auto summary = PreviewPod<notepads_markdown_preview_summary>();
+                Check(notepads_markdown_preview_present(_layout, start, count, &summary, &error), L"presentation batch");
+                auto read = CorePod<notepads_markdown_core_read_result>();
+                Check(notepads_markdown_preview_read(_layout, NOTEPADS_MARKDOWN_PREVIEW_BLOCKS, 0, count,
+                    sizeof(notepads_markdown_preview_block), rows.data(), &read, &error));
+                if (read.written != count)
+                    throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
+            }
+            if (_measuredParagraph)
+                _measuredParagraph->block = rows[0];
             NativeTextBitmapCache::PositionPrewarm(_reading->textPrewarm, {rows.data(), count});
             for (uint32_t i = 0; i < count; ++i)
                 _navigation->AddBlock(rows[i]);
             start += count;
         }
-        _navigation->Finish(*_main, &_reading->wordSegments);
+        _navigation->Finish(*_main, &_reading->wordSegments, &words);
         if (_semanticBuilder)
         {
             if (unfilteredSemantics)
@@ -3962,6 +4002,8 @@ namespace Notepads::Markdown::Native
                 // The draft already measured through the same lookahead. Its
                 // immutable block visuals still have the final exact positions.
                 frame->measuredBlocks = initial->measuredBlocks;
+                frame->measuredTop = initial->measuredTop;
+                frame->measuredBottom = initial->measuredBottom;
                 frame->mathStates = _mathStates;
                 frame->diagramStates = _diagramStates;
                 return frame;
@@ -3974,6 +4016,12 @@ namespace Notepads::Markdown::Native
         {
             if (latestToken.load(std::memory_order_acquire) != token)
                 return {};
+            if (!prefix && _measuredParagraph && start == 0 && range.count == 1)
+            {
+                blocks->push_back(std::move(*_measuredParagraph));
+                _measuredParagraph.reset();
+                break;
+            }
             auto count = static_cast<uint32_t>(std::min<uint64_t>(16, range.start + range.count - start));
             auto summary = PreviewPod<notepads_markdown_preview_summary>();
             Check(notepads_markdown_preview_present(_layout, start, count, &summary, &error), L"presentation batch");
@@ -3985,6 +4033,15 @@ namespace Notepads::Markdown::Native
                 blocks->push_back(MeasureBlock(batch, block));
             }
             start += count;
+        }
+        // The complete paragraph is resident. Scrolling past the initial overscan
+        // inside it needs neither a new projection nor a new DirectWrite layout.
+        if (blocks->size() == 1 && blocks->front().texts.size() == 1 &&
+            blocks->front().texts.front().longPlainParagraph)
+        {
+            auto const &block = blocks->front().block;
+            frame->measuredTop = std::min(frame->measuredTop, block.y);
+            frame->measuredBottom = std::max(frame->measuredBottom, block.y + block.height);
         }
         frame->measuredBlocks = std::move(blocks);
         frame->mathStates = _mathStates;
@@ -5286,6 +5343,36 @@ namespace Notepads::Markdown::Native
                         StartupTrace::DrawDetails::Block::Part setupPart{
                             blockTrace, StartupTrace::DrawDetails::OrdinaryPart::Setup};
 #endif
+                        DWRITE_TEXT_RANGE selectionRange{};
+                        if (selected)
+                        {
+                            const auto begin = std::max<uint64_t>(selectionStart, text.logicalStart);
+                            const auto end = std::min<uint64_t>(selectionEnd, text.logicalEnd);
+                            if (begin < end)
+                                selectionRange = {static_cast<UINT32>(begin - text.logicalStart), static_cast<UINT32>(end - begin)};
+                        }
+                        if (text.longPlainParagraph && !highlight.row)
+                        {
+                            VisibleTextRenderer visible;
+                            const bool clipped = std::isfinite(ordinaryPaintBottom) &&
+                                visible.Prepare(context, *paintClip, mathPaintMargin);
+                            visible.SetSelection(text.layout.get(), text.utf16Length, selectionRange, selectionText.get());
+#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
+                            setupPart.Stop();
+                            StartupTrace::DrawDetails::Block::Part directPart{
+                                blockTrace, StartupTrace::DrawDetails::OrdinaryPart::DirectDraw};
+#endif
+                            if (clipped)
+                                visible.Draw(text.layout.get(), foreground.get(), textOrigin);
+                            else
+                            {
+                                context->DrawTextLayout(textOrigin, text.layout.get(), foreground.get(),
+                                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                if (selectionRange.length)
+                                    winrt::check_hresult(text.layout->SetDrawingEffect(nullptr, selectionRange));
+                            }
+                            return;
+                        }
                         winrt::check_hresult(text.layout->SetDrawingEffect(nullptr, {0, UINT32_MAX}));
                         if (highlight.row)
                         {
@@ -5323,15 +5410,8 @@ namespace Notepads::Markdown::Native
                             for (auto const &image : text.images)
                                 if (!frame.ImagePixelsFor(image.object))
                                     winrt::check_hresult(text.layout->SetUnderline(FALSE, {image.offset, 1}));
-                        if (selected)
-                        {
-                            auto begin = std::max<uint64_t>(selectionStart, text.logicalStart);
-                            auto end = std::min<uint64_t>(selectionEnd, text.logicalEnd);
-                            if (begin < end)
-                                winrt::check_hresult(text.layout->SetDrawingEffect(
-                                    selectionText.get(),
-                                    {static_cast<UINT32>(begin - text.logicalStart), static_cast<UINT32>(end - begin)}));
-                        }
+                        if (selectionRange.length)
+                            winrt::check_hresult(text.layout->SetDrawingEffect(selectionText.get(), selectionRange));
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
                         setupPart.Stop();
 #endif

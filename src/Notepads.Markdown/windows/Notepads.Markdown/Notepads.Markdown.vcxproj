@@ -112,6 +112,7 @@
         <ClInclude Include="Reading\NativeReadingNavigation.h" />
         <ClInclude Include="Automation\ReadingObjectProvider.h" />
         <ClInclude Include="Rendering\NativeDocumentRenderer.h" />
+        <ClInclude Include="Rendering\VisibleTextRenderer.h" />
         <ClInclude Include="Text\NativeScriptLayout.h" />
         <ClInclude Include="Text\NativeScriptFonts.h" />
     <ClInclude Include="Reading\NativeReadingPreparation.h" />

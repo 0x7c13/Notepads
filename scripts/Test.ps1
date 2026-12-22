@@ -62,6 +62,7 @@ $groups = [ordered]@{
     WorkspaceCommands = @{ Profile = 'App'; Arguments = @('--workspace-commands'); Default = $true }
     ControlsMigration = @{ Profile = 'App'; Arguments = @('--controls-migration'); Default = $false }
     Markdown = @{ Profile = 'App'; Arguments = @('--markdown'); Default = $true }
+    MarkdownJsonStartup = @{ Profile = 'App'; Arguments = @('--markdown-json-startup'); Default = $false; Performance = $true }
     MarkdownDisclosures = @{ Profile = 'App'; Arguments = @('--markdown-disclosures'); Default = $false }
     MarkdownViewportRefresh = @{ Profile = 'App'; Arguments = @('--markdown-viewport-refresh'); Default = $true }
     MarkdownSourceFind = @{ Profile = 'App'; Arguments = @('--markdown-source-find'); Default = $false }

@@ -6,7 +6,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include "Reading/NativeReadingNavigation.h"
 #include "Reading/NativeReadingOutline.h"
-#include <winrt/Windows.Data.Text.h>
+#include <roapi.h>
 #include <winrt/Windows.System.UserProfile.h>
 #include <algorithm>
 #include <limits>
@@ -23,7 +23,10 @@ namespace Notepads::Markdown::Native
         }
         template <typename T> void SortUnique(T &items)
         {
-            std::sort(items.begin(), items.end());
+            // DirectWrite clusters and word segments usually arrive in order.
+            // Tables, hidden ranges and extra inline stops can break that order.
+            if (!std::is_sorted(items.begin(), items.end()))
+                std::sort(items.begin(), items.end());
             items.erase(std::unique(items.begin(), items.end()), items.end());
         }
     }
@@ -274,6 +277,10 @@ namespace Notepads::Markdown::Native
         if (count)
             winrt::check_hresult(layout->GetClusterMetrics(clusters.data(), count, &count));
         clusters.resize(count);
+        // A single paragraph covering the document already gives the exact
+        // cluster count. Avoid growing the caret vector beside the cluster buffer.
+        if (count >= 16384 && !start && end == _length && _carets.size() == 1 && count < _carets.max_size())
+            _carets.reserve(size_t{count} + 1);
         uint32_t position = start;
         for (auto const &cluster : clusters)
         {
@@ -454,7 +461,68 @@ namespace Notepads::Markdown::Native
                                    [](auto const &alias, uint32_t point) { return alias.last < point; });
         return at != _tableAliases.end() && at->first <= position ? at->target : position;
     }
-    void ReadingNavigationIndex::Finish(MainTextSnapshot const &main, ReadingWordSegments *wordSegments)
+    namespace
+    {
+        winrt::hstring WordLanguage()
+        {
+            auto languages = winrt::Windows::System::UserProfile::GlobalizationPreferences::Languages();
+            return languages.Size() ? languages.GetAt(0) : winrt::hstring{L"en-US"};
+        }
+
+        winrt::hstring WordInput(MainTextSnapshot const &main, ReadingSpan scope)
+        {
+            auto funded = main.CopyText(scope.start, scope.end - scope.start);
+            return winrt::hstring{std::wstring_view(funded.data(), funded.size())};
+        }
+    }
+
+    void ReadingWordPreparation::Start(MainTextSnapshot const &main)
+    {
+        // Keep the vector view in the same MTA. A standalone STA renderer
+        // must use the ordinary synchronous path.
+        APTTYPE type{};
+        APTTYPEQUALIFIER qualifier{};
+        if (_worker.joinable() || FAILED(CoGetApartmentType(&type, &qualifier)) || type != APTTYPE_MTA)
+            return;
+        try
+        {
+            _generation = main.TextGeneration();
+            _language = WordLanguage();
+            auto input = WordInput(main, {0, main.Length()});
+            _worker = std::jthread([output = &_tokens, language = _language, input = std::move(input)]
+                                   (std::stop_token stop) noexcept
+            {
+                if (stop.stop_requested() || FAILED(RoInitialize(RO_INIT_MULTITHREADED)))
+                    return;
+                try
+                {
+                    winrt::Windows::Data::Text::SelectableWordsSegmenter segmenter{language};
+                    // GetTokens itself cannot be interrupted. Avoid starting
+                    // it if a failed layout is already unwinding.
+                    if (!stop.stop_requested())
+                        *output = segmenter.GetTokens(input);
+                }
+                catch (...)
+                {
+                    // Finish retries on the source worker with its usual error handling.
+                }
+                RoUninitialize();
+            });
+        }
+        catch (ReadingFailure const &error)
+        {
+            if (error.status != NOTEPADS_MARKDOWN_CORE_RESOURCE_LIMIT &&
+                error.status != NOTEPADS_MARKDOWN_CORE_OUT_OF_MEMORY)
+                throw;
+        }
+        catch (...)
+        {
+            // Thread creation and early input preparation are optional.
+        }
+    }
+
+    void ReadingNavigationIndex::Finish(MainTextSnapshot const &main, ReadingWordSegments *wordSegments,
+                                        ReadingWordPreparation *preparation)
     {
         RequireReading(main.Length() == _length &&
                        std::memcmp(&main.Identity(), &_key.model, sizeof(notepads_markdown_core_identity)) == 0);
@@ -514,8 +582,10 @@ namespace Notepads::Markdown::Native
             cursor = range.end;
         }
         gap(_scope.end);
-        _carets.push_back(_scope.start);
-        _carets.push_back(last);
+        if (_carets.empty() || _carets.front() != _scope.start)
+            _carets.push_back(_scope.start);
+        if (_carets.back() != last)
+            _carets.push_back(last);
         normalize(_carets);
         for (auto point : _carets)
             RequireReading(main.IsBoundary(point));
@@ -561,16 +631,23 @@ namespace Notepads::Markdown::Native
         normalize(_paragraphStops);
 
         using namespace winrt::Windows::Data::Text;
-        auto languages = winrt::Windows::System::UserProfile::GlobalizationPreferences::Languages();
-        auto language = languages.Size() ? languages.GetAt(0) : winrt::hstring{L"en-US"};
+        auto language = WordLanguage();
         _words.push_back(_scope.start);
-        _words.push_back(last);
+        // Normalized carets are distinct and clamped to the scope. If every
+        // UTF-16 position is a stop, neither endpoint needs a binary search.
+        const bool allPositionsAreCarets = _tableAliases.empty() &&
+            _carets.size() == uint64_t{_scope.end} - _scope.start + 1;
+        auto addWordStop = [&](uint32_t stop)
+        {
+            if (_words.back() != stop)
+                _words.push_back(stop);
+        };
         auto addWord = [&](ReadingSpan span)
         {
             if (!_visibility || !_visibility->FirstHidden(span))
             {
-                _words.push_back(Snap(span.start, false));
-                _words.push_back(Snap(span.end, true));
+                addWordStop(allPositionsAreCarets ? span.start : Snap(span.start, false));
+                addWordStop(allPositionsAreCarets ? span.end : Snap(span.end, true));
             }
         };
         if (wordSegments && wordSegments->textGeneration == main.TextGeneration() &&
@@ -579,16 +656,22 @@ namespace Notepads::Markdown::Native
         {
             for (auto span : wordSegments->spans)
                 addWord(span);
+            addWordStop(last);
         }
         else
         {
             if (wordSegments)
                 *wordSegments = ReadingWordSegments{_memory};
-            SelectableWordsSegmenter segmenter{language};
             auto segment = [&]
             {
-                auto funded = main.CopyText(_scope.start, _scope.end - _scope.start);
-                return segmenter.GetTokens(winrt::hstring{std::wstring_view(funded.data(), funded.size())});
+                if (preparation && preparation->_worker.joinable())
+                {
+                    preparation->_worker.join();
+                    if (preparation->_tokens && preparation->_generation == main.TextGeneration() &&
+                        preparation->_language == language && !_scope.start && _scope.end == main.Length())
+                        return std::move(preparation->_tokens);
+                }
+                return SelectableWordsSegmenter{language}.GetTokens(WordInput(main, _scope));
             };
             auto tokens = segment();
             auto at = tokens.begin();
@@ -608,6 +691,9 @@ namespace Notepads::Markdown::Native
                         replacement->spans.push_back(span);
                     boundaryCount = _words.size();
                 }
+                // The final stop is required. Grow the vector before committing
+                // the optional cache so a failed allocation can still be retried.
+                addWordStop(last);
             };
 
             // Preserve raw spans across relayouts; visibility and caret snapping

@@ -212,6 +212,25 @@ impl<'id> TargetWriter<'_, '_, 'id, '_> {
             })
         })
     }
+    /// A producer that emits directly in final order has no displaced IDs.
+    /// Each reservation is sequential and must be committed before the next
+    /// one. Proof and stage references already point to the final slots.
+    pub(crate) fn close_in_order(mut self) -> Result<WrittenAtomBlock, CoreError> {
+        self.work.check()?;
+        if self.pending.is_some() {
+            return Err(self.work.fail(CoreError::InvalidProvenance));
+        }
+        let len = self.len();
+        let rows = Rows::new(self.start, len).map_err(|e| self.work.fail(e))?;
+        self.builder.clear_fixups(self.work)?;
+        self.builder.completed_atoms = self.start + len;
+        self.builder.active_target = None;
+        self.closed = true;
+        Ok(WrittenAtomBlock {
+            reference: self.builder.scoped(rows),
+        })
+    }
+
     /// `order` is the original semantic target order, built from the original
     /// positive/zero/domain rules. It holds identities only, never packets.
     pub(crate) fn close(
@@ -413,6 +432,9 @@ impl<'id> DirectBuilder<'id> {
                 }
             }
         }
+        self.clear_fixups(w)
+    }
+    fn clear_fixups(&mut self, w: &mut OwnedWork<'id, '_>) -> Result<(), CoreError> {
         let limits = w
             .model_limits()
             .ok_or_else(|| w.fail(CoreError::UnsupportedConfiguration))?;

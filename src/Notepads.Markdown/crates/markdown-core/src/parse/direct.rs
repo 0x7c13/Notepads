@@ -38,6 +38,8 @@ pub(super) mod graph;
 pub(super) mod hidden;
 #[path = "direct_metadata.rs"]
 pub(super) mod metadata;
+#[path = "direct_plain.rs"]
+mod plain;
 use super::options;
 #[cfg(test)]
 #[path = "direct_callouts.rs"]
@@ -418,6 +420,15 @@ pub(crate) fn build<'id>(
     config: ParseConfig,
     work: &mut OwnedWork<'id, '_>,
 ) -> Result<CompactIr, CoreError> {
+    // Only unprojected preview text is eligible. Keep the grammar path
+    // for cumulative work accounting and all projected documents.
+    if config.profile() == Profile::G3
+        && work.uses_task_access()
+        && input.source().text().len() >= 16 * 1024
+        && let Some(ir) = plain::try_build(input, work)?
+    {
+        return Ok(ir);
+    }
     build_with_projection(input, config, None, work)
 }
 

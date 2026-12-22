@@ -581,6 +581,9 @@ fn write_text(
     let images = out.images.len;
     let derived = out.derived.len;
     let mut last_link: Option<(NodeId, Option<u32>)> = None;
+    // Source atoms retain their individual mapping, including folded soft breaks.
+    // A plain paragraph needs only one paint run across those contiguous atoms.
+    let mut plain: Option<Run> = None;
     crate::reader::text::atoms(
         model,
         model.main_flow_id(),
@@ -701,17 +704,34 @@ fn write_text(
                 None
             };
             let mut write_run = |start, end, flags| {
-                let run = out.runs.push(
-                    Run {
-                        start: u32::try_from(start - logical.start())
-                            .map_err(|_| op.fail(CoreError::ArithmeticOverflow))?,
-                        end: u32::try_from(end - logical.start())
-                            .map_err(|_| op.fail(CoreError::ArithmeticOverflow))?,
-                        flags,
-                        link,
-                    },
-                    op,
-                )?;
+                let next = Run {
+                    start: u32::try_from(start - logical.start())
+                        .map_err(|_| op.fail(CoreError::ArithmeticOverflow))?,
+                    end: u32::try_from(end - logical.start())
+                        .map_err(|_| op.fail(CoreError::ArithmeticOverflow))?,
+                    flags,
+                    link,
+                };
+                let merge = row.kind == NodeKind::Paragraph
+                    && atom.kind != AtomKind::Object
+                    && flags == 0
+                    && link.is_none()
+                    && script_style == ScriptStyle::default();
+                if let Some(previous) = plain.as_mut()
+                    && merge
+                    && previous.end == next.start
+                {
+                    previous.end = next.end;
+                    return Ok(());
+                }
+                if let Some(previous) = plain.take() {
+                    out.runs.push(previous, op)?;
+                }
+                if merge {
+                    plain = Some(next);
+                    return Ok(());
+                }
+                let run = out.runs.push(next, op)?;
                 if script_style != ScriptStyle::default() {
                     out.script_runs.push(
                         ScriptRun {
@@ -829,6 +849,9 @@ fn write_text(
             Ok(())
         },
     )?;
+    if let Some(previous) = plain {
+        out.runs.push(previous, op)?;
+    }
     out.texts.push(
         Text {
             node,

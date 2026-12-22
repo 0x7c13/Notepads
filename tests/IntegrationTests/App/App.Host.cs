@@ -172,6 +172,7 @@ public sealed partial class App : Application
         "--markdown-host-io" => MarkdownHostIoTests.RunAsync(log),
         "--markdown-broker-notes" => MarkdownFeatureTests.RunBrokerNotesAsync(log),
         "--markdown-startup-perf" => MarkdownStartupPerformanceTests.RunAsync(log),
+        "--markdown-json-startup" => MarkdownStartupPerformanceTests.RunJsonAsync(log),
         "--markdown-lab-edit-replay" => MarkdownLabEditReplayTests.RunAsync(log),
         "--markdown-lab-viewport-highlight" => MarkdownLabViewportHighlightTests.RunAsync(log),
         "--markdown-resource-deferral" => MarkdownResourceDeferralTests.RunAsync(log),
