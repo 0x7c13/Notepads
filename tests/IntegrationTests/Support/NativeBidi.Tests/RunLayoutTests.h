@@ -423,6 +423,10 @@ void CheckMixedRowBox(unsigned records, float em, int groups, size_t tail) {
         }
     }
     const auto box = row.VisualRanges(0, low, high);
+    Require(!row.HasNavigationStopsForTesting(), "Box selection must not allocate the full navigation index");
+    const auto reversed = row.VisualRanges(0, high, low);
+    Require(reversed.size() == 1 && reversed.front().start == middle.size() - 2 && reversed.front().length == 2,
+        "Reversing the box keeps the same painted glyphs");
     Require(box.size() == 1 && box.front().start == middle.size() - 2 && box.front().length == 2,
         "The middle row selects YZ regardless of the absolute origin");
 }

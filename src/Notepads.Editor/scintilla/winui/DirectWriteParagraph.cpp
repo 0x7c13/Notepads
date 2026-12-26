@@ -432,13 +432,13 @@ public:
 		visualClusters.assign(lines.size(), {});
 		logicalStops.clear();
 		const auto appendCluster = [&](UINT32 start, UINT32 end, float leading, float trailing, bool rtl,
-			size_t rowIndex, float centre) {
+			size_t rowIndex) {
 			const size_t startByte = BytePosition(start);
 			const size_t endByte = BytePosition(end);
 			auto &row = stops[rowIndex];
 			row.push_back({{startByte, false}, leading, rtl ? 1 : -1, rowIndex});
 			row.push_back({{endByte, true}, trailing, rtl ? -1 : 1, rowIndex});
-			visualClusters[rowIndex].push_back({{startByte, endByte - startByte}, centre});
+			if (!analyzed) visualClusters[rowIndex].push_back({{startByte, endByte - startByte}, (leading + trailing) / 2});
 		};
 		if (analyzed) {
 			const auto runs = analyzed->GlyphRuns();
@@ -450,12 +450,8 @@ public:
 				if (cluster.width > 0.001f) {
 					const float left = cluster.left + DrawOriginX();
 					const float right = cluster.right + DrawOriginX();
-					// A box edge from another row can split the glyph between
-					// its painted centre and a separately accumulated midpoint.
-					float centre = left + (right - left) / 2;
-					if (centre >= right) centre = left;
 					appendCluster(cluster.start, cluster.start + cluster.length, rtl ? right : left,
-						rtl ? left : right, rtl, 0, centre);
+						rtl ? left : right, rtl, 0);
 				}
 			}
 		} else {
@@ -495,7 +491,7 @@ public:
 					// The full-range rectangles already carry resolved bidi levels and
 					// origins. Cluster advances avoid a quadratic hit-test per glyph.
 					if (cluster.width > 0.001f) {
-						appendCluster(clusterStarts[i], clusterStarts[i + 1], edge, next, rtl, rowIndex, (edge + next) / 2);
+						appendCluster(clusterStarts[i], clusterStarts[i + 1], edge, next, rtl, rowIndex);
 					}
 					edge = next;
 				}
@@ -687,13 +683,41 @@ std::vector<ParagraphRect> DirectWriteParagraph::RangeRectangles(size_t start, s
 	return impl->Rectangles(start, end);
 }
 
+#if defined(NOTEPADS_NATIVE_BIDI_TESTS)
+bool DirectWriteParagraph::HasNavigationStopsForTesting() const noexcept { return !impl->logicalStops.empty(); }
+#endif
+
 std::vector<ParagraphRange> DirectWriteParagraph::VisualRanges(size_t line, float left, float right) const {
 	std::vector<ParagraphRange> ranges;
 	if (!IsValid() || line >= impl->lines.size() || left == right) return ranges;
 	if (left > right) std::swap(left, right);
-	impl->EnsureStops();
-	for (const auto &cluster : impl->visualClusters[line]) {
-		if (cluster.centre >= left && cluster.centre < right) ranges.push_back(cluster.Range());
+	if (impl->analyzed) {
+		// Analyzed rows already own the painted cluster edges. A box selection
+		// doesn't need the full sorted keyboard navigation index for every row.
+		const float origin = impl->DrawOriginX();
+		for (const auto &cluster : impl->analyzed->GlyphClusters()) {
+			if (cluster.width <= 0.001f) continue;
+			const float x = cluster.left + origin;
+			const float end = cluster.right + origin;
+			float centre = x + (end - x) / 2;
+			if (centre >= end) centre = x; // Rounding at large horizontal offsets.
+			if (centre >= left && centre < right) {
+				// GlyphClusters is in logical order. Merge before looking up byte offsets.
+				if (!ranges.empty() && ranges.back().start + ranges.back().length == cluster.start)
+					ranges.back().length += cluster.length;
+				else ranges.push_back({cluster.start, cluster.length});
+			}
+		}
+		for (auto &range : ranges) {
+			const auto start = impl->BytePosition(static_cast<UINT32>(range.start));
+			range = {start, impl->BytePosition(static_cast<UINT32>(range.start + range.length)) - start};
+		}
+		return ranges;
+	} else {
+		impl->EnsureStops();
+		for (const auto &cluster : impl->visualClusters[line]) {
+			if (cluster.centre >= left && cluster.centre < right) ranges.push_back(cluster.Range());
+		}
 	}
 	std::sort(ranges.begin(), ranges.end(), [](ParagraphRange a, ParagraphRange b) { return a.start < b.start; });
 	size_t retained = 0;
