@@ -88,6 +88,14 @@ public sealed class DocumentTextCodecTests
     [InlineData(1252, "ﬁ", 1)]
     [InlineData(932, "😀", 5)]
     [InlineData(50220, "😀", 1)]
+    [InlineData(50220, "ｶﾞ", 1)]
+    [InlineData(50220, "ABC｡", 4)]
+    [InlineData(50220, "日本語ﾟ", 7)]
+    [InlineData(50220, "a\u000fb", 1)]
+    [InlineData(50225, "a\u000eb", 1)]
+    [InlineData(50220, "a\u001b(Bb", 2)]
+    [InlineData(50220, "a\u001b$(Db", 1)]
+    [InlineData(50225, "a\u001b$)Cb", 3)]
     [InlineData(936, "😀", 7)]
     [InlineData(28591, "Ａ", 1)]
     public async Task DefaultLegacyEncodersCannotSilentlyReplaceOrBestFit(int codePage, string text, int readSize)
@@ -100,6 +108,20 @@ public sealed class DocumentTextCodecTests
             input, output, encoding, LineEnding.Cr, TestContext.Current.CancellationToken));
         Assert.Same(originalFallback, encoding.EncoderFallback);
         Assert.True(input.CanRead && output.CanWrite);
+    }
+
+    [Fact]
+    public async Task Iso2022PreservesLiteralEscapeSequencesOutsideItsShiftSyntax()
+    {
+        const string text = "a\u001b[31mb\u001b[0m";
+        foreach (var codePage in new[] { 50220, 50225 })
+        {
+            var encoding = Encoding.GetEncoding(codePage);
+            using var input = new ShortReadStream(Encoding.UTF8.GetBytes(text), 1);
+            using var output = new MemoryStream();
+            await DocumentTextCodec.EncodeAsync(input, output, encoding, LineEnding.Cr, TestContext.Current.CancellationToken);
+            Assert.Equal(text, encoding.GetString(output.ToArray()));
+        }
     }
 
     [Fact]

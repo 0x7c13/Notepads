@@ -185,6 +185,7 @@ internal static class DocumentTextCodec
         var encodedCharacters = encodedCharacterBuffer.Memory[..encodedCharacterCapacity];
         var writer = new EncodedWriter(encodedDestination, requestedEncoding, encodedBuffer.Memory, long.MaxValue);
         long canonicalBytes = 0;
+        var pendingEscape = string.Empty;
         var preamble = requestedEncoding.GetPreamble();
         cancellationToken.ThrowIfCancellationRequested();
         if (preamble.Length > 0)
@@ -207,6 +208,8 @@ internal static class DocumentTextCodec
                 decoder.Convert(bytes.Span.Slice(offset, count - offset), characters.Span, final,
                     out var bytesUsed, out var charactersUsed, out complete);
                 offset += bytesUsed;
+                if (requestedEncoding.CodePage is 50220 or 50225)
+                    pendingEscape = CheckIso2022Text(characters.Span[..charactersUsed], requestedEncoding.CodePage, pendingEscape);
                 var convertedCount = ExpandLineEndings(characters.Span[..charactersUsed], encodedCharacters.Span, ending);
                 await writer.WriteAsync(encodedCharacters[..convertedCount], final && complete, cancellationToken).ConfigureAwait(false);
                 if (!complete && bytesUsed == 0 && charactersUsed == 0)
@@ -304,6 +307,31 @@ internal static class DocumentTextCodec
             else output[written++] = character;
         }
         return written;
+    }
+
+    // ExceptionFallback does not catch CP50220's half-width conversion or literal
+    // controls which the ISO-2022 decoder consumes as shifts instead of text.
+    private static string CheckIso2022Text(ReadOnlySpan<char> text, int codePage, string pending)
+    {
+        if (codePage == 50220 && text.ContainsAnyInRange('\uFF61', '\uFF9F'))
+            throw new EncoderFallbackException("ISO-2022-JP cannot preserve half-width katakana.");
+        if (text.ContainsAny('\u000e', '\u000f'))
+            throw new EncoderFallbackException("ISO-2022 cannot preserve literal shift controls.");
+
+        if (pending.Length != 0) text = string.Concat(pending.AsSpan(), text);
+        int escape;
+        while ((escape = text.IndexOf('\u001b')) >= 0)
+        {
+            var tail = text[(escape + 1)..];
+            if (codePage == 50220
+                ? tail is ['(', 'B' or 'H' or 'I' or 'J', ..] or ['$', '@' or 'B', ..] or ['$', '(', 'D', ..] or ['&', '@', ..]
+                : tail is ['$', ')', 'C', ..])
+                throw new EncoderFallbackException("ISO-2022 cannot preserve a literal encoding escape sequence.");
+            // An escape may span up to four characters across short reads.
+            if (tail.Length < 3) return text[escape..].ToString();
+            text = tail;
+        }
+        return string.Empty;
     }
 
     private sealed class EncodedWriter
