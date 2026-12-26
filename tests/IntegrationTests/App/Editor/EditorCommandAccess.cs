@@ -23,6 +23,14 @@ public sealed partial class TextEditorCore
     internal void TestMoveWords(bool right) => MoveWords(right);
     internal bool TestHasAddedLogEntry => _hasAddedLogEntry;
     internal void TestEnter() => EnterWithAutoIndentation();
+
+    internal bool TestFailNextPaste { get; set; }
+    partial void BeforePasteText()
+    {
+        if (!TestFailNextPaste) return;
+        TestFailNextPaste = false;
+        throw new System.OutOfMemoryException("Injected paste failure.");
+    }
     internal void TestCharAdded() => OnNativeCharAdded(Native, null);
     internal void TestFlushTypedIndentation() => FlushTypedIndentation();
     internal bool TestTypedIndentationPending => _typedIndentationQueued;

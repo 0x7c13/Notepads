@@ -199,8 +199,15 @@ public sealed partial class TextEditorCore
                     && GetRole(closer) == SyntaxColorRole.Operator)
                 {
                     // Split the pair and leave the caret on the indented middle line.
+                    var anchor = Native.Anchor;
+                    var caret = Native.CurrentPos;
+                    var version = ContentVersion;
                     Native.SetSel(start, closer);
-                    TypeText("\r" + indentation + unit + "\r" + indentation);
+                    if (!TryTypeText("\r" + indentation + unit + "\r" + indentation))
+                    {
+                        if (ContentVersion == version) Native.SetSel(anchor, caret);
+                        return;
+                    }
                     Native.SetEmptySelection(start + 1 + indentation.Length + unit.Length);
                     // The paste recorded the closing line's column; Up/Down must
                     // use the middle line's instead.
@@ -233,7 +240,7 @@ public sealed partial class TextEditorCore
                     Native.BeginUndoAction();
                     try
                     {
-                        TypeText("\r");
+                        if (!TryTypeText("\r")) return;
                         // A failed catch-up keeps the statement's indentation:
                         // the block's own indentation is the safe choice.
                         var styled = TryEnsureStyled(start + 1);

@@ -20,6 +20,21 @@ size_t CheckSelectionDisplayCaret() {
         if (!condition) throw std::runtime_error(message);
         ++checks;
     };
+    {
+        Selection paste;
+        paste.selType = Selection::SelTypes::rectangle;
+        paste.SetSelection(SelectionRange(1, 0));
+        require(paste.PasteFits(INT32_MAX, 1, true), "Single replacement may reuse the selected byte.");
+        for (int row = 1; row < 128; ++row)
+            paste.AddSelectionWithoutTrim(SelectionRange(2 * row + 1, 2 * row));
+        require(!paste.PasteFits(255, 16 * 1024 * 1024, true) && paste.PasteFits(255, 16 * 1024 * 1024, false),
+            "Check the complete rectangular paste, not just the clipboard payload.");
+        require(paste.Count() == 128 && paste.Length() == 128, "Rejected paste preserves every range.");
+        paste.SetSelection(SelectionRange(SelectionPosition(2, 3)));
+        paste.AddSelectionWithoutTrim(SelectionRange(SelectionPosition(4, 1)));
+        require(paste.PasteFits(INT32_MAX - 12, 4, true) && !paste.PasteFits(INT32_MAX - 11, 4, true),
+            "Count UTF-8 bytes and both virtual columns at the exact capacity boundary.");
+    }
     Selection selection;
     // abc [Hebrew run] def: visual selection from the Hebrew left edge
     // through 'd' merges into one logical range, whose endpoints differ

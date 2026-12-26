@@ -4798,8 +4798,20 @@ namespace Scintilla::Internal {
 		}
 		{
 			TextStoreLockSession write(*this, READWRITE);
-			WndProc(Message::SetSel, 1, 1);
 			struct RestoreFault { uint8_t &value; ~RestoreFault() { value = 0; } } fault{_textStoreFault};
+			_textStoreFault = 22;
+			require(store->SetText(0, 1, 2, L"\u4e2d", 1, &change) == TS_E_INVALIDPOS &&
+				store->SetText(0, 0, 1, L"\u4e2d", 1, &change) == TS_E_INVALIDPOS &&
+				_documentRevision == revision && AutomationText(0, pdoc->Length()) == L"abc" &&
+				sel.MainCaret() == 2 && sel.MainAnchor() == 1,
+				"A UTF-16 replacement that exceeds the UTF-8 byte limit deleted its selection.");
+			sel.selType = Selection::SelTypes::rectangle;
+			sel.Rectangular() = sel.RangeMain();
+			require(store->SetText(0, 0, 2, L"\u4e2d", 1, &change) == TS_E_INVALIDPOS &&
+				_documentRevision == revision && sel.MainCaret() == 2 && sel.MainAnchor() == 1,
+				"A one-row rectangle must not reuse bytes outside its selected columns.");
+			sel.selType = Selection::SelTypes::stream;
+			WndProc(Message::SetSel, 1, 1);
 			_textStoreFault = 3;
 			begin = end = 7; change = {7, 7, 7};
 			require(store->InsertTextAtSelection(0, L"x", 1, &begin, &end, &change) == E_ABORT && !begin && !end &&
@@ -4808,6 +4820,13 @@ namespace Scintilla::Internal {
 			_textStoreFault = 0;
 			require(store->InsertTextAtSelection(TS_IAS_NOQUERY, L"", 0, nullptr, nullptr, &change) == S_OK,
 				"An empty text span remains a valid zero-length insertion.");
+			_textStoreFault = 22;
+			const bool previous = inOverstrike;
+			inOverstrike = true;
+			const auto hr = store->SetText(0, 2, 2, L"\u00e9", 1, &change);
+			inOverstrike = previous;
+			require(hr == S_OK && AutomationText(0, pdoc->Length()) == L"ax\u00e9c",
+				"Overtyping one ASCII byte must allow two UTF-8 bytes with one byte to spare.");
 		}
 		return 1;
 	}
@@ -6000,9 +6019,8 @@ namespace Scintilla::Internal {
 			const auto step = CharacterStep(startPos, 1);
 			consumed = pdoc->CountUTF16(startPos, startPos + (step == 1 ? pdoc->LenChar(startPos) : step));
 		}
-		if (continuing &&
-			(startPos != sel.RangeMain().Start().Position() || endPos != sel.RangeMain().End().Position()) &&
-			!SelectRectangularInput(startPos, endPos)) return TS_E_INVALIDPOS;
+		const bool retarget = startPos != sel.RangeMain().Start().Position() || endPos != sel.RangeMain().End().Position();
+		if (!cch && continuing && retarget && !SelectRectangularInput(startPos, endPos)) return TS_E_INVALIDPOS;
 		TextInputNotification mutation(*this, false);
 		mutation.outside = outside;
 		mutation.rectangularPreeditRanges = continuing;
@@ -6040,11 +6058,33 @@ namespace Scintilla::Internal {
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 			if (_textStoreFault == 2) winrt::throw_hresult(E_ABORT);
 #endif
-			// A replacement interval has no caret orientation. Keep existing
-			// row anchors when it describes the main selection we already own.
-			const auto &current = sel.RangeMain();
-			if (startPos != current.Start().Position() || endPos != current.End().Position())
-				SetTextStoreSelection(startPos, endPos);
+			// ACP admission counts UTF-16 units. Check encoded bytes before
+			// InsertCharacter clears a selection or overwrites a grapheme.
+			auto byteLength = pdoc->Length();
+#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
+			if (_textStoreFault == 22) byteLength = INT32_MAX - 1;
+#endif
+			if (!pdoc->IsLarge()) {
+				// A rectangle is projected from its corners, even with just one row.
+				if (sel.Count() == 1 && (continuing || sel.selType == Selection::SelTypes::stream) &&
+					(retarget || !sel.RangeMain().Start().VirtualSpace())) {
+					const auto room = INT32_MAX - byteLength;
+					if (text.size() > static_cast<size_t>(room + (endPos - startPos)) &&
+						(!inOverstrike || startPos != endPos || startPos >= pdoc->Length() || pdoc->IsPositionInLineEnd(startPos) ||
+							text.size() > static_cast<size_t>(room + DeletionStep(startPos, 1))))
+						return TS_E_INVALIDPOS;
+				} else if (!sel.PasteFits(byteLength, text.size(), true)) {
+					return TS_E_INVALIDPOS;
+				}
+			}
+			// Keep row anchors if the request already describes our selection.
+			if (retarget) {
+				if (continuing) {
+					if (!SelectRectangularInput(startPos, endPos)) return TS_E_INVALIDPOS;
+				} else {
+					SetTextStoreSelection(startPos, endPos);
+				}
+			}
 			InsertCharacter(text, Scintilla::CharacterSource::DirectInput);
 			// Rectangle islands coalesce into one insertion per row, and
 			// overtype also deletes at empty row carets. Use the completed edit,
@@ -6974,17 +7014,23 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::PasteText(std::wstring_view text)
 	{
 		if (!CanPasteText()) return;
+		if (text.size() > INT32_MAX)
+			winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_IMPLEMENTATION_LIMIT));
 		auto str{ EncodeWString(text) };
+		if (!text.empty() && str.empty())
+			winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_IMPLEMENTATION_LIMIT));
 		const bool revealInput = !str.empty() && sel.Count() == 1 && !sel.IsRectangular() &&
 			(sel.Empty() || !BidirectionalR2L());
+		if (convertPastes) str = Document::TransformLineEnds(str, pdoc->eolMode);
+		const bool each = multiPasteMode == MultiPaste::Each;
+		if (!sel.PasteFits(pdoc->Length(), str.size(), each))
+			winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_IMPLEMENTATION_LIMIT));
 		UndoGroup ug(pdoc);
 		// InsertPaste replaces one independent range at a time. Clearing
 		// them all first can strand a deletion if a Modified observer moves
 		// the caret. Rectangles and touching ranges still need the shared
 		// deletion pass to project rows and coalesce duplicate anchors.
-		if (convertPastes) str = Document::TransformLineEnds(str, pdoc->eolMode);
 		ReplacementAnchors anchors;
-		const bool each = multiPasteMode == MultiPaste::Each;
 		bool prepare = sel.IsRectangular() || sel.Empty() || (!each && sel.Count() > 1);
 		bool inspectRanges = !prepare;
 		// Padding requires collapsed spans, but the first BeforeInsert or

@@ -574,12 +574,14 @@ public sealed partial class TextEditorCore
             result = await FindLiteralAsync(context, origin, previous, false, command, cancellationToken);
             if (result.Status != EditorSearchStatus.Found) return result;
             cancellationToken.ThrowIfCancellationRequested();
+            if (!CanEdit) return SearchResult(EditorSearchStatus.ReadOnly);
             var start = result.Start;
             var end = result.End;
             command.WriteStarted = true;
             command.SelectionBeforeEdit = Native.SelectionRevision;
             Native.SetSel(start, end);
-            TypeText(replacement ?? string.Empty);
+            if (!TryTypeText(replacement ?? string.Empty, notifyOnFailure: false))
+                return SearchResult(EditorSearchStatus.ResourceLimit);
             command.PublishedVersion = ContentVersion;
             result = SearchResult(EditorSearchStatus.Found);
             result.Start = start;

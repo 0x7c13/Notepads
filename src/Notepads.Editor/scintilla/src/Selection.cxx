@@ -449,6 +449,23 @@ SelectionPosition Selection::Last() const noexcept {
 	return lastPosition;
 }
 
+bool Selection::PasteFits(Sci::Position documentLength, size_t bytes, bool each) const noexcept {
+	// Bound growth before clearing or padding any selection. Multiple ranges
+	// may overlap, coalesce or be deleted one at a time, so don't spend space
+	// from later deletions. A single replacement can use its own freed bytes.
+	int64_t room = INT32_MAX - static_cast<int64_t>(documentLength);
+	if (Count() == 1) room += RangeMain().Length();
+	for (size_t i = 0; i < Count(); ++i) {
+		room -= Range(i).Start().VirtualSpace();
+		if (room < 0) return false;
+		if (each || !i) {
+			if (bytes > static_cast<size_t>(room)) return false;
+			room -= static_cast<int64_t>(bytes);
+		}
+	}
+	return true;
+}
+
 Sci::Position Selection::Length() const noexcept {
 	Sci::Position len = 0;
 	for (const SelectionRange &range : ranges) {

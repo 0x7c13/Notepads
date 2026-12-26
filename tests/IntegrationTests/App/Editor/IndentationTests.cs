@@ -302,6 +302,15 @@ internal static class IndentationTests
         core.Undo();
         Expect(core, native, "def f():\r    return \"\"\"text ^", "one undo removes the whole Python block exit");
 
+        foreach (var (language, input) in new[] { ("csharp", "void F() {^  }"), ("python", "if a:\r    if b:\r        return x^") })
+        {
+            Load(core, language, input);
+            core.TestFailNextPaste = true;
+            core.TestEnter();
+            Check(!core.TestFailNextPaste && !core.CanUndo, "A failed line break must not leave a follow-up edit.");
+            Expect(core, native, input, "A failed line break leaves the caret and indentation intact");
+        }
+
         // Splitting a bracket pair must leave Up/Down on the middle line's column.
         Load(core, "csharp", "void F() {^}");
         core.TestEnter();

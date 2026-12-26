@@ -231,6 +231,7 @@ public:
 	[[nodiscard]] bool MoveExtends() const noexcept;
 	void SetMoveExtends(bool moveExtends_) noexcept;
 	[[nodiscard]] bool Empty() const noexcept;
+	[[nodiscard]] bool PasteFits(Sci::Position documentLength, size_t bytes, bool each) const noexcept;
 	[[nodiscard]] SelectionPosition Last() const noexcept;
 	[[nodiscard]] Sci::Position Length() const noexcept;
 	void MovePositions(bool insertion, Sci::Position startChange, Sci::Position length, bool multiStep = false, const char *utf8 = nullptr) noexcept;

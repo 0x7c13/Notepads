@@ -19,6 +19,7 @@ using Notepads.Infrastructure.Threading;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Input;
 using Notepads.Presentation.Theming;
+using Notepads.Presentation.Workspace;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.System;
@@ -880,11 +881,24 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
 
     public new bool Focus(FocusState state) => _view.Focus(state);
     public void ResetFocusAndScrollToPreviousPosition() => _view.Focus(FocusState.Programmatic);
-    public void TypeText(string text)
+    public void TypeText(string text) => TryTypeText(text);
+
+    partial void BeforePasteText();
+
+    private bool TryTypeText(string text, bool notifyOnFailure = true)
     {
-        if (!CanEdit) return;
-        text = LineEndingUtility.ApplyLineEnding(text, LineEnding.Cr);
-        Native.PasteText(text);
+        if (!CanEdit) return false;
+        try
+        {
+            BeforePasteText();
+            Native.PasteText(LineEndingUtility.ApplyLineEnding(text, LineEnding.Cr));
+            return true;
+        }
+        catch (Exception ex) when (ex is OutOfMemoryException || ex.HResult == unchecked((int)0x8007050C)) // ERROR_IMPLEMENTATION_LIMIT
+        {
+            if (notifyOnFailure) NotificationCenter.Instance.PostNotification(ex.Message, 3500);
+            return false;
+        }
     }
 
     public void DeleteSelection()
