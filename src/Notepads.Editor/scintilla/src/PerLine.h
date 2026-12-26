@@ -46,6 +46,7 @@ public:
 	LineMarkers() : handleCurrent(0) {
 	}
 	void Init() override;
+	void ReserveLines(Sci::Line line, Sci::Line lines) override { ReserveActiveLines(markers, line, lines); }
 	void InsertLine(Sci::Line line) override;
 	void InsertLines(Sci::Line line, Sci::Line lines) override;
 	void RemoveLine(Sci::Line line) override;
@@ -67,6 +68,7 @@ public:
 	LineLevels() {
 	}
 	void Init() override;
+	void ReserveLines(Sci::Line line, Sci::Line lines) override { ReserveActiveLines(levels, line, lines); }
 	void InsertLine(Sci::Line line) override;
 	void InsertLines(Sci::Line line, Sci::Line lines) override;
 	void RemoveLine(Sci::Line line) override;
@@ -85,6 +87,7 @@ public:
 	LineState() {
 	}
 	void Init() override;
+	void ReserveLines(Sci::Line line, Sci::Line lines) override { ReserveActiveLines(lineStates, line, lines); }
 	void InsertLine(Sci::Line line) override;
 	void InsertLines(Sci::Line line, Sci::Line lines) override;
 	void RemoveLine(Sci::Line line) override;
@@ -102,6 +105,7 @@ public:
 
 	[[nodiscard]] bool Empty() const noexcept;
 	void Init() override;
+	void ReserveLines(Sci::Line line, Sci::Line lines) override { ReserveActiveLines(annotations, line, lines); }
 	void InsertLine(Sci::Line line) override;
 	void InsertLines(Sci::Line line, Sci::Line lines) override;
 	void RemoveLine(Sci::Line line) override;
@@ -126,6 +130,7 @@ public:
 	LineTabstops() {
 	}
 	void Init() override;
+	void ReserveLines(Sci::Line line, Sci::Line lines) override { ReserveActiveLines(tabstops, line, lines); }
 	void InsertLine(Sci::Line line) override;
 	void InsertLines(Sci::Line line, Sci::Line lines) override;
 	void RemoveLine(Sci::Line line) override;

@@ -27,6 +27,7 @@ class IDecorationList {
 public:
 	virtual ~IDecorationList() {}
 	virtual std::unique_ptr<IDecorationList> Clone() const = 0;
+	virtual void Reset(Sci::Position length) noexcept = 0;
 
 	virtual const std::vector<const IDecoration*> &View() const noexcept = 0;
 

@@ -4763,6 +4763,30 @@ namespace Scintilla::Internal {
 		WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>("abc"));
 		WndProc(Message::SetSel, 1, 2);
 		const auto revision = _documentRevision;
+		// Fail the insertion reservation through the same entry points as
+		// paste, direct input, overtype and Enter. None may commit just the deletion.
+		const auto undo = pdoc->UndoCurrent();
+		for (int mode : {0, 1, 2, 3}) {
+			const bool overtype = mode == 2;
+			WndProc(Message::SetSel, 1, overtype ? 1 : 2);
+			struct Restore {
+				bool &overstrike;
+				bool previous;
+				~Restore() { overstrike = previous; FailStyleAllocationForTesting(0); }
+			} restore{inOverstrike, inOverstrike};
+			inOverstrike = overtype;
+			FailStyleAllocationForTesting(9);
+			bool failed = false;
+			try {
+				if (mode == 0) PasteText(L"X");
+				else if (mode == 3) NewLine();
+				else InsertCharacter("X", CharacterSource::DirectInput);
+			} catch (const std::bad_alloc &) { failed = true; }
+			require(failed && _documentRevision == revision && pdoc->UndoCurrent() == undo &&
+				AutomationText(0, pdoc->Length()) == L"abc" && sel.MainAnchor() == 1 && sel.MainCaret() == (overtype ? 1 : 2),
+				"A failed replacement lost text, selection or undo history.");
+		}
+		WndProc(Message::SetSel, 1, 2);
 		LONG begin = 7, end = 7;
 		TS_TEXTCHANGE change{7, 7, 7};
 		require(store->InsertTextAtSelection(TS_IAS_QUERYONLY, nullptr, 0, &begin, &end, nullptr) == TS_E_NOLOCK && !begin && !end,
@@ -7095,7 +7119,7 @@ namespace Scintilla::Internal {
 		// Padding is already an edit even if every range is a caret. Keep
 		// its insertion anchors until the corresponding text is in place.
 		auto *pending = prepare && !str.empty() && (!anchors.empty() || !sel.Empty()) ? &anchors : nullptr;
-		if (prepare && !ClearSelection(each, pending)) {
+		if (prepare && !ClearSelection(each, pending, str)) {
 			CompleteInterruptedReplacement(anchors, str);
 			return;
 		}

@@ -478,6 +478,12 @@ void Document::ReplaceWithPreparedDocument(Document &replacement, const char *pr
 	--enteredModification;
 }
 
+void Document::ReserveLines(Sci::Line line, Sci::Line lines) {
+	for (const auto &pl : perLineData) {
+		if (pl) pl->ReserveLines(line, lines);
+	}
+}
+
 void Document::InsertLine(Sci::Line line) {
 	for (const std::unique_ptr<PerLine> &pl : perLineData) {
 		if (pl)
@@ -2001,12 +2007,6 @@ void Document::TrimReplacement(std::string_view &text, Range &range) const noexc
 // Document only modified by gateways DeleteChars, InsertString, Undo, Redo, and SetStyleAt.
 // SetStyleAt does not change the persistent state of a document
 
-void Document::ReserveReplacementUndo(Sci::Position position, Sci::Position removed, size_t inserted) {
-	// A notification can still borrow bytes from the existing undo stack.
-	if (!enteredModification && !cb.IsReadLeaseActive() && cb.IsCollectingUndo() && !cb.IsReadOnly())
-		cb.uh->ReserveReplacement(static_cast<size_t>(position), static_cast<size_t>(removed), inserted);
-}
-
 Sci::Position Document::ApplyJoin(Sci::Position position, Sci::Position removed, std::string_view text,
 	std::unique_ptr<JoinedLines> batch) {
 	if (enteredModification || joining || cb.IsReadOnly() || position < 0 ||
@@ -2019,14 +2019,12 @@ Sci::Position Document::ApplyJoin(Sci::Position position, Sci::Position removed,
 		batch->original.resize(static_cast<size_t>(removed));
 		GetCharRange(batch->original.data(), position, removed);
 		joining = std::move(batch);
-	} else {
-		ReserveReplacementUndo(position, removed, text.size());
 	}
 	struct ResetJoin {
 		std::shared_ptr<const JoinedLines> &active;
 		~ResetJoin() { active.reset(); }
 	} reset {joining};
-	if (!DeleteChars(position, removed)) return -1;
+	if (!DeleteChars(position, removed, text)) return -1;
 	// InsertCheck enabled by DeleteText must never rewrite retained rows.
 	return InsertString(position, text.data(), static_cast<Sci::Position>(text.size()), false);
 }
@@ -2045,7 +2043,26 @@ std::shared_ptr<const JoinedLines> Document::DeletingJoin(const DocModification 
 	return {};
 }
 
-bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
+void Document::NotifyCommittedEdit(bool startSavePoint, const DocModification &change) {
+	const auto publish = [&] {
+		const auto pos = change.position;
+		ModifiedAt(pos == 0 || pos < LengthNoExcept() ? pos : NextPosition(pos, -1));
+		NotifyModified(change);
+	};
+	if (startSavePoint && cb.IsCollectingUndo()) {
+		try {
+			NotifySavePoint(false);
+		} catch (...) {
+			// The bytes have changed. Update borrowed snapshot offsets and
+			// notify journals before the modification guard allows reads again.
+			publish();
+			throw;
+		}
+	}
+	publish();
+}
+
+bool Document::DeleteChars(Sci::Position pos, Sci::Position len, std::string_view replacement) {
 	if (cb.IsReadLeaseActive()) return false;
 	if (pos < 0)
 		return false;
@@ -2057,7 +2074,21 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 	if (enteredModification != 0) {
 		return false;
 	}
+	// Reserve both steps before losing the selection or the redo branch.
+	// InsertString still checks the final payload after InsertCheck callbacks.
+	CellBuffer::ReplacementSize next{};
+	if (!replacement.empty() && !cb.IsReadOnly()) {
+		if (!cb.IsLarge() && replacement.size() > static_cast<size_t>(INT32_MAX - (LengthNoExcept() - len)))
+			throw std::bad_alloc();
+		next = cb.ReserveInsertion(pos, replacement.data(), static_cast<Sci::Position>(replacement.size()), len);
+	}
+	if (!joining && cb.IsCollectingUndo() && !cb.IsReadOnly())
+		cb.uh->ReserveReplacement(static_cast<size_t>(pos), static_cast<size_t>(len), replacement.size());
 	enteredModification++;
+	struct EndDeletion {
+		int &depth;
+		~EndDeletion() { --depth; }
+	} endDeletion{enteredModification};
 	if (!cb.IsReadOnly()) {
 		if (cb.IsCollectingUndo() && cb.CanRedo()) {
 			// Abandoning some undo actions so truncate any later selections
@@ -2071,21 +2102,14 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len) {
 		const Sci::Line prevLinesTotal = LinesTotal();
 		const bool startSavePoint = cb.IsSavePoint();
 		bool startSequence = false;
-		const char *text = cb.DeleteChars(pos, len, startSequence, joining);
-		if (startSavePoint && cb.IsCollectingUndo())
-			NotifySavePoint(false);
-		if ((pos < LengthNoExcept()) || (pos == 0))
-			ModifiedAt(pos);
-		else
-			ModifiedAt(NextPosition(pos, -1));
-		NotifyModified(
+		const char *text = cb.DeleteChars(pos, len, startSequence, joining, next);
+		NotifyCommittedEdit(startSavePoint,
 			DocModification(
 			    ModificationFlags::DeleteText | ModificationFlags::User |
 				(startSequence?ModificationFlags::StartAction:ModificationFlags::None),
 			    pos, len,
 			    LinesTotal() - prevLinesTotal, text));
 	}
-	enteredModification--;
 	return !cb.IsReadOnly();
 }
 
@@ -2106,6 +2130,13 @@ Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci:
 		return 0;
 	}
 	enteredModification++;
+	struct EndInsertion {
+		Document &doc;
+		~EndInsertion() {
+			if (doc.insertionSet) std::string().swap(doc.insertion);
+			--doc.enteredModification;
+		}
+	} endInsertion{*this};
 	insertionSet = false;
 	insertion.clear();
 	if (checkInsertion) {
@@ -2115,25 +2146,27 @@ Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci:
 				position, insertLength,
 				0, s));
 	}
-	if (insertionSet && insertion.empty()) {
-		enteredModification--;
-		return 0;
-	}
+	if (insertionSet && insertion.empty()) return 0;
 	// Virtual drops must be atomic. Check only the payload, then publish
 	// padding and accepted bytes together so all views see the same columns.
 	if (leadingSpaces > 0) {
-		try {
-			if (!insertionSet) insertion.assign(s, static_cast<size_t>(insertLength));
-			insertion.insert(0, static_cast<size_t>(leadingSpaces), ' ');
-			insertionSet = true;
-		} catch (...) {
-			enteredModification--;
-			throw;
-		}
+		if (!insertionSet) insertion.assign(s, static_cast<size_t>(insertLength));
+		insertionSet = true;
+		insertion.insert(0, static_cast<size_t>(leadingSpaces), ' ');
 	}
 	if (insertionSet) {
 		s = insertion.c_str();
 		insertLength = insertion.length();
+	}
+	if (!cb.IsLarge() && insertLength > INT32_MAX - LengthNoExcept())
+		throw std::bad_alloc();
+	// Grow text and line data before notifying observers or discarding redo.
+	// ApplyJoin already reserved its replacement. Detached, undo-free loaders
+	// discard failed builds and need no extra pass over each input block.
+	if (!joining && (cb.IsCollectingUndo() || !watchers.empty())) {
+		cb.ReserveInsertion(position, s, insertLength);
+		if (cb.IsCollectingUndo())
+			cb.uh->ReserveReplacement(static_cast<size_t>(position), 0, static_cast<size_t>(insertLength));
 	}
 	if (cb.IsCollectingUndo() && cb.CanRedo()) {
 		// Abandoning some undo actions so truncate any later selections
@@ -2148,19 +2181,12 @@ Sci::Position Document::InsertString(Sci::Position position, const char *s, Sci:
 	const bool startSavePoint = cb.IsSavePoint();
 	bool startSequence = false;
 	const char *text = cb.InsertString(position, s, insertLength, startSequence, joining);
-	if (startSavePoint && cb.IsCollectingUndo())
-		NotifySavePoint(false);
-	ModifiedAt(position);
-	NotifyModified(
+	NotifyCommittedEdit(startSavePoint,
 		DocModification(
 			ModificationFlags::InsertText | ModificationFlags::User |
 			(startSequence?ModificationFlags::StartAction:ModificationFlags::None),
 			position, insertLength,
 			LinesTotal() - prevLinesTotal, text));
-	if (insertionSet) {	// Free memory as could be large
-		std::string().swap(insertion);
-	}
-	enteredModification--;
 	return insertLength;
 }
 
@@ -4045,10 +4071,17 @@ void Document::NotifyModified(DocModification mh) {
 	// Atomic publication already swapped in the replacement's decorations.
 	// Its synthetic notifications update watchers, not those final-sized runs.
 	if (!atomicReplacement) {
-		if (FlagSet(mh.modificationType, ModificationFlags::InsertText)) {
-			decorations->InsertSpace(mh.position, mh.length);
-		} else if (FlagSet(mh.modificationType, ModificationFlags::DeleteText)) {
-			decorations->DeleteRange(mh.position, mh.length);
+		try {
+			if (FlagSet(mh.modificationType, ModificationFlags::InsertText)) {
+				decorations->InsertSpace(mh.position, mh.length);
+			} else if (FlagSet(mh.modificationType, ModificationFlags::DeleteText)) {
+				decorations->DeleteRange(mh.position, mh.length);
+			}
+		} catch (const std::bad_alloc &) {
+			// Inline replacements can roll back. Other edits have committed:
+			// discard partial highlights so journals and views still see the edit.
+			if (publication.edits) throw;
+			decorations->Reset(LengthNoExcept());
 		}
 	}
 	ForEachWatcher([&](WatcherWithUserData watcher) {

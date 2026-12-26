@@ -15,8 +15,9 @@
 
 namespace Scintilla::Internal {
 
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS) || defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 void FailStyleAllocationForTesting(int point) noexcept;
+void CheckStyleAllocationForTesting(int point);
 #endif
 
 struct Failure : public std::runtime_error {
@@ -26,9 +27,20 @@ struct Failure : public std::runtime_error {
 
 // Interface to per-line data that wants to see each line insertion and deletion
 class PerLine {
+protected:
+	// Sparse metadata first extends to the insertion line, then shifts the tail.
+	static void ReserveActiveLines(auto &data, Sci::Line line, Sci::Line lines) {
+		const auto length = data.Length();
+		if (!length) return;
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS)
+		CheckStyleAllocationForTesting(3);
+#endif
+		data.ReserveInsertion(lines + (line > length ? line - length : 0));
+	}
 public:
 	virtual ~PerLine() = default;
 	virtual void Init()=0;
+	virtual void ReserveLines(Sci::Line line, Sci::Line lines) = 0;
 	virtual void InsertLine(Sci::Line line)=0;
 	virtual void InsertLines(Sci::Line line, Sci::Line lines) = 0;
 	virtual void RemoveLine(Sci::Line line)=0;
@@ -211,11 +223,13 @@ private:
 	[[nodiscard]] bool MaintainingLineCharacterIndex() const noexcept;
 	/// Actions without undo
 	void BasicInsertString(Sci::Position position, const char *s, Sci::Position insertLength);
-	void BasicDeleteChars(Sci::Position position, Sci::Position deleteLength);
+	struct ReplacementSize { Sci::Position bytes; Sci::Line lines; };
+	void BasicDeleteChars(Sci::Position position, Sci::Position deleteLength, ReplacementSize replacement = {});
 	void DropOptionalStyles() noexcept;
 	friend class Document;
 	void CopyReplacementIndexes(const CellBuffer &source);
 	void ReserveInlineCapacity(Sci::Position extra);
+	ReplacementSize ReserveInsertion(Sci::Position position, const char *text, Sci::Position length, Sci::Position removed = 0);
 	void PrepareInlineHistory(InlineEdits &plan, const std::function<void()> &check) const;
 	static void AppendInlineHistory(UndoHistory &history, const InlineEdits &plan);
 	[[nodiscard]] size_t InlineHistoryBytes(const InlineEdits &plan) const noexcept;
@@ -275,7 +289,7 @@ public:
 	ChangedRange SetStyleFor(Sci::Position position, Sci::Position length, char value) noexcept;
 
 	const char *DeleteChars(Sci::Position position, Sci::Position deleteLength, bool &startSequence,
-		const std::shared_ptr<const JoinedLines> &join = {});
+		const std::shared_ptr<const JoinedLines> &join = {}, ReplacementSize replacement = {});
 
 	[[nodiscard]] bool IsReadOnly() const noexcept;
 	void SetReadOnly(bool set) noexcept;

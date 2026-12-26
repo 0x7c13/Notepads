@@ -13,6 +13,10 @@
 
 namespace Scintilla::Internal {
 
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+void CheckStyleAllocationForTesting(int);
+#endif
+
 template <typename T>
 class SplitVector {
 	static constexpr size_t growthPortion = 6;
@@ -58,9 +62,13 @@ protected:
 	/// reallocating if more space needed.
 	void RoomFor(ptrdiff_t insertionLength) {
 		if (gapLength < insertionLength) {
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+			CheckStyleAllocationForTesting(8);
+#endif
 			while (growSize < (body.size() / growthPortion))
 				growSize *= 2;
-			ReAllocate(body.size() + insertionLength + growSize);
+			// The existing gap already covers part of a bulk replacement.
+			ReAllocate(body.size() + (insertionLength - gapLength) + growSize);
 		}
 	}
 
@@ -89,6 +97,25 @@ public:
 	size_t Capacity() const noexcept { return body.size(); }
 
 	void ReserveInsertion(ptrdiff_t additional) { RoomFor(additional); }
+
+	// Full replacements have already reserved the next insertion. Release
+	// oversized storage only if a smaller buffer can still hold that insertion.
+	void ClearWithRoomFor(size_t count) {
+		PLATFORM_ASSERT(count <= body.size());
+		if (body.size() > count * 2 + initialGrowSize) {
+			try {
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+				CheckStyleAllocationForTesting(6);
+#endif
+				std::vector<T>(count + initialGrowSize).swap(body);
+				growSize = initialGrowSize;
+			} catch (const std::bad_alloc &) {
+				// Keep the existing allocation under memory pressure.
+			}
+		}
+		lengthBody = part1Length = 0;
+		gapLength = body.size();
+	}
 
 	/// Reallocate the storage for the buffer to be newSize and
 	/// copy existing contents to the new buffer.

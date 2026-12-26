@@ -400,7 +400,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	enum class ReplacementTarget { start, mainCaret };
 	using ReplacementAnchors = std::vector<Sci::Position>;
 	RectangularReplacement PrepareRectangularReplacement(std::vector<bool> *replacedSelections = nullptr,
-		ReplacementAnchors *anchors = nullptr, ReplacementTarget target = ReplacementTarget::start);
+		ReplacementAnchors *anchors = nullptr, std::string_view replacement = {}, ReplacementTarget target = ReplacementTarget::start);
 	void ThinRectangularRange();
 	void InvalidateSelection(SelectionRange newMain, bool invalidateWholeSelection=false);
 	void InvalidateWholeSelection();
@@ -513,7 +513,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	SelectionPosition RealizeVirtualSpace(const SelectionPosition &position);
 	void AddChar(char ch);
 	virtual void InsertCharacter(std::string_view sv, Scintilla::CharacterSource charSource);
-	void ClearSelectionRange(SelectionRange &range);
+	void ClearSelectionRange(SelectionRange &range, std::string_view replacement = {});
 	void ClearBeforeTentativeStart();
 	void CompleteInterruptedReplacement(ReplacementAnchors &anchors, std::string_view text);
 	void InsertPaste(std::string_view text, ReplacementAnchors *anchors = nullptr);
@@ -524,7 +524,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	// False means rectangular geometry was unavailable; callers must stop any
 	// dependent insertion rather than treating the selection as cleared.
 	bool ClearSelection(bool retainMultipleSelections = false, ReplacementAnchors *anchors = nullptr,
-		ReplacementTarget target = ReplacementTarget::start);
+		std::string_view replacement = {}, ReplacementTarget target = ReplacementTarget::start);
 	void ClearAll();
 	void ClearDocumentStyle();
 	virtual void Cut();
@@ -550,7 +550,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	std::vector<size_t> SelectionOrder(bool backwards = false) const;
 	std::vector<CharacterEdit> PrepareCharacterSteps(int direction, const std::vector<size_t> &order, bool merge = true) const;
 	void FinishCharacterSteps(const std::vector<CharacterEdit> &steps);
-	bool DeleteCharacter(Sci::Position position, Sci::Position step);
+	bool DeleteCharacter(Sci::Position position, Sci::Position step, std::string_view replacement = {});
 	void DelCharBack(bool allowLineStartDeletion);
 	virtual void ClaimSelection() = 0;
 

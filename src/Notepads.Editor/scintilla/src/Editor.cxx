@@ -854,7 +854,7 @@ void Editor::SetRectangularRange() {
 }
 
 Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector<bool> *replacedSelections,
-	ReplacementAnchors *anchors, ReplacementTarget target) {
+	ReplacementAnchors *anchors, std::string_view replacement, ReplacementTarget target) {
 	if (replacedSelections) replacedSelections->clear();
 	if (!sel.IsRectangular() || pdoc->IsReadOnly())
 		return RectangularReplacement::unchanged;
@@ -967,7 +967,7 @@ Editor::RectangularReplacement Editor::PrepareRectangularReplacement(std::vector
 	for (const auto &range : ranges) {
 		const Sci::Position start = range.Start().Position();
 		const Sci::Position length = range.Length();
-		if (length && pdoc->DeleteChars(start, length)) {
+		if (length && pdoc->DeleteChars(start, length, ranges.size() == 1 ? replacement : std::string_view{})) {
 			for (auto &[row, insertion] : insertions) {
 				(void)row;
 				insertion.position.MoveForInsertDelete(false, start, length, true);
@@ -2452,8 +2452,7 @@ void Editor::LinesJoin() {
 			const auto nextBreak = pdoc->LineEnd(line + 1);
 			const bool addSpace = pdoc->CharAt(pos - 1) != ' ';
 			if (width <= 0) break;
-			pdoc->ReserveReplacementUndo(pos, width, addSpace ? 1 : 0);
-			if (!pdoc->DeleteChars(pos, width)) break;
+			if (!pdoc->DeleteChars(pos, width, addSpace ? " " : "")) break;
 			const auto inserted = addSpace ? pdoc->InsertString(pos, " ", 1, checkInsertion) : 0;
 			resultEnd += inserted - width;
 			pos = nextBreak + inserted - width;
@@ -2859,7 +2858,7 @@ void Editor::InsertCharacter(std::string_view sv, CharacterSource charSource) {
 		UndoGroup ug(pdoc, (sel.Count() > 1) || !sel.Empty() || inOverstrike);
 		std::vector<bool> replacedSelections;
 		ReplacementAnchors pending;
-		if (PrepareRectangularReplacement(inOverstrike ? &replacedSelections : nullptr, &pending) ==
+		if (PrepareRectangularReplacement(inOverstrike ? &replacedSelections : nullptr, &pending, sv) ==
 			RectangularReplacement::unavailable) {
 			CompleteInterruptedReplacement(pending, sv);
 			return;
@@ -2889,13 +2888,13 @@ void Editor::InsertCharacter(std::string_view sv, CharacterSource charSource) {
 				Sci::Position positionInsert = nextStart;
 				auto virtualSpace = current.Length() ? 0 : current.Start().VirtualSpace();
 				if (!current.Empty()) {
-					ClearSelectionRange(sel.Range(*rit));
+					ClearSelectionRange(sel.Range(*rit), sv);
 				} else if (inOverstrike && (replacedSelections.empty() || !replacedSelections[*rit]) &&
 					positionInsert < pdoc->Length() && !pdoc->IsPositionInLineEnd(positionInsert)) {
 					// A separate explicit selection may start inside this
 					// grapheme. Never consume the text just inserted there.
 					const auto step = steps.empty() ? DeletionStep(positionInsert, 1) : steps[*rit].step;
-					if (step && limit > positionInsert && !DeleteCharacter(positionInsert, std::min(step, limit - positionInsert))) continue;
+					if (step && limit > positionInsert && !DeleteCharacter(positionInsert, std::min(step, limit - positionInsert), sv)) continue;
 					virtualSpace = 0;
 				}
 				// Finish this replacement even if a deletion observer moved
@@ -2974,11 +2973,11 @@ void Editor::InsertCharacter(std::string_view sv, CharacterSource charSource) {
 	}
 }
 
-void Editor::ClearSelectionRange(SelectionRange &range) {
+void Editor::ClearSelectionRange(SelectionRange &range, std::string_view replacement) {
 	if (!range.Empty()) {
 		if (const Sci::Position length = range.Length()) {
 			const auto revision = selectionRevision;
-			pdoc->DeleteChars(range.Start().Position(), length);
+			pdoc->DeleteChars(range.Start().Position(), length, replacement);
 			if (revision == selectionRevision) range.ClearVirtualSpace();
 		} else {
 			// Range is all virtual so collapse to start of virtual space
@@ -3015,7 +3014,7 @@ void Editor::CompleteInterruptedReplacement(ReplacementAnchors &anchors, std::st
 }
 
 void Editor::InsertPaste(std::string_view text, ReplacementAnchors *anchors) {
-	if (PrepareRectangularReplacement() == RectangularReplacement::unavailable) return;
+	if (PrepareRectangularReplacement(nullptr, nullptr, text) == RectangularReplacement::unavailable) return;
 	if (multiPasteMode == MultiPaste::Once && (sel.Count() > 1 || sel.Empty())) {
 		const auto revision = selectionRevision;
 		SelectionPosition selStart = sel.Start();
@@ -3032,7 +3031,7 @@ void Editor::InsertPaste(std::string_view text, ReplacementAnchors *anchors) {
 		for (size_t r=0; r<sel.Count(); r++) {
 			const SelectionRange current = sel.Range(r);
 			if (!RangeContainsProtected(current)) {
-				ClearSelectionRange(sel.Range(r));
+				ClearSelectionRange(sel.Range(r), text);
 				const auto positionInsert = RealizeVirtualSpace(current.Start().Position(),
 					current.Length() ? 0 : current.Start().VirtualSpace(), sel.Count() > 1);
 				const Sci::Position lengthInserted = pdoc->InsertString(positionInsert, text);
@@ -3097,11 +3096,11 @@ void Editor::InsertPasteShape(const char *text, Sci::Position len, PasteShape sh
 	InsertPasteShape(std::string_view(text, len), shape);
 }
 
-bool Editor::ClearSelection(bool retainMultipleSelections, ReplacementAnchors *anchors, ReplacementTarget target) {
+bool Editor::ClearSelection(bool retainMultipleSelections, ReplacementAnchors *anchors, std::string_view replacement, ReplacementTarget target) {
 	if (!sel.IsRectangular() && !retainMultipleSelections)
 		FilterSelections();
 	UndoGroup ug(pdoc);
-	const RectangularReplacement preparation = PrepareRectangularReplacement(nullptr, anchors, target);
+	const RectangularReplacement preparation = PrepareRectangularReplacement(nullptr, anchors, replacement, target);
 	if (preparation == RectangularReplacement::unavailable) {
 		// A one-shot rectangular paste normally inserts at sel.Start().
 		if (!retainMultipleSelections && anchors && !anchors->empty()) {
@@ -3124,7 +3123,7 @@ bool Editor::ClearSelection(bool retainMultipleSelections, ReplacementAnchors *a
 				const auto start = sel.Range(r).Start();
 				const bool single = sel.Count() == 1 && !sel.IsRectangular();
 				const auto length = sel.Range(r).Length();
-				if (pdoc->DeleteChars(start.Position(), length) && anchors) {
+				if (pdoc->DeleteChars(start.Position(), length, single ? replacement : std::string_view{}) && anchors) {
 					for (auto &anchor : *anchors)
 						if (anchor > start.Position()) anchor = std::max(start.Position(), anchor - length);
 					if (retainMultipleSelections || anchors->empty()) anchors->push_back(start.Position());
@@ -3388,13 +3387,13 @@ void Editor::FinishCharacterSteps(const std::vector<CharacterEdit> &steps) {
 	if (merged) sel.CoalesceRectangularRanges();
 }
 
-bool Editor::DeleteCharacter(Sci::Position position, Sci::Position step) {
+bool Editor::DeleteCharacter(Sci::Position position, Sci::Position step, std::string_view replacement) {
 	if (!step)
 		return false;
 	const Sci::Position other = position + step;
 	if (RangeContainsProtected(position, other))
 		return false;
-	return pdoc->DeleteChars(std::min(position, other), std::abs(step));
+	return pdoc->DeleteChars(std::min(position, other), std::abs(step), replacement);
 }
 
 void Editor::Clear() {
@@ -4524,7 +4523,7 @@ void Editor::NewLine() {
 
 	const std::string_view eol = pdoc->EOLString();
 	ReplacementAnchors pending;
-	if (!sel.Empty() && !ClearSelection(true, &pending)) {
+	if (!sel.Empty() && !ClearSelection(true, &pending, eol)) {
 		CompleteInterruptedReplacement(pending, eol);
 		return;
 	}
@@ -7569,7 +7568,7 @@ Sci::Position Editor::ReplaceTarget(ReplaceType replaceType, std::string_view te
 
 	// Remove the text inside the range
 	if (replaceRange.Length() > 0)
-		pdoc->DeleteChars(replaceRange.start.Position(), replaceRange.Length());
+		pdoc->DeleteChars(replaceRange.start.Position(), replaceRange.Length(), text);
 
 	// Realize virtual space of target start
 	const Sci::Position startAfterSpaceInsertion = RealizeVirtualSpace(replaceRange.start.Position(), replaceRange.start.VirtualSpace());
@@ -8135,7 +8134,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 			UndoGroup ug(pdoc);
 			const std::string_view replacement(ConstCharPtrFromSPtr(lParam));
 			ReplacementAnchors pending;
-			if (!ClearSelection(false, &pending, ReplacementTarget::mainCaret)) {
+			if (!ClearSelection(false, &pending, replacement, ReplacementTarget::mainCaret)) {
 				CompleteInterruptedReplacement(pending, replacement);
 				return 0;
 			}

@@ -105,6 +105,13 @@ public:
 
 	DecorationList();
 
+	void Reset(Sci::Position length) noexcept override {
+		current = nullptr;
+		decorationView.clear();
+		decorationList.clear();
+		lengthDocument = length;
+	}
+
 	std::unique_ptr<IDecorationList> Clone() const override {
 		auto copy = std::make_unique<DecorationList<POS>>();
 		copy->lengthDocument = lengthDocument;

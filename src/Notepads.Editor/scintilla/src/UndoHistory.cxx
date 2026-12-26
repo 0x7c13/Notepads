@@ -216,6 +216,9 @@ void ScrapStack::Clear() noexcept {
 }
 
 void ScrapStack::Reserve(size_t extra) {
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+	CheckStyleAllocationForTesting(5);
+#endif
 	if (extra > stack.max_size() - current) throw std::bad_alloc();
 	ReserveForAppend(stack, current + extra);
 }
@@ -441,7 +444,7 @@ std::unique_ptr<UndoHistory> UndoHistory::Clone(const std::function<void()> &che
 }
 
 void UndoHistory::ReserveReplacement(size_t position, size_t removed, size_t inserted) {
-	const size_t count = static_cast<size_t>(currentAction) + 2;
+	const size_t count = static_cast<size_t>(currentAction) + (removed && inserted ? 2 : 1);
 	scraps->Reserve(removed + inserted);
 	ReserveForAppend(actions.types, count);
 	actions.positions.Reserve(count, position);

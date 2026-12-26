@@ -491,6 +491,7 @@ public:
 
 	// From PerLine
 	void Init() override;
+	void ReserveLines(Sci::Line line, Sci::Line lines) override;
 	void InsertLine(Sci::Line line) override;
 	void InsertLines(Sci::Line line, Sci::Line lines) override;
 	void RemoveLine(Sci::Line line) override;
@@ -538,7 +539,7 @@ public:
 	void ModifiedAt(Sci::Position pos) noexcept;
 	void CheckReadOnly();
 	void TrimReplacement(std::string_view &text, Range &range) const noexcept;
-	bool DeleteChars(Sci::Position pos, Sci::Position len);
+	bool DeleteChars(Sci::Position pos, Sci::Position len, std::string_view replacement = {});
 	Sci::Position InsertString(Sci::Position position, const char *s, Sci::Position insertLength, bool checkInsertion = true, Sci::Position leadingSpaces = 0);
 	Sci::Position InsertString(Sci::Position position, std::string_view sv);
 	void ChangeInsertion(const char *s, Sci::Position length);
@@ -562,7 +563,6 @@ public:
 		return cb.SetUndoCollection(collectUndo);
 	}
 	bool IsCollectingUndo() const noexcept { return cb.IsCollectingUndo(); }
-	void ReserveReplacementUndo(Sci::Position position, Sci::Position removed, size_t inserted);
 	Sci::Position ApplyJoin(Sci::Position position, Sci::Position removed, std::string_view text,
 		std::unique_ptr<JoinedLines> batch);
 	[[nodiscard]] std::shared_ptr<const JoinedLines> DeletingJoin(const DocModification &change) noexcept;
@@ -817,6 +817,7 @@ public:
 private:
 	void NotifyModifyAttempt();
 	void NotifySavePoint(bool atSavePoint);
+	void NotifyCommittedEdit(bool startSavePoint, const DocModification &change);
 	void NotifyGroupCompleted() noexcept;
 	void NotifyModified(DocModification mh);
 };

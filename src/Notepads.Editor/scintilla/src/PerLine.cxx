@@ -144,8 +144,10 @@ int LineMarkers::NumberFromLine(Sci::Line line, int which) const noexcept {
 
 void LineMarkers::MergeMarkers(Sci::Line line) {
 	if (markers[line + 1]) {
-		if (!markers[line])
-			markers[line] = std::make_unique<MarkerHandleSet>();
+		if (!markers[line]) {
+			markers[line] = std::move(markers[line + 1]);
+			return;
+		}
 		markers[line]->CombineWith(markers[line + 1].get());
 		markers[line + 1].reset();
 	}

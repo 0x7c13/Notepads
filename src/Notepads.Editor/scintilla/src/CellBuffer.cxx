@@ -44,10 +44,10 @@
 
 namespace Scintilla::Internal {
 
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS) || defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 static thread_local int styleAllocationFailurePoint;
 void FailStyleAllocationForTesting(int point) noexcept { styleAllocationFailurePoint = point; }
-static void CheckStyleAllocationForTesting(int point) {
+void CheckStyleAllocationForTesting(int point) {
 	if (styleAllocationFailurePoint == point) {
 		styleAllocationFailurePoint = 0;
 		throw std::bad_alloc();
@@ -86,7 +86,7 @@ struct CountWidths {
 
 class ILineVector {
 public:
-	virtual void Init() = 0;
+	virtual void Init(Sci::Line extra = 0) = 0;
 	virtual void SetPerLine(PerLine *pl) noexcept = 0;
 	virtual void InsertText(Sci::Line line, Sci::Position delta) noexcept = 0;
 	virtual void InsertLine(Sci::Line line, Sci::Position position, bool lineStart) = 0;
@@ -96,6 +96,7 @@ public:
 	virtual void RemoveLine(Sci::Line line) = 0;
 	[[nodiscard]] virtual Sci::Line Lines() const noexcept = 0;
 	virtual void AllocateLines(Sci::Line lines) = 0;
+	virtual void ReserveLineInsertion(Sci::Position position, Sci::Line extra) = 0;
 	[[nodiscard]] virtual Sci::Line LineFromPosition(Sci::Position pos) const noexcept = 0;
 	[[nodiscard]] virtual Sci::Position LineStart(Sci::Line line) const noexcept = 0;
 	virtual void InsertCharacters(Sci::Line line, CountWidths delta) noexcept = 0;
@@ -216,13 +217,13 @@ class LineVector : public ILineVector {
 		return static_cast<Sci::Line>(line);
 	}
 public:
-	void Init() override {
-		starts.DeleteAll();
+	void Init(Sci::Line extra) override {
+		starts.DeleteAll(extra);
 		if (perLine) {
 			perLine->Init();
 		}
-		startsUTF32.starts.DeleteAll();
-		startsUTF16.starts.DeleteAll();
+		startsUTF32.starts.DeleteAll(startsUTF32.Active() ? extra : 0);
+		startsUTF16.starts.DeleteAll(startsUTF16.Active() ? extra : 0);
 	}
 	void CopyReplacementIndexes(const LineVector &source) {
 		starts.CopyFrom(source.starts);
@@ -299,6 +300,12 @@ public:
 	}
 	[[nodiscard]] Sci::Line Lines() const noexcept override {
 		return line_from_pos_cast(starts.Partitions());
+	}
+	void ReserveLineInsertion(Sci::Position position, Sci::Line extra) override {
+		starts.ReserveInsertion(extra);
+		if (startsUTF32.Active()) startsUTF32.starts.ReserveInsertion(extra);
+		if (startsUTF16.Active()) startsUTF16.starts.ReserveInsertion(extra);
+		if (perLine) perLine->ReserveLines(LineFromPosition(position) + 1, extra);
 	}
 	void AllocateLines(Sci::Line lines) override {
 		if (lines > Lines()) {
@@ -821,7 +828,7 @@ ChangedRange CellBuffer::SetStyleFor(Sci::Position position, Sci::Position lengt
 
 // The char* returned is to an allocation owned by the undo history
 const char *CellBuffer::DeleteChars(Sci::Position position, Sci::Position deleteLength, bool &startSequence,
-		const std::shared_ptr<const JoinedLines> &join) {
+		const std::shared_ptr<const JoinedLines> &join, ReplacementSize replacement) {
 	// InsertString and DeleteChars are the bottleneck though which all changes occur
 	PLATFORM_ASSERT(deleteLength > 0);
 	const char *data = nullptr;
@@ -838,7 +845,7 @@ const char *CellBuffer::DeleteChars(Sci::Position position, Sci::Position delete
 				uh->BeforeReachableSavePoint(), uh->AfterOrAtDetachPoint());
 		}
 
-		BasicDeleteChars(position, deleteLength);
+		BasicDeleteChars(position, deleteLength, replacement);
 	}
 	return data;
 }
@@ -854,7 +861,7 @@ void CellBuffer::Allocate(Sci::Position newSize) {
 	substance.ReAllocate(newSize);
 	if (hasStyles) {
 		try {
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS)
 			CheckStyleAllocationForTesting(2);
 #endif
 			style.ReAllocate(newSize);
@@ -1187,6 +1194,38 @@ CountWidths CountCharacterWidthsUTF8(std::string_view sv) noexcept {
 	return cw;
 }
 
+// Recount without moving the gap or allocating a line-sized copy after an edit.
+CountWidths CountCharacterWidthsUTF8(const SplitView &source, size_t start, size_t end) noexcept {
+	if (start == end) return CountWidths();
+	if (const auto data = source.ContiguousData(start, end - start))
+		return CountCharacterWidthsUTF8({data, end - start});
+
+	size_t leftEnd = source.length1;
+	size_t rightStart = leftEnd;
+	CountWidths width;
+	if (UTF8IsTrailByte(source.segment2[rightStart])) {
+		// Byte edits may leave one scalar straddling the gap. Invalid bytes
+		// still count individually, just as in the contiguous scan.
+		size_t lead = leftEnd;
+		while (lead > start && leftEnd - lead < UTF8MaxBytes - 1 && UTF8IsTrailByte(source.CharAt(lead)))
+			--lead;
+		char bytes[UTF8MaxBytes];
+		const size_t count = std::min(sizeof(bytes), end - lead);
+		for (size_t i = 0; i < count; ++i) bytes[i] = source.CharAt(lead + i);
+		const int length = UTF8DrawBytes(bytes, count);
+		if (lead + length > leftEnd) {
+			width.CountChar(length);
+			leftEnd = lead;
+			rightStart = lead + length;
+		}
+	}
+	const auto left = CountCharacterWidthsUTF8({source.segment1 + start, leftEnd - start});
+	const auto right = CountCharacterWidthsUTF8({source.segment2 + rightStart, end - rightStart});
+	width.countBasePlane += left.countBasePlane + right.countBasePlane;
+	width.countOtherPlanes += left.countOtherPlanes + right.countOtherPlanes;
+	return width;
+}
+
 // One pass for long, unstyled UTF-8 lines. Printable ASCII, U+4000..9FFF
 // (CJK blocks) and U+1F300..1FAFF (pictographs) contain
 // no RTL controls, RTL letters, Arabic numbers or default representations.
@@ -1251,11 +1290,42 @@ CountWidths CountPreviewWidthsUTF8(std::string_view text, bool &plain) noexcept 
 InlineEdits::InlineEdits() = default;
 InlineEdits::~InlineEdits() = default;
 
+CellBuffer::ReplacementSize CellBuffer::ReserveInsertion(Sci::Position position, const char *text, Sci::Position length, Sci::Position removed) {
+#ifdef NOTEPADS_EDITOR_DIAGNOSTICS
+	CheckStyleAllocationForTesting(9);
+#endif
+	ReserveInlineCapacity(std::max<Sci::Position>(0, length - removed));
+	// BasicInsertString inserts line starts in batches after publishing text.
+	// Reserve both the byte and active character indexes before the first batch.
+	const auto end = position + removed;
+	Sci::Line extra = substance.ValueAt(position - 1) == '\r' && substance.ValueAt(end) == '\n';
+	extra += std::count(text, text + length, '\r') + std::count(text, text + length, '\n');
+	if (utf8LineEnds == LineEndType::Unicode) {
+		// A multibyte line end may span either edge of the insertion.
+		extra += 2 + std::count(text, text + length, '\xE2') + std::count(text, text + length, '\xC2');
+	}
+	if (extra) {
+		if (removed && removed == Length()) {
+			plv->AllocateLines(extra + 1);
+		} else {
+			// Reuse the rows being removed. A CRLF split at the left edge
+			// can leave its CR in place, so do not count that row as freed.
+			Sci::Line freed = 0;
+			if (removed && utf8LineEnds == LineEndType::Default) {
+				freed = plv->LineFromPosition(end) - plv->LineFromPosition(position);
+				if (substance.ValueAt(position - 1) == '\r' && substance.ValueAt(position) == '\n') --freed;
+			}
+			plv->ReserveLineInsertion(end, extra - freed);
+		}
+	}
+	return {length, extra};
+}
+
 void CellBuffer::ReserveInlineCapacity(Sci::Position extra) {
 	substance.ReserveInsertion(extra);
 	if (hasStyles) {
 		try {
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS)
 			CheckStyleAllocationForTesting(2);
 #endif
 			style.ReserveInsertion(extra);
@@ -1349,12 +1419,19 @@ void CellBuffer::RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineL
 		const Sci::Position posLineStart = posLineEnd;
 		posLineEnd = LineStart(line+1);
 		const Sci::Position width = posLineEnd - posLineStart;
+		if (!indexPlainPreviews) {
+			plv->SetLineCharactersWidth(line, CountCharacterWidthsUTF8(source, posLineStart, posLineEnd));
+			continue;
+		}
 		std::string_view characters;
 		if (width) {
 			if (const char *data = source.ContiguousData(posLineStart, width)) {
 				characters = { data, static_cast<size_t>(width) };
 			} else {
 				// A scalar can straddle the gap. Preserve its UTF-8 boundaries.
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+				CheckStyleAllocationForTesting(4);
+#endif
 				text.resize(width);
 				GetCharRange(text.data(), posLineStart, width);
 				characters = text;
@@ -1362,7 +1439,7 @@ void CellBuffer::RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineL
 		}
 		constexpr Sci::Position minimumPreviewBytes = 8 * 1024;
 		CountWidths cw;
-		if (indexPlainPreviews && width >= minimumPreviewBytes) {
+		if (width >= minimumPreviewBytes) {
 			// Only default line endings are indexed. Exclude CR/LF from the
 			// proof but include their full width in both character indexes.
 			const auto contentLength = LineEnd(line) - posLineStart;
@@ -1406,7 +1483,7 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 	substance.InsertFromArray(position, s, 0, insertLength);
 	if (hasStyles) {
 		try {
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS)
 			CheckStyleAllocationForTesting(2);
 #endif
 			style.InsertValue(position, insertLength, 0);
@@ -1609,23 +1686,14 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 			const Sci::Line line = forward ? firstChanged + i : last - i;
 			const size_t start = LineStart(line);
 			const size_t endLine = LineStart(line + 1);
-			// InsertFromArray leaves the gap at a known character boundary.
-			CountWidths width;
-			if (start < source.length1)
-				width = CountCharacterWidthsUTF8({source.segment1 + start, std::min(endLine, source.length1) - start});
-			if (endLine > source.length1) {
-				const size_t tail = std::max(start, source.length1);
-				const auto suffix = CountCharacterWidthsUTF8({source.segment2 + tail, endLine - tail});
-				width.countBasePlane += suffix.countBasePlane;
-				width.countOtherPlanes += suffix.countOtherPlanes;
-			}
+			const auto width = CountCharacterWidthsUTF8(source, start, endLine);
 			if (forward) plv->SetIndexBoundary(line + 1, line, width);
 			else plv->SetIndexBoundary(line, line + 1, -width);
 		}
 	}
 }
 
-void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLength) {
+void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLength, ReplacementSize replacement) {
 	if (deleteLength == 0)
 		return;
 
@@ -1636,7 +1704,12 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 		plainPreviewLines.clear();
 		// If whole buffer is being deleted, faster to reinitialise lines data
 		// than to delete each line.
-		plv->Init();
+		plv->Init(replacement.lines);
+		if (replacement.bytes) {
+			substance.ClearWithRoomFor(replacement.bytes);
+			if (hasStyles) style.ClearWithRoomFor(replacement.bytes);
+			return;
+		}
 	} else {
 		// Have to fix up line positions before doing deletion as looking at text in buffer
 		// to work out which lines have been removed

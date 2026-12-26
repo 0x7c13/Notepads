@@ -1818,7 +1818,64 @@ size_t CheckDocumentSearchBounds() {
         require(document.CharAt(last) == '!' && document.decorations->ValueAt(8, last) == 5 &&
             document.decorations->End(8, last) == document.Length(), "A committed edit must shift the trailing indicator exactly once.");
     }
-#ifdef _DEBUG
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        constexpr auto utf16 = LineCharacterIndexType::Utf16;
+        constexpr auto utf32 = LineCharacterIndexType::Utf32;
+        document.AllocateLineCharacterIndex(utf16 | utf32);
+        document.InsertString(0, "AB"sv);
+        document.DeleteUndoHistory();
+        document.SetSavePoint();
+        std::string payload = "\r";
+        for (int i = 0; i < 4096; ++i) payload += "中😀";
+        // The last line spans the gap. No scratch allocation may fail after publication.
+        FailStyleAllocationForTesting(4);
+        document.InsertString(1, payload);
+        const auto valid = [&] {
+            return document.LinesTotal() == 2 && document.IndexLineStart(1, utf16) == 2 &&
+                document.IndexLineStart(2, utf16) == 3 + 4096 * 3 &&
+                document.IndexLineStart(2, utf32) == 3 + 4096 * 2 && document.CharAt(document.Length() - 1) == 'B';
+        };
+        require(valid() && document.CanUndo(), "Multiline insertion must count both sides of the gap.");
+        document.Undo();
+        require(document.IsSavePoint() && document.Length() == 2 && document.IndexLineStart(1, utf16) == 2,
+            "Undo must restore the original UTF-16 index.");
+        document.Redo();
+        FailStyleAllocationForTesting(0);
+        require(valid(), "Redo must restore both character indexes without copying the line.");
+    }
+    for (size_t split = 1; split < 4; ++split) {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        constexpr auto scalar = "😀"sv;
+        document.InsertString(0, scalar.substr(split));
+        document.InsertString(0, scalar.substr(0, split));
+        require(document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 2 &&
+            document.IndexLineStart(1, LineCharacterIndexType::Utf32) == 1,
+            "A scalar split across the gap must count exactly once.");
+    }
+#endif
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS)
+    {
+        Document document(DocumentOption::Default);
+        document.InsertString(0, "A"sv);
+        document.DeleteUndoHistory();
+        document.SetSavePoint();
+        document.InsertString(1, "B"sv);
+        document.Undo();
+        FailStyleAllocationForTesting(2);
+        bool failed = false;
+        try { document.InsertString(1, "X"sv); }
+        catch (const std::bad_alloc &) { failed = true; }
+        require(failed && !document.ModificationInProgress() && document.Length() == 1 &&
+            document.CharAt(0) == 'A' && document.IsSavePoint() && !document.CanUndo() && document.CanRedo(),
+            "An allocation failure must preserve the text, save point and redo branch.");
+        document.Redo();
+        require(document.Length() == 2 && document.CharAt(1) == 'B', "Redo must survive a failed insertion.");
+    }
     {
         Document document(DocumentOption::StylesNone);
         document.SetDBCSCodePage(CpUtf8);
@@ -1958,6 +2015,16 @@ size_t CheckNativeArgumentState() {
         if (!value) throw std::runtime_error(message);
         ++checks;
     };
+    {
+        SplitVector<int> rows;
+        rows.InsertValue(0, 4096, 1);
+        rows.DeleteRange(0, 4095);
+        rows.ReserveInsertion(4352);
+        const auto reserved = rows.Capacity();
+        rows.InsertValue(0, 4352, 2);
+        require(reserved <= 4353 + rows.GetGrowSize() && rows.Capacity() == reserved && rows.ValueAt(4352) == 1,
+            "Bulk line reservation must reuse the gap left by deleted rows.");
+    }
     Document styled(DocumentOption::Default);
     styled.InsertString(0, "abcd");
     styled.StartStyling(1);
@@ -1994,22 +2061,215 @@ size_t CheckNativeArgumentState() {
     require(history.Length(0) == 2 && history.Text(0) == std::string_view("a\0", 2), "Counted undo text lost its embedded NUL.");
     struct Insertion : DocWatcher {
         int kind;
+        int edits = 0;
         explicit Insertion(int kind_) : kind(kind_) {}
         void NotifyModified(Document *document, DocModification change, void *) override {
+            if (FlagSet(change.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) ++edits;
+            if (kind == 5 && FlagSet(change.modificationType, ModificationFlags::BeforeDelete)) throw std::bad_alloc();
             if (!FlagSet(change.modificationType, ModificationFlags::InsertCheck)) return;
             if (kind == 0) document->ChangeInsertion("bad", -1);
             if (kind == 1) document->ChangeInsertion(nullptr, 1);
             if (kind == 2) document->ChangeInsertion(nullptr, 0);
             if (kind == 3) document->ChangeInsertion("X\0Y", 3);
+            if (kind == 4) throw std::bad_alloc();
         }
         void NotifyModifyAttempt(Document *, void *) override {}
-        void NotifySavePoint(Document *, void *, bool) override {}
+        void NotifySavePoint(Document *, void *, bool atSavePoint) override {
+            if (kind == 6 && !atSavePoint) throw std::bad_alloc();
+        }
         void NotifyDeleted(Document *, void *) noexcept override {}
         void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
         void NotifyErrorOccurred(Document *, void *, Status) override {}
         void NotifyGroupCompleted(Document *, void *) noexcept override {}
         void NotifyTransactionAborted(Document *, void *) noexcept override {}
     };
+    {
+        Insertion fault(4);
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, "A", 1);
+        document.DeleteUndoHistory();
+        document.SetSavePoint();
+        document.AddWatcher(&fault, nullptr);
+        bool failed = false;
+        try { document.InsertString(1, "B", 1); }
+        catch (const std::bad_alloc &) { failed = true; }
+        document.RemoveWatcher(&fault, nullptr);
+        require(failed && !document.ModificationInProgress() && document.Length() == 1 &&
+            document.UndoCurrent() == 0 && document.IsSavePoint(), "A failed insertion must leave the document editable.");
+        require(document.InsertString(1, "X", 1) == 1 && document.CharAt(1) == 'X', "Retry after insertion failure.");
+        document.Undo();
+        require(document.IsSavePoint() && document.Length() == 1 && document.CharAt(0) == 'A', "Undo after insertion failure.");
+    }
+    for (bool deleting : {false, true}) {
+        // A streaming save borrows the original B by its offset until it is read.
+        struct Snapshot : SnapshotObserver {
+            Sci::Position offset = 1;
+            void Observe(const DocModification &change) noexcept override {
+                if (FlagSet(change.modificationType, ModificationFlags::InsertText)) offset += change.length;
+                if (FlagSet(change.modificationType, ModificationFlags::DeleteText)) offset -= change.length;
+            }
+            void Invalidate() noexcept override { offset = -1; }
+        };
+        Insertion fault(6);
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, "AB");
+        document.SetSavePoint();
+        auto snapshot = std::make_shared<Snapshot>();
+        document.ObserveSnapshot(snapshot);
+        document.AddWatcher(&fault, nullptr);
+        bool failed = false;
+        try {
+            if (deleting) document.DeleteChars(0, 1);
+            else document.InsertString(0, "X");
+        } catch (const std::bad_alloc &) { failed = true; }
+        document.RemoveWatcher(&fault, nullptr);
+        require(failed && !document.ModificationInProgress() && snapshot->offset == (deleting ? 0 : 2) &&
+            document.CharAt(snapshot->offset) == 'B', "Save-point failure exposed stale snapshot offsets.");
+        document.Undo();
+        require(document.IsSavePoint() && snapshot->offset == 1 && document.CharAt(1) == 'B',
+            "Undo after a failed save-point notification must keep the snapshot aligned.");
+    }
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+    for (bool deleting : {false, true}) {
+        Insertion observer(-1);
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, "xx xx xx xx ");
+        document.SetSavePoint();
+        document.DecorationSetCurrentIndicator(8);
+        for (int i = 0; i < 4; ++i) document.DecorationFillRange(i * 3, 1, 2);
+        document.AddWatcher(&observer, nullptr);
+        // Splitting a highlight run can fail after the text and undo record have committed.
+        FailStyleAllocationForTesting(7);
+        if (deleting) document.DeleteChars(1, 3);
+        else document.InsertString(0, "Y");
+        FailStyleAllocationForTesting(0);
+        require(observer.edits == 1 && document.Length() == (deleting ? 9 : 13) && document.decorations->View().empty(),
+            "Failed highlight allocation must not hide a committed edit from watchers.");
+        document.DecorationFillRange(document.Length() - 1, 1, 1);
+        require(document.decorations->ValueAt(8, document.Length() - 1) == 1 &&
+            document.decorations->View().front()->Length() == document.Length(), "Cannot rebuild highlights after allocation failure.");
+        document.Undo();
+        require(observer.edits == 2 && document.IsSavePoint() && document.Length() == 12,
+            "Undo must notify watchers after highlight allocation failure.");
+        document.RemoveWatcher(&observer, nullptr);
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16);
+        document.InsertString(0, std::string(512, '\r'));
+        document.DeleteUndoHistory();
+        document.SetSavePoint();
+        FailStyleAllocationForTesting(6);
+        require(document.DeleteChars(0, 512) && document.Length() == 0 && document.LinesTotal() == 1 &&
+            document.IndexLineStart(1, LineCharacterIndexType::Utf16) == 0,
+            "Clearing the document must work even when shrinking the line table fails.");
+        FailStyleAllocationForTesting(0);
+        document.Undo();
+        require(document.IsSavePoint() && document.LinesTotal() == 513 &&
+            document.IndexLineStart(513, LineCharacterIndexType::Utf16) == 512,
+            "Undo must restore all line boundaries after a failed shrink.");
+        document.DeleteChars(0, 512, "short");
+        FailStyleAllocationForTesting(8);
+        document.InsertString(0, "short");
+        FailStyleAllocationForTesting(0);
+        require(document.Length() == 5 && document.LinesTotal() == 1, "Shrinking a full replacement lost its reservation.");
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, "a\rX\nb");
+        const int marker = document.AddMark(1, 1);
+        document.DeleteChars(2, 1, "Y");
+        require(document.LinesTotal() == 2 && document.LineFromHandle(marker) == 0,
+            "Joining a CRLF pair lost a marker on the merged line.");
+        document.InsertString(2, "Y");
+        require(document.LinesTotal() == 3 && document.CharAt(2) == 'Y', "Replacement did not split the CRLF pair.");
+    }
+    for (bool whole : {false, true}) {
+        Document document(DocumentOption::Default);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        document.InsertString(0, "abc");
+        document.SetSavePoint();
+        document.InsertString(3, "!");
+        document.Undo();
+        document.SetLineState(0, 17);
+        const auto undo = document.UndoCurrent();
+        const int start = whole ? 0 : 1;
+        const int length = whole ? 3 : 1;
+        const std::string rows(512, '\r');
+        // A failed reservation for the insertion must leave the original redo branch intact.
+        FailStyleAllocationForTesting(whole ? 2 : 3);
+        bool failed = false;
+        try { document.DeleteChars(start, length, rows); }
+        catch (const std::bad_alloc &) { failed = true; }
+        FailStyleAllocationForTesting(0);
+        require(failed && document.IsSavePoint() && document.UndoCurrent() == undo && document.CanRedo() &&
+            document.Length() == 3 && document.CharAt(1) == 'b' && document.GetLineState(0) == 17,
+            "Replacement reservation lost text or redo before inserting.");
+        document.Redo();
+        require(document.Length() == 4 && document.CharAt(3) == '!', "Replacement reservation corrupted redo.");
+        document.Undo();
+        document.BeginUndoAction();
+        document.DeleteChars(start, length, rows);
+        FailStyleAllocationForTesting(8); // No text, style or row buffer may grow after the deletion.
+        document.InsertString(start, rows);
+        FailStyleAllocationForTesting(0);
+        document.EndUndoAction();
+        require(document.LinesTotal() == 513 && document.IndexLineStart(513, LineCharacterIndexType::Utf16) == document.Length() &&
+            document.IndexLineStart(513, LineCharacterIndexType::Utf32) == document.Length(), "Replacement lost line indexes.");
+        document.Undo();
+        require(document.IsSavePoint() && document.Length() == 3 && document.CharAt(1) == 'b', "Replacement undo failed.");
+    }
+    for (bool duringNotification : {false, true}) {
+        Insertion observer(5);
+        Document document(DocumentOption::StylesNone);
+        const std::string original(65536, 'a');
+        document.SetUndoCollection(false);
+        document.InsertString(0, original);
+        document.SetUndoCollection(true);
+        document.SetSavePoint();
+        document.InsertString(0, "X");
+        document.Undo();
+        if (duringNotification) document.AddWatcher(&observer, nullptr);
+        else FailStyleAllocationForTesting(5);
+        bool failed = false;
+        try { document.DeleteChars(1, document.Length() - 1); }
+        catch (const std::bad_alloc &) { failed = true; }
+        if (duringNotification) document.RemoveWatcher(&observer, nullptr);
+        FailStyleAllocationForTesting(0);
+        require(failed && !document.ModificationInProgress() && document.IsSavePoint() &&
+            !document.CanUndo() && document.CanRedo() && document.Length() == 65536 &&
+            std::string_view(document.RangePointer(0, document.Length()), original.size()) == original,
+            "A failed deletion must preserve text, save point and redo.");
+        document.Redo();
+        require(document.CharAt(0) == 'X' && document.Length() == 65537, "Redo after a failed deletion.");
+        require(document.DeleteChars(1, 65536) && document.Length() == 1 && document.InsertString(1, "Y") == 1,
+            "A failed deletion must leave the document editable.");
+    }
+#endif
+#if defined(_DEBUG) || defined(NOTEPADS_NATIVE_BIDI_TESTS)
+    for (bool collect : {false, true}) {
+        Insertion observer(-1);
+        Document document(DocumentOption::StylesNone);
+        document.AddWatcher(&observer, nullptr);
+        document.SetUndoCollection(collect);
+        document.InsertString(0, "A", 1);
+        document.SetLineState(0, 17);
+        document.DeleteUndoHistory();
+        document.SetSavePoint();
+        const std::string rows(512, '\r'); // More than one line-index batch.
+        FailStyleAllocationForTesting(3);
+        bool failed = false;
+        try { document.InsertString(1, rows); }
+        catch (const std::bad_alloc &) { failed = true; }
+        require(failed && !document.ModificationInProgress() && document.Length() == 1 &&
+            document.LinesTotal() == 1 && document.GetLineState(0) == 17 && !document.CanUndo() && document.IsSavePoint(),
+            "Growing lexer line state must fail before publishing text or undo.");
+        require(document.InsertString(1, rows) == 512 && document.LinesTotal() == 513,
+            "A failed line state allocation must leave the document editable.");
+    }
+#endif
     for (int kind = 0; kind != 4; ++kind) {
         Insertion insertion(kind); // Outlives the document even if an assertion throws.
         Document document(DocumentOption::Default);

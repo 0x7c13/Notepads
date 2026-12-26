@@ -82,6 +82,8 @@ public:
 		return static_cast<T>(body.Length())-1;
 	}
 
+	void ReserveInsertion(ptrdiff_t additional) { body.ReserveInsertion(additional); }
+
 	void ReAllocate(ptrdiff_t newSize) {
 		// + 1 accounts for initial element that is always 0.
 		body.ReAllocate(newSize + 1);
@@ -108,6 +110,9 @@ public:
 		if (stepPartition < partition) {
 			ApplyStep(partition);
 		}
+#ifdef NOTEPADS_NATIVE_BIDI_TESTS
+		CheckStyleAllocationForTesting(7);
+#endif
 		body.Insert(partition, pos);
 		stepPartition++;
 	}
@@ -224,8 +229,8 @@ public:
 		return lower;
 	}
 
-	void DeleteAll() {
-		body.DeleteAll();
+	void DeleteAll(size_t extra = 0) {
+		body.ClearWithRoomFor(extra + 2);
 		stepPartition = 0;
 		stepLength = 0;
 		body.Insert(0, 0);	// This value stays 0 for ever
