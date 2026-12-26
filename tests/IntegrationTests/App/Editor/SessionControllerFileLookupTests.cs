@@ -272,6 +272,25 @@ internal static partial class SessionControllerTests
                     host.Core.GetTabCount() == 1 &&
                     await FileIO.ReadTextAsync(fixture.Backup) == FileLookupFixture.RecoveredText,
                     "Failed lookup consumed its recovery source, exposed a second editor, or blocked unrelated files.");
+
+                if (!tokenOnly)
+                {
+                    host.Controller.IsBackupEnabled = true;
+                    for (int generation = 1; generation <= 5; generation++)
+                    {
+                        host.Core.TabScrollOffset = generation;
+                        SessionTestProtocol.Check(await host.Controller.SaveSessionAsync(),
+                            "A failed V1 import blocked an unrelated V2 checkpoint.");
+                    }
+                    var store = RecoveryRootStore.CreateStore();
+                    var area = store.GetScopeArea(fixture.Owner, RecoveryAreaKind.Checkpoints);
+                    SessionTestProtocol.Check(store.Enumerate(area).Entries.Count > 3, "Expected a history to prune.");
+                    await host.Service.RunMaintenanceAsync(CancellationToken.None);
+                    SessionTestProtocol.Check(store.Enumerate(area).Entries.Count == 3,
+                        "A failed V1 import pinned unrelated V2 history.");
+                    await ExpectLookupFailureAsync<IOException>(host.Controller.ResolveFileAsync(fixture.File),
+                        "Releasing V2 history lost the failed V1 file reservation.");
+                }
             }
 
             {

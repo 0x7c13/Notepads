@@ -44,8 +44,15 @@ internal sealed partial class SessionRecoveryPlan : IDisposable
     {
         if (Lifetime.Disposed) return;
         Lifetime.Disposed = true;
+        ReleaseHistoryPins();
+    }
+
+    internal bool ReleaseHistoryPins()
+    {
+        if (_pins.Count == 0) return false;
         foreach (var pin in _pins) pin.Dispose();
         _pins.Clear();
+        return true;
     }
 }
 

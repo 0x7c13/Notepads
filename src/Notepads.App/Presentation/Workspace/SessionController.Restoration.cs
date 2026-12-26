@@ -470,10 +470,20 @@ internal sealed partial class SessionController
     private void TryReleaseRestorePlan()
     {
         if (_restorePlan == null || _recoveryAdmission is RecoveryAdmission.Pending or RecoveryAdmission.Archiving ||
-            _restoreDrainFailure != null || _workerRunning || _imports.Count != 0 ||
+            _restoreDrainFailure != null || _workerRunning ||
             LiveTabs().Any(tab => tab.RecoverySource != null)) return;
-        _restorePlan.Dispose();
-        _restorePlan = null;
+        if (_imports.Count == 0)
+        {
+            _restorePlan.Dispose();
+            _restorePlan = null;
+        }
+        else
+        {
+            // Failed V1 rows still protect file lookup and retry, but read only
+            // their legacy backups. They must not pin unrelated V2 generations.
+            if (_imports.Any(tab => tab.State != WorkspaceTabState.Failed || tab.RecoverySource?.LegacyDescriptor == null) ||
+                !_restorePlan.ReleaseHistoryPins()) return;
+        }
         _maintenanceDue = true;
         _ = RunMaintenanceAsync();
     }
