@@ -40,6 +40,7 @@ public sealed partial class NotepadsCore : INotepadsCore
     public event EventHandler<WorkspaceTab> TabOpened;
     public event EventHandler<WorkspaceTab> TabClosed;
     public event EventHandler<WorkspaceTab> TabClosing;
+    internal event EventHandler<WorkspaceTab[]> TabsClosing;
     public event EventHandler<WorkspaceTab> TabSelected;
     public event EventHandler<WorkspaceTab> TabStateChanged;
     public event EventHandler<WorkspaceTab> EditorAttached;
@@ -626,7 +627,8 @@ public sealed partial class NotepadsCore : INotepadsCore
                 Foreground = new SolidColorBrush(ThemeSettingsService.GetEffectiveAccentColor()),
                 Visibility = tab.IsModified ? Visibility.Visible : Visibility.Collapsed
             },
-            ContextFlyout = new TabContextFlyout(this, tab, _saveTextEditorAsAsync, _renameTextEditorAsync)
+            ContextFlyout = new TabContextFlyout(this, tab, _saveTextEditorAsAsync, _renameTextEditorAsync,
+                tabs => TabsClosing?.Invoke(this, tabs.Where(t => GetTabSetsViewItem(t)?.IsClosable == true).ToArray()))
         };
         SetTabTitle(item, tab.Title);
         return item;

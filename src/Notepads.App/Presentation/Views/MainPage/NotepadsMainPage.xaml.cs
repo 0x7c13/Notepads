@@ -76,6 +76,7 @@ public sealed partial class NotepadsMainPage : Page
             _notepadsCore.EditorAttached += OnSelectedTabChanged;
             _notepadsCore.TextEditorKeyDown += OnTextEditorKeyDown;
             _notepadsCore.TabClosing += OnTabClosing;
+            _notepadsCore.TabsClosing += async (_, tabs) => await RequestTabsCloseAsync(tabs);
             _notepadsCore.TextEditorSaved += OnTextEditorSaved;
             _notepadsCore.TextEditorMovedToAnotherAppInstance += OnTextEditorMovedToAnotherAppInstance;
             _notepadsCore.TextEditorRenamed += (sender, editor) => { if (NotepadsCore.GetSelectedReadyEditor() == editor) SetupStatusBar(editor); };

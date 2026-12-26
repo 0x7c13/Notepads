@@ -111,7 +111,7 @@ internal static partial class SessionControllerTests
     }
 
     /// <summary>Observes recovery metrics, which record on the thread doing the persistence work.</summary>
-    private sealed partial class PersistenceThreadObserver : IDisposable
+    internal sealed partial class PersistenceThreadObserver : IDisposable
     {
         private readonly MeterListener _listener = new();
         private readonly ConcurrentQueue<(string Name, bool OnUIThread)> _observations = new();
@@ -134,6 +134,8 @@ internal static partial class SessionControllerTests
         }
 
         private void Record(string name) => _observations.Enqueue((name, Environment.CurrentManagedThreadId == _uiThread));
+
+        internal int CatalogReads => _observations.Count(item => item.Name == "session.catalog");
 
         public async Task ExpectOffUIAsync(Func<Task> step, params string[] expected)
         {

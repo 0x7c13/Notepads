@@ -5,6 +5,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Storage;
@@ -36,15 +37,17 @@ public sealed partial class TabContextFlyout : MenuFlyout
     private readonly INotepadsCore _notepadsCore;
     private readonly WorkspaceTab _tab;
     private readonly Func<ITextEditor, Task> _renameAsync;
+    private readonly Action<WorkspaceTab[]> _closeTabs;
 
     private readonly ResourceLoader _resourceLoader = ResourceLoader.GetForCurrentView();
 
     public TabContextFlyout(INotepadsCore notepadsCore, WorkspaceTab tab,
-        Func<ITextEditor, Task> saveAsAsync, Func<ITextEditor, Task> renameAsync)
+        Func<ITextEditor, Task> saveAsAsync, Func<ITextEditor, Task> renameAsync, Action<WorkspaceTab[]> closeTabs)
     {
         _notepadsCore = notepadsCore;
         _tab = tab;
         _renameAsync = renameAsync;
+        _closeTabs = closeTabs;
 
         Items.Add(Close);
         Items.Add(CloseOthers);
@@ -147,17 +150,8 @@ public sealed partial class TabContextFlyout : MenuFlyout
             if (_closeOthers != null) return _closeOthers;
 
             _closeOthers = new MenuFlyoutItem { Text = _resourceLoader.GetString("Tab_ContextFlyout_CloseOthersButtonDisplayText") };
-            _closeOthers.Click += (sender, args) =>
-            {
-                ExecuteOnAllTabs(
-                    (tab) =>
-                    {
-                        if (tab != _tab)
-                        {
-                            _notepadsCore.CloseTab(tab);
-                        }
-                    });
-            };
+            _closeOthers.Click += (_, _) =>
+                _closeTabs(_notepadsCore.GetTabs().Where(tab => tab != _tab).ToArray());
             return _closeOthers;
         }
     }
@@ -169,23 +163,8 @@ public sealed partial class TabContextFlyout : MenuFlyout
             if (_closeRight != null) return _closeRight;
 
             _closeRight = new MenuFlyoutItem { Text = _resourceLoader.GetString("Tab_ContextFlyout_CloseRightButtonDisplayText") };
-            _closeRight.Click += (sender, args) =>
-            {
-                bool close = false;
-
-                ExecuteOnAllTabs(
-                    (tab) =>
-                    {
-                        if (tab == _tab)
-                        {
-                            close = true;
-                        }
-                        else if (close)
-                        {
-                            _notepadsCore.CloseTab(tab);
-                        }
-                    });
-            };
+            _closeRight.Click += (_, _) =>
+                _closeTabs(_notepadsCore.GetTabs().SkipWhile(tab => tab != _tab).Skip(1).ToArray());
             return _closeRight;
         }
     }
@@ -197,17 +176,8 @@ public sealed partial class TabContextFlyout : MenuFlyout
             if (_closeSaved != null) return _closeSaved;
 
             _closeSaved = new MenuFlyoutItem { Text = _resourceLoader.GetString("Tab_ContextFlyout_CloseSavedButtonDisplayText") };
-            _closeSaved.Click += (sender, args) =>
-            {
-                ExecuteOnAllTabs(
-                    (tab) =>
-                    {
-                        if (tab.ReadyEditor is ITextEditor editor && !editor.IsModified)
-                        {
-                            _notepadsCore.CloseTab(tab);
-                        }
-                    });
-            };
+            _closeSaved.Click += (_, _) =>
+                _closeTabs(_notepadsCore.GetTabs().Where(tab => tab.ReadyEditor is { IsModified: false }).ToArray());
             return _closeSaved;
         }
     }
@@ -289,11 +259,4 @@ public sealed partial class TabContextFlyout : MenuFlyout
         }
     }
 
-    private void ExecuteOnAllTabs(Action<WorkspaceTab> action)
-    {
-        foreach (var tab in _notepadsCore.GetTabs())
-        {
-            action(tab);
-        }
-    }
 }

@@ -368,11 +368,13 @@ public sealed partial class NotepadsMainPage
 
     private async void OnTabClosing(object sender, WorkspaceTab tab) => await RequestTabCloseAsync(tab);
 
-    private async Task RequestTabCloseAsync(WorkspaceTab tab)
+    private Task RequestTabCloseAsync(WorkspaceTab tab) => RequestTabsCloseAsync([tab]);
+
+    private async Task RequestTabsCloseAsync(WorkspaceTab[] requested)
     {
         // A window close already owns the decision while waiting for writes.
         // A later tab close must not race it for the first continuation.
-        if (_viewClosed || _isAppClosing || tab == null || _windowCloseDecision is { Task.IsCompleted: false }) return;
+        if (_viewClosed || _isAppClosing || requested.Length == 0 || _windowCloseDecision is { Task.IsCompleted: false }) return;
         // Register ownership only once earlier saves can enter the document
         // queue. CanSaveEditor rejects even an admitted save of a closing tab.
         while (PendingWriteBeforeClose() is { } pending)
@@ -381,10 +383,11 @@ public sealed partial class NotepadsMainPage
             catch (OperationCanceledException) when (_viewClosed) { return; }
             // A window close can reserve the decision while these tab requests
             // are awaiting the same write. Give it priority in either resume order.
-            if (_viewClosed || _isAppClosing || tab.State == WorkspaceTabState.Closed ||
-                _windowCloseDecision is { Task.IsCompleted: false }) return;
+            if (_viewClosed || _isAppClosing || _windowCloseDecision is { Task.IsCompleted: false }) return;
         }
-        if (!_closingTextEditors.Add(tab.Id)) return;
+        var tabs = requested.Where(tab => tab != null && tab.State != WorkspaceTabState.Closed &&
+            _closingTextEditors.Add(tab.Id)).ToArray();
+        if (tabs.Length == 0) return;
         // Bulk close requests share one dialog owner through saving and errors,
         // rather than only serializing the initial reminder dialogs.
         var previous = _tabCloseTail;
@@ -395,53 +398,41 @@ public sealed partial class NotepadsMainPage
         try
         {
             closeOperation = BeginTabCloseOperation();
-            if (tab.ReadyEditor is TextEditor movingEditor) movingEditor.CancelWindowMove();
+            foreach (var tab in tabs)
+                if (tab.ReadyEditor is TextEditor movingEditor) movingEditor.CancelWindowMove();
             await previous.WaitAsync(_activationLifetime.Token);
-            if (_viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
+            if (_viewClosed || _isAppClosing || !tabs.Any(NotepadsCore.ContainsTab)) return;
             snapshotEnabledOnClose = await SettleSnapshotSettingForCloseAsync();
-            if (!snapshotEnabledOnClose.HasValue || _viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
+            if (!snapshotEnabledOnClose.HasValue || _viewClosed || _isAppClosing || !tabs.Any(NotepadsCore.ContainsTab)) return;
             closeOperation.PauseRestoration();
-            var editor = tab.ReadyEditor;
-            if (editor != null) await editor.WaitForDocumentOperationsAsync();
-            if (_viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-            if (editor != null && !ApplicationPreferences.ExitWhenLastTabClosed &&
-                NotepadsCore.GetTabCount() == 1 && !editor.IsModified && editor.EditingFile == null) return;
-            if (editor != null && !editor.IsModified)
+            var clean = new List<WorkspaceTab>();
+            foreach (var tab in tabs)
             {
-                await CloseTabWithRecoveryDecisionAsync(tab);
-                return;
-            }
+                if (_viewClosed || _isAppClosing) return;
+                if (!NotepadsCore.ContainsTab(tab)) continue;
+                var editor = tab.ReadyEditor;
+                if (editor != null) await editor.WaitForDocumentOperationsAsync();
+                if (_viewClosed || _isAppClosing) return;
+                if (!NotepadsCore.ContainsTab(tab)) continue;
+                if (editor != null && !editor.IsModified)
+                {
+                    // Closing the last untitled blank normally leaves it open.
+                    if (ApplicationPreferences.ExitWhenLastTabClosed || editor.EditingFile != null ||
+                        NotepadsCore.GetTabCount() > clean.Count + 1)
+                        clean.Add(tab);
+                    continue;
+                }
 
-            var saveBeforeClosing = false;
-            var discardChanges = false;
-            var dialog = new SetCloseSaveReminderDialog(tab.EditingFilePath ?? tab.Title,
-                saveAction: () => { saveBeforeClosing = true; },
-                skipSavingAction: () => { discardChanges = true; tab.SuspendSaves(); });
-            if (editor == null)
-            {
-                dialog.Title = _resourceLoader.GetString("WorkspaceTab_CloseUnloadedTitle");
-                dialog.Content = string.Format(_resourceLoader.GetString("WorkspaceTab_CloseUnloaded"), tab.EditingFilePath ?? tab.Title);
+                // Preserve the order of save prompts and only combine clean runs.
+                if (clean.Count > 0)
+                {
+                    await CloseTabsWithRecoveryDecisionAsync(clean);
+                    clean.Clear();
+                }
+                if (!_viewClosed && !_isAppClosing && NotepadsCore.ContainsTab(tab))
+                    await PromptForTabCloseAsync(tab);
             }
-            dialog.Opened += (s, a) =>
-            {
-                if (NotepadsCore.ContainsTab(tab)) NotepadsCore.SwitchTo(tab);
-            };
-
-            var result = await DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: true);
-            if (result == null || dialog.IsAborted || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-            if (discardChanges)
-            {
-                await CloseTabWithRecoveryDecisionAsync(tab, discardChanges: true);
-            }
-            else if (saveBeforeClosing)
-            {
-                editor = await SessionController.EnsureLoadedAsync(tab, allowWhileClosing: true);
-                if (editor == null && NotepadsCore.ContainsTab(tab))
-                    NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 3500);
-                if (editor != null && await SaveAsync(editor, saveAs: false, ignoreUnmodifiedDocument: true, allowWhileTabClosing: true) &&
-                    !_isAppClosing && NotepadsCore.ContainsTab(tab) && !editor.IsModified)
-                    await CloseTabWithRecoveryDecisionAsync(tab);
-            }
+            if (clean.Count > 0) await CloseTabsWithRecoveryDecisionAsync(clean);
         }
         catch (OperationCanceledException) when (_viewClosed) { }
         catch (Exception ex)
@@ -452,8 +443,11 @@ public sealed partial class NotepadsMainPage
         {
             try
             {
-                tab.ResumeSaves();
-                _closingTextEditors.Remove(tab.Id);
+                foreach (var tab in tabs)
+                {
+                    tab.ResumeSaves();
+                    _closingTextEditors.Remove(tab.Id);
+                }
                 closeOperation?.Dispose();
                 if (snapshotEnabledOnClose.HasValue && !_viewClosed && !_isAppClosing && !_isLastTabCloseInProgress)
                     ResumeSessionBackupAfterClose(snapshotEnabledOnClose.Value);
@@ -464,25 +458,60 @@ public sealed partial class NotepadsMainPage
         }
     }
 
-    private async Task CloseTabWithRecoveryDecisionAsync(WorkspaceTab tab, bool discardChanges = false)
+    private async Task PromptForTabCloseAsync(WorkspaceTab tab)
     {
-        using var closeOperation = BeginTabCloseOperation();
-        closeOperation.PauseRestoration();
-        tab.SuspendSaves();
-        if (tab.ReadyEditor is ITextEditor editor) await editor.WaitForDocumentOperationsAsync();
-        if (_viewClosed || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
-        if (!discardChanges && (tab.ReadyEditor == null || tab.IsModified))
+        var editor = tab.ReadyEditor;
+        var saveBeforeClosing = false;
+        var discardChanges = false;
+        var dialog = new SetCloseSaveReminderDialog(tab.EditingFilePath ?? tab.Title,
+            saveAction: () => { saveBeforeClosing = true; },
+            skipSavingAction: () => { discardChanges = true; tab.SuspendSaves(); });
+        if (editor == null)
         {
+            dialog.Title = _resourceLoader.GetString("WorkspaceTab_CloseUnloadedTitle");
+            dialog.Content = string.Format(_resourceLoader.GetString("WorkspaceTab_CloseUnloaded"), tab.EditingFilePath ?? tab.Title);
+        }
+        dialog.Opened += (s, a) =>
+        {
+            if (NotepadsCore.ContainsTab(tab)) NotepadsCore.SwitchTo(tab);
+        };
+
+        var result = await DialogManager.OpenDialogAsync(dialog, awaitPreviousDialog: true);
+        if (result == null || dialog.IsAborted || _isAppClosing || !NotepadsCore.ContainsTab(tab)) return;
+        if (discardChanges)
+        {
+            await CloseTabsWithRecoveryDecisionAsync([tab], discardChanges: true);
+        }
+        else if (saveBeforeClosing)
+        {
+            editor = await SessionController.EnsureLoadedAsync(tab, allowWhileClosing: true);
+            if (editor == null && NotepadsCore.ContainsTab(tab))
+                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 3500);
+            if (editor != null && await SaveAsync(editor, saveAs: false, ignoreUnmodifiedDocument: true, allowWhileTabClosing: true) &&
+                !_isAppClosing && NotepadsCore.ContainsTab(tab) && !editor.IsModified)
+                await CloseTabsWithRecoveryDecisionAsync([tab]);
+        }
+    }
+
+    private async Task CloseTabsWithRecoveryDecisionAsync(List<WorkspaceTab> tabs, bool discardChanges = false)
+    {
+        foreach (var tab in tabs) tab.SuspendSaves();
+        foreach (var tab in tabs)
+            if (tab.ReadyEditor is ITextEditor editor) await editor.WaitForDocumentOperationsAsync();
+        if (_viewClosed || _isAppClosing) return;
+        tabs.RemoveAll(tab => !NotepadsCore.ContainsTab(tab));
+        if (!discardChanges && tabs.RemoveAll(tab => tab.ReadyEditor == null || tab.IsModified) > 0)
             NotificationCenter.Instance.PostNotification(
                 _resourceLoader.GetString("SessionBackup_NotificationMsg_DocumentChangedDuringClose"), 3500);
-            return;
-        }
-        if (!await SessionController.PrepareExplicitCloseAsync(new[] { tab.Id }))
-        {
-            ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
-            return;
-        }
-        if (!_viewClosed && !_isAppClosing && NotepadsCore.ContainsTab(tab)) NotepadsCore.DeleteTab(tab);
+        if (tabs.Count == 0) return;
+
+        var confirmed = new HashSet<Guid>();
+        var succeeded = await SessionController.PrepareExplicitCloseAsync(tabs.Select(tab => tab.Id).ToArray(), confirmed);
+        if (_viewClosed || _isAppClosing) return;
+        // A later failure cannot undo a durable Closed decision for an earlier tab.
+        foreach (var tab in tabs)
+            if ((succeeded || confirmed.Contains(tab.Id)) && NotepadsCore.ContainsTab(tab)) NotepadsCore.DeleteTab(tab);
+        if (!succeeded) ShowSessionBackupFailureNotification(offerRecoveryFolder: true);
     }
 
     private TabCloseOperation BeginTabCloseOperation()

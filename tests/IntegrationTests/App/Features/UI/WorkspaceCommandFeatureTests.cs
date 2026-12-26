@@ -128,15 +128,29 @@ internal static class WorkspaceCommandFeatureTests
         var fourth = await NewTabAsync(page);
         context = (TabContextFlyout)page.TestContainer(first).ContextFlyout;
         context.TestFeatureRefresh();
-        Invoke(context.TestFeatureCommand("CloseSaved"));
-        await UntilAsync(() => core.GetTabs().Length == 1, "Close Saved finishes the clean-tab close requests.");
+        page.TestController.StopSessionBackup();
+        await page.TestController.WaitForSessionOperationsAsync();
+        using (var observer = new NotepadsEditorTests.SessionControllerTests.PersistenceThreadObserver(Environment.CurrentManagedThreadId))
+        {
+            Invoke(context.TestFeatureCommand("CloseSaved"));
+            await UntilAsync(() => core.GetTabs().Length == 1, "Close Saved finishes the clean-tab close requests.");
+            Check(observer.CatalogReads == 1, $"Close Saved should read one recovery catalog for both tabs, got {observer.CatalogReads}.");
+        }
         Check(ReferenceEquals(core.GetSelectedTab(), first) && !core.ContainsTab(second) && !core.ContainsTab(fourth) &&
             editor.GetText() == "first Ω\rsecond 😀", "Close Saved retains the dirty document and selects it.");
         var fifth = await NewTabAsync(page);
+        var draft = await NewTabAsync(page);
+        Editor(draft).TypeText("keep this draft");
+        var last = await NewTabAsync(page);
         core.SwitchTo(first);
         context.TestFeatureRefresh();
         Invoke(context.TestFeatureCommand("CloseOthers"));
-        await UntilAsync(() => !core.ContainsTab(fifth), "Close Others removes the other clean tab.");
+        await ChooseDialogAsync(UntilAsync(() => page.IsEnabled && !core.ContainsTab(last),
+            "Close Others continues after Cancel."), "CloseButton", beforeInvoke: () =>
+            Check(!core.ContainsTab(fifth) && core.ContainsTab(last), "Clean runs close in order around the prompt."));
+        Check(core.GetTabs().SequenceEqual(new[] { first, draft }) && Editor(draft).GetText() == "keep this draft",
+            "Cancel keeps the draft and closes the clean tabs on both sides.");
+        await ChooseDialogAsync(page.TestCloseTabAsync(draft), "SecondaryButton");
         Check(core.GetTabs().Single() == first, "Close Others retains its context document.");
         log.AppendLine("PASS: WorkspaceCommands.TabContext — Close Right, Close Saved and Close Others preserve dirty text and selection.");
 
