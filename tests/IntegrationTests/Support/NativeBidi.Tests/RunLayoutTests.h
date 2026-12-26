@@ -314,6 +314,298 @@ void CheckDispatchPixels(Environment &env, const std::string &bytes, ParagraphOp
     }
 }
 
+// At distant X, equal caret coordinates do not guarantee equal character
+// ownership (double-click) or equal trailing flags (single-click insertion).
+void CheckDistantScrollExtent() {
+    Environment env;
+    CheckHR(env.factory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 14, L"en-US", env.format.ReleaseAndGetAddressOf()), "Scroll extent font");
+    const ParagraphOptions options{static_cast<float>(0x7ffffff), 28, 21, 60, false, ParagraphWrap::None, 5, 11};
+    std::string prefix;
+    for (unsigned i = 0; i < 2350; ++i)
+        prefix += "src/file-" + std::to_string(i) + Bytes(u8" (foo) العربية שלום ");
+    std::shared_ptr<const ParagraphRunCache> reuse;
+    // End first in an RTL run, then edit the suffix to make the final
+    // logical character the rightmost glyph. Both require the full extent.
+    for (const auto &suffix : {Bytes(u8"שלום"), Bytes(u8"العربية") + std::string(187, 'A')}) {
+        const auto bytes = prefix + suffix;
+        DirectWriteParagraph paragraph(env.factory.Get(), bytes, env.format.Get(), {}, {}, options, &reuse);
+        CheckHR(paragraph.Status(), "Distant scroll extent");
+        Require(!paragraph.GlyphRuns().empty(), "Scroll extent exercises analyzed runs");
+        DWRITE_TEXT_METRICS metrics{};
+        CheckHR(Reference(env, bytes, options)->GetMetrics(&metrics), "Native logical width");
+        Near(paragraph.WidthIncludingTrailingWhitespace(), metrics.widthIncludingTrailingWhitespace,
+            "Scroll extent preserves native logical measurement");
+        float right = metrics.widthIncludingTrailingWhitespace;
+        for (const auto &run : paragraph.GlyphRuns()) right = std::max(right, run.left + run.width);
+        Near(paragraph.WidthIncludingPadding(), right + options.leadingPadding + options.trailingPadding,
+            "Scrolling reaches every visual run and both gutters");
+    }
+    // Typing one more ASCII character switches to native layout. A click
+    // at the painted end must not be clamped to the smaller logical width.
+    for (const auto length : {127, 128, 129, 191, 192, 193, 192}) {
+        const auto bytes = prefix + Bytes(u8"العربية") + std::string(length, 'A');
+        DirectWriteParagraph paragraph(env.factory.Get(), bytes, env.format.Get(), {}, {}, options, &reuse);
+        CheckHR(paragraph.Status(), "Layout transition at ASCII suffix limit");
+        Require((paragraph.Layout() != nullptr) == (length == 193), "Edit crosses native layout threshold");
+        const auto end = paragraph.CaretPoint({bytes.size(), true});
+        Require(paragraph.WidthIncludingPadding() >= end.x + options.trailingPadding,
+            "The scrollbar still reaches the final caret after a backend switch");
+        Require(paragraph.HitTest(end.x, 14).position == bytes.size(),
+            "Clicking the painted end reaches the final insertion position");
+    }
+
+    CheckHR(env.factory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 18, L"en-US", env.format.ReleaseAndGetAddressOf()), "Distant ASCII hit font");
+    for (unsigned i = 2350; i < 11000; ++i)
+        prefix += "src/file-" + std::to_string(i) + Bytes(u8" (foo) العربية שלום ");
+    const auto bytes = prefix + Bytes(u8"العربية") + std::string(128, 'A');
+    DirectWriteParagraph paragraph(env.factory.Get(), bytes, env.format.Get(), {}, {}, options);
+    CheckHR(paragraph.Status(), "Distant ASCII hit layout");
+    Require(!paragraph.GlyphRuns().empty(), "Distant ASCII hits exercise analyzed runs");
+    for (size_t byte = bytes.size() - 128; byte < bytes.size(); ++byte) {
+        const auto left = paragraph.CaretPoint({byte, false}).x;
+        const auto right = paragraph.CaretPoint({byte + 1, true}).x;
+        const auto x = std::round(left + (right - left) / 4);
+        Require(paragraph.HitTest(x, 14, true).position == byte && paragraph.HitTest(x, 14).position == byte,
+            "An integer click in the first quarter of a distant glyph hits that character and insertion point");
+    }
+    Require(paragraph.HitTest(paragraph.CaretPoint({bytes.size(), true}).x, 14).position == bytes.size(),
+        "Absolute advance rounding cannot hide the last character");
+    const auto selection = paragraph.VisualRanges(0, paragraph.CaretPoint({bytes.size() - 1, false}).x,
+        paragraph.CaretPoint({bytes.size(), true}).x);
+    Require(selection.size() == 1 && selection.front().start == bytes.size() - 1 && selection.front().length == 1,
+        "A box around the last glyph must select that character, not its neighbour");
+}
+
+void CheckMixedRowBox(unsigned records, float em, int groups, size_t tail) {
+    Environment env;
+    CheckHR(env.factory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, em, L"en-US", env.format.ReleaseAndGetAddressOf()), "Box selection font");
+    std::string prefix;
+    for (unsigned i = 0; i < records; ++i)
+        prefix += "src/file-" + std::to_string(i) + Bytes(u8" (foo) العربية שלום ");
+    // The tail can drift by less than half a glyph. Use a different
+    // row to set both box edges, as when dragging from row 1 to row 3.
+    const ParagraphOptions flush{static_cast<float>(0x7ffffff), 28, 21, 60, false, ParagraphWrap::None, 0, 8};
+    const auto suffix = Bytes(u8"العربية") + std::string(tail - 3, 'A') + "XYZ";
+    // Offset the row by regrouping the same glyphs. No assumption about
+    // the advance of a particular fallback font is required.
+    std::string middle = prefix, outer = prefix;
+    for (int i = 0; i < groups; ++i) {
+        middle += Bytes(u8"AאAAAא");
+        outer += Bytes(u8"AAאAAא");
+    }
+    middle += suffix;
+    outer += suffix;
+    DirectWriteParagraph row(env.factory.Get(), middle, env.format.Get(), {}, {}, flush);
+    DirectWriteParagraph neighbour(env.factory.Get(), outer, env.format.Get(), {}, {}, flush);
+    Require(!row.GlyphRuns().empty() && !neighbour.GlyphRuns().empty(), "Box uses two analyzed layouts");
+    const auto edge = [&](size_t byte) {
+        const float x = neighbour.CaretPoint({byte, false}).x;
+        return neighbour.CaretPoint(neighbour.HitTest(std::round(x), 14)).x;
+    };
+    const float low = edge(outer.size() - 2), high = edge(outer.size());
+    for (size_t byte = middle.size() - tail; byte < middle.size(); ++byte) {
+        const float left = row.CaretPoint({byte, false}).x;
+        const float right = row.CaretPoint({byte + 1, true}).x;
+        const float centre = left + (right - left) / 2;
+        Require((centre >= low && centre < high) == (byte >= middle.size() - 2),
+            "Only the painted centres of Y and Z are inside the box");
+        for (float x = std::ceil(left); x < right; ++x)
+            Require(row.HitTest(x, 14, true).position == byte, "Every integer point belongs to its painted character");
+        for (const bool trailing : {false, true}) {
+            const float x = std::round(left + (right - left) * (trailing ? .75f : .25f));
+            const auto hit = row.HitTest(x, 14);
+            Require(row.HitTest(x, 14, true).position == byte &&
+                hit.position == byte + trailing && hit.trailing == trailing,
+                "Quarter clicks agree on distant character, insertion byte and affinity");
+        }
+    }
+    const auto box = row.VisualRanges(0, low, high);
+    Require(box.size() == 1 && box.front().start == middle.size() - 2 && box.front().length == 2,
+        "The middle row selects YZ regardless of the absolute origin");
+}
+
+struct DrawnCluster {
+    ParagraphRange bytes;
+    float left;
+    float right;
+};
+
+// HitTestPoint and HitTestTextRange can accumulate absolute positions
+// differently from Draw. First verify every retained run against Draw,
+// then reconstruct each cluster's interval from the verified glyph stream.
+std::vector<DrawnCluster> DrawnClusters(IDWriteTextLayout *reference, const DirectWriteParagraph &paragraph) {
+    const auto runs = paragraph.GlyphRuns();
+    GlyphRunOracle oracle(runs);
+    CheckHR(reference->Draw(nullptr, &oracle, 0, 0), "Independent distant glyph callbacks");
+    Require(!runs.empty() && oracle.equal && oracle.calls == runs.size(), "Distant runs match DirectWrite drawing");
+    std::vector<DrawnCluster> result;
+    std::vector<UINT32> starts;
+    std::vector<float> edges;
+    for (const auto &run : runs) {
+        const auto &text = run.text;
+        const auto &glyphs = run.glyphs;
+        starts.assign(text.clusterMap, text.clusterMap + text.stringLength);
+        starts.push_back(glyphs.glyphCount);
+        std::sort(starts.begin(), starts.end());
+        edges.resize(glyphs.glyphCount + 1);
+        float advance = 0;
+        edges[0] = run.originX;
+        for (UINT32 i = 0; i < glyphs.glyphCount; ++i) {
+            advance += glyphs.glyphAdvances[i];
+            edges[i + 1] = run.originX + ((glyphs.bidiLevel & 1) ? -advance : advance);
+        }
+        for (UINT32 i = 0; i < text.stringLength;) {
+            const auto start = paragraph.BytePosition(text.textPosition + i);
+            const UINT32 glyph = text.clusterMap[i];
+            Require(glyph < glyphs.glyphCount, "Drawn cluster starts within the glyph run");
+            const auto next = *std::upper_bound(starts.begin(), starts.end(), glyph);
+            do { ++i; } while (i < text.stringLength && text.clusterMap[i] == glyph);
+            const auto end = paragraph.BytePosition(text.textPosition + i);
+            const auto [left, right] = std::minmax(edges[glyph], edges[next]);
+            result.push_back({{start, end - start}, left, right});
+        }
+    }
+    return result;
+}
+
+void CheckDistantHits() {
+    Environment env;
+    const ParagraphOptions options{static_cast<float>(0x7ffffff), 28, 21, 60};
+    std::string prefix, fields;
+    for (unsigned i = 0; i < 600; ++i)
+        prefix += "src/file-" + std::to_string(i) + Bytes(u8" (foo) العربية שלום ");
+    const auto tailStart = Wide(prefix).size();
+    std::string complex;
+    for (unsigned i = 0; i < 5; ++i)
+        complex += Bytes(u8" abc שלום ক্লাস বাংলা abc العربية ");
+    const auto separator = Bytes(u8"שלום");
+    const auto spaces = std::string(138, 'A') + std::string(51, ' ');
+    for (unsigned i = 0; i < 27; ++i) fields += "abc=33,";
+    for (const auto &[family, size] : {std::pair{L"Consolas", 20.0f}, std::pair{L"Consolas", 16.7f},
+        std::pair{L"Consolas", 14.666667f},
+        std::pair{L"Segoe UI", 20.0f}}) {
+        CheckHR(env.factory->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, L"en-US", env.format.ReleaseAndGetAddressOf()), "Distant hit font");
+        std::shared_ptr<const ParagraphRunCache> reuse;
+        const auto body = separator + std::string(88, 'A');
+        bool checkPrefix = true;
+        for (const auto &tail : {separator + spaces, separator + fields, separator + std::string(127, 'A') + " ",
+            complex + separator + spaces, body + Bytes(u8"\u00a0  "), body + Bytes(u8"  \u3000"),
+            body + Bytes(u8"\u00a0\u3000  "), body + Bytes(u8"\u00a0\u3000  x"),
+            separator + std::string(78, 'A') + Bytes(u8" \u0301"), body + Bytes(u8"  \u0301  "),
+            body + Bytes(u8"  \u0301  x"),
+            // The Hebrew face also covers the following Latin letter or
+            // space. Font fallback must stop at the script / level change.
+            Bytes(u8"ח\u200dA"), Bytes(u8"ח\u200d \u00a0")}) {
+            const auto bytes = prefix + tail;
+            DirectWriteParagraph paragraph(env.factory.Get(), bytes, env.format.Get(), {}, {}, options, &reuse);
+            CheckHR(paragraph.Status(), "Distant hit paragraph");
+            Require(!paragraph.Layout(), "Distant hits exercise the analyzed backend after suffix edits");
+            const auto reference = Reference(env, bytes, options);
+            DWRITE_LINE_METRICS line{};
+            UINT32 count{};
+            CheckHR(reference->GetLineMetrics(&line, 1, &count), "Native trailing clusters");
+            Require(count == 1 && paragraph.Lines().front().trailingWhitespaceLength ==
+                bytes.size() - paragraph.BytePosition(line.length - line.trailingWhitespaceLength),
+                "Trailing whitespace includes complete marked clusters");
+            auto drawn = DrawnClusters(reference.Get(), paragraph);
+            std::sort(drawn.begin(), drawn.end(), [](const auto &a, const auto &b) { return a.left < b.left; });
+            const auto check = [&](float x) {
+                BOOL trailing{}, inside{};
+                DWRITE_HIT_TEST_METRICS metric{};
+                CheckHR(reference->HitTestPoint(x, 14, &trailing, &inside, &metric), "Native distant hit");
+                const auto caret = paragraph.HitTest(x, 14, false);
+                Require(caret.position == paragraph.BytePosition(metric.textPosition + (trailing ? metric.length : 0)) &&
+                    caret.trailing == (trailing != FALSE), "Distant insertion boundary and affinity match DirectWrite");
+                const auto after = std::upper_bound(drawn.begin(), drawn.end(), x,
+                    [](float point, const auto &cluster) { return point < cluster.left; });
+                // Adjacent runs can overlap or leave a gap when the RTL
+                // origin rounds. At ambiguous edges keep the native tie-break.
+                const auto owner = after == drawn.begin() ? drawn.begin() : std::prev(after);
+                const bool unique = x >= owner->left && x < owner->right &&
+                    (owner == drawn.begin() || x >= std::prev(owner)->right);
+                const auto expected = unique ? owner->bytes.start : paragraph.BytePosition(metric.textPosition);
+                Require(paragraph.HitTest(x, 14, true).position == expected,
+                    "Distant character ownership matches the glyphs drawn by DirectWrite");
+            };
+            const auto runs = paragraph.GlyphRuns();
+            for (const auto &run : runs) {
+                if (run.text.textPosition >= tailStart) {
+                    for (float x = std::ceil(run.left); x < run.left + run.width; ++x) check(x);
+                    for (UINT32 i = 0; i < run.text.stringLength; ++i) {
+                        float x{}, y{};
+                        DWRITE_HIT_TEST_METRICS metric{};
+                        CheckHR(reference->HitTestTextPosition(run.text.textPosition + i, FALSE, &x, &y, &metric),
+                            "Native cluster boundary");
+                        check(std::nextafter(x, 0.0f));
+                        check(x);
+                        check(std::nextafter(x, std::numeric_limits<float>::infinity()));
+                        check(metric.left + metric.width / 2);
+                    }
+                } else if (checkPrefix && (run.glyphs.bidiLevel & 1)) {
+                    check(std::nextafter(run.left, 0.0f));
+                    check(run.left);
+                    check(std::nextafter(run.left, std::numeric_limits<float>::infinity()));
+                    check(run.originX - run.glyphs.glyphAdvances[0] / 2);
+                }
+            }
+            // All suffix edits leave the same 600-record prefix. Exercise
+            // its RTL edges once per font, plus a known Arabic midpoint.
+            if (checkPrefix) check(131891.0f);
+            checkPrefix = false;
+        }
+        // Word wrapping with a width larger than the entire line forces the
+        // native selection implementation without introducing a line break.
+        auto wrapped = options;
+        wrapped.wrap = ParagraphWrap::Word;
+        for (const auto &suffix : {std::string(138, 'A') + std::string(51, 'B'), spaces,
+            std::string(88, 'A') + Bytes(u8"\u3000   ")}) {
+            const auto bytes = prefix + separator + suffix;
+            DirectWriteParagraph native(env.factory.Get(), bytes, env.format.Get(), {}, {}, wrapped);
+            DirectWriteParagraph actual(env.factory.Get(), bytes, env.format.Get(), {}, {}, options, &reuse);
+            Require(native.Layout() && native.Lines().size() == 1 && actual.IsValid() && !actual.Layout(),
+                "Distant rectangles compare native and analyzed single lines");
+            const auto drawn = DrawnClusters(native.Layout(), actual);
+            const auto compare = [&](float left, float right) {
+                std::vector<ParagraphRange> expected;
+                for (const auto &cluster : drawn) {
+                    const float centre = (cluster.left + cluster.right) / 2;
+                    if (centre < left || centre >= right) continue;
+                    if (!expected.empty() && expected.back().start + expected.back().length == cluster.bytes.start)
+                        expected.back().length += cluster.bytes.length;
+                    else
+                        expected.push_back(cluster.bytes);
+                }
+                const auto selected = actual.VisualRanges(0, left, right);
+                Require(std::equal(expected.begin(), expected.end(), selected.begin(), selected.end(),
+                    [](ParagraphRange a, ParagraphRange b) { return a.start == b.start && a.length == b.length; }),
+                    "Distant rectangular selection matches the centres of the drawn clusters");
+            };
+            // Sample both the mixed RTL span and the final LTR span, including
+            // whitespace that DirectWrite draws in a separate glyph run.
+            const float join = native.CaretPoint({prefix.size() + separator.size(), false}).x;
+            for (float x = std::floor(join) - 170; x < join; ++x) compare(x, join);
+            const float left = native.CaretPoint({bytes.size() - 12, false}).x;
+            for (float x = std::ceil(left); x < native.WidthIncludingTrailingWhitespace(); ++x) compare(left, x);
+            std::vector<float> positions(bytes.size() + 1), expected(bytes.size() + 1);
+            double mean{}, nativeMean{};
+            CheckHR(native.WriteLogicalPositions(expected, nativeMean), "Native cluster advances");
+            CheckHR(actual.WriteLogicalPositions(positions, mean), "Analyzed cluster advances");
+            Require(mean == nativeMean && positions == expected, "Logical positions use native per-cluster advances");
+        }
+        const auto digits = Bytes(u8"\u06f1\u06f2\u06f3\u06f4\u06f5 שלום ") + std::string(138, 'A');
+        for (const auto sign : {u8"\u0600", u8"\u0604", u8"\u06dd", u8"\u0890", u8"\u08e2"}) {
+            std::unique_ptr<DirectWriteRunLayout> plan;
+            const auto wide = Wide(prefix + separator + std::string(77, 'A') + Bytes(sign) + digits);
+            Require(DirectWriteRunLayout::TryCreate(env.factory.Get(), wide, env.format.Get(), {}, options, plan) == S_FALSE &&
+                !plan, "Arabic number signs can shape digits across bidi levels and require native layout");
+        }
+    }
+}
+
 // Exercise the retained-glyph backend itself at real display scales; the
 // short native-layout renderer tests do not dispatch through this path.
 void CheckAnalyzedDpi() {
@@ -406,7 +698,73 @@ void CheckRunAdmission() {
         options.width = width;
         CheckDispatchPixels(env, sameLevel, options, false);
     }
+    // A long ASCII tail used to evict an otherwise dense paragraph from the
+    // analyzed backend. Compare every glyph callback, panned pixels and caret
+    // geometry with a fresh Windows layout, including edits around the limit.
+    CheckDistantHits();
+    CheckDistantScrollExtent();
+    CheckMixedRowBox(640, 19, 300, 127);
+    CheckMixedRowBox(11000, 18, 12, 40);
+    Environment tailEnv;
+    {
+        // Same level, different scripts. Cascadia Mono covers U+0640 but
+        // the preceding Hebrew presentation form needs a fallback face.
+        ComPtr<IDWriteFontCollection> fonts;
+        CheckHR(tailEnv.factory->GetSystemFontCollection(&fonts), "Fallback boundary system fonts");
+        UINT32 index{};
+        BOOL exists{};
+        CheckHR(fonts->FindFamilyName(L"Cascadia Mono", &index, &exists), "Optional fallback boundary font");
+        if (exists) {
+            CheckHR(tailEnv.factory->CreateTextFormat(L"Cascadia Mono", fonts.Get(), DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 19.8f, L"en-US",
+                tailEnv.format.ReleaseAndGetAddressOf()), "Script boundary font");
+            const auto bytes = DenseRunFiller() + Bytes(u8" \ufb4f\u0640a");
+            CheckDispatchPixels(tailEnv, bytes, Options(false), true);
+        }
+    }
+    std::string record;
+    for (unsigned i = 0; i < 420; ++i)
+        record += Bytes(u8" result ") + std::to_string(i) + Bytes(u8" src/editor/file.cs example العربية שלום");
+    for (const auto family : {L"Consolas", L"Segoe UI"}) {
+        CheckHR(tailEnv.factory->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 19.8f, L"en-US", tailEnv.format.ReleaseAndGetAddressOf()), "Dense ASCII tail font");
+        std::shared_ptr<const ParagraphRunCache> reuse;
+        const auto options = Options(false);
+        // Learn each letter in isolation before presenting pairs, ligatures
+        // and a different identifier in every full, level-zero context.
+        std::string pairs = "A V T o f i - > = ! 0 1 2 3 4 5 6 7 8 9";
+        for (unsigned id = 0; id < 560; ++id)
+            pairs += Bytes(u8" العربية שלום AV To fi ffi -> => != ") + std::to_string(id);
+        CheckDispatchPixels(tailEnv, pairs, options, true, &reuse);
+        pairs.replace(pairs.rfind("ffi"), 3, "ifV");
+        CheckDispatchPixels(tailEnv, pairs, options, true, &reuse);
+        reuse.reset();
+        // Vary context just beyond the repeated font-mapping block and
+        // within it. Both fresh layout and prefix reuse must match Draw.
+        const auto repeated = Bytes(u8" العربية שלום ABC");
+        std::string changing = record;
+        for (int i = 0; i < 32; ++i) changing += repeated;
+        changing += Bytes(u8" العربية שלום 😀 العربية שלם ABC ");
+        CheckDispatchPixels(tailEnv, changing, options, true, &reuse);
+        changing.replace(changing.rfind("ABC"), 3, Bytes(u8"אZ"));
+        CheckDispatchPixels(tailEnv, changing, options, true, &reuse);
+        reuse.reset();
+        for (const size_t count : {127U, 128U, 129U, 166U, 192U, 193U, 160U}) {
+            const auto tail = "result " + std::string(count - 9, 'x') + "\"}";
+            CheckDispatchPixels(tailEnv, record + tail, options, count <= 192, &reuse);
+        }
+        const auto longRun = record + std::string(150, 'x');
+        CheckDispatchPixels(tailEnv, longRun + Bytes(u8"中"), options, false);
+        CheckDispatchPixels(tailEnv, longRun + Bytes(u8"א"), options, false);
+    }
     const auto prefix = DenseRunFiller();
+    {
+        const std::atomic<bool> cancelled{true};
+        const auto options = Options(false);
+        DirectWriteParagraph stopped(env.factory.Get(), prefix, env.format.Get(), {}, {}, options, nullptr, &cancelled);
+        Require(stopped.Status() == HRESULT_FROM_WIN32(ERROR_CANCELLED) && stopped.GlyphRuns().empty(),
+            "Cancelled dense paragraph neither publishes geometry nor starts native fallback");
+    }
     for (const auto tail : {Bytes(u8"\u200c"), Bytes(u8"س\u200cلام"), std::string(300, 'x') + Bytes(u8"😀")}) {
         for (const bool rtl : {false, true}) {
             const auto options = Options(rtl);
@@ -773,8 +1131,12 @@ void CheckRunLayout(Environment &env) {
     {
         const auto bytes = Bytes(u8"السَّلَامُ عَلَيْكُمْ لا") + prefix;
         const auto wide = Wide(bytes);
+        // The two format objects must share the same collection even if
+        // Windows refreshes its system font collection during the suite.
+        ComPtr<IDWriteFontCollection> collection;
+        CheckHR(env.format->GetFontCollection(&collection), "Get reference shaping collection");
         ComPtr<IDWriteTextFormat> equivalent;
-        CheckHR(env.factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        CheckHR(env.factory->CreateTextFormat(L"Segoe UI", collection.Get(), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, 24, L"en-US", &equivalent), "Create equivalent shaping style");
         std::vector<ParagraphFormatRange> styles;
         for (UINT32 i = 0; i < wide.size(); ++i) styles.push_back({i, 1, i % 2 ? equivalent.Get() : env.format.Get()});
@@ -786,7 +1148,8 @@ void CheckRunLayout(Environment &env) {
                 CheckAnalyzedFallback(env, bytes, Options(rtl));
                 continue;
             }
-            Require(result == S_OK && actual, "Equivalent style identities do not split Arabic shaping");
+            Require(result == S_OK && actual, "Equivalent style identities do not split Arabic shaping (HRESULT " +
+                std::to_string(result) + ')');
             const auto reference = Reference(env, bytes, Options(rtl));
             for (UINT32 i = 0; i <= Wide(Bytes(u8"السَّلَامُ عَلَيْكُمْ لا")).size(); ++i) {
                 FLOAT x{}, y{};

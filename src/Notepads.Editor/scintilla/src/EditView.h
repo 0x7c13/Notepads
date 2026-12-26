@@ -12,6 +12,7 @@
 #define EDITVIEW_H
 
 #include "TextPrefetchPlan.h"
+#include <chrono>
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 #include <functional>
 #endif
@@ -164,6 +165,7 @@ public:
 	void CalculateSingles(const EditModel &model, Surface *surface, const ViewStyle &vstyle);
 
 	void SetVisibleLayoutRetention(bool enabled) noexcept;
+	void NoteVerticalScroll() noexcept;
 	[[nodiscard]] bool RetainsVisibleLayouts() const noexcept { return retainVisibleLayouts; }
 	void UpdateVisibleLineLayouts(const EditModel &model, int lineHeight, PRectangle viewport);
 	std::shared_ptr<LineLayout> RetrieveLineLayout(Sci::Line lineNumber, const EditModel &model, bool forPaint = false);
@@ -200,6 +202,22 @@ public:
 	Sci::Position StartEndDisplayLine(Surface *surface, const EditModel &model, Sci::Position pos, bool start, const ViewStyle &vs);
 
 private:
+	// Keep only the verified prefix, never the row, worker or snapshot.
+	// A direct-mapped table covers nearby rows without a per-paint LRU.
+	struct CachedPrefix {
+		std::shared_ptr<LineLayout> preview;
+		uint64_t generation = 0;
+		int styleClock = 0;
+		Sci::Position sourceStart = 0;
+		int sourceLength = 0;
+		unsigned char style = 0;
+	};
+	static constexpr size_t prefixSlots = 512;
+	std::unique_ptr<CachedPrefix[]> prefixes;
+	void RememberPrefix(const LineLayout::LeadingLayout &pending) noexcept;
+	std::shared_ptr<LineLayout> FindPrefix(const EditModel &model, Sci::Line line,
+		const LineLayout::LeadingLayout &pending, XYPOSITION right) const noexcept;
+	std::chrono::steady_clock::time_point lastScroll{}, deferFullUntil{};
 	void DiscardLeadingLayout(LineLayout &layout, bool repaint = true) noexcept;
 	bool retainVisibleLayouts = true;
 	std::vector<Sci::Line> visibleLayoutLines;

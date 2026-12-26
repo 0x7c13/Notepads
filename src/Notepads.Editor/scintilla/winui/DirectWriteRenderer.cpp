@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,66 @@ float SnapBaseline(float y, D2D1_MATRIX_3X2_F transform, float pixelsPerDip) noe
 		snapped * inverse._22 + inverse._32 : snapped * inverse._12 + inverse._32) / pixelsPerDip;
 }
 
+// Direct2D normally translates each colour run on every draw. For a
+// single natural glyph with no bitmap/SVG alternative, remember only a
+// verified one-to-one translation to a COLR paint tree. Never retain the
+// enumerator's buffers or reuse an origin, palette or foreground.
+bool PaintGlyphSupported(PaintGlyphCache &cache, IDWriteFactory4 *factory, ID2D1DeviceContext7 *target,
+	D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN &run, const DWRITE_GLYPH_RUN_DESCRIPTION *text,
+	const DWRITE_MATRIX &transform) noexcept {
+	if (run.glyphCount != 1 || run.isSideways || run.bidiLevel || !run.glyphIndices || !run.glyphAdvances ||
+		!text || !text->string || text->stringLength != 2 || text->string[0] < 0xd800 || text->string[0] > 0xdbff ||
+		text->string[1] < 0xdc00 || text->string[1] > 0xdfff || !run.glyphIndices[0]) return false;
+	const auto glyph = run.glyphIndices[0];
+	const auto level = target->GetPaintFeatureLevel();
+#if defined(NOTEPADS_NATIVE_BIDI_TESTS)
+	cache.lastLookup.face = run.fontFace;
+	cache.lastLookup.glyph = glyph;
+	cache.lastLookup.level = static_cast<UINT32>(level);
+	cache.lastLookup.em = run.fontEmSize;
+#endif
+	auto &entry = cache.entries[glyph % cache.entries.size()];
+	if (entry.face.Get() == run.fontFace && entry.glyph == glyph && entry.level == static_cast<UINT32>(level) &&
+		entry.em == run.fontEmSize) {
+#if defined(NOTEPADS_NATIVE_BIDI_TESTS)
+		++cache.hits;
+#endif
+		return true;
+	}
+
+	ComPtr<IDWriteFontFace7> face;
+	if (FAILED(run.fontFace->QueryInterface(IID_PPV_ARGS(&face))) ||
+		face->GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE) return false;
+	const auto formats = face->GetGlyphImageFormats();
+	constexpr unsigned supported = DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE | DWRITE_GLYPH_IMAGE_FORMATS_CFF |
+		DWRITE_GLYPH_IMAGE_FORMATS_COLR | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE;
+	if (!(formats & DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE) || (formats & ~supported)) return false;
+	ComPtr<IDWriteFactory8> translator;
+	ComPtr<IDWriteColorGlyphRunEnumerator1> layers;
+	if (FAILED(factory->QueryInterface(IID_PPV_ARGS(&translator))) ||
+		FAILED(translator->TranslateColorGlyphRun(origin, &run, text, formats, level, DWRITE_MEASURING_MODE_NATURAL,
+			&transform, 0, &layers)) || !layers) return false;
+	BOOL more = FALSE;
+	const DWRITE_COLOR_GLYPH_RUN1 *layer = nullptr;
+	if (FAILED(layers->MoveNext(&more)) || !more || FAILED(layers->GetCurrentRun(&layer)) || !layer ||
+		layer->glyphImageFormat != DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE ||
+		layer->baselineOriginX != origin.x || layer->baselineOriginY != origin.y ||
+		layer->measuringMode != DWRITE_MEASURING_MODE_NATURAL) return false;
+	const auto &result = layer->glyphRun;
+	if (result.fontFace != run.fontFace || result.fontEmSize != run.fontEmSize || result.glyphCount != 1 ||
+		result.isSideways || result.bidiLevel || !result.glyphIndices || result.glyphIndices[0] != glyph ||
+		!result.glyphAdvances || result.glyphAdvances[0] != run.glyphAdvances[0]) return false;
+	const auto offset = run.glyphOffsets ? *run.glyphOffsets : DWRITE_GLYPH_OFFSET{};
+	const auto translated = result.glyphOffsets ? *result.glyphOffsets : DWRITE_GLYPH_OFFSET{};
+	if (offset.advanceOffset != translated.advanceOffset || offset.ascenderOffset != translated.ascenderOffset ||
+		FAILED(layers->MoveNext(&more)) || more) return false;
+	entry.face = run.fontFace;
+	entry.glyph = glyph;
+	entry.level = static_cast<UINT32>(level);
+	entry.em = run.fontEmSize;
+	return true;
+}
+
 class ClippedTextRenderer final : public IDWriteTextRenderer {
 	struct FontBounds {
 		// Keep the identity used as the map key alive even when a custom inline
@@ -95,6 +156,7 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 	float pixelsPerDip;
 	BOOL disableSnapping;
 	bool colourEnabled;
+	PaintGlyphCache *paintGlyphs;
 	bool checkBounds;
 	bool denseRuns;
 	bool filterRow;
@@ -103,7 +165,9 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 	HRESULT failure = S_OK;
 	// These are per-draw metadata/scratch buffers, not paragraph or device
 	// caches. Most paragraphs use only one or two fallback faces.
-	std::map<IDWriteFontFace *, FontBounds> fonts;
+	// Whole colour layouts never consult bounds. Avoid allocating the MSVC
+	// map sentinel for each such draw, even on a glyph cache hit.
+	std::optional<std::map<IDWriteFontFace *, FontBounds>> fontBounds;
 	std::vector<D2D1_POINT_2F> largeOrigins;
 	std::span<const ParagraphBrushRun> foreground;
 	struct Cluster {
@@ -241,6 +305,7 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 	}
 
 	FontBounds &BoundsForFont(IDWriteFontFace *face) {
+		auto &fonts = fontBounds ? *fontBounds : fontBounds.emplace();
 		if (const auto found = fonts.find(face); found != fonts.end()) return found->second;
 		FontBounds bounds;
 		bounds.face = face;
@@ -341,6 +406,11 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 			return S_OK;
 		}
 		if (modernTarget) {
+			if (paintGlyphs && measuringMode == DWRITE_MEASURING_MODE_NATURAL &&
+				PaintGlyphSupported(*paintGlyphs, factory.Get(), modernTarget.Get(), origin, *run, description, deviceTransform)) {
+				modernTarget->DrawPaintGlyphRun(origin, run, brush, 0, measuringMode);
+				return S_OK;
+			}
 			// Prefer the system's current format selection, including COLRv1.
 			modernTarget->DrawGlyphRunWithColorSupport(origin, run, description, brush,
 				nullptr, 0, measuringMode, bitmapSnap);
@@ -417,7 +487,8 @@ class ClippedTextRenderer final : public IDWriteTextRenderer {
 public:
 	ClippedTextRenderer(IDWriteFactory4 *factory_, ID2D1DeviceContext4 *target_, ID2D1DeviceContext7 *modern,
 		ID2D1Brush *brush, D2D1_MATRIX_3X2_F matrix, D2D1_RECT_F clip, float dpi,
-		D2D1_DRAW_TEXT_OPTIONS options, const DWRITE_TEXT_RANGE *row_, std::span<const ParagraphBrushRun> foreground_, bool denseRuns_) noexcept :
+		D2D1_DRAW_TEXT_OPTIONS options, const DWRITE_TEXT_RANGE *row_, std::span<const ParagraphBrushRun> foreground_, bool denseRuns_,
+		PaintGlyphCache *paintGlyphs_) :
 		factory(factory_), target(target_), modernTarget(modern), defaultBrush(brush),
 		transform{matrix._11, matrix._12, matrix._21, matrix._22, matrix._31, matrix._32},
 		deviceTransform{matrix._11 * dpi / 96, matrix._12 * dpi / 96, matrix._21 * dpi / 96,
@@ -426,11 +497,14 @@ public:
 			clip.right + matrix._31 + 96 / dpi, clip.bottom + matrix._32 + 96 / dpi},
 		pixelsPerDip(dpi / 96), disableSnapping((options & D2D1_DRAW_TEXT_OPTIONS_NO_SNAP) != 0),
 		colourEnabled((options & D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) != 0),
-		checkBounds(Translation(matrix)), denseRuns(denseRuns_), filterRow(row_ != nullptr), row(row_ ? *row_ : DWRITE_TEXT_RANGE{}),
+		paintGlyphs(paintGlyphs_), checkBounds(!paintGlyphs_ && Translation(matrix)), denseRuns(denseRuns_), filterRow(row_ != nullptr), row(row_ ? *row_ : DWRITE_TEXT_RANGE{}),
 		bitmapSnap((options & D2D1_DRAW_TEXT_OPTIONS_DISABLE_COLOR_BITMAP_SNAPPING) ?
 			D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DISABLE : D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION_DEFAULT), foreground(foreground_) {
 		// One device pixel of outward slack covers antialiasing and aliased
 		// clip rounding; it is not an assumed font overhang allowance.
+#if defined(NOTEPADS_NATIVE_BIDI_TESTS)
+		if (paintGlyphs && paintGlyphs->failRendererConstruction) throw std::bad_alloc{};
+#endif
 	}
 
 	[[nodiscard]] HRESULT Status() const noexcept { return failure; }
@@ -515,7 +589,8 @@ namespace {
 HRESULT DrawParagraph(IDWriteFactory *factory, ID2D1RenderTarget *target, IDWriteTextLayout *layout,
 	std::span<const ParagraphGlyphRun> runs, float baseline,
 	D2D1_POINT_2F origin, D2D1_RECT_F clip, ID2D1Brush *brush,
-	D2D1_DRAW_TEXT_OPTIONS options, const DWRITE_TEXT_RANGE *row, std::span<const ParagraphBrushRun> foreground) noexcept {
+	D2D1_DRAW_TEXT_OPTIONS options, const DWRITE_TEXT_RANGE *row, std::span<const ParagraphBrushRun> foreground,
+	PaintGlyphCache *paintGlyphs = nullptr) noexcept {
 	if (!factory || !target || !brush) return E_POINTER;
 	if (!Finite(clip) || !std::isfinite(origin.x) || !std::isfinite(origin.y)) return E_INVALIDARG;
 	if (!std::isfinite(baseline)) return E_INVALIDARG;
@@ -549,6 +624,7 @@ HRESULT DrawParagraph(IDWriteFactory *factory, ID2D1RenderTarget *target, IDWrit
 		if (FAILED(capability)) return unsupported(capability);
 		// Absence selects the full Context4 colour path, not monochrome output.
 		(void)target->QueryInterface(IID_PPV_ARGS(&modern));
+		if (paintGlyphs && !modern) return systemDraw();
 		D2D1_MATRIX_3X2_F transform;
 		target->GetTransform(&transform);
 		FLOAT dpiX, dpiY;
@@ -562,8 +638,14 @@ HRESULT DrawParagraph(IDWriteFactory *factory, ID2D1RenderTarget *target, IDWrit
 		if (layout && !row && foreground.empty() && !Translation(transform)) return systemDraw();
 
 		ComPtr<ClippedTextRenderer> renderer;
-		renderer.Attach(new ClippedTextRenderer(placement.Get(), context.Get(), modern.Get(), brush,
-			transform, clip, dpiX, options, row, foreground, !layout && runs.size() >= 1024));
+		try {
+			renderer.Attach(new ClippedTextRenderer(placement.Get(), context.Get(), modern.Get(), brush,
+				transform, clip, dpiX, options, row, foreground, !layout && runs.size() >= 1024, paintGlyphs));
+		} catch (const std::bad_alloc &) {
+			// No callback has run yet. Only a complete, unfiltered layout
+			// may fall back. Never draw again after a partial callback.
+			return unsupported(E_OUTOFMEMORY);
+		}
 		float paintBaseline = origin.y + baseline;
 		if (!layout && !(options & D2D1_DRAW_TEXT_OPTIONS_NO_SNAP))
 			paintBaseline = SnapBaseline(paintBaseline, transform, dpiX / 96);
@@ -585,6 +667,15 @@ HRESULT DrawParagraph(IDWriteFactory *factory, ID2D1RenderTarget *target, IDWrit
 	}
 }
 
+}
+
+HRESULT DrawColorTextLayout(IDWriteFactory *factory, ID2D1RenderTarget *target,
+	IDWriteTextLayout *layout, D2D1_POINT_2F origin, ID2D1Brush *brush, D2D1_DRAW_TEXT_OPTIONS options,
+	PaintGlyphCache &glyphs) noexcept {
+	if (!layout) return E_POINTER;
+	// No additional glyph clipping. Bounds checks for paragraph slices
+	// would create a new paint reader per segment and per fallback font.
+	return DrawParagraph(factory, target, layout, {}, 0, origin, {0, 0, 1, 1}, brush, options, nullptr, {}, &glyphs);
 }
 
 HRESULT DrawParagraphTextClipped(IDWriteFactory *factory, ID2D1RenderTarget *target,

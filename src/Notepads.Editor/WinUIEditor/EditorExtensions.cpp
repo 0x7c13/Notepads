@@ -452,7 +452,9 @@ namespace winrt::WinUIEditor::implementation
 		const auto attachment = view->DocumentAttachmentGeneration();
 		const auto options = static_cast<Scintilla::sptr_t>(preserveUndo ?
 			view->DocumentForSaveSnapshot().ReplacementOptions() : Scintilla::DocumentOption::StylesNone);
-		auto pointer = view->PublicWndProc(Scintilla::Message::CreateLoader, static_cast<Scintilla::uptr_t>(byteLength), options);
+		// Acquire an empty, unattached Document here. Reserving and zeroing
+		// the entire text buffer belongs with the other worker-side writes.
+		auto pointer = view->PublicWndProc(Scintilla::Message::CreateLoader, 0, options);
 		if (!pointer)
 			throw_hresult(E_OUTOFMEMORY);
 		Scintilla::Internal::Document *nativeDocument = nullptr;
@@ -468,20 +470,41 @@ namespace winrt::WinUIEditor::implementation
 		std::exception_ptr failure;
 		try
 		{
+			if (state->canceled.load())
+				throw hresult_canceled();
+			static_cast<Scintilla::Internal::Document *>(loader.get())->AllocateForEditing(static_cast<Sci::Position>(byteLength));
 			uint64_t consumed = 0;
 			unsigned int continuationBytes = 0;
 			uint8_t nextMin = 0x80, nextMax = 0xbf;
-			Windows::Storage::Streams::Buffer buffer{65536};
+			// Amortize managed stream transitions on large inputs. Partial
+			// reads can still end after any byte of a multibyte character.
+			Windows::Storage::Streams::Buffer buffer{byteLength >= 1024 * 1024 ? 256U * 1024 : 64U * 1024};
 			while (consumed < byteLength)
 			{
 				if (state->canceled.load())
 					throw hresult_canceled();
 				const auto request = static_cast<uint32_t>(std::min(uint64_t{buffer.Capacity()}, byteLength - consumed));
 				auto received = co_await stream.ReadAsync(buffer, request, Windows::Storage::Streams::InputStreamOptions::Partial);
+				if (state->canceled.load())
+					throw hresult_canceled();
 				const auto count = received.Length();
 				if (count == 0 || count > request)
 					throw_hresult(HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
 				const auto data = received.data();
+				// LF cannot occur inside a valid multibyte sequence. Check once
+				// per read rather than once per ASCII run in mixed-script text.
+				if (std::memchr(data, '\n', count))
+					throw hresult_invalid_argument();
+				// Consume runs of complete scalars without re-entering the
+				// continuation state for every byte. Leave E0, ED and partial
+				// sequences to the range checks across buffer boundaries.
+				const auto completeThree = [&](uint32_t at) noexcept {
+					return count - at >= 3 && data[at] >= 0xe1 && data[at] <= 0xef && data[at] != 0xed &&
+						(data[at + 1] & 0xc0) == 0x80 && (data[at + 2] & 0xc0) == 0x80;
+				};
+				const auto completeTwo = [&](uint32_t at) noexcept {
+					return count - at >= 2 && data[at] >= 0xc2 && data[at] <= 0xdf && (data[at + 1] & 0xc0) == 0x80;
+				};
 				for (uint32_t i = 0; i < count;)
 				{
 					const uint8_t value = data[i];
@@ -495,11 +518,24 @@ namespace winrt::WinUIEditor::implementation
 					}
 					else if (value < 0x80)
 					{
+						if (i + 1 == count || data[i + 1] >= 0x80)
+						{
+							++i;
+							continue;
+						}
 						const auto ascii = Scintilla::Internal::ASCIIPrefixLength(
 							{reinterpret_cast<const char *>(data + i), count - i});
-						if (std::memchr(data + i, '\n', ascii))
-							throw hresult_invalid_argument();
 						i += static_cast<uint32_t>(ascii);
+						continue;
+					}
+					else if (completeThree(i))
+					{
+						do { i += 3; } while (completeThree(i));
+						continue;
+					}
+					else if (completeTwo(i))
+					{
+						do { i += 2; } while (completeTwo(i));
 						continue;
 					}
 					else if (value >= 0xc2 && value <= 0xdf)
@@ -512,6 +548,12 @@ namespace winrt::WinUIEditor::implementation
 					}
 					else if (value >= 0xf0 && value <= 0xf4)
 					{
+						if (value == 0xf0 && count - i >= 4 && data[i + 1] >= 0x90 && data[i + 1] <= 0xbf &&
+							(data[i + 2] & 0xc0) == 0x80 && (data[i + 3] & 0xc0) == 0x80)
+						{
+							i += 4;
+							continue;
+						}
 						continuationBytes = 3;
 						nextMin = value == 0xf0 ? 0x90 : 0x80;
 						nextMax = value == 0xf4 ? 0x8f : 0xbf;

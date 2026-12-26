@@ -248,6 +248,13 @@ void Document::Init() {
 	}
 }
 
+void Document::AllocateForEditing(Sci::Position bytes) {
+	// An exact-size large load otherwise needs a full second document for
+	// even a one-byte growing replacement. Keep a small gap for editing.
+	constexpr Sci::Position gap = 4096;
+	Allocate(bytes >= 256 * 1024 && bytes <= INT32_MAX - gap ? bytes + gap : bytes);
+}
+
 void Document::PrepareWholeDocumentReplacement(Document &replacement, Sci::Position undoToken) const {
 	if (cb.IsReadOnly() || enteredModification || cb.UndoSequenceDepth())
 		throw Failure(Status::Failure);

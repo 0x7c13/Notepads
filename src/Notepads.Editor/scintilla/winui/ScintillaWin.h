@@ -137,6 +137,7 @@ namespace Scintilla::Internal {
 		uint32_t PendingLeadingLayouts() const noexcept;
 		uint32_t LeadingPaintState(int64_t line) const noexcept;
 		uint64_t LastCorrectLinePaint(int64_t line) const noexcept;
+		double LastSelectionRight(int64_t line) const noexcept;
 	uint64_t SnapshotCopyProgress(int64_t line) const noexcept;
 	uint64_t FullLayoutStarted(int64_t line) const noexcept;
 	void SnapshotCopyChunkLimit(uint32_t limit) noexcept;

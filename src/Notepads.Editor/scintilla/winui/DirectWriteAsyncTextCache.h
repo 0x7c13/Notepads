@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -468,9 +469,10 @@ public:
     }
 
     bool Draw(ID2D1RenderTarget *target, IDWriteTextLayout *layout,
-        ID2D1SolidColorBrush *brush, D2D1_POINT_2F origin, std::wstring_view text = {}) noexcept {
+        ID2D1SolidColorBrush *brush, D2D1_POINT_2F origin, std::wstring_view text = {},
+        std::optional<D2D1_SIZE_F> drawBounds = std::nullopt) noexcept {
         try {
-            if (text.size() > 4096) return false;
+            if (entries.empty() || text.size() > 4096) return false;
             Key key;
             D2D1_MATRIX_3X2_F transform;
             Ptr<ID2D1DeviceContext> context;
@@ -478,6 +480,12 @@ public:
             const bool captured = Capture(target, layout, brush, origin, key, transform, context, adapter, text);
             ObserveDevice(context.Get());
             if (!captured) return false;
+            // An externally clipped layout can keep its measurement box.
+            // Text-keyed rasters were requested with the actual drawing box.
+            if (drawBounds && !text.empty()) {
+                key.width = drawBounds->width;
+                key.height = drawBounds->height;
+            }
             Reconcile();
             for (auto &slot : entries) {
                 const auto &entry = slot.payload;

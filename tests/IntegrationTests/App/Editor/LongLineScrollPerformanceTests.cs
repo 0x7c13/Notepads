@@ -109,6 +109,16 @@ internal static partial class LongLineScrollPerformanceTests
         core.Height = Math.Min(Window.Current.Bounds.Height, VisibleRows * lineHeight);
         await AfterPaintAsync(editor, () => Window.Current.Content = panel, TimeSpan.FromSeconds(30));
         await EnsureWindowVisibleAsync(view);
+        // The initial short rows can hide the horizontal scrollbar. Let it
+        // take its XAML row before calibrating LinesOnScreen, otherwise a
+        // cold restore can lose a row between the paint and its continuation.
+        // Do not visit the target or publish its measured width here.
+        var viewportWidth = (int)Math.Ceiling(core.ActualWidth * scale);
+        if (name != "short" && editor.ScrollWidth <= viewportWidth)
+        {
+            editor.ScrollWidth = viewportWidth + 1;
+            core.UpdateLayout();
+        }
         await SettleAsync();
         // Attaching the view can change the font metrics at the window's DPI.
         lineHeight = editor.TextHeight(0) / scale;
@@ -1307,13 +1317,16 @@ internal static partial class LongLineScrollPerformanceTests
             log.AppendLine($"PASS: background {change} preserves every byte coordinate and document text.");
         }
 
+        // Reading aids own indicators 8 and 9. Their timer can run between
+        // this fixture's mutation and the next paint.
+        const int testIndicator = 12;
         foreach (var decoration in new[] { "indicator", "brace", "change-history" })
         {
             foreach (var multipleCarets in new[] { false, true })
             {
                 // Style configuration invalidates retained layouts. Finish it
                 // before ColdAsync creates the prefixes under test.
-                if (decoration == "indicator") editor.IndicSetStyle(8, IndicatorStyle.Box);
+                if (decoration == "indicator") editor.IndicSetStyle(testIndicator, IndicatorStyle.Box);
                 if (decoration == "brace")
                 {
                     editor.IndicSetStyle(9, IndicatorStyle.Box);
@@ -1334,6 +1347,12 @@ internal static partial class LongLineScrollPerformanceTests
                 {
                     await AfterPaintAsync(editor, () =>
                     {
+                        if (decoration == "indicator")
+                        {
+                            // Make the refresh below observe a changed caret.
+                            editor.SetSelection(1, 1);
+                            core.RefreshReadingAids();
+                        }
                         editor.SetSelection(0, 0);
                         if (multipleCarets)
                         {
@@ -1347,12 +1366,15 @@ internal static partial class LongLineScrollPerformanceTests
                         var start = editor.PositionFromLine(65);
                         if (decoration == "indicator")
                         {
-                            editor.IndicatorCurrent = 8;
+                            editor.IndicatorCurrent = testIndicator;
                             editor.IndicatorValue = 1;
                             editor.IndicatorFillRange(start + 32, 3);
+                            core.RefreshReadingAids();
                         }
                         else if (decoration == "brace")
                         {
+                            // Apply any pending automatic brace update first.
+                            core.RefreshReadingAids();
                             editor.BraceHighlight(start + 32, start + 34);
                         }
                         else
@@ -1369,10 +1391,15 @@ internal static partial class LongLineScrollPerformanceTests
                         editor, observedTop, decoratedPaint.RequestQpc, observedRows, decoratedPaint);
                     var result = trace.Drain();
                     var exactRows = decoration == "change-history" ? 3 : 1;
-                    Check(result.Dropped == 0 && CountLayouts(result).Rebuilds >= exactRows &&
-                        CountLayouts(result).Adoptions == 0 && core.GetText() == expected &&
-                        NativeMethods.LeadingPaintState(editor.DirectPointer, 65) == 0,
-                        "A decoration added with multiple carets must paint exact text without completing through paused full work.");
+                    if (decoration == "indicator")
+                        Check(editor.IndicatorValueAt(testIndicator, editor.PositionFromLine(65) + 32) == 1,
+                            "The test indicator must survive the automatic reading-aid refresh through paint.");
+                    var layouts = CountLayouts(result);
+                    var leading = NativeMethods.LeadingPaintState(editor.DirectPointer, 65);
+                    Check(result.Dropped == 0 && layouts.Rebuilds >= exactRows && layouts.Adoptions == 0 && leading == 0,
+                        $"Expected exact paint with workers paused for {decoration}, multipleCarets={multipleCarets}, " +
+                        $"dropped={result.Dropped}, rebuilds={layouts.Rebuilds}/{exactRows}, adoptions={layouts.Adoptions}, leading={leading}.");
+                    Check(core.GetText() == expected, $"Applying {decoration} changed the document.");
                     foreach (var line in new[] { 64, 66 })
                     {
                         var state = NativeMethods.LeadingPaintState(editor.DirectPointer, line);
@@ -1395,7 +1422,7 @@ internal static partial class LongLineScrollPerformanceTests
                     trace.Stop();
                     NativeMethods.PauseWorkers(0);
                     editor.SetSelection(0, 0);
-                    editor.IndicatorCurrent = 8;
+                    editor.IndicatorCurrent = testIndicator;
                     editor.IndicatorClearRange(0, editor.Length);
                     editor.BraceHighlight(-1, -1);
                     editor.ChangeHistory = ChangeHistoryOption.Disabled;
@@ -1636,13 +1663,17 @@ internal static partial class LongLineScrollPerformanceTests
             {
                 editor.SetSelection(0, 0);
                 editor.XOffset = 0;
-                editor.IndicatorCurrent = 8;
+                editor.IndicatorCurrent = testIndicator;
+                editor.IndicatorValue = 1;
                 editor.IndicatorFillRange(2, 3);
                 view.SetVerticalViewport(64, 1);
             });
+            Check(editor.IndicatorValueAt(testIndicator, 2) == 1,
+                "The unrelated row must still carry its indicator after paint.");
             for (var line = 64; line < 67; line++)
                 Check(NativeMethods.LeadingPaintState(editor.DirectPointer, line) == 3,
                     "An indicator on an unrelated physical line must not blank covered prefixes.");
+            editor.IndicatorCurrent = testIndicator;
             editor.IndicatorClearRange(0, editor.Length);
             await AfterPaintAsync(editor, () =>
             {
@@ -2279,6 +2310,10 @@ internal static partial class LongLineScrollPerformanceTests
         [LibraryImport("WinUIEditor.dll", EntryPoint = "NotepadsEditorLastCorrectLinePaint")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
         internal static partial ulong LastCorrectLinePaint(ulong editor, long line);
+
+        [LibraryImport("WinUIEditor.dll", EntryPoint = "NotepadsEditorLastSelectionRight")]
+        [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+        internal static partial double LastSelectionRight(ulong editor, long line);
 
         [LibraryImport("WinUIEditor.dll", EntryPoint = "NotepadsEditorSnapshotCopyProgress")]
         [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

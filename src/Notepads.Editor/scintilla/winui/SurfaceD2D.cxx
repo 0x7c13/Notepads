@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <mutex>
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 #include <atomic>
@@ -166,6 +167,7 @@ struct FontDirectWrite : public Font {
 	winrt::com_ptr<IDWriteTextFormat> pTextFormat;
 	mutable std::unique_ptr<DirectWriteTextLayoutCache> drawingLayouts;
 	mutable std::unique_ptr<DirectWriteAsyncTextCache> drawingPixels;
+	mutable std::unique_ptr<PaintGlyphCache> paintGlyphs;
 	mutable std::unique_ptr<DirectWriteTextWidthCache> textWidths;
 	FontQuality extraFontFlag = FontQuality::QualityDefault;
 	CharacterSet characterSet = CharacterSet::Ansi;
@@ -233,9 +235,9 @@ struct FontDirectWrite : public Font {
 
 	// WidthText runs on the owner thread. Parallel workers use MeasureWidths,
 	// whose mutable position measurements are not shared with this cache.
-	FLOAT TextWidth(std::wstring_view text) const {
+	FLOAT TextWidth(std::wstring_view text, DirectWritePrefixLayouts *paint = nullptr) const {
 		if (!textWidths) textWidths = std::make_unique<DirectWriteTextWidthCache>(pIDWriteFactory, pTextFormat.get());
-		return textWidths->Get(text);
+		return textWidths->Get(text, paint);
 	}
 
 	[[nodiscard]] int CodePageText(int codePage) const noexcept {
@@ -306,6 +308,8 @@ class SurfaceD2D : public Surface {
 	int clipsActive = 0;
 	bool textPrefetch = false;
 	bool textPrefetchSupported = false;
+	std::unique_ptr<DirectWritePrefixLayouts> prefixLayouts;
+	unsigned drawingLayoutMisses = 0;
 
 	BrushSolid pBrush = nullptr;
 
@@ -331,6 +335,7 @@ public:
 	}
 	SurfaceD2D() noexcept = default;
 	std::shared_ptr<IBackgroundLineService> CreateBackgroundLineService() override;
+	unsigned DrawingLayoutMisses() const noexcept override { return drawingLayoutMisses; }
 	SurfaceD2D(ID2D1RenderTarget *pRenderTargetCompatible, int width, int height, SurfaceMode mode_, int logPixelsY_) noexcept;
 	// Deleted so SurfaceD2D objects can not be copied.
 	SurfaceD2D(const SurfaceD2D &) = delete;
@@ -392,6 +397,8 @@ public:
 	void DrawTextClippedUTF8(PRectangle rc, const Font *font_, XYPOSITION ybase, std::string_view text, ColourRGBA fore, ColourRGBA back) override;
 	void DrawTextTransparentUTF8(PRectangle rc, const Font *font_, XYPOSITION ybase, std::string_view text, ColourRGBA fore) override;
 	void MeasureWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) override;
+	DirectWritePrefixLayouts *PaintPrefixes() noexcept;
+	void MeasurePrefixWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) override;
 	XYPOSITION WidthTextUTF8(const Font *font_, std::string_view text) override;
 
 	XYPOSITION Ascent(const Font *font_) override;
@@ -433,6 +440,7 @@ SurfaceD2D::~SurfaceD2D() noexcept {
 }
 
 void SurfaceD2D::Clear() noexcept {
+	prefixLayouts.reset();
 	pBrush = nullptr;
 	if (pRenderTarget) {
 		while (clipsActive) {
@@ -1466,9 +1474,17 @@ void SurfaceD2D::DrawTextCommon(PRectangle rc, const Font *font_, XYPOSITION yba
 		if (!pfm->drawingLayouts) {
 			pfm->drawingLayouts = std::make_unique<DirectWriteTextLayoutCache>(pIDWriteFactory, pfm->pTextFormat.get());
 		}
+		// Only prefetch needs a size-specific layout. A previous emoji can
+		// leave a pixel cache on the font even for unrelated long lines.
+		const bool supplementary = !textPrefetch && d2dDrawTextOptions == D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT &&
+			(pfm->drawingPixels || (codePageDraw == CpUtf8 && text.find('\xf0') != std::string_view::npos)) &&
+			std::any_of(tbuf.AsView().begin(), tbuf.AsView().end(),
+				[](wchar_t ch) { return ch >= 0xD800 && ch <= 0xDBFF; });
 		bool fullyConfigured = false;
 		const auto pTextLayout = pfm->drawingLayouts->Get(tbuf.AsView(),
-			static_cast<FLOAT>(rc.Width()), static_cast<FLOAT>(rc.Height()), &fullyConfigured);
+			static_cast<FLOAT>(rc.Width()), static_cast<FLOAT>(rc.Height()), &fullyConfigured,
+			textPrefetch ? nullptr : prefixLayouts.get(),
+			textPrefetch ? LayoutUse::ExactBounds : LayoutUse::ExternalClip, textPrefetch ? nullptr : &drawingLayoutMisses);
 
 		SetFontQuality(pfm->extraFontFlag);
 		if (textPrefetch) {
@@ -1479,22 +1495,29 @@ void SurfaceD2D::DrawTextCommon(PRectangle rc, const Font *font_, XYPOSITION yba
 			}
 			return;
 		}
-		if (fuOptions & ETO_CLIPPED) {
-			const D2D1_RECT_F rcClip = RectangleFromPRectangle(rc);
-			pRenderTarget->PushAxisAlignedClip(rcClip, D2D1_ANTIALIAS_MODE_ALIASED);
-		}
+		// The colour renderer may report a callback failure. Balance this
+		// local clip even when drawing or cache allocation throws.
+		struct TextClip {
+			SurfaceD2D *surface;
+			~TextClip() { if (surface) surface->PopClip(); }
+		};
+		if (fuOptions & ETO_CLIPPED) SetClip(rc);
+		const TextClip clip{(fuOptions & ETO_CLIPPED) ? this : nullptr};
 
 		if (pTextLayout) {
 			const D2D1_POINT_2F origin = DPointFromPoint(Point(rc.left, ybase - pfm->yAscent));
-			const bool supplementary = pfm->drawingPixels && std::any_of(tbuf.AsView().begin(), tbuf.AsView().end(),
-				[](wchar_t ch) { return ch >= 0xD800 && ch <= 0xDBFF; });
-			if (!supplementary || !fullyConfigured || !pfm->drawingPixels || d2dDrawTextOptions != D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT ||
-				!pfm->drawingPixels->Draw(pRenderTarget.get(), pTextLayout.Get(), pBrush.get(), origin, tbuf.AsView()))
+			if (!supplementary || !fullyConfigured) {
 				pRenderTarget->DrawTextLayout(origin, pTextLayout.Get(), pBrush.get(), d2dDrawTextOptions);
-		}
-
-		if (fuOptions & ETO_CLIPPED) {
-			pRenderTarget->PopAxisAlignedClip();
+			} else if (!pfm->drawingPixels ||
+				!pfm->drawingPixels->Draw(pRenderTarget.get(), pTextLayout.Get(), pBrush.get(), origin, tbuf.AsView(),
+					D2D1::SizeF(static_cast<float>(rc.Width()), static_cast<float>(rc.Height())))) {
+				if (!pfm->paintGlyphs) pfm->paintGlyphs.reset(new (std::nothrow) PaintGlyphCache{});
+				if (pfm->paintGlyphs)
+					winrt::check_hresult(DrawColorTextLayout(pIDWriteFactory, pRenderTarget.get(), pTextLayout.Get(),
+						origin, pBrush.get(), d2dDrawTextOptions, *pfm->paintGlyphs));
+				else
+					pRenderTarget->DrawTextLayout(origin, pTextLayout.Get(), pBrush.get(), d2dDrawTextOptions);
+			}
 		}
 	}
 }
@@ -1532,7 +1555,8 @@ void SurfaceD2D::DrawTextTransparent(PRectangle rc, const Font *font_, XYPOSITIO
 }
 
 HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteTextFormat *pTextFormat,
-	IDWriteFactory *factory = pIDWriteFactory, IDWriteTypography *typography = nullptr, bool strict = false) {
+	IDWriteFactory *factory = pIDWriteFactory, IDWriteTypography *typography = nullptr, bool strict = false,
+	DirectWritePrefixLayouts *prefixes = nullptr, DirectWriteTextLayoutCache *drawn = nullptr) {
 	if (!pTextFormat) {
 		// Unexpected failure like no access to DirectWrite so give up.
 		return E_FAIL;
@@ -1542,8 +1566,16 @@ HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteText
 	std::fill(poses.buffer, poses.buffer + tbuf.tlen, 0.0f);
 	// Create a layout
 	bool configured = false;
-	auto pTextLayout = CreateDrawingTextLayout(factory, pTextFormat, tbuf.AsView(), 10000.0f, 1000.0f,
-		&configured, typography);
+	constexpr float width = 10000.0f, height = 1000.0f;
+	Microsoft::WRL::ComPtr<IDWriteTextLayout> pTextLayout;
+	if (drawn) pTextLayout = drawn->FindMeasured(tbuf.AsView(), width, height);
+	// Do not give Take() mutable access to a shared drawing layout.
+	if (pTextLayout) {
+		NOTEPADS_EDITOR_TRACE(reuseTrace, ReuseMeasurement);
+	} else {
+		if (drawn && !typography) typography = drawn->Typography();
+		pTextLayout = CreateDrawingTextLayout(factory, pTextFormat, tbuf.AsView(), width, height, &configured, typography);
+	}
 	if (!pTextLayout || (strict && !configured)) {
 		return E_FAIL;
 	}
@@ -1565,6 +1597,8 @@ HRESULT MeasurePositions(TextPositions &poses, const TextWide &tbuf, IDWriteText
 		position += clusterMetrics[ci].width;
 	}
 	PLATFORM_ASSERT(ti == tbuf.tlen);
+	if (prefixes && configured)
+		prefixes->Remember(pTextFormat, tbuf.AsView(), std::move(pTextLayout));
 	return S_OK;
 }
 
@@ -1675,7 +1709,9 @@ XYPOSITION SurfaceD2D::WidthText(const Font *font_, std::string_view text) {
 	const FontDirectWrite *pfm = FontDirectWrite::Cast(font_);
 	if (pfm->pTextFormat) {
 		const TextWide tbuf(text, pfm->CodePageText(mode.codePage));
-		width = pfm->TextWidth(tbuf.AsView());
+		const bool number = pRenderTarget && !text.empty() && text.size() <= DirectWriteTextWidthCache::MaximumEntryUnits &&
+			std::all_of(text.begin(), text.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+		width = pfm->TextWidth(tbuf.AsView(), number ? PaintPrefixes() : nullptr);
 	}
 	return width;
 }
@@ -1713,10 +1749,11 @@ void SurfaceD2D::DrawTextTransparentUTF8(PRectangle rc, const Font *font_, XYPOS
 }
 
 HRESULT MeasureUtf8Widths(IDWriteFactory *factory, IDWriteTextFormat *format, IDWriteTypography *typography,
-	std::string_view text, XYPOSITION *positions, bool strict) {
+	std::string_view text, XYPOSITION *positions, bool strict, DirectWritePrefixLayouts *prefixes = nullptr,
+	DirectWriteTextLayoutCache *drawn = nullptr) {
 	const TextWide tbuf(text, CpUtf8);
 	TextPositions poses(tbuf.tlen);
-	const auto measured = MeasurePositions(poses, tbuf, format, factory, typography, strict);
+	const auto measured = MeasurePositions(poses, tbuf, format, factory, typography, strict, prefixes, drawn);
 	if (FAILED(measured)) return measured;
 	// Map the widths given for UTF-16 characters back onto the UTF-8 input string
 	size_t i = 0;
@@ -1745,12 +1782,25 @@ void SurfaceD2D::MeasureWidthsUTF8(const Font *font_, std::string_view text, XYP
 		text, positions, false));
 }
 
+DirectWritePrefixLayouts *SurfaceD2D::PaintPrefixes() noexcept {
+	if (!prefixLayouts && pRenderTarget)
+		prefixLayouts.reset(new (std::nothrow) DirectWritePrefixLayouts(pIDWriteFactory));
+	return prefixLayouts.get();
+}
+
+void SurfaceD2D::MeasurePrefixWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) {
+	const auto font = FontDirectWrite::Cast(font_);
+	auto prefixes = PaintPrefixes();
+	winrt::check_hresult(MeasureUtf8Widths(pIDWriteFactory, font->pTextFormat.get(), nullptr,
+		text, positions, false, prefixes, prefixes ? font->drawingLayouts.get() : nullptr));
+}
+
 std::shared_ptr<IBackgroundLineService> SurfaceD2D::CreateBackgroundLineService() {
 	return std::make_shared<DirectWriteLineLayoutService>(pIDWriteFactory,
 		[](const Font *font) { return FontDirectWrite::Cast(font)->pTextFormat.get(); },
 		[](IDWriteFactory *factory, IDWriteTextFormat *format, IDWriteTypography *typography,
-			std::string_view text, XYPOSITION *positions) {
-			return MeasureUtf8Widths(factory, format, typography, text, positions, true);
+			std::string_view text, XYPOSITION *positions, DirectWritePrefixLayouts *prefixes) {
+			return MeasureUtf8Widths(factory, format, typography, text, positions, true, prefixes);
 		});
 }
 
@@ -1836,6 +1886,11 @@ WindowID SurfaceD2D::GetWindowId() const
 namespace Scintilla::Internal {
 
 #if defined(USE_D2D)
+DirectWritePrefixLayouts *PaintPrefixes(Surface *surface) noexcept {
+	const auto drawing = dynamic_cast<SurfaceD2D *>(surface);
+	return drawing ? drawing->PaintPrefixes() : nullptr;
+}
+
 IDWriteFactory1 *pIDWriteFactory = nullptr;
 ID2D1Factory1 *pD2DFactory = nullptr;
 

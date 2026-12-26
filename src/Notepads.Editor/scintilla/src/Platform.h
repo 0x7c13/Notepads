@@ -190,12 +190,21 @@ struct BackgroundLineGeometry {
 // touches storage before exposing it for bounded snapshot copies, then owns it
 // exclusively after CommitSnapshot. Rules and typography are immutable inputs.
 struct BackgroundLineRequest {
+	static constexpr unsigned prefixSegmentLimit = 16;
 	size_t length = 0;
 	size_t capacity = 0;
 	unsigned char style = 0;
 	unsigned char endStyle = 0;
 	bool hasStyles = false;
 	bool bidirectional = false;
+	// Only the document's full-line index can supply this proof.
+	bool indexedPlain = false;
+	// An owned, bounded lookahead for a paint-only request. It may end
+	// inside a scalar and must never supply an artificial final segment.
+	std::string prefixOnly;
+	// On a return scroll the positions may still be cached after the
+	// drawing layouts have been evicted. Only refresh those layouts.
+	bool drawingOnly = false;
 	BackgroundParagraphMetrics paragraphMetrics;
 	XYPOSITION previewRight = 0;
 	XYPOSITION previewTarget = 0;
@@ -216,7 +225,7 @@ public:
 	virtual bool PreviewReady() const noexcept = 0;
 	virtual bool PendingPreview() const noexcept = 0;
 	virtual void TryScheduleParagraph() noexcept = 0;
-	virtual BackgroundLineGeometry TakePreview() = 0;
+	virtual BackgroundLineGeometry TakePreview(class Surface *paintSurface = nullptr) = 0;
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 	virtual uint64_t FullStartedQpc() const noexcept = 0;
 #endif
@@ -295,6 +304,7 @@ public:
 	virtual ~Surface() noexcept = default;
 	static std::unique_ptr<Surface> Allocate(Scintilla::Technology technology);
 	virtual std::shared_ptr<IBackgroundLineService> CreateBackgroundLineService() { return {}; }
+	virtual unsigned DrawingLayoutMisses() const noexcept { return 0; }
 
 	virtual void Init(WindowID wid)=0;	// For measuring text
 	virtual void Init(SurfaceID sid, WindowID wid)=0;	// For drawing
@@ -363,6 +373,11 @@ public:
 	virtual void DrawTextClippedUTF8(PRectangle rc, const Font *font_, XYPOSITION ybase, std::string_view text, ColourRGBA fore, ColourRGBA back) = 0;
 	virtual void DrawTextTransparentUTF8(PRectangle rc, const Font *font_, XYPOSITION ybase, std::string_view text, ColourRGBA fore) = 0;
 	virtual void MeasureWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) = 0;
+	// Owner-thread only. A verified paint prefix may hand its newly measured
+	// segments to drawing. Regular measurement can run on multiple threads.
+	virtual void MeasurePrefixWidthsUTF8(const Font *font_, std::string_view text, XYPOSITION *positions) {
+		MeasureWidthsUTF8(font_, text, positions);
+	}
 	virtual XYPOSITION WidthTextUTF8(const Font *font_, std::string_view text) = 0;
 
 	virtual XYPOSITION Ascent(const Font *font_)=0;

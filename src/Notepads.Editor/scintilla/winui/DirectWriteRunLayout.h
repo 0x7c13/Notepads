@@ -7,6 +7,7 @@
 #define DIRECTWRITERUNLAYOUT_H
 
 #include <dwrite.h>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -59,8 +60,9 @@ public:
 	[[nodiscard]] static HRESULT TryCreate(IDWriteFactory *factory, std::wstring_view text,
 		IDWriteTextFormat *format, std::span<const ParagraphFormatRange> formats,
 		const ParagraphOptions &options, std::unique_ptr<DirectWriteRunLayout> &result,
-		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr);
+		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr, const std::atomic<bool> *cancelled = nullptr);
 	[[nodiscard]] float Width() const noexcept;
+	[[nodiscard]] float VisualWidth() const noexcept;
 	// UTF-16 prefix covered by the previous font map (zero on a cold layout).
 	[[nodiscard]] UINT32 ReusedLength() const noexcept;
 	[[nodiscard]] UINT32 TrailingWhitespace() const noexcept;
@@ -69,7 +71,7 @@ public:
 	// re-accumulating advances loses visual edge agreement at distant positions.
 	[[nodiscard]] std::span<const ParagraphGlyphCluster> GlyphClusters() const noexcept;
 	[[nodiscard]] float TextPosition(UINT32 position, bool trailing) const noexcept;
-	[[nodiscard]] DWRITE_HIT_TEST_METRICS HitPoint(float x, bool &trailing) const noexcept;
+	[[nodiscard]] DWRITE_HIT_TEST_METRICS HitPoint(float x, bool &trailing, bool charPosition = false) const noexcept;
 	[[nodiscard]] std::vector<DWRITE_HIT_TEST_METRICS> Range(UINT32 start, UINT32 length) const;
 };
 

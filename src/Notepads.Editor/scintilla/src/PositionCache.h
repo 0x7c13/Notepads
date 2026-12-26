@@ -188,9 +188,8 @@ public:
 		unsigned char endStyle = 0;
 		bool backgroundFailed = false;
 		bool deferredPaint = false;
-#if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 		bool lastPaintDeferred = false;
-#endif
+		unsigned exhaustedPrefixSegments = 0;
 		int measured = 0;
 		XYPOSITION width = 0;
 	};
@@ -198,6 +197,8 @@ public:
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
 	// Timestamp of the latest non-deferred text paint, not a compositor present.
 	uint64_t diagnosticCorrectPaintQpc = 0;
+	// Text-relative edge of the last translucent selection interval.
+	mutable XYPOSITION diagnosticSelectionRight = -1;
 #endif
 
 	// Wrapped line support
@@ -355,7 +356,9 @@ class SpecialRepresentations {
 	unsigned short startByteHasReprs[byteValues] {};
 	unsigned int maxKey = 0;
 	bool crlf = false;
+	bool defaultUtf8 = false;
 public:
+	bool OnlyDefaultUtf8() const noexcept { return defaultUtf8; }
 	[[nodiscard]] std::shared_ptr<const std::vector<unsigned int>> SnapshotKeys() const;
 	void SetRepresentation(std::string_view charBytes, std::string_view value);
 	void SetRepresentationAppearance(std::string_view charBytes, RepresentationAppearance appearance);
@@ -415,6 +418,11 @@ public:
 	void operator=(BreakFinder &&) = delete;
 	~BreakFinder() noexcept;
 	static constexpr int minimumIndexedLength = 2000;
+	// A short preview can already carry the full row's paint boundaries.
+	// Selection geometry must use the same runs so kerning cannot cross them.
+	static bool UseSegmentIndex(const LineLayout *layout) noexcept {
+		return layout->numCharsBeforeEOL >= minimumIndexedLength || layout->paintSegments[0];
+	}
 	static TextSegment SegmentAt(const LineLayout *layout, int position, const Document *document,
 		const SpecialRepresentations *representations);
 	TextSegment Next();
@@ -472,12 +480,24 @@ public:
 };
 
 class IPositionCache {
+	// A complete foreground row can recur outside the line layout cache.
+	// Keep only its raw per-byte advances, before wrapping or tab expansion.
+	struct MeasuredRow {
+		std::weak_ptr<Font> font;
+		std::array<XWidth, lengthStartSubdivision> widths;
+		std::array<char, lengthStartSubdivision> bytes;
+		unsigned int style;
+		size_t length = 0;
+	};
+	static constexpr size_t rowSlots = 128;
+	std::unique_ptr<MeasuredRow[]> measuredRows;
 public:
 	// Short runs use the shared cache. Longer runs use the worker-local cache.
 	static constexpr int longSegmentStart = 32;
 	CaretSegmentCache caretSegments;
 	std::shared_ptr<const struct ParagraphRunCache> paragraphRuns;
 	void ClearLongLineCaches() noexcept {
+		measuredRows.reset();
 		caretSegments = {};
 		paragraphRuns.reset();
 	}
@@ -488,7 +508,7 @@ public:
 	virtual void MeasureWidths(Surface *surface, const ViewStyle &vstyle, unsigned int styleNumber,
 		bool unicode, std::string_view sv, XYPOSITION *positions, bool needsLocking) = 0;
 	void MeasureTextSegment(Surface *surface, const ViewStyle &vs, unsigned int style, bool unicode,
-		std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking);
+		std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking, bool reuseForPaint = false);
 };
 
 std::unique_ptr<IPositionCache> CreatePositionCache();

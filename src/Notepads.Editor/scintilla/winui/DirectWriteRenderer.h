@@ -9,10 +9,35 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <span>
+#include <array>
+#include <wrl/client.h>
 
 namespace Scintilla::Internal {
 
 struct ParagraphGlyphRun;
+
+// Only positive format decisions, never pixels, brushes or device resources.
+// Keep the font face alive so a recycled address cannot match a stale entry.
+struct PaintGlyphCache {
+	struct Entry {
+		Microsoft::WRL::ComPtr<IDWriteFontFace> face;
+		UINT16 glyph = 0;
+		UINT32 level = 0;
+		float em = 0;
+	};
+	std::array<Entry, 8> entries;
+#if defined(NOTEPADS_NATIVE_BIDI_TESTS)
+	Entry lastLookup;
+	unsigned hits = 0;
+	bool failRendererConstruction = false;
+#endif
+};
+
+// Draw a complete undecorated layout through the target's existing clip.
+// Older targets and unsupported transforms use DrawTextLayout.
+[[nodiscard]] HRESULT DrawColorTextLayout(IDWriteFactory *factory, ID2D1RenderTarget *target,
+	IDWriteTextLayout *layout, D2D1_POINT_2F origin, ID2D1Brush *brush, D2D1_DRAW_TEXT_OPTIONS options,
+	PaintGlyphCache &glyphs) noexcept;
 
 struct ParagraphBrushRun {
 	// Sorted, nonoverlapping UTF-16 ranges in the complete layout. Brushes are

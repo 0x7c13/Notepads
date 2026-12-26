@@ -177,6 +177,7 @@ public:
 	std::vector<std::vector<VisualCluster>> visualClusters;
 	std::once_flag stopsReady;
 	float textWidth = 0;
+	float scrollWidth = 0;
 	float hitLeft = 0;
 	float hitRight = 0;
 
@@ -202,7 +203,7 @@ public:
 
 	HRESULT Create(IDWriteFactory *factory, std::string_view input, IDWriteTextFormat *defaultFormat,
 		std::span<const ParagraphFontRun> fonts, std::span<const ParagraphRepresentation> representations,
-		ParagraphOptions requestedOptions, std::shared_ptr<const ParagraphRunCache> *reuse) {
+		ParagraphOptions requestedOptions, std::shared_ptr<const ParagraphRunCache> *reuse, const std::atomic<bool> *cancelled) {
 		if (!factory || !defaultFormat || input.size() > std::numeric_limits<UINT32>::max() ||
 			!std::isfinite(requestedOptions.width) || requestedOptions.width <= 0 ||
 			!std::isfinite(requestedOptions.lineHeight) || requestedOptions.lineHeight <= 0 ||
@@ -243,16 +244,20 @@ public:
 				const UINT32 start = WidePosition(font.start);
 				ranges.push_back({start, WidePosition(font.start + font.length) - start, font.format});
 			}
-			const HRESULT result = DirectWriteRunLayout::TryCreate(factory, wide, defaultFormat, ranges, options, analyzed, reuse);
+			const HRESULT result = DirectWriteRunLayout::TryCreate(factory, wide, defaultFormat, ranges, options, analyzed, reuse, cancelled);
 			if (FAILED(result)) return result;
 			if (result == S_OK) {
 				textWidth = analyzed->Width();
-				if (!std::isfinite(textWidth + options.leadingPadding + options.trailingPadding)) return E_INVALIDARG;
+				// Keep native logical advances for measurement, but let the
+				// scrollbar reach the final visual run even after rounding.
+				scrollWidth = std::max(textWidth, analyzed->VisualWidth()) + options.leadingPadding + options.trailingPadding;
+				if (!std::isfinite(scrollWidth)) return E_INVALIDARG;
 				lines.push_back({0, text.size(), 0, options.lineHeight, options.baseline,
 					text.size() - BytePosition(static_cast<UINT32>(wide.size()) - analyzed->TrailingWhitespace())});
 				return S_OK;
 			}
 		}
+		if (cancelled && cancelled->load(std::memory_order_relaxed)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 		const float textWidthAvailable = std::max(1.0f, options.width - options.leadingPadding - options.trailingPadding);
 		HRESULT result = factory->CreateTextLayout(wide.data(), static_cast<UINT32>(wide.size()),
 			defaultFormat, textWidthAvailable, std::numeric_limits<float>::max(), &layout);
@@ -303,15 +308,40 @@ public:
 		if (FAILED(result)) return result;
 		textWidth = metrics.widthIncludingTrailingWhitespace;
 		hitLeft = metrics.left;
-		hitRight = metrics.left + metrics.widthIncludingTrailingWhitespace;
-		if (!std::isfinite(textWidth + options.leadingPadding + options.trailingPadding) ||
-			!std::isfinite(hitLeft) || !std::isfinite(hitRight)) return E_INVALIDARG;
+		hitRight = hitLeft + textWidth;
+		if (!std::isfinite(hitLeft) || !std::isfinite(hitRight)) return E_INVALIDARG;
 		UINT32 count = 0;
 		result = layout->GetLineMetrics(nullptr, 0, &count);
 		if (FAILED(result) && result != E_NOT_SUFFICIENT_BUFFER) return result;
 		std::vector<DWRITE_LINE_METRICS> nativeLines(count);
 		result = layout->GetLineMetrics(nativeLines.data(), count, &count);
 		if (FAILED(result)) return result;
+		float extent = textWidth;
+		if (count == 1 && !options.rtl && options.wrap == ParagraphWrap::None &&
+			wide.size() >= DirectWriteRunLayout::MinimumLength && textWidth > 0) {
+			// A suffix edit can switch an analyzed paragraph to native layout.
+			// Native logical advances can also stop short of the drawn runs.
+			// Probe the visual edge, not the last logical character (possibly RTL).
+			// Stay near the text to avoid losing nearest-edge precision. Only
+			// widen the search if DirectWrite says the probe is still inside.
+			for (float step = textWidth / 64; step <= textWidth && step > 0; step *= 2) {
+				const float x = hitRight + step;
+				DWRITE_HIT_TEST_METRICS edge{};
+				BOOL trailing{}, inside{};
+				if (!std::isfinite(x) || FAILED(layout->HitTestPoint(x, options.lineHeight / 2,
+					&trailing, &inside, &edge))) break;
+				const float right = edge.left + edge.width;
+				if (std::isfinite(right) && right > hitRight) {
+					hitRight = right;
+					// The sum of the reported left and advance can round one
+					// representable step below the run's painted endpoint.
+					extent = std::nextafter(right - hitLeft, std::numeric_limits<float>::infinity());
+				}
+				if (!inside) break;
+			}
+		}
+		scrollWidth = extent + options.leadingPadding + options.trailingPadding;
+		if (!std::isfinite(scrollWidth)) return E_INVALIDARG;
 		UINT32 start = 0;
 		float top = 0;
 		for (const auto &line : nativeLines) {
@@ -401,22 +431,32 @@ public:
 		stops.assign(lines.size(), {});
 		visualClusters.assign(lines.size(), {});
 		logicalStops.clear();
-		const auto appendCluster = [&](UINT32 start, UINT32 end, float leading, float trailing, bool rtl, size_t rowIndex) {
+		const auto appendCluster = [&](UINT32 start, UINT32 end, float leading, float trailing, bool rtl,
+			size_t rowIndex, float centre) {
 			const size_t startByte = BytePosition(start);
 			const size_t endByte = BytePosition(end);
 			auto &row = stops[rowIndex];
 			row.push_back({{startByte, false}, leading, rtl ? 1 : -1, rowIndex});
 			row.push_back({{endByte, true}, trailing, rtl ? -1 : 1, rowIndex});
-			visualClusters[rowIndex].push_back({{startByte, endByte - startByte}, (leading + trailing) / 2});
+			visualClusters[rowIndex].push_back({{startByte, endByte - startByte}, centre});
 		};
 		if (analyzed) {
 			const auto runs = analyzed->GlyphRuns();
 			for (const auto &cluster : analyzed->GlyphClusters()) {
-				if (std::abs(cluster.right - cluster.left) <= 0.001f) continue;
-				const bool rtl = (runs[cluster.run].glyphs.bidiLevel & 1) != 0;
-				appendCluster(cluster.start, cluster.start + cluster.length,
-					(rtl ? cluster.right : cluster.left) + DrawOriginX(),
-					(rtl ? cluster.left : cluster.right) + DrawOriginX(), rtl, 0);
+				const auto &run = runs[cluster.run];
+				const bool rtl = (run.glyphs.bidiLevel & 1) != 0;
+				// At large X a narrow cluster can round to identical float
+				// endpoints. Use its own advance, as in the native path.
+				if (cluster.width > 0.001f) {
+					const float left = cluster.left + DrawOriginX();
+					const float right = cluster.right + DrawOriginX();
+					// A box edge from another row can split the glyph between
+					// its painted centre and a separately accumulated midpoint.
+					float centre = left + (right - left) / 2;
+					if (centre >= right) centre = left;
+					appendCluster(cluster.start, cluster.start + cluster.length, rtl ? right : left,
+						rtl ? left : right, rtl, 0, centre);
+				}
 			}
 		} else {
 			UINT32 count = 0;
@@ -455,7 +495,7 @@ public:
 					// The full-range rectangles already carry resolved bidi levels and
 					// origins. Cluster advances avoid a quadratic hit-test per glyph.
 					if (cluster.width > 0.001f) {
-						appendCluster(clusterStarts[i], clusterStarts[i + 1], edge, next, rtl, rowIndex);
+						appendCluster(clusterStarts[i], clusterStarts[i + 1], edge, next, rtl, rowIndex, (edge + next) / 2);
 					}
 					edge = next;
 				}
@@ -511,9 +551,9 @@ public:
 DirectWriteParagraph::DirectWriteParagraph(IDWriteFactory *factory, std::string_view text,
 	IDWriteTextFormat *defaultFormat, std::span<const ParagraphFontRun> fonts,
 	std::span<const ParagraphRepresentation> representations, ParagraphOptions options,
-	std::shared_ptr<const ParagraphRunCache> *reuse) :
+	std::shared_ptr<const ParagraphRunCache> *reuse, const std::atomic<bool> *cancelled) :
 	impl(std::make_unique<Impl>()) {
-	impl->status = impl->Create(factory, text, defaultFormat, fonts, representations, options, reuse);
+	impl->status = impl->Create(factory, text, defaultFormat, fonts, representations, options, reuse, cancelled);
 	if (reuse && !impl->analyzed) reuse->reset();
 	if (FAILED(impl->status)) {
 		impl->layout.Reset();
@@ -611,7 +651,7 @@ float DirectWriteParagraph::DrawOriginX() const noexcept { return impl->DrawOrig
 std::span<const ParagraphLine> DirectWriteParagraph::Lines() const noexcept { return impl->lines; }
 float DirectWriteParagraph::WidthIncludingTrailingWhitespace() const noexcept { return impl->textWidth; }
 float DirectWriteParagraph::WidthIncludingPadding() const noexcept {
-	return impl->textWidth + impl->options.leadingPadding + impl->options.trailingPadding;
+	return impl->scrollWidth;
 }
 float DirectWriteParagraph::LayoutWidth() const noexcept { return impl->options.width; }
 size_t DirectWriteParagraph::Length() const noexcept { return impl->text.size(); }
@@ -625,7 +665,7 @@ ParagraphCaret DirectWriteParagraph::HitTest(float x, float y, bool charPosition
 	DWRITE_HIT_TEST_METRICS metrics{};
 	if (impl->analyzed) {
 		bool hitTrailing = false;
-		metrics = impl->analyzed->HitPoint(x - impl->DrawOriginX(), hitTrailing);
+		metrics = impl->analyzed->HitPoint(x - impl->DrawOriginX(), hitTrailing, charPosition);
 		trailing = hitTrailing;
 	} else {
 		// DirectWrite can lose nearest-edge ordering when distances from a

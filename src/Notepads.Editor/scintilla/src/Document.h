@@ -686,8 +686,11 @@ public:
 		return cb.hasStyles ? std::min(cb.substance.Capacity(), cb.style.Capacity()) : cb.substance.Capacity();
 	}
 	void Allocate(Sci::Position newSize) { cb.Allocate(newSize); }
+	void AllocateForEditing(Sci::Position bytes);
 	void SetStyleStorage(bool enabled, bool optional = true);
 	bool HasStyleStorage() const noexcept { return cb.HasStyles(); }
+	// Text only. Views must still check styles and custom representations.
+	[[nodiscard]] bool IsPlainPreviewLine(Sci::Line line) const noexcept { return cb.IsPlainPreviewLine(line); }
 	bool StyleStorageIsOptional() const noexcept { return cb.StyleStorageIsOptional(); }
 	Scintilla::DocumentOption ReplacementOptions() const noexcept {
 		return Options() | (StyleStorageIsOptional() ? Scintilla::DocumentOption::StylesNone : Scintilla::DocumentOption::Default);

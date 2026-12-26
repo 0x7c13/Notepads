@@ -141,6 +141,8 @@ internal sealed partial class EditorUiTrace
                     59 => "editor-inline-idle",
                     60 => "editor-inline-history",
                     61 => "editor-inline-restore",
+                    62 => "editor-reuse-measurement",
+                    63 => "editor-take-paint-preview",
                     _ => throw new InvalidOperationException("Unknown editor trace phase.")
                 };
                 json.WriteStartObject(); json.WriteString("phase", name);

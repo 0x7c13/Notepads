@@ -145,6 +145,7 @@
 #pragma comment(linker, "/export:NotepadsEditorLayoutStatus=_NotepadsEditorLayoutStatus")
 #pragma comment(linker, "/export:NotepadsEditorLeadingPaintState=_NotepadsEditorLeadingPaintState")
 #pragma comment(linker, "/export:NotepadsEditorLastCorrectLinePaint=_NotepadsEditorLastCorrectLinePaint")
+#pragma comment(linker, "/export:NotepadsEditorLastSelectionRight=_NotepadsEditorLastSelectionRight")
 #pragma comment(linker, "/export:NotepadsEditorSnapshotCopyProgress=_NotepadsEditorSnapshotCopyProgress")
 #pragma comment(linker, "/export:NotepadsEditorFullLayoutStarted=_NotepadsEditorFullLayoutStarted")
 #pragma comment(linker, "/export:NotepadsEditorSnapshotCopyChunkLimit=_NotepadsEditorSnapshotCopyChunkLimit")
@@ -213,6 +214,11 @@ extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorLastCorre
 	uint64_t editor, int64_t line) noexcept
 {
 	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->LastCorrectLinePaint(line) : 0;
+}
+extern "C" NOTEPADS_EDITOR_TRACE_EXPORT double __cdecl NotepadsEditorLastSelectionRight(
+	uint64_t editor, int64_t line) noexcept
+{
+	return editor ? reinterpret_cast<Scintilla::Internal::ScintillaWinUI *>(editor)->LastSelectionRight(line) : -1;
 }
 extern "C" NOTEPADS_EDITOR_TRACE_EXPORT uint64_t __cdecl NotepadsEditorSnapshotCopyProgress(
 	uint64_t editor, int64_t line) noexcept
@@ -356,6 +362,15 @@ namespace Scintilla::Internal {
 		const auto &layouts = view.llc.VisibleLayouts();
 		const auto found = layouts.find(line);
 		return found != layouts.end() && found->second ? found->second->diagnosticCorrectPaintQpc : 0;
+	}
+	double ScintillaWinUI::LastSelectionRight(int64_t line) const noexcept {
+		const auto &layouts = view.llc.VisibleLayouts();
+		const auto found = layouts.find(line);
+		if (found == layouts.end() || !found->second) return -1;
+		const auto &layout = *found->second;
+		if (layout.leadingLayout)
+			return layout.leadingLayout->preview ? layout.leadingLayout->preview->diagnosticSelectionRight : -1;
+		return layout.diagnosticSelectionRight;
 	}
 	uint64_t ScintillaWinUI::SnapshotCopyProgress(int64_t line) const noexcept {
 		const auto &layouts = view.llc.VisibleLayouts();
@@ -8202,7 +8217,12 @@ namespace Scintilla::Internal {
 					const auto *job = pending->job.get();
 					// A descriptor precedes whole-row validation. In L2R mode,
 					// byte zero of an RTL paragraph can be far to the visual right.
-					confirmedLeadingCaret = pending->preview || (job && job->PreviewReady());
+					// For indexed plain rows the loader has already checked the
+					// entire row. Byte zero is at the left edge, even if no worker
+					// has run yet. Other rows still need verified geometry.
+					confirmedLeadingCaret = pending->preview || (job && job->PreviewReady()) ||
+						(!BidirectionalR2L() && !pdoc->HasStyleStorage() && reprs->OnlyDefaultUtf8() &&
+							pdoc->IsPlainPreviewLine(0));
 					if (!confirmedLeadingCaret && !pending->backgroundFailed &&
 						(!job || (!job->Ineligible() && !job->Failed()))) {
 						// Full can bypass prefix publication. Its adoption must repair

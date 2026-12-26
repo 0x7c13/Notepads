@@ -753,7 +753,12 @@ const Font *ScreenLine::FontOfPosition(size_t position) const {
 }
 
 XYPOSITION ScreenLine::RepresentationWidth(size_t position) const {
-	if (ll->bidiData->plainLtr) return 0;
+	if (ll->bidiData->plainLtr) {
+		// A standalone tab segment has a local origin of zero. Use its
+		// measured line-relative advance instead of restarting the tab grid.
+		const auto at = start + position;
+		return ll->chars[at] == '\t' ? ll->GetWidth(at + 1, at) : 0;
+	}
 	return ll->bidiData->widthReprs[start + position];
 }
 
@@ -934,15 +939,45 @@ void LineLayout::PrimePlainPaintSegments(std::vector<TextSegment> segments, XWid
 }
 
 void IPositionCache::MeasureTextSegment(Surface *surface, const ViewStyle &vs, unsigned int style,
-	bool unicode, std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking) {
+	bool unicode, std::string_view text, XWidth *widths, XYPOSITION *scratch, bool needsLocking, bool reuseForPaint) {
 	if (text == " ") {
 		widths[0] = static_cast<XWidth>(vs.styles[style].spaceWidth);
 		return;
 	}
-	MeasureWidths(surface, vs, style, unicode, text, scratch, needsLocking);
+	// A complete short row and a visible prefix segment are both likely to
+	// be drawn unchanged on this surface. Keep the freshly shaped layout
+	// private to the paint thread. Respect the position cache for small runs.
+	MeasuredRow *row = nullptr;
+	if (reuseForPaint && !needsLocking && unicode && text.size() >= longSegmentStart &&
+		ASCIIPrefixLength(text) < text.size()) {
+		// Prefix jobs subdivide at 100 bytes. Keep them and worker requests
+		// out of the UI cache, and verify both content and font on a hit.
+		if (text.size() > BreakFinder::lengthEachSubdivision && text.size() <= lengthStartSubdivision &&
+			vs.styles[style].font && GetSize()) {
+			if (!measuredRows) measuredRows.reset(new (std::nothrow) MeasuredRow[rowSlots]);
+			if (measuredRows) {
+				row = &measuredRows[std::hash<std::string_view>{}(text) % rowSlots];
+				if (row->length == text.size() && row->style == style &&
+					std::memcmp(row->bytes.data(), text.data(), text.size()) == 0 && row->font.lock() == vs.styles[style].font) {
+					std::copy_n(row->widths.data(), text.size(), widths);
+					return;
+				}
+			}
+		}
+		surface->MeasurePrefixWidthsUTF8(vs.styles[style].font.get(), text, scratch);
+	} else {
+		MeasureWidths(surface, vs, style, unicode, text, scratch, needsLocking);
+	}
 	widths[0] = static_cast<XWidth>(scratch[0]);
 	for (size_t i = 1; i < text.size(); ++i)
 		widths[i] = static_cast<XWidth>(scratch[i] - scratch[i - 1]);
+	if (row) {
+		row->font = vs.styles[style].font;
+		row->style = style;
+		row->length = text.size();
+		std::copy_n(widths, text.size(), row->widths.data());
+		std::copy_n(text.data(), text.size(), row->bytes.data());
+	}
 }
 
 // Only the foreground plain run has canonical, single-style measurement
@@ -1205,6 +1240,7 @@ void SpecialRepresentations::SetRepresentation(std::string_view charBytes, std::
 		const unsigned int key = KeyFromString(charBytes);
 		const bool inserted = mapReprs.insert_or_assign(key, Representation(value)).second;
 		if (inserted) {
+			defaultUtf8 = false;
 			// New entry so increment for first byte
 			const unsigned char ucStart = charBytes.empty() ? 0 : charBytes[0];
 			startByteHasReprs[ucStart]++;
@@ -1289,6 +1325,7 @@ const Representation *SpecialRepresentations::RepresentationFromCharacter(std::s
 }
 
 void SpecialRepresentations::Clear() {
+	defaultUtf8 = false;
 	mapReprs.clear();
 	constexpr unsigned short none = 0;
 	std::fill(startByteHasReprs, std::end(startByteHasReprs), none);
@@ -1330,17 +1367,20 @@ void SpecialRepresentations::SetDefaultRepresentations(int dbcsCodePage) {
 			}
 		}
 	}
+	// Removing a default key cannot introduce a new representation.
+	defaultUtf8 = dbcsCodePage == CpUtf8;
 }
 
 void BreakFinder::Insert(Sci::Position val) {
+	// A curses caret on another row must not change this row's cached
+	// paint boundaries. Check before narrowing a document-sized offset.
+	if (val <= nextBreak || val > lineRange.Last()) return;
 	const int posInLine = static_cast<int>(val);
-	if (posInLine > nextBreak) {
-		const std::vector<int>::iterator it = std::lower_bound(selAndEdge.begin(), selAndEdge.end(), posInLine);
-		if (it == selAndEdge.end()) {
-			selAndEdge.push_back(posInLine);
-		} else if (*it != posInLine) {
-			selAndEdge.insert(it, 1, posInLine);
-		}
+	const auto it = std::lower_bound(selAndEdge.begin(), selAndEdge.end(), posInLine);
+	if (it == selAndEdge.end()) {
+		selAndEdge.push_back(posInLine);
+	} else if (*it != posInLine) {
+		selAndEdge.insert(it, 1, posInLine);
 	}
 }
 
@@ -1376,8 +1416,7 @@ BreakFinder::BreakFinder(const LineLayout *ll_, const Selection *psel, ForwardRa
 	// Only cache complete, unwrapped text rows. Wrapped rows already paint one
 	// display line at a time and have different subdivision boundaries.
 	const bool indexPaint = paintClip && ll->widthLine == LineLayout::wrapWidthInfinite &&
-		lineRange.First() == 0 && lineRange.Last() == ll->numCharsBeforeEOL &&
-		lineRange.Last() >= minimumIndexedLength;
+		lineRange.First() == 0 && lineRange.Last() == ll->numCharsBeforeEOL && UseSegmentIndex(ll);
 	if (!indexPaint) {
 		if (xStart > 0.0f)
 			nextBreak = ll->FindBefore(xStart, Range(lineRange));
@@ -1481,7 +1520,11 @@ std::span<const TextSegment> BreakFinder::PaintSegments() {
 		candidate->braceStyle = ll->paintBraceStyle;
 		while (More())
 			candidate->segments.push_back(Next());
-		cache[1] = std::move(cache[0]);
+		// Short prefixes cannot reconstruct the canonical final segment
+		// without the full row. Preserve it across changing selection splits.
+		if (ll->numCharsBeforeEOL >= minimumIndexedLength || !cache[1] ||
+			cache[1]->breaks.size() != 1 || cache[1]->breaks.front() != ll->numCharsBeforeEOL)
+			cache[1] = std::move(cache[0]);
 		cache[0] = std::move(candidate);
 	}
 	return cache[0]->segments;
@@ -1490,7 +1533,7 @@ std::span<const TextSegment> BreakFinder::PaintSegments() {
 TextSegment BreakFinder::SegmentAt(const LineLayout *layout, int position, const Document *document,
 	const SpecialRepresentations *representations) {
 	const int length = layout->numCharsBeforeEOL;
-	PLATFORM_ASSERT(length >= minimumIndexedLength && position >= 0 && position <= length);
+	PLATFORM_ASSERT(UseSegmentIndex(layout) && position >= 0 && position <= length);
 	// A hit test has no selection breaks. Avoid constructing a vector on
 	// a cache hit. Only a fresh, full-line iterator may rebuild an evicted
 	// index: a paint iterator may already be clipped or exhausted.

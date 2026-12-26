@@ -1431,6 +1431,9 @@ void Editor::ScrollToPosition(VerticalScrollPosition position, bool moveThumb) {
 			if (moveThumb) SetVerticalScrollPos();
 			return;
 		}
+		if (position.row != topLine && view.enableBackgroundLayout && !Wrapping() && xOffset == 0 &&
+			!pdoc->HasStyleStorage())
+			view.NoteVerticalScroll();
 		// Try to optimise small scrolls
 #ifndef UNDER_CE
 		const Sci::Line linesToMove = topLine - position.row;
@@ -7842,13 +7845,6 @@ void Editor::SetSelectionNMessage(Message iMessage, uptr_t wParam, sptr_t lParam
 
 namespace {
 
-// An exact-size large load otherwise needs a full second document for
-// even a one-byte growing replacement. Keep a small gap for editing.
-constexpr Sci::Position EditingCapacity(Sci::Position bytes) noexcept {
-	constexpr Sci::Position gap = 4096;
-	return bytes >= 256 * 1024 && bytes <= INT32_MAX - gap ? bytes + gap : bytes;
-}
-
 constexpr Selection::SelTypes SelTypeFromMode(SelectionMode mode) {
 	switch (mode) {
 	case SelectionMode::Rectangle:
@@ -8529,7 +8525,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		return pdoc->Length();
 
 	case Message::Allocate:
-		pdoc->Allocate(EditingCapacity(PositionFromUPtr(wParam)));
+		pdoc->AllocateForEditing(PositionFromUPtr(wParam));
 		break;
 
 	case Message::GetCharAt:
@@ -10163,7 +10159,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 	case Message::CreateLoader: {
 			auto doc = std::make_unique<Document>(static_cast<DocumentOption>(lParam));
 			doc->AddRef();
-			doc->Allocate(EditingCapacity(PositionFromUPtr(wParam)));
+			doc->AllocateForEditing(PositionFromUPtr(wParam));
 			doc->SetUndoCollection(false);
 		// An unattached loader must not reset the current view's line state.
 		// SetDocPointer creates the new contraction state when attaching it.

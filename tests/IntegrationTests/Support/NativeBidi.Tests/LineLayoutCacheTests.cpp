@@ -1001,6 +1001,34 @@ size_t CheckLineLayoutCache(IDWriteFactory *factory, IDWriteTextFormat *format) 
             }
         }
 
+        {
+            // A short preview retains the real row's subdivision after
+            // byte 99. A caret on another line must not evict that key.
+            constexpr int length = 198;
+            const auto text = std::string(98, 'i') + "AV" + std::string(16384, 'x') + "\rnext";
+            Document source(DocumentOption::Default);
+            source.SetDBCSCodePage(CpUtf8);
+            source.InsertString(0, text);
+            LineLayout row(0, length);
+            row.numCharsInLine = row.numCharsBeforeEOL = length;
+            row.widthLine = LineLayout::wrapWidthInfinite;
+            std::copy_n(text.data(), length, row.chars.get());
+            row.chars[length] = 0;
+            std::fill_n(row.styles.get(), length + 1, static_cast<unsigned char>(0));
+            for (int i = 0; i < length; ++i) row.SetValue(i, 8);
+            row.CalculatePositions(0, tabs, style, false);
+            row.PrimePlainPaintSegments({TextSegment(0, 99), TextSegment(99, 99)});
+            auto curses = MakeGeometryTestStyle();
+            curses.caret.style = CaretStyle::Line | CaretStyle::Curses;
+            Selection selected;
+            selected.SetSelection(SelectionRange(source.LineStart(1) + 1, source.LineStart(1) + 3));
+            SpecialRepresentations special;
+            BreakFinder finder(&row, &selected, ForwardRange(0, length), 0, 0,
+                BreakFinder::BreakFor::ForegroundAndSelection, &source, &special, &curses, Interval(0, 900));
+            require(finder.More() && finder.Next().end() == 99,
+                "A remote curses caret must preserve canonical short preview paint segments.");
+        }
+
         // A partial match must never recolour "abc" or "def" alongside a cluster.
         for (const std::string glyph : {"👩🏽‍💻", "e\u0301", "🇨🇳", "a\u200D"}) {
             const std::string text = "abc" + glyph + "def";

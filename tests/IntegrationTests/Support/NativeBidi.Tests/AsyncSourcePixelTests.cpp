@@ -262,6 +262,15 @@ size_t CheckAsyncSourcePixels() {
    const bool ready = cache.Draw(actual.context.Get(),layout.Get(),actual.brush.Get(),requested,text);
    actual.End();
    Require(ready,"completed source raster can be uploaded");
+   auto measured=CreateDrawingTextLayout(write.Get(),format.Get(),text,10000,1000);
+   Require(!!measured,"measured drawing layout");
+   actual.Begin(false);
+   Require(!cache.Draw(actual.context.Get(),measured.Get(),actual.brush.Get(),requested,text,D2D1::SizeF(1999,80)),
+    "external clipping must not accept pixels from another drawing box");
+   Require(cache.Draw(actual.context.Get(),measured.Get(),actual.brush.Get(),requested,text,D2D1::SizeF(2000,80)),
+    "the original drawing box can reuse the raster without resizing a measured layout");
+   actual.End();
+   Require(measured->GetMaxWidth()==10000 && measured->GetMaxHeight()==1000,"pixel lookup preserves measurement bounds");
    const auto resident=cache.Snapshot();
    Require(resident.reservedBytes<=4*1024*1024&&resident.cpuBytes<=resident.reservedBytes,
     "completed and pending reservations bound retained source pixels");
@@ -269,7 +278,12 @@ size_t CheckAsyncSourcePixels() {
    for(auto origin:{requested,D2D1::Point2F(11.f,6.2421875f),D2D1::Point2F(82.f,4.2421875f)}) {
     actual.context->SetTransform(D2D1::Matrix3x2F::Translation(translation.x,translation.y));
     expected.context->SetTransform(D2D1::Matrix3x2F::Translation(translation.x,translation.y));
-    actual.Begin(opaque);Require(cache.Draw(actual.context.Get(),layout.Get(),actual.brush.Get(),origin,text),"matching origin phases reuse actual source pixels");actual.End();
+    actual.Begin(opaque);
+    const bool drawn=origin.x==11.f ?
+     cache.Draw(actual.context.Get(),measured.Get(),actual.brush.Get(),origin,text,D2D1::SizeF(2000,80)) :
+     cache.Draw(actual.context.Get(),layout.Get(),actual.brush.Get(),origin,text);
+    Require(drawn,"matching origin phases reuse actual source pixels");
+    actual.End();
     expected.Begin(opaque);expected.context->DrawTextLayout(origin,layout.Get(),expected.brush.Get(),D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);expected.End();
     const auto a=actual.Pixels(),b=expected.Pixels();
     if(origin.y>0&&origin.y<100) {

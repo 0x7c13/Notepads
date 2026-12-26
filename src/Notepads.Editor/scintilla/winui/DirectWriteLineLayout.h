@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <unordered_map>
@@ -22,6 +23,8 @@
 #include "NativeUiTrace.h"
 
 namespace Scintilla::Internal {
+
+DirectWritePrefixLayouts *PaintPrefixes(Surface *surface) noexcept;
 
 // Workers own immutable snapshots, never windows, surfaces or live documents.
 // Copying and Ready jobs hold no execution permit. The same pumps retire
@@ -32,11 +35,16 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	using Typography = Microsoft::WRL::ComPtr<IDWriteTypography>;
 	using FormatOf = IDWriteTextFormat *(*)(const Font *);
 	using Measure = HRESULT (*)(IDWriteFactory *, IDWriteTextFormat *, IDWriteTypography *,
-		std::string_view, XYPOSITION *);
-	static constexpr unsigned MaximumWorkers = 3;
-	// Paragraph analysis cannot yield within DirectWrite. Leave one permit
-	// for snapshot copies, previews and retirement while two are analyzing.
-	static constexpr unsigned MaximumParagraphJobs = MaximumWorkers - 1;
+		std::string_view, XYPOSITION *, DirectWritePrefixLayouts *);
+	static constexpr unsigned NormalWorkers = 3;
+	// A third bounded paragraph can run on larger machines. Reserve one
+	// pump for previews even when DirectWrite cannot yield in all three.
+	static constexpr unsigned MaximumWorkers = NormalWorkers + 1;
+	static unsigned ParagraphLimit() noexcept {
+		// CanPreparePlainParagraph already bounds every input to 1 MiB.
+		static const unsigned limit = std::thread::hardware_concurrency() >= 6 ? 3U : 2U;
+		return limit;
+	}
 	static constexpr size_t MaximumCacheBytes = 32 * 1024 * 1024;
 	static constexpr size_t MaximumPendingBytes = 256 * 1024 * 1024;
 	static constexpr size_t ChunkBytes = 64 * 1024;
@@ -57,7 +65,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 	static inline std::atomic<unsigned> failedFullJobs{};
 #endif
 
-	enum class Priority { None, High, Low };
+	enum class Priority { None, Paint, High, Low };
 	struct Task {
 		// The UI's initial reference and queue/pump references are separate.
 		// Intrusive nodes make cancellation and reference transfer allocation-free.
@@ -94,7 +102,12 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		};
 		std::mutex mutex;
 		std::array<Slot, MaximumWorkers> slots{};
-		Task *highFirst{}, *highLast{}, *lowFirst{}, *lowLast{};
+		struct List { Task *first{}, *last{}; };
+		List paint, high, low;
+		unsigned paintBurst = 0;
+		List &Tasks(Priority priority) noexcept {
+			return priority == Priority::Paint ? paint : priority == Priority::High ? high : low;
+		}
 		~Scheduler() noexcept {
 			// Every queued/waiting/result task pins this DLL, and callbacks
 			// defer their final pin release until returning. Unloading cannot
@@ -118,8 +131,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			}
 		}
 		void Push(Task *task, Priority priority) noexcept {
-			auto &first = priority == Priority::High ? highFirst : lowFirst;
-			auto &last = priority == Priority::High ? highLast : lowLast;
+			auto &[first, last] = Tasks(priority);
 			task->next = nullptr;
 			task->queued = priority;
 			if (last) last->next = task;
@@ -127,8 +139,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			last = task;
 		}
 		void Remove(Task *task) noexcept {
-			auto &first = task->queued == Priority::High ? highFirst : lowFirst;
-			auto &last = task->queued == Priority::High ? highLast : lowLast;
+			auto &[first, last] = Tasks(task->queued);
 			Task *previous = nullptr;
 			for (auto *current = first; current; current = current->next) {
 				if (current == task) {
@@ -150,11 +161,15 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 #endif
 		}
 		Task *FirstRunnable() const noexcept {
-			return highFirst ? highFirst : (!FullPaused() ? lowFirst : nullptr);
+			// A large evicted paragraph can take longer to release than a
+			// viewport takes to preview. Bound overtaking so cleanup progresses.
+			if (paint.first && (!high.first || paintBurst < 32)) return paint.first;
+			return high.first ? high.first : (!FullPaused() ? low.first : nullptr);
 		}
 		Task *Pop() noexcept {
 			auto *task = FirstRunnable();
 			if (task) {
+				paintBurst = task == paint.first && high.first ? paintBurst + 1 : 0;
 				Remove(task);
 				task->running = true;
 			}
@@ -171,10 +186,14 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				Push(task, priority);
 			}
 		}
+		bool Enabled(const Slot &slot) const noexcept {
+			return &slot != &slots.back() || pendingParagraphs.load(std::memory_order_relaxed) >= NormalWorkers;
+		}
 		void Kick() noexcept {
 			// Created work handles make submission allocation-free, including
 			// the destructor/cancellation path.
 			for (auto &slot : slots) {
+				if (!Enabled(slot)) break;
 				auto *first = FirstRunnable();
 				if (!first) break;
 				if (slot.busy) continue;
@@ -226,14 +245,12 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			Task *task;
 			{
 				std::lock_guard guard(scheduler.mutex);
-				task = scheduler.Pop();
-			}
-			if (!task) {
-				std::lock_guard guard(scheduler.mutex);
-				if (scheduler.FirstRunnable()) continue;
-				slot.busy = false;
-				activeWorkers.fetch_sub(1, std::memory_order_release);
-				break;
+				task = scheduler.Enabled(slot) ? scheduler.Pop() : nullptr;
+				if (!task) {
+					slot.busy = false;
+					activeWorkers.fetch_sub(1, std::memory_order_release);
+					break;
+				}
 			}
 			if (SUCCEEDED(initialized)) {
 				try { task->Execute(); } catch (...) { task->Fail(); }
@@ -352,6 +369,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		BackgroundLineRequest request;
 		BackgroundLineGeometry geometry, preview;
 		Measure measure{};
+		std::unique_ptr<DirectWritePrefixLayouts> measuredLayouts;
 		FontMeasurements measurements;
 		size_t charge{};
 		size_t prepared{}, validated{}, measured{};
@@ -369,9 +387,13 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		uint64_t traceGeneration =
 			::Notepads::Editor::Diagnostics::UiTrace::activeGeneration.load(std::memory_order_acquire);
 #endif
+		void ReleaseParagraphSlot() noexcept {
+			if (std::exchange(paragraphSlot, false))
+				pendingParagraphs.fetch_sub(1, std::memory_order_release);
+		}
 		~Payload() noexcept override {
 			geometry.paragraph.reset();
-			if (paragraphSlot) pendingParagraphs.fetch_sub(1, std::memory_order_release);
+			ReleaseParagraphSlot();
 			pendingBytes.fetch_sub(charge, std::memory_order_release);
 		}
 		Priority Pending() const noexcept override {
@@ -470,8 +492,25 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				}
 				needsParagraph = true;
 			}
-			if (validated == text.size())
-				state.store(needsParagraph ? State::AwaitingParagraph : State::Previewing, std::memory_order_release);
+			if (validated == text.size()) {
+				// Claim a free slot before publishing AwaitingParagraph. Once
+				// published, only the UI may retry admission for this payload.
+				const auto nextState = !needsParagraph ? State::Previewing :
+					ReserveParagraph() ? State::Paragraph : State::AwaitingParagraph;
+				state.store(nextState, std::memory_order_release);
+			}
+		}
+		bool ReserveParagraph() noexcept {
+			auto count = pendingParagraphs.load(std::memory_order_relaxed);
+			const auto limit = ParagraphLimit();
+			while (count < limit) {
+				if (pendingParagraphs.compare_exchange_weak(count, count + 1,
+					std::memory_order_acq_rel, std::memory_order_relaxed)) {
+					paragraphSlot = true;
+					return true;
+				}
+			}
+			return false;
 		}
 		void BuildParagraph() {
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
@@ -485,9 +524,9 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				metrics.lineHeight, metrics.baseline, metrics.tabWidth,
 				false, ParagraphWrap::None, 0, metrics.trailingPadding};
 			auto paragraph = std::make_shared<DirectWriteParagraph>(factory.Get(), text, format.Get(), fonts,
-				std::span<const ParagraphRepresentation>{}, options);
-			winrt::check_hresult(paragraph->Status());
+				std::span<const ParagraphRepresentation>{}, options, nullptr, &cancelled);
 			if (cancelled.load(std::memory_order_acquire)) return;
+			winrt::check_hresult(paragraph->Status());
 			geometry.positions = std::make_unique<float[]>(request.capacity);
 			winrt::check_hresult(paragraph->WriteLogicalPositions(
 				{geometry.positions.get(), request.length + 1}, geometry.mean));
@@ -507,14 +546,14 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 					widths[byte] = static_cast<float>(position - previous);
 					previous = position;
 				}
-			} else if (!cache->Get(format.Get(), text, widths)) {
+			} else if (request.drawingOnly || !cache->Get(format.Get(), text, widths)) {
 				std::array<XYPOSITION, lengthStartSubdivision> scratch{};
-				if (FAILED(measure(factory.Get(), format.Get(), typography.Get(), text, scratch.data())))
+				if (FAILED(measure(factory.Get(), format.Get(), typography.Get(), text, scratch.data(), measuredLayouts.get())))
 					return false;
 				widths[0] = static_cast<float>(scratch[0]);
 				for (size_t byte = 1; byte < text.size(); ++byte)
 					widths[byte] = static_cast<float>(scratch[byte] - scratch[byte - 1]);
-				cache->Put(format.Get(), text, widths);
+				if (!request.drawingOnly) cache->Put(format.Get(), text, widths);
 			}
 			return true;
 		}
@@ -542,9 +581,16 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				Fail();
 				return;
 			}
-			const auto text = std::string_view(geometry.chars.get(), request.length);
-			prefixWidths.reserve(PreviewSegmentLimit * BreakFinder::lengthEachSubdivision);
-			prefixSegments.reserve(PreviewSegmentLimit);
+			const bool prefixOnly = !request.prefixOnly.empty();
+			// Only one-shot jobs can transfer their layouts. A full job
+			// continues measuring after it has published its preview.
+			if (prefixOnly)
+				measuredLayouts.reset(new (std::nothrow) DirectWritePrefixLayouts(factory.Get(), 8));
+			const auto text = prefixOnly ? std::string_view(request.prefixOnly) :
+				std::string_view(geometry.chars.get(), request.length);
+			prefixWidths.reserve(prefixOnly ? text.size() : PreviewSegmentLimit * BreakFinder::lengthEachSubdivision);
+			if (!request.drawingOnly)
+				prefixSegments.reserve(prefixOnly ? BackgroundLineRequest::prefixSegmentLimit : PreviewSegmentLimit);
 			// The same real-byte tail must also cover shallow pans within the
 			// requested overscan, not just the viewport at snapshot creation.
 			const auto guardedRight = std::max(request.previewRight, request.previewTarget);
@@ -553,6 +599,8 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				if (segment >= PreviewSegmentLimit && measured >= ShortPreviewBytes) break;
 				if (cancelled.load(std::memory_order_acquire)) return;
 				const auto remaining = text.substr(measured);
+				if (prefixOnly && (segment >= BackgroundLineRequest::prefixSegmentLimit ||
+					remaining.size() <= BreakFinder::lengthEachSubdivision)) break;
 				const auto count = remaining.size() <= BreakFinder::lengthEachSubdivision ? remaining.size() :
 					SafeSegmentUtf8(remaining.substr(0, BreakFinder::lengthEachSubdivision));
 				if (!count) {
@@ -565,7 +613,8 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 					Fail();
 					return;
 				}
-				prefixSegments.emplace_back(static_cast<int>(offset), static_cast<int>(count));
+				if (!request.drawingOnly)
+					prefixSegments.emplace_back(static_cast<int>(offset), static_cast<int>(count));
 				for (size_t byte = 0; byte < count; ++byte) {
 					if (measuredWidth <= guardedRight) lastBefore = offset + byte;
 					measuredWidth += prefixWidths[offset + byte];
@@ -574,16 +623,22 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				if (measuredWidth <= guardedRight) lastBefore = measured;
 				const auto minimumBytes = std::min(text.size(),
 					lastBefore + lengthStartSubdivision + UTF8MaxBytes + 4);
-				if (measuredWidth >= request.previewTarget && measured >= minimumBytes) break;
+				if (measuredWidth >= request.previewTarget && (prefixOnly || measured >= minimumBytes)) break;
 			}
 			const auto safeTail = measured - lastBefore >= lengthStartSubdivision + UTF8MaxBytes;
-			if (measuredWidth >= request.previewTarget && safeTail) {
+			// Keep complete one-shot segments for a narrower viewport. The
+			// UI checks coverage before drawing, as for its own measurements.
+			if (request.drawingOnly) {
+				// TakePreview transfers only the shaped segments. The UI keeps
+				// its original geometry even on a partial or missed handoff.
+				previewReady.store(true, std::memory_order_release);
+			} else if (prefixOnly ? measured != 0 : measuredWidth >= request.previewTarget && safeTail) {
 				preview.length = static_cast<int>(measured);
 				preview.capacity = measured + 2;
 				preview.chars = std::make_unique_for_overwrite<char[]>(measured + 1);
 				preview.styles = std::make_unique_for_overwrite<unsigned char[]>(measured + 1);
 				preview.positions = std::make_unique_for_overwrite<float[]>(measured + 2);
-				std::copy_n(geometry.chars.get(), measured, preview.chars.get());
+				std::copy_n(text.data(), measured, preview.chars.get());
 				std::fill_n(preview.styles.get(), measured + 1, request.style);
 				std::copy(prefixWidths.begin(), prefixWidths.end(), preview.positions.get());
 				preview.chars[measured] = 0;
@@ -591,8 +646,11 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 				preview.segments = prefixSegments;
 				ConvertPositions(preview, measuredWidth);
 				previewReady.store(true, std::memory_order_release);
+			} else if (prefixOnly) {
+				state.store(State::Ineligible, std::memory_order_release);
+				return;
 			}
-			state.store(State::Measuring, std::memory_order_release);
+			state.store(prefixOnly ? State::Consumed : State::Measuring, std::memory_order_release);
 		}
 		void Full() {
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
@@ -700,7 +758,8 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		}
 		void CommitSnapshot() override {
 			auto expected = State::Copying;
-			if (!payload->state.compare_exchange_strong(expected, State::Validating,
+			const auto next = payload->request.indexedPlain ? State::Previewing : State::Validating;
+			if (!payload->state.compare_exchange_strong(expected, next,
 				std::memory_order_acq_rel, std::memory_order_acquire))
 				winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 			Enqueue(payload, Priority::High);
@@ -717,6 +776,7 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			case State::Preparing:
 			case State::Copying:
 			case State::Validating:
+			case State::AwaitingParagraph:
 			case State::Previewing:
 				return true;
 			case State::Measuring:
@@ -729,15 +789,9 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 		void TryScheduleParagraph() noexcept override {
 			// Only the UI calls this on its own job, after snapshot validation.
 			if (payload->state.load(std::memory_order_acquire) != State::AwaitingParagraph) return;
-			auto count = pendingParagraphs.load(std::memory_order_relaxed);
-			while (count < MaximumParagraphJobs) {
-				if (pendingParagraphs.compare_exchange_weak(count, count + 1,
-					std::memory_order_acq_rel, std::memory_order_relaxed)) {
-					payload->paragraphSlot = true;
-					payload->state.store(State::Paragraph, std::memory_order_release);
-					Enqueue(payload, Priority::High);
-					return;
-				}
+			if (payload->ReserveParagraph()) {
+				payload->state.store(State::Paragraph, std::memory_order_release);
+				Enqueue(payload, Priority::High);
 			}
 		}
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
@@ -745,9 +799,13 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			return payload->fullStartedQpc.load(std::memory_order_acquire);
 		}
 #endif
-		BackgroundLineGeometry TakePreview() override {
+		BackgroundLineGeometry TakePreview(Surface *paintSurface) override {
 			if (!payload->previewReady.exchange(false, std::memory_order_acq_rel))
 				winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+			if (paintSurface && payload->measuredLayouts) {
+				if (auto *target = PaintPrefixes(paintSurface))
+					payload->measuredLayouts->TransferTo(*target);
+			}
 			return std::move(payload->preview);
 		}
 		bool Failed() const noexcept override {
@@ -760,6 +818,9 @@ class DirectWriteLineLayoutService final : public IBackgroundLineService {
 			if (payload->state.load(std::memory_order_acquire) != State::Ready)
 				winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
 			auto result = std::move(payload->geometry);
+			// Once the UI owns the result, the next paragraph need not wait
+			// for this job's empty storage to retire on a worker.
+			payload->ReleaseParagraphSlot();
 			payload->state.store(State::Consumed, std::memory_order_release);
 			return result;
 		}
@@ -803,7 +864,8 @@ public:
 	std::unique_ptr<IBackgroundLineJob> Create(const Font *font, BackgroundLineRequest request,
 		const FontMeasurements &measurements) override {
 		constexpr auto previewBytes = PreviewSegmentLimit * BreakFinder::lengthEachSubdivision * (sizeof(float) + 2);
-		if (!request.length || request.length > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
+		if ((request.drawingOnly && request.prefixOnly.empty()) ||
+			!request.length || request.length > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
 			request.capacity < request.length + 2 ||
 			request.capacity > ((std::numeric_limits<size_t>::max)() - previewBytes) / (sizeof(float) + 2))
 			winrt::throw_hresult(E_INVALIDARG);
@@ -821,9 +883,14 @@ public:
 			payload->measure = measure;
 			payload->measurements = measurements;
 			payload->cache = cache;
+			if (!request.prefixOnly.empty()) {
+				if (!request.indexedPlain || request.hasStyles || request.prefixOnly.size() != request.length)
+					winrt::throw_hresult(E_INVALIDARG);
+				payload->state.store(State::Previewing, std::memory_order_relaxed);
+			}
 			payload->request = std::move(request);
 			auto job = std::make_unique<Job>(payload);
-			Enqueue(payload, Priority::High);
+			Enqueue(payload, payload->request.prefixOnly.empty() ? Priority::High : Priority::Paint);
 			return job;
 		} catch (...) {
 			if (payload) {

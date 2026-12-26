@@ -39,7 +39,8 @@ namespace Notepads::Editor::Diagnostics::UiTrace
         SurfaceBegin = 48, SurfacePaint = 49, SurfaceFinish = 50,
         InlinePaintDeferred = 51, InlineRedraw = 52, InlineFinalize = 53, WindowBounds = 54,
         SetSelectionRange = 55, EnsureVisible = 56, SelectionNotify = 57, InlineTimers = 58,
-        InlineIdle = 59, InlineHistory = 60, InlineRestore = 61
+        InlineIdle = 59, InlineHistory = 60, InlineRestore = 61,
+        ReuseMeasurement = 62, TakePaintPreview = 63
     };
 
     // One completed interval per record, in completion order:

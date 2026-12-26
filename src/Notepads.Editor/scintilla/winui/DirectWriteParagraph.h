@@ -6,6 +6,7 @@
 #ifndef DIRECTWRITEPARAGRAPH_H
 #define DIRECTWRITEPARAGRAPH_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -62,7 +63,7 @@ public:
 	DirectWriteParagraph(IDWriteFactory *factory, std::string_view text,
 		IDWriteTextFormat *defaultFormat, std::span<const ParagraphFontRun> fonts,
 		std::span<const ParagraphRepresentation> representations, ParagraphOptions options,
-		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr);
+		std::shared_ptr<const ParagraphRunCache> *reuse = nullptr, const std::atomic<bool> *cancelled = nullptr);
 	~DirectWriteParagraph() override;
 	DirectWriteParagraph(const DirectWriteParagraph &) = delete;
 	DirectWriteParagraph &operator=(const DirectWriteParagraph &) = delete;

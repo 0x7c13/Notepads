@@ -133,6 +133,10 @@ public:
 		// Its partitions do not follow document deletions until it is active.
 		if (!refCount && starts.Partitions() != 1) starts.DeleteAll();
 		try {
+			// The full line count is known when attaching a loaded document.
+			// Avoid repeated growth and copies, leaving room for edits.
+			if (!refCount && lines >= 4096 && lines < INT32_MAX - 256)
+				starts.ReAllocate(lines + 256);
 			Sci::Position length = starts.PositionFromPartition(starts.Partitions());
 			for (Sci::Line line = starts.Partitions(); line < lines; line++) {
 				// Produce an ascending sequence that will be filled in with correct widths later
@@ -415,6 +419,9 @@ CellBuffer::CellBuffer(bool hasStyles_, bool largeDocument_) :
 CellBuffer::~CellBuffer() noexcept = default;
 
 void CellBuffer::CopyReplacementIndexes(const CellBuffer &source) {
+	// Replacement bytes can change character eligibility even when every
+	// line boundary and character width stays the same.
+	plainPreviewLines.clear();
 	// The constructor selects the same concrete table for both buffers.
 	PLATFORM_ASSERT(largeDocument == source.largeDocument);
 	if (largeDocument)
@@ -613,6 +620,7 @@ void CellBuffer::SwapContents(CellBuffer &other) noexcept {
 	swap(uh, other.uh);
 	swap(changeHistory, other.changeHistory);
 	swap(plv, other.plv);
+	swap(plainPreviewLines, other.plainPreviewLines);
 }
 
 char CellBuffer::CharAt(Sci::Position position) const noexcept {
@@ -858,11 +866,13 @@ void CellBuffer::Allocate(Sci::Position newSize) {
 }
 
 void CellBuffer::SetUTF8Substance(bool utf8Substance_) noexcept {
+	if (utf8Substance != utf8Substance_) plainPreviewLines.clear();
 	utf8Substance = utf8Substance_;
 }
 
 void CellBuffer::SetLineEndTypes(LineEndType utf8LineEnds_) {
 	if (utf8LineEnds != utf8LineEnds_) {
+		plainPreviewLines.clear();
 		const LineCharacterIndexType indexes = plv->LineCharacterIndex();
 		utf8LineEnds = utf8LineEnds_;
 		ResetLineEnds();
@@ -906,7 +916,11 @@ void CellBuffer::AllocateLineCharacterIndex(LineCharacterIndexType lineCharacter
 	// legacy ACP queries use Document's code-page-aware counting instead.
 	if (plv->AllocateLineCharacterIndex(lineCharacterIndex, Lines())) {
 		try {
-			RecalculateIndexLineStarts(0, Lines() - 1);
+			// The loader requests UTF-16 after replay, while the document
+			// is still on the worker. Never rescan a line just for a preview.
+			const bool indexPlainPreviews = !hasStyles && utf8Substance &&
+				utf8LineEnds == LineEndType::Default && FlagSet(lineCharacterIndex, LineCharacterIndexType::Utf16);
+			RecalculateIndexLineStarts(0, Lines() - 1, indexPlainPreviews);
 		} catch (...) {
 			plv->ReleaseLineCharacterIndex(lineCharacterIndex);
 			throw;
@@ -1068,10 +1082,12 @@ bool CellBuffer::TentativeActive() const noexcept {
 // Without undo
 
 void CellBuffer::InsertLine(Sci::Line line, Sci::Position position, bool lineStart) {
+	plainPreviewLines.clear();
 	plv->InsertLine(line, position, lineStart);
 }
 
 void CellBuffer::RemoveLine(Sci::Line line) {
+	plainPreviewLines.clear();
 	plv->RemoveLine(line);
 }
 
@@ -1171,6 +1187,65 @@ CountWidths CountCharacterWidthsUTF8(std::string_view sv) noexcept {
 	return cw;
 }
 
+// One pass for long, unstyled UTF-8 lines. Printable ASCII, U+4000..9FFF
+// (CJK blocks) and U+1F300..1FAFF (pictographs) contain
+// no RTL controls, RTL letters, Arabic numbers or default representations.
+// Anything else, including a malformed sequence, needs the normal validator.
+CountWidths CountPreviewWidthsUTF8(std::string_view text, bool &plain) noexcept {
+	CountWidths cw;
+	while (!text.empty()) {
+		const auto lead = static_cast<unsigned char>(text.front());
+		if (lead < 0x80 && text.size() >= 16) {
+			// For each lane test 7-bit, >= space and < DEL.
+			const auto outsidePrintable = [](uint64_t word) noexcept {
+				constexpr uint64_t ones = 0x0101010101010101ULL;
+				return (word | (word - ones * 0x20) | (word + ones)) & (ones * 0x80);
+			};
+			size_t bytes = 0;
+			do {
+				uint64_t words[2];
+				std::memcpy(words, text.data() + bytes, sizeof(words));
+				if (outsidePrintable(words[0])) break;
+				bytes += 8;
+				if (outsidePrintable(words[1])) break;
+				bytes += 8;
+			} while (text.size() - bytes >= 16);
+			if (bytes) {
+				cw.countBasePlane += static_cast<Sci::Position>(bytes);
+				text.remove_prefix(bytes);
+				continue;
+			}
+		}
+		if (lead >= 0x20 && lead < 0x7f) {
+			++cw.countBasePlane;
+			text.remove_prefix(1);
+			continue;
+		}
+		// In these two ranges the lead and restricted continuation bytes
+		// already exclude overlong, surrogate and out-of-range scalars.
+		if (lead >= 0xe4 && lead <= 0xe9 && text.size() >= 3 &&
+			UTF8IsTrailByte(text[1]) && UTF8IsTrailByte(text[2])) {
+			++cw.countBasePlane;
+			text.remove_prefix(3);
+			continue;
+		}
+		if (lead == 0xf0 && text.size() >= 4 && static_cast<unsigned char>(text[1]) == 0x9f &&
+			static_cast<unsigned char>(text[2]) >= 0x8c && static_cast<unsigned char>(text[2]) <= 0xab &&
+			UTF8IsTrailByte(text[3])) {
+			++cw.countOtherPlanes;
+			text.remove_prefix(4);
+			continue;
+		}
+		const auto rest = CountCharacterWidthsUTF8(text);
+		cw.countBasePlane += rest.countBasePlane;
+		cw.countOtherPlanes += rest.countOtherPlanes;
+		plain = false;
+		return cw;
+	}
+	plain = true;
+	return cw;
+}
+
 }
 
 InlineEdits::InlineEdits() = default;
@@ -1234,6 +1309,7 @@ void CellBuffer::AppendInlineHistory(UndoHistory &history, const InlineEdits &pl
 void CellBuffer::ApplyInlineBytes(Sci::Position position, std::string_view bytes, bool insert) noexcept {
 	const auto length = static_cast<Sci::Position>(bytes.size());
 	const auto line = plv->LineFromPosition(position);
+	InvalidatePlainPreviewLine(line);
 	if (insert) {
 		substance.InsertFromArray(position, bytes.data(), 0, length);
 		if (hasStyles) style.InsertValue(position, length, 0);
@@ -1252,7 +1328,19 @@ bool CellBuffer::MaintainingLineCharacterIndex() const noexcept {
 	return plv->LineCharacterIndex() != LineCharacterIndexType::None;
 }
 
-void CellBuffer::RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineLast) {
+bool CellBuffer::IsPlainPreviewLine(Sci::Line line) const noexcept {
+	const auto it = std::ranges::lower_bound(plainPreviewLines, line, {}, &PlainPreviewLine::line);
+	return it != plainPreviewLines.end() && it->line == line && it->valid;
+}
+
+void CellBuffer::InvalidatePlainPreviewLine(Sci::Line line) noexcept {
+	if (plainPreviewLines.empty()) return;
+	const auto it = std::ranges::lower_bound(plainPreviewLines, line, {}, &PlainPreviewLine::line);
+	if (it != plainPreviewLines.end() && it->line == line) it->valid = false;
+}
+
+void CellBuffer::RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineLast, bool indexPlainPreviews) {
+	if (indexPlainPreviews) plainPreviewLines.clear();
 	std::string text;
 	const auto source = AllView();
 	Sci::Position posLineEnd = LineStart(lineFirst);
@@ -1272,7 +1360,27 @@ void CellBuffer::RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineL
 				characters = text;
 			}
 		}
-		const CountWidths cw = CountCharacterWidthsUTF8(characters);
+		constexpr Sci::Position minimumPreviewBytes = 8 * 1024;
+		CountWidths cw;
+		if (indexPlainPreviews && width >= minimumPreviewBytes) {
+			// Only default line endings are indexed. Exclude CR/LF from the
+			// proof but include their full width in both character indexes.
+			const auto contentLength = LineEnd(line) - posLineStart;
+			bool plain = false;
+			cw = CountPreviewWidthsUTF8(characters.substr(0, contentLength), plain);
+			cw.countBasePlane += width - contentLength;
+			if (plain && contentLength >= minimumPreviewBytes) {
+				try {
+					plainPreviewLines.push_back({line, true});
+					if (plainPreviewLines.size() >= 65536) indexPlainPreviews = false;
+				} catch (const std::bad_alloc &) {
+					// This optional table must never prevent opening a document.
+					indexPlainPreviews = false;
+				}
+			}
+		} else {
+			cw = CountCharacterWidthsUTF8(characters);
+		}
 		plv->SetLineCharactersWidth(line, cw);
 	}
 }
@@ -1289,6 +1397,7 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 	}
 
 	const Sci::Line linePosition = plv->LineFromPosition(position);
+	InvalidatePlainPreviewLine(linePosition);
 	Sci::Line lineInsert = linePosition + 1;
 
 	const bool maintainingIndex = MaintainingLineCharacterIndex();
@@ -1350,6 +1459,7 @@ void CellBuffer::BasicInsertString(Sci::Position position, const char *s, Sci::P
 		!(chPrev == '\r' && *ptr == '\n') &&
 		ASCIIPrefixLength({s, static_cast<size_t>(insertLength)}) == static_cast<size_t>(insertLength);
 	const auto flushLines = [&]() {
+		plainPreviewLines.clear();
 		plv->InsertLines(lineInsert, positions, nPositions, atLineStart, asciiInsert ? oldLength : -1);
 		lineInsert += nPositions;
 		nPositions = 0;
@@ -1523,6 +1633,7 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 	Sci::Line lineRecalculateEnd = Sci::invalidPosition;
 
 	if ((position == 0) && (deleteLength == substance.Length())) {
+		plainPreviewLines.clear();
 		// If whole buffer is being deleted, faster to reinitialise lines data
 		// than to delete each line.
 		plv->Init();
@@ -1531,6 +1642,7 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 		// to work out which lines have been removed
 
 		const Sci::Line linePosition = plv->LineFromPosition(position);
+		InvalidatePlainPreviewLine(linePosition);
 		Sci::Line lineRemove = linePosition + 1;
 
 		const auto posEnd = position + deleteLength;
@@ -1556,6 +1668,9 @@ void CellBuffer::BasicDeleteChars(Sci::Position position, Sci::Position deleteLe
 		unsigned char chNext = substance.ValueAt(position);
 
 		const bool splitCRLF = chPrev == '\r' && chNext == '\n';
+		// Deleting the LF and part of the next line keeps the CR boundary,
+		// so RemoveLine may never run even though the next row changed.
+		if (splitCRLF) InvalidatePlainPreviewLine(linePosition + 1);
 		if (indexed) {
 			bool counted = false;
 			if (!recount && UTF8IsCharacterBoundary(position) && UTF8IsCharacterBoundary(posEnd)) {

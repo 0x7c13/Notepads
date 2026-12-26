@@ -195,10 +195,19 @@ private:
 
 	std::unique_ptr<ILineVector> plv;
 
+	// Sparse, sorted by line. Invalidate in place so bulk substitutions
+	// never shift the remainder of the table once per match.
+	struct PlainPreviewLine {
+		Sci::Line line;
+		bool valid;
+	};
+	std::vector<PlainPreviewLine> plainPreviewLines;
+	void InvalidatePlainPreviewLine(Sci::Line line) noexcept;
+
 	[[nodiscard]] bool UTF8LineEndOverlaps(Sci::Position position) const noexcept;
 	[[nodiscard]] bool UTF8IsCharacterBoundary(Sci::Position position) const;
 	void ResetLineEnds();
-	void RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineLast);
+	void RecalculateIndexLineStarts(Sci::Line lineFirst, Sci::Line lineLast, bool indexPlainPreviews = false);
 	[[nodiscard]] bool MaintainingLineCharacterIndex() const noexcept;
 	/// Actions without undo
 	void BasicInsertString(Sci::Position position, const char *s, Sci::Position insertLength);
@@ -251,6 +260,7 @@ public:
 	void AllocateLines(Sci::Line lines);
 	[[nodiscard]] Sci::Position LineStart(Sci::Line line) const noexcept;
 	[[nodiscard]] Sci::Position LineEnd(Sci::Line line) const noexcept;
+	[[nodiscard]] bool IsPlainPreviewLine(Sci::Line line) const noexcept;
 	[[nodiscard]] Sci::Position IndexLineStart(Sci::Line line, Scintilla::LineCharacterIndexType lineCharacterIndex) const noexcept;
 	[[nodiscard]] Sci::Line LineFromPosition(Sci::Position pos) const noexcept;
 	[[nodiscard]] Sci::Line LineFromPositionIndex(Sci::Position pos, Scintilla::LineCharacterIndexType lineCharacterIndex) const noexcept;

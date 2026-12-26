@@ -37,6 +37,11 @@ $groups = [ordered]@{
     RegexText = @{ Profile = 'RegexText'; Default = $true }
     Editor = @{ Profile = 'App'; Arguments = @('--editor'); Default = $true }
     LongLines = @{ Profile = 'App'; Arguments = @('--long-lines'); Default = $true }
+    JsonlPerformance = @{ Profile = 'App'; Arguments = @('--jsonl-performance'); Default = $false; Performance = $true }
+    JsonlTrace = @{ Profile = 'App'; Arguments = @('--jsonl-trace'); Default = $false; Performance = $true }
+    LongLineRiskPerformance = @{ Profile = 'App'; Arguments = @('--long-line-risk-performance'); Default = $false; Performance = $true }
+    ShortLinePerformance = @{ Profile = 'App'; Arguments = @('--short-line-performance'); Default = $false; Performance = $true }
+    ShortLineTrace = @{ Profile = 'App'; Arguments = @('--short-line-trace'); Default = $false; Performance = $true }
     LongLinePerformance = @{ Profile = 'App'; Arguments = @('--long-line-scroll'); Default = $false; Performance = $true }
     Bidi = @{ Profile = 'App'; Arguments = @('--bidi'); Default = $true }
     BidiPerformance = @{ Profile = 'App'; Arguments = @('--bidi-performance'); Default = $false; Performance = $true }

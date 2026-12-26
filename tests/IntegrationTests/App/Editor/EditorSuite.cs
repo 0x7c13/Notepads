@@ -966,6 +966,39 @@ internal static partial class EditorSuite
             Check(rejected && editor.DocumentRevision == emptyRevision && !editor.CanUndo() && !editor.Modify,
                 "An empty token-bearing load cannot create an action or dirty an empty document.");
         }
+        var large = new string('a', 256 * 1024 - 1) + "😀\r中文" + new string('b', 768 * 1024);
+        var largeBytes = Encoding.UTF8.GetBytes(large);
+        using (var stream = await CreateUtf8StreamAsync(largeBytes))
+        using (var input = stream.GetInputStreamAt(0))
+            await editor.LoadUtf8Async(input, (ulong)largeBytes.Length, false);
+        Equal(large, editor.GetText(editor.Length + 1), "large stream handles a split UTF-8 scalar");
+        // The split emoji takes four UTF-8 bytes but two UTF-16 code units.
+        var nextLine = large.IndexOf('\r') + 1;
+        const WinUIEditor.LineCharacterIndexType utf16 = WinUIEditor.LineCharacterIndexType.Utf16;
+        Check(editor.IndexPositionFromLine(1, utf16) == nextLine &&
+            editor.LineFromIndexPosition(nextLine - 1, utf16) == 0 &&
+            editor.LineFromIndexPosition(nextLine, utf16) == 1,
+            "The long-line UTF-16 index must count a scalar split across load chunks.");
+        // Test both unbroken sequences and transitions at a read boundary.
+        // No rejected chunk may replace the previously attached document.
+        foreach (var (offset, malformed) in new (int, byte[])[]
+        {
+            (12, [0xe4, 0x80, 0x41]), (33, [0xe4, 0x41, 0x80]), (65, [0x0a]),
+            (256 * 1024 - 1, [0xe0, 0x9f, 0xbf, 0x61]), (256 * 1024 - 1, [0xed, 0xa0, 0x80, 0x61]),
+            (256 * 1024 - 1, [0xf0, 0x8f, 0xbf, 0xbf]), (256 * 1024 - 1, [0xf4, 0x90, 0x80, 0x80]),
+            (256 * 1024, [0xff]), (largeBytes.Length - 1, [0xe4])
+        })
+        {
+            var invalid = (byte[])largeBytes.Clone();
+            malformed.CopyTo(invalid, offset);
+            using var stream = await CreateUtf8StreamAsync(invalid);
+            using var input = stream.GetInputStreamAt(0);
+            var rejected = false;
+            try { await editor.LoadUtf8Async(input, (ulong)invalid.Length, false); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, $"Invalid canonical UTF-8 at byte {offset} was accepted.");
+        }
+        Equal(large, editor.GetText(editor.Length + 1), "failed large load replaced the original document");
         var canonical = new string('a', 65535) + "😀\0tail\r中文";
         var bytes = Encoding.UTF8.GetBytes(canonical);
         using (var stream = await CreateUtf8StreamAsync(bytes))

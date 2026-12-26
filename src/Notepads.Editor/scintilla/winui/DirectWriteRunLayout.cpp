@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -28,6 +29,7 @@ using Microsoft::WRL::ComPtr;
 // long-run segmentation and floating-point origins. Never cut a shaping context.
 constexpr UINT32 minimumContextCount = 256;
 constexpr UINT32 maximumContextUnits = 128;
+constexpr UINT32 maximumAsciiTailUnits = 192;
 
 struct Format {
 	ComPtr<IDWriteFontCollection> collection;
@@ -81,6 +83,12 @@ public:
 	std::vector<DWRITE_SCRIPT_ANALYSIS> scripts;
 	std::vector<UINT8> levels;
 	std::vector<DWRITE_LINE_BREAKPOINT> breaks;
+	// During a fallback probe, expose one contiguous block at a time.
+	// The entire paragraph remains available through subsequent callbacks.
+	UINT32 probeStart = 0;
+	UINT32 probeUnits = 0;
+	bool readBlock = false;
+	bool readOutside = false;
 
 	explicit Analysis(std::wstring_view text_) : text(text_),
 		scripts(text.size()), levels(text.size()), breaks(text.size()) {}
@@ -103,10 +111,19 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE GetTextAtPosition(UINT32 position, WCHAR const **value, UINT32 *length) override {
 		*length = position < text.size() ? static_cast<UINT32>(text.size()) - position : 0;
+		if (probeStart) {
+			if (position == probeStart) {
+				*length = std::min(*length, probeUnits);
+				readBlock = true;
+			} else {
+				readOutside = true;
+			}
+		}
 		*value = *length ? text.data() + position : nullptr;
 		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE GetTextBeforePosition(UINT32 position, WCHAR const **value, UINT32 *length) override {
+		if (probeStart) readOutside = true;
 		*length = std::min(position, static_cast<UINT32>(text.size()));
 		*value = *length ? text.data() : nullptr;
 		return S_OK;
@@ -151,9 +168,8 @@ public:
 };
 
 HRESULT CheckShapingContext(IDWriteTextAnalyzer *analyzer, const Analysis &analysis,
-	const DWRITE_GLYPH_RUN &run, const DWRITE_GLYPH_RUN_DESCRIPTION &description) {
+	const DWRITE_GLYPH_RUN &run, const DWRITE_GLYPH_RUN_DESCRIPTION &description, UINT32 contextStart, UINT32 contextEnd) {
 	const auto text = analysis.text;
-	const UINT32 length = static_cast<UINT32>(text.size());
 	const UINT32 position = description.textPosition, count = description.stringLength, end = position + count;
 	const UINT32 actual = run.glyphCount;
 	const auto script = analysis.scripts[position];
@@ -162,17 +178,8 @@ HRESULT CheckShapingContext(IDWriteTextAnalyzer *analyzer, const Analysis &analy
 	// Font fallback may cut an analyzer context. Certify the retained
 	// glyphs against that complete context in this same face. A bounded
 	// proof avoids font/joining heuristics and unbounded repeated work.
-	if (analysis.CutsContext(position, end)) {
+	if (contextStart != position || contextEnd != end) {
 		constexpr UINT32 contextLimit = maximumContextUnits;
-		UINT32 contextStart = position, contextEnd = end;
-		while (contextStart && analysis.SameContext(contextStart - 1, position)) {
-			if (contextEnd - contextStart >= contextLimit) return S_FALSE;
-			--contextStart;
-		}
-		while (contextEnd < length && analysis.SameContext(contextEnd, position)) {
-			if (contextEnd - contextStart >= contextLimit) return S_FALSE;
-			++contextEnd;
-		}
 		if (contextEnd - contextStart > contextLimit) return S_FALSE;
 		std::array<UINT16, contextLimit> map{};
 		std::array<DWRITE_SHAPING_TEXT_PROPERTIES, contextLimit> properties{};
@@ -216,6 +223,10 @@ HRESULT CheckShapingContext(IDWriteTextAnalyzer *analyzer, const Analysis &analy
 }
 
 bool UnsupportedCharacter(wchar_t ch) noexcept {
+	// Arabic number signs can substitute following digits across a resolved
+	// level boundary. Shaping the two runs independently loses that context.
+	if ((ch >= 0x0600 && ch <= 0x0605) || ch == 0x06dd ||
+		(ch >= 0x0890 && ch <= 0x0891) || ch == 0x08e2) return true;
 	// ZWNJ's separate zero-width cluster needs native hit-test ownership. ZWJ
 	// is deliberately retained: emoji/joining clusters are certified by shaping.
 	return ch == L'\t' || ch == 0x061c || ch == 0x200c || ch == 0x200e || ch == 0x200f ||
@@ -231,7 +242,7 @@ bool CandidateSource(std::wstring_view text) noexcept {
 		// arrays for a long ordinary word. It never cuts or shapes that word.
 		const bool latin = (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z');
 		latinLength = latin ? latinLength + 1 : 0;
-		if (latinLength > maximumContextUnits) return false;
+		if (latinLength > maximumAsciiTailUnits) return false;
 	}
 	return true;
 }
@@ -253,12 +264,10 @@ struct ParagraphRunCache {
 		UINT8 level;
 		float size;
 		bool cutsContext;
-		bool mappedStart;
 		bool ordered = false;
 		DWRITE_SCRIPT_ANALYSIS script;
 		float width = 0;
 		float left = 0;
-		UINT32 visualStart = 0;
 	};
 	std::wstring source;
 	ComPtr<IDWriteFactory> factory;
@@ -290,7 +299,7 @@ struct ParagraphRunCache {
 		while (first < limit && source[first] == current[first]) ++first;
 		while (first >= DirectWriteRunLayout::MinimumLength) {
 			if (printable(source[first - 1]) && printable(source[first - 2]))
-				return static_cast<UINT32>(first - maximumContextUnits);
+				return static_cast<UINT32>(first - maximumAsciiTailUnits);
 			--first;
 		}
 		return 0;
@@ -304,16 +313,17 @@ public:
 	std::vector<Format> formats;
 	std::shared_ptr<ParagraphRunCache::Buffers> plan = std::make_shared<ParagraphRunCache::Buffers>();
 	std::vector<ParagraphGlyphCluster> clusters;
-	std::vector<UINT32> visualClusters;
+	std::vector<UINT32> visualRuns;
 	std::vector<ParagraphGlyphRun> drawRuns;
 	float width = 0;
+	float visualWidth = 0;
 	float lineHeight = 0;
 	UINT32 trailingWhitespace = 0;
 	UINT32 reusedLength = 0;
 
 	HRESULT Create(IDWriteFactory *factory, std::wstring_view source, IDWriteTextFormat *defaultFormat,
 		std::span<const ParagraphFormatRange> fontRanges, const ParagraphOptions &options,
-		std::shared_ptr<const ParagraphRunCache> *reuse) {
+		std::shared_ptr<const ParagraphRunCache> *reuse, const std::atomic<bool> *cancelled) {
 		ComPtr<IDWriteFactory2> factory2;
 		HRESULT hr = factory->QueryInterface(IID_PPV_ARGS(&factory2));
 		if (hr == E_NOINTERFACE) return S_FALSE;
@@ -371,19 +381,27 @@ public:
 		if (FAILED(hr)) return hr;
 		hr = analyzer->AnalyzeBidi(analysis.Get(), 0, length, analysis.Get());
 		if (FAILED(hr)) return hr;
+		// A bounded printable ASCII suffix can follow thousands of dense runs.
+		// Admit only an entire final level-0 span after full bidi analysis. Never
+		// split it for shaping, and keep the original proof limit for font fallback cuts.
+		const auto bounded = [&](UINT32 start, UINT32 end) {
+			return end - start <= maximumContextUnits ||
+				(end == length && end - start <= maximumAsciiTailUnits && analysis->levels[start] == 0 &&
+					std::all_of(source.begin() + start, source.end(), [](wchar_t ch) { return ch >= L' ' && ch <= L'~'; }));
+		};
 		// Native BiDi draw segmentation can also cut across script boundaries.
 		// Keep complete resolved-level spans bounded, not just intersections.
 		for (UINT32 start = 0; start < length;) {
 			UINT32 end = start + 1;
 			while (end < length && analysis->levels[end] == analysis->levels[start]) ++end;
-			if (end - start > maximumContextUnits) return S_FALSE;
+			if (!bounded(start, end)) return S_FALSE;
 			start = end;
 		}
 		UINT32 contextCount = 0;
 		for (UINT32 start = 0; start < length;) {
 			UINT32 end = start + 1;
 			while (end < length && analysis->SameContext(start, end)) ++end;
-			if (end - start > maximumContextUnits) return S_FALSE;
+			if (!bounded(start, end)) return S_FALSE;
 			++contextCount;
 			start = end;
 		}
@@ -399,11 +417,10 @@ public:
 				point.breakConditionAfter == DWRITE_BREAK_CONDITION_MUST_BREAK) return S_FALSE;
 		if (std::any_of(analysis->scripts.begin(), analysis->scripts.end(),
 			[](DWRITE_SCRIPT_ANALYSIS script) { return script.shapes == DWRITE_SCRIPT_SHAPES_NO_VISUAL; })) return S_FALSE;
-		while (trailingWhitespace < length && analysis->breaks[length - trailingWhitespace - 1].isWhitespace) ++trailingWhitespace;
 		text = source;
 		lineHeight = options.lineHeight;
 		std::vector<Run> runs;
-		runs.reserve(contextCount);
+		runs.reserve(contextCount + 1U); // Possible trailing whitespace split after shaping.
 		const auto &style = analysis->formats[analysis->format];
 		// GetSystemFontFallback may return a fresh wrapper each time. Use the
 		// very same mapper for the suffix while the factory, system collection
@@ -421,10 +438,12 @@ public:
 				if (reusedLength) fallback = previous->fallback;
 			}
 		}
-		hr = MapRuns(*analysis.Get(), fallback.Get(), runs, reusedLength);
+		hr = MapRuns(*analysis.Get(), fallback.Get(), runs, reusedLength, cancelled);
 		if (hr != S_OK) return hr;
-		hr = ShapeRuns(*analysis.Get(), analyzer.Get(), runs);
+		hr = ShapeRuns(*analysis.Get(), analyzer.Get(), runs, cancelled);
 		if (hr != S_OK) return hr;
+		if (cancelled && cancelled->load(std::memory_order_relaxed)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+		trailingWhitespace = TrailingWhitespaceLength(runs, *analysis.Get());
 		const UINT32 formatIndexUsed = analysis->format;
 		formats = std::move(analysis->formats);
 		analysis.Reset(); // No script, level or line-break arrays needed for geometry.
@@ -456,25 +475,20 @@ public:
 
 	// Re-run script and bidi analysis over the *whole* new paragraph first.
 	// Neutral characters and brackets can change resolution far from the
-	// edit. Stop before the first changed context, at a real MapCharacters
-	// boundary. Re-shape a context cut by that boundary on both sides.
+	// edit. Restore only complete contexts in both paragraphs so every
+	// reused MapCharacters call had the same input span.
 	UINT32 RestorePrefix(const ParagraphRunCache &old, const Analysis &analysis, std::vector<Run> &runs) {
 		const UINT32 limit = old.CommonPrefix(text);
 		if (!limit) return 0;
-		size_t mapped = 0, certified = 0, complete = 0;
+		size_t complete = 0;
 		for (size_t i = 0; i < old.runs.size(); ++i) {
 			const auto &run = old.runs[i];
-			if (run.start >= limit) break;
-			if (run.mappedStart) {
-				mapped = i;
-				certified = complete;
-			}
 			const UINT32 end = run.start + run.length;
 			if (end > limit) break;
 			for (UINT32 j = run.start; j < end; ++j) {
 				const auto script = analysis.scripts[j];
 				if (analysis.levels[j] != run.level || script.script != run.script.script ||
-					script.shapes != run.script.shapes) return CopyPrefix(old, analysis, mapped, certified, runs);
+					script.shapes != run.script.shapes) return CopyPrefix(old, analysis, complete, runs);
 			}
 			if (!analysis.SameContext(end - 1, end) && i + 1 < old.runs.size()) {
 				const auto &next = old.runs[i + 1];
@@ -482,23 +496,23 @@ public:
 					run.script.shapes != next.script.shapes) complete = i + 1;
 			}
 		}
-		return CopyPrefix(old, analysis, mapped, certified, runs);
+		return CopyPrefix(old, analysis, complete, runs);
 	}
 
-	UINT32 CopyPrefix(const ParagraphRunCache &old, const Analysis &analysis, size_t mapped, size_t certified,
+	UINT32 CopyPrefix(const ParagraphRunCache &old, const Analysis &analysis, size_t certified,
 		std::vector<Run> &runs) {
 		if (!certified) return 0;
-		const UINT32 position = old.runs[mapped].start;
+		const UINT32 position = old.runs[certified].start;
 		// MapRuns appends faces in order of first use. A retained run
 		// prefix therefore needs only a prefix of the face table. Do not
 		// pin fonts mapped exclusively for a discarded suffix.
 		UINT32 lastFace = 0;
 		// Leave space for the freshly mapped suffix. Otherwise the very
 		// first appended run can force a second copy of the entire prefix.
-		runs.reserve(std::min(text.size(), mapped + maximumContextUnits));
-		runs.assign(old.runs.begin(), old.runs.begin() + mapped);
+		runs.reserve(std::min(text.size(), certified + maximumContextUnits));
+		runs.assign(old.runs.begin(), old.runs.begin() + certified);
 		plan->clusterMap.resize(text.size());
-		std::copy_n(old.buffers->clusterMap.begin(), old.runs[certified].start, plan->clusterMap.begin());
+		std::copy_n(old.buffers->clusterMap.begin(), position, plan->clusterMap.begin());
 		plan->glyphs.reserve(text.size());
 		plan->advances.reserve(text.size());
 		plan->offsets.reserve(text.size());
@@ -524,59 +538,132 @@ public:
 			copy(plan->advances, old.buffers->advances);
 			copy(plan->offsets, old.buffers->offsets);
 		}
-		for (size_t i = certified; i < mapped; ++i) {
-			auto &run = runs[i];
-			run.format = analysis.format;
-			lastFace = std::max(lastFace, run.face);
-			run.glyphCount = 0;
-			run.cutsContext = analysis.CutsContext(run.start, run.start + run.length);
-		}
 		const auto &faces = old.buffers->faces;
 		plan->faces.assign(faces.begin(), faces.begin() + lastFace + 1);
 		return position;
 	}
 
-	HRESULT MapRuns(Analysis &analysis, IDWriteFontFallback *fallback, std::vector<Run> &runs, UINT32 resume) {
+	HRESULT MapRuns(Analysis &analysis, IDWriteFontFallback *fallback, std::vector<Run> &runs, UINT32 resume,
+		const std::atomic<bool> *cancelled) {
 		const UINT32 length = static_cast<UINT32>(text.size());
 		HRESULT hr = S_OK;
 		// Prepare the complete font/script/BiDi plan before retaining any glyphs.
 		std::unordered_map<IDWriteFontFace *, UINT32> faceIndices;
 		auto &faces = plan->faces;
 		for (UINT32 i = 0; i < faces.size(); ++i) faceIndices.emplace(faces[i].Get(), i);
+		// A paragraph has a single effective format, locale, collection and
+		// fallback object. Repeated short mappings between Latin and RTL words
+		// can dominate layout. Never infer a font from script or glyph coverage.
+		struct Mapping {
+			std::wstring_view key;
+			UINT32 length = 0;
+			UINT32 face = 0;
+			bool verified = false;
+		};
+		std::array<Mapping, 64> mappings{};
+		const auto letter = [](wchar_t c) noexcept {
+			return (c >= 0x05d0 && c <= 0x05ea) || (c >= 0x0621 && c <= 0x063a) || (c >= 0x0641 && c <= 0x064a);
+		};
+		const auto mapFont = [&](UINT32 position, UINT32 available, UINT32 &mapped, UINT32 &faceIndex, float &scale) -> HRESULT {
+			const auto &style = analysis.formats[analysis.format];
+			Mapping *entry = nullptr;
+			// Match the complete requested span, including its length, plus
+			// two units on either side. A standalone space after an RTL run
+			// is common and would otherwise need its own fallback call.
+			constexpr UINT32 guard = 2;
+			const UINT32 probeUnits = available + guard;
+			if (available <= 10 && position >= guard && length - position >= probeUnits &&
+				(letter(text[position]) || (text[position] == L' ' && (available == 1 || letter(text[position + 1]))))) {
+				const auto key = text.substr(position - guard, guard + probeUnits);
+				auto &slot = mappings[std::hash<std::wstring_view>{}(key) % mappings.size()];
+				if (slot.key == key) {
+					if (slot.verified) {
+						mapped = slot.length;
+						faceIndex = slot.face;
+						scale = 1;
+						return S_OK;
+					}
+					entry = &slot;
+				} else if (std::all_of(key.begin(), key.end(), [&](wchar_t ch) {
+					return (ch >= L' ' && ch <= L'~') || letter(ch);
+				})) {
+					slot = {key};
+					entry = &slot;
+				}
+			}
+			// Check a repeating mapping with a block source. Only reuse when
+			// DirectWrite reads exclusively the identical block, stops before
+			// its end and returns the same result as the full source.
+			const auto query = [&](UINT32 &count, ComPtr<IDWriteFontFace> &face, float &factor) -> HRESULT {
+				ComPtr<IDWriteFont> font;
+				const HRESULT result = fallback->MapCharacters(&analysis, position, available,
+					style.collection.Get(), style.family.c_str(), style.weight, style.style, style.stretch,
+					&count, &font, &factor);
+				if (FAILED(result)) return result;
+				if (!count || count > available || !std::isfinite(factor) || factor <= 0) return E_UNEXPECTED;
+				if (font) {
+					const HRESULT created = font->CreateFontFace(&face);
+					return created == S_OK ? result : created;
+				}
+				face = style.face;
+				return S_FALSE; // Usable as before, never a reusable fallback.
+			};
+			ComPtr<IDWriteFontFace> face;
+			const HRESULT result = query(mapped, face, scale);
+			if (FAILED(result)) return result;
+			const auto [index, inserted] = faceIndices.try_emplace(face.Get(), static_cast<UINT32>(faces.size()));
+			if (inserted) faces.push_back(face);
+			faceIndex = index->second;
+			if (entry) {
+				if (result != S_OK || scale != 1 ||
+					(entry->length && (entry->length != mapped || entry->face != faceIndex))) {
+					entry->length = UINT32_MAX;
+				} else if (!entry->length) {
+					entry->length = mapped;
+					entry->face = faceIndex;
+				} else {
+					analysis.probeStart = position;
+					analysis.probeUnits = probeUnits;
+					analysis.readBlock = analysis.readOutside = false;
+					UINT32 count = 0;
+					float factor = 1;
+					ComPtr<IDWriteFontFace> check;
+					const HRESULT tested = query(count, check, factor);
+					analysis.probeStart = 0;
+					entry->verified = tested == S_OK && analysis.readBlock && !analysis.readOutside &&
+						count == mapped && factor == scale && check == face;
+					if (!entry->verified) entry->length = UINT32_MAX;
+				}
+			}
+			return S_OK;
+		};
+		// A single dense line can need tens of thousands of fallback calls.
+		// Stop between calls, never publish a partial plan or retry natively.
+		// A fallback font can also cover characters in the next script or
+		// resolved level (e.g. Latin after a Hebrew ZWJ). Splitting the run
+		// after mapping would give those characters the preceding face.
+		UINT32 contextEnd = resume;
 		for (UINT32 position = resume; position < length;) {
+			if (cancelled && cancelled->load(std::memory_order_relaxed)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			if (position == contextEnd) {
+				++contextEnd;
+				while (contextEnd < length && analysis.SameContext(position, contextEnd)) ++contextEnd;
+			}
 			const UINT32 format = analysis.format;
 			const auto &style = analysis.formats[format];
-			const UINT32 formatEnd = length;
-			UINT32 mapped = 0;
-			ComPtr<IDWriteFont> mappedFont;
+			UINT32 mapped = 0, faceIndex = 0;
 			float scale = 1;
-			hr = fallback->MapCharacters(&analysis, position, formatEnd - position, style.collection.Get(),
-				style.family.c_str(), style.weight, style.style, style.stretch, &mapped, &mappedFont, &scale);
+			hr = mapFont(position, contextEnd - position, mapped, faceIndex, scale);
 			if (FAILED(hr)) return hr;
-			if (!mapped || mapped > formatEnd - position || !std::isfinite(scale) || scale <= 0) return E_UNEXPECTED;
-			ComPtr<IDWriteFontFace> face;
-			if (mappedFont) { hr = mappedFont->CreateFontFace(&face); if (FAILED(hr)) return hr; }
-			else face = style.face;
-			const auto [entry, inserted] = faceIndices.emplace(face.Get(), static_cast<UINT32>(faces.size()));
-			if (inserted) faces.push_back(face);
-			const UINT32 faceIndex = entry->second;
-			const UINT32 mappedStart = position;
-			const UINT32 mappedEnd = position + mapped;
-			while (position < mappedEnd) {
-				const auto script = analysis.scripts[position];
-				const UINT8 level = analysis.levels[position];
-				UINT32 end = position + 1;
-				while (end < mappedEnd && analysis.scripts[end].script == script.script &&
-					analysis.scripts[end].shapes == script.shapes && analysis.levels[end] == level) ++end;
-				runs.push_back({position, end - position, 0, 0, faceIndex, format, level, style.size * scale,
-					analysis.CutsContext(position, end), position == mappedStart, false, script});
-				position = end;
-			}
+			runs.push_back({position, mapped, 0, 0, faceIndex, format, analysis.levels[position], style.size * scale,
+				analysis.CutsContext(position, position + mapped), false, analysis.scripts[position]});
+			position += mapped;
 		}
 		return S_OK;
 	}
 
-	HRESULT ShapeRuns(Analysis &analysis, IDWriteTextAnalyzer *analyzer, std::vector<Run> &runs) {
+	HRESULT ShapeRuns(Analysis &analysis, IDWriteTextAnalyzer *analyzer, std::vector<Run> &runs,
+		const std::atomic<bool> *cancelled) {
 		const UINT32 length = static_cast<UINT32>(text.size());
 		HRESULT hr = S_OK;
 		auto &clusterMap = plan->clusterMap;
@@ -595,16 +682,116 @@ public:
 		std::vector<DWRITE_GLYPH_OFFSET> runOffsets;
 		std::vector<UINT16> clusterStarts;
 		std::vector<float> prefix;
+		// All runs and their format/face tables live for this shape pass.
+		// Reuse only whole, identical shaping contexts. A hash collision is
+		// just a miss. Keep independent output slices for prefix restoration.
+		struct Shape {
+			const Run *run;
+			UINT32 contextStart;
+			UINT32 contextLength;
+		};
+		std::array<Shape, 256> shapedRuns{};
+		// Dense logs often alternate complex runs with changing ASCII IDs.
+		// Only DirectWrite can certify a whole context as simple. Reuse the
+		// exact advances it returned for that same face, size and script.
+		ComPtr<IDWriteTextAnalyzer1> complexity;
+		analyzer->QueryInterface(IID_PPV_ARGS(&complexity));
+		const Run *sample = nullptr;
+		bool reusedSimple = false;
+		struct Metric { UINT16 glyph; float advance; };
+		std::array<Metric, 95> metrics{};
+		std::array<UINT16, maximumContextUnits> nominal{};
+		const auto simpleContext = [&](const Run &run, std::wstring_view context) {
+			if (!complexity || run.length < 8 || run.cutsContext || run.level || context.size() > nominal.size() ||
+				(sample && (sample->face != run.face || sample->format != run.format || sample->size != run.size ||
+					sample->script.script != run.script.script || sample->script.shapes != run.script.shapes)) ||
+				!std::all_of(context.begin(), context.end(), [](wchar_t ch) { return ch >= L' ' && ch <= L'~'; }))
+				return false;
+			BOOL simple = FALSE;
+			UINT32 read = 0;
+			if (complexity->GetTextComplexity(context.data(), run.length, faces[run.face].Get(),
+				&simple, &read, nominal.data()) != S_OK || !simple || read != run.length ||
+				std::find(nominal.begin(), nominal.begin() + read, 0) != nominal.begin() + read) return false;
+			if (!sample) {
+				ComPtr<IDWriteFontFace1> face;
+				if (FAILED(faces[run.face].As(&face)) || !face->IsMonospacedFont() || face->HasKerningPairs()) {
+					complexity.Reset();
+					return false;
+				}
+			}
+			return true;
+		};
 		// Cross-font proofs can reject otherwise valid short contexts. Prepare
 		// those first into the final buffers, not into a second cache or layout.
 		// Physical buffer order never controls logical geometry or paint order.
 		for (const bool cutsContext : {true, false}) {
 			for (auto &run : runs) {
 				if (run.glyphCount || run.cutsContext != cutsContext) continue;
+				if (cancelled && cancelled->load(std::memory_order_relaxed)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 				const auto position = run.start, count = run.length;
 				const auto script = analysis.scripts[position];
 				const auto &style = analysis.formats[run.format];
 				const auto face = faces[run.face].Get();
+				UINT32 contextStart = position, contextEnd = position + count;
+				if (cutsContext) {
+					while (contextStart && analysis.SameContext(contextStart - 1, position)) --contextStart;
+					while (contextEnd < length && analysis.SameContext(contextEnd, position)) ++contextEnd;
+					if (contextEnd - contextStart > maximumContextUnits) return S_FALSE;
+				}
+				// A fallback face can own just part of a context. Match the
+				// proof text and the exact slice certified in that face.
+				const auto context = text.substr(contextStart, contextEnd - contextStart);
+				auto &slot = shapedRuns[(std::hash<std::wstring_view>{}(context) ^ script.script ^
+					(position - contextStart)) % shapedRuns.size()];
+				const auto cached = slot.run;
+				if (cached && cached->face == run.face && cached->format == run.format &&
+					cached->size == run.size && cached->level == run.level &&
+					cached->script.script == script.script && cached->script.shapes == script.shapes &&
+					cached->length == count && cached->start - slot.contextStart == position - contextStart &&
+					text.substr(slot.contextStart, slot.contextLength) == context) {
+					if (glyphs.size() + cached->glyphCount > UINT32_MAX) return E_INVALIDARG;
+					run.glyphStart = static_cast<UINT32>(glyphs.size());
+					run.glyphCount = cached->glyphCount;
+					run.width = cached->width;
+					run.ordered = cached->ordered;
+					std::copy_n(clusterMap.data() + cached->start, count, clusterMap.data() + position);
+					const auto append = [&](auto &buffer) {
+						buffer.resize(buffer.size() + run.glyphCount);
+						std::copy_n(buffer.data() + cached->glyphStart, run.glyphCount, buffer.data() + run.glyphStart);
+					};
+					append(glyphs);
+					append(advances);
+					append(offsets);
+					continue;
+				}
+				const bool simple = simpleContext(run, context);
+				if (simple && sample) {
+					UINT32 i = 0;
+					for (; i < count; ++i) {
+						const auto &metric = metrics[context[i] - L' '];
+						if (metric.advance <= 0 || metric.glyph != nominal[i]) break;
+					}
+					if (i == count) {
+						reusedSimple = true;
+						if (glyphs.size() + count > UINT32_MAX) return E_INVALIDARG;
+						run.glyphStart = static_cast<UINT32>(glyphs.size());
+						run.glyphCount = count;
+						run.ordered = true;
+						run.width = 0;
+						for (i = 0; i < count; ++i) {
+							const auto advance = metrics[context[i] - L' '].advance;
+							const float next = run.width + advance;
+							if (!std::isfinite(next) || next <= run.width) return S_FALSE;
+							run.width = next;
+							clusterMap[position + i] = static_cast<UINT16>(i);
+							glyphs.push_back(nominal[i]);
+							advances.push_back(advance);
+							offsets.push_back({});
+						}
+						slot = {&run, contextStart, count};
+						continue;
+					}
+				}
 				UINT32 capacity = count * 3 / 2 + 16;
 				UINT32 actual = 0;
 				textProperties.resize(count);
@@ -630,7 +817,7 @@ public:
 				const DWRITE_GLYPH_RUN shaped{face, run.size, actual, runGlyphs.data(), runAdvances.data(), runOffsets.data(), FALSE, run.level};
 				const DWRITE_GLYPH_RUN_DESCRIPTION description{style.locale.c_str(), text.data() + position, count,
 					clusterMap.data() + position, position};
-				hr = CheckShapingContext(analyzer, analysis, shaped, description);
+				hr = CheckShapingContext(analyzer, analysis, shaped, description, contextStart, contextEnd);
 				if (hr != S_OK) return hr;
 				// Validate native cluster ownership while preparing this run, so a
 				// failed proof/zero-width run does not survive until final geometry.
@@ -648,6 +835,21 @@ public:
 					const float clusterWidth = prefix[next] - prefix[clusterStarts[i]];
 					if (!std::isfinite(clusterWidth) || clusterWidth <= 0) return S_FALSE;
 				}
+				if (simple) {
+					sample = &run;
+					for (UINT32 i = 0; i < count; ++i) {
+						auto &metric = metrics[context[i] - L' '];
+						if (actual != count || clusterMap[position + i] != i || runGlyphs[i] != nominal[i] ||
+							runOffsets[i].advanceOffset != 0 || runOffsets[i].ascenderOffset != 0 ||
+							(metric.advance && (metric.glyph != nominal[i] || metric.advance != runAdvances[i]))) {
+							// A contradiction invalidates earlier inferred runs too.
+							if (reusedSimple) return S_FALSE;
+							complexity.Reset();
+							break;
+						}
+						metric = {nominal[i], runAdvances[i]};
+					}
+				}
 				run.width = prefix.back();
 				if (glyphs.size() + actual > UINT32_MAX) return E_INVALIDARG;
 				run.glyphStart = static_cast<UINT32>(glyphs.size());
@@ -655,12 +857,59 @@ public:
 				glyphs.insert(glyphs.end(), runGlyphs.begin(), runGlyphs.begin() + actual);
 				advances.insert(advances.end(), runAdvances.begin(), runAdvances.end());
 				offsets.insert(offsets.end(), runOffsets.begin(), runOffsets.end());
+				slot = {&run, contextStart, contextEnd - contextStart};
 			}
 		}
 		return S_OK;
 	}
 
+	// DirectWrite classifies the entire shaped cluster by its first code unit.
+	// A combining mark attached to a space still belongs to trailing whitespace.
+	UINT32 TrailingWhitespaceLength(const std::vector<Run> &runs, const Analysis &analysis) const noexcept {
+		const auto length = static_cast<UINT32>(text.size());
+		UINT32 end = length;
+		for (auto it = runs.rbegin(); it != runs.rend(); ++it) {
+			while (end > it->start) {
+				UINT32 first = end - 1;
+				while (first > it->start && plan->clusterMap[first - 1] == plan->clusterMap[first]) --first;
+				if (!analysis.breaks[first].isWhitespace) return length - end;
+				end = first;
+			}
+		}
+		return length;
+	}
+
+	// DirectWrite starts a new draw/hit-test run at the first trailing
+	// whitespace, even if font fallback has already split the rest of it.
+	// Keep the full shaping context and split only at a proven glyph boundary.
+	bool SplitTrailingWhitespace(std::vector<Run> &runs) {
+		if (!trailingWhitespace) return true;
+		const UINT32 cut = static_cast<UINT32>(text.size()) - trailingWhitespace;
+		auto it = std::prev(runs.end());
+		while (it->start > cut) --it;
+		auto &body = *it;
+		if (body.start == cut || body.level != 0) return true;
+		const UINT32 end = body.start + body.length;
+		auto &map = plan->clusterMap;
+		const UINT16 split = map[cut];
+		if (!body.ordered || split == map[cut - 1]) return false;
+		Run spaces = body;
+		spaces.start = cut;
+		spaces.length = end - cut;
+		spaces.glyphStart += split;
+		spaces.glyphCount -= split;
+		body.length = cut - body.start;
+		body.glyphCount = split;
+		for (UINT32 i = cut; i < end; ++i) map[i] -= split;
+		const auto middle = plan->advances.begin() + spaces.glyphStart;
+		body.width = std::accumulate(middle - split, middle, 0.0f);
+		spaces.width = std::accumulate(middle, middle + spaces.glyphCount, 0.0f);
+		runs.insert(std::next(it), spaces);
+		return true;
+	}
+
 	HRESULT BuildGeometry(std::vector<Run> &runs) {
+		if (!SplitTrailingWhitespace(runs)) return S_FALSE;
 		auto &clusterMap = plan->clusterMap;
 		auto &glyphs = plan->glyphs;
 		auto &advances = plan->advances;
@@ -669,7 +918,6 @@ public:
 		clusters.reserve(text.size());
 		for (UINT32 runIndex = 0; runIndex < runs.size(); ++runIndex) {
 			auto &run = runs[runIndex];
-			const auto before = clusters.size();
 			for (UINT32 start = run.start; start < run.start + run.length;) {
 				const UINT32 first = start;
 				const UINT32 glyph = clusterMap[start];
@@ -677,12 +925,12 @@ public:
 				if (start - first > UINT16_MAX) return S_FALSE;
 				clusters.push_back({first, start - first, runIndex, 0});
 			}
-			run.visualStart = static_cast<UINT32>(clusters.size() - before);
 			// Match native logical glyph accumulation even though proofs were
 			// prepared first and the physical buffer order can differ.
 			for (UINT32 i = 0; i < run.glyphCount; ++i) width += advances[run.glyphStart + i];
 		}
-		std::vector<UINT32> order(runs.size());
+		auto &order = visualRuns;
+		order.resize(runs.size());
 		std::iota(order.begin(), order.end(), 0);
 		UINT8 maximum = 0, minimumOdd = UINT8_MAX;
 		for (const auto &run : runs) {
@@ -699,16 +947,13 @@ public:
 				start = end;
 			}
 		}
-		float x = 0;
-		UINT32 visual = 0;
-		visualClusters.resize(clusters.size());
+		// DirectWrite accumulates logical glyph advances and visual run
+		// origins separately. Rounding can put the last run beyond Width().
 		for (const auto runIndex : order) {
-			const UINT32 count = runs[runIndex].visualStart;
-			runs[runIndex].visualStart = visual;
-			visual += count;
-			runs[runIndex].left = x;
-			x += runs[runIndex].width;
+			runs[runIndex].left = visualWidth;
+			visualWidth += runs[runIndex].width;
 		}
+		if (!std::isfinite(visualWidth)) return E_INVALIDARG;
 		std::vector<float> prefix;
 		std::vector<UINT32> glyphOrder;
 		for (size_t first = 0; first < clusters.size();) {
@@ -726,12 +971,19 @@ public:
 				for (size_t i = first; i < end; ++i) {
 					const UINT32 next = i + 1 < end ? clusterMap[clusters[i + 1].start] : run.glyphCount;
 					const float before = advance;
-					while (glyph < next) advance += advances[run.glyphStart + glyph++];
 					auto &cluster = clusters[i];
-					cluster.width = advance - before;
+					// GetClusterMetrics sums each cluster from zero. Subtracting
+					// rounded run prefixes drifts at fractional font sizes. Keep
+					// the separate run accumulation for painted caret positions.
+					float clusterAdvance = 0;
+					while (glyph < next) {
+						const float delta = advances[run.glyphStart + glyph++];
+						advance += delta;
+						clusterAdvance += delta;
+					}
+					cluster.width = clusterAdvance;
 					cluster.left = rtl ? origin - advance : origin + before;
 					cluster.right = rtl ? origin - before : origin + advance;
-					visualClusters[run.visualStart + (rtl ? end - 1 - i : i - first)] = static_cast<UINT32>(i);
 				}
 				first = end;
 				continue;
@@ -743,13 +995,12 @@ public:
 			prefix.assign(run.glyphCount + 1, 0);
 			for (UINT32 i = 0; i < run.glyphCount; ++i) prefix[i + 1] = prefix[i] + advances[run.glyphStart + i];
 			for (size_t i = 0; i < glyphOrder.size(); ++i) {
-				const size_t slot = (run.level & 1) ? glyphOrder.size() - 1 - i : i;
-				visualClusters[run.visualStart + slot] = glyphOrder[i];
 				auto &cluster = clusters[glyphOrder[i]];
 				const UINT32 glyph = clusterMap[cluster.start];
 				const UINT32 next = i + 1 < glyphOrder.size() ? clusterMap[clusters[glyphOrder[i + 1]].start] : run.glyphCount;
 				if (next <= glyph) return S_FALSE;
-				cluster.width = prefix[next] - prefix[glyph];
+				const auto firstAdvance = advances.begin() + run.glyphStart;
+				cluster.width = std::accumulate(firstAdvance + glyph, firstAdvance + next, 0.0f);
 				// Invisible standalone clusters have native hit-test ownership
 				// rules beyond this single-row path. Keep those paragraphs native.
 				if (!std::isfinite(cluster.width) || cluster.width <= 0) return S_FALSE;
@@ -759,14 +1010,6 @@ public:
 			}
 			first = end;
 		}
-		// The run permutation and glyph order normally give the final order
-		// directly. Float rounding at distant positions can tie or invert edges.
-		// Preserve the previous stable sort's logical tie-break in that case.
-		const auto before = [&](UINT32 a, UINT32 b) {
-			return clusters[a].left < clusters[b].left || (clusters[a].left == clusters[b].left && a < b);
-		};
-		if (!std::is_sorted(visualClusters.begin(), visualClusters.end(), before))
-			std::sort(visualClusters.begin(), visualClusters.end(), before);
 		drawRuns.reserve(runs.size());
 		// DirectWrite draws callbacks in logical order. Keep that compositing
 		// order even though the retained origins were placed in visual order.
@@ -796,19 +1039,21 @@ DirectWriteRunLayout::~DirectWriteRunLayout() = default;
 HRESULT DirectWriteRunLayout::TryCreate(IDWriteFactory *factory, std::wstring_view text,
 	IDWriteTextFormat *format, std::span<const ParagraphFormatRange> formats,
 	const ParagraphOptions &options, std::unique_ptr<DirectWriteRunLayout> &result,
-	std::shared_ptr<const ParagraphRunCache> *reuse) {
+	std::shared_ptr<const ParagraphRunCache> *reuse, const std::atomic<bool> *cancelled) {
 	result.reset();
 	if (!factory || !format || text.size() > UINT32_MAX) return E_INVALIDARG;
+	if (cancelled && cancelled->load(std::memory_order_relaxed)) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 	// Native layout owns RTL-base alignment and its float accumulation rules.
 	// RTL runs inside an LTR-base paragraph still share the optimized geometry.
 	if (text.size() < MinimumLength || options.rtl || options.wrap != ParagraphWrap::None || !CandidateSource(text)) return S_FALSE;
 	auto candidate = std::unique_ptr<DirectWriteRunLayout>(new DirectWriteRunLayout());
-	const HRESULT hr = candidate->impl->Create(factory, text, format, formats, options, reuse);
+	const HRESULT hr = candidate->impl->Create(factory, text, format, formats, options, reuse, cancelled);
 	if (hr == S_OK) result = std::move(candidate);
 	return hr;
 }
 
 float DirectWriteRunLayout::Width() const noexcept { return impl->width; }
+float DirectWriteRunLayout::VisualWidth() const noexcept { return impl->visualWidth; }
 UINT32 DirectWriteRunLayout::ReusedLength() const noexcept { return impl->reusedLength; }
 UINT32 DirectWriteRunLayout::TrailingWhitespace() const noexcept { return impl->trailingWhitespace; }
 std::span<const ParagraphGlyphRun> DirectWriteRunLayout::GlyphRuns() const noexcept { return impl->drawRuns; }
@@ -822,12 +1067,50 @@ float DirectWriteRunLayout::TextPosition(UINT32 position, bool trailing) const n
 	return ((impl->drawRuns[cluster.run].glyphs.bidiLevel & 1) != 0) == end ? cluster.left : cluster.right;
 }
 
-DWRITE_HIT_TEST_METRICS DirectWriteRunLayout::HitPoint(float x, bool &trailing) const noexcept {
-	const auto after = std::upper_bound(impl->visualClusters.begin(), impl->visualClusters.end(), x,
-		[&](float value, UINT32 index) { return value < impl->clusters[index].left; });
-	const auto index = after == impl->visualClusters.begin() ? impl->visualClusters.front() : *std::prev(after);
-	const auto &cluster = impl->clusters[index];
-	trailing = (x >= cluster.left + cluster.width / 2) != ((impl->drawRuns[cluster.run].glyphs.bidiLevel & 1) != 0);
+DWRITE_HIT_TEST_METRICS DirectWriteRunLayout::HitPoint(float x, bool &trailing, bool charPosition) const noexcept {
+	// DirectWrite picks a run first. At a distant origin, adding each advance
+	// to the absolute edge can round differently from adding a local prefix.
+	const auto &order = impl->visualRuns;
+	const auto after = std::upper_bound(order.begin(), order.end(), x,
+		[&](float value, UINT32 index) { return value < impl->drawRuns[index].left; });
+	const auto &run = impl->drawRuns[after == order.begin() ? order.front() : *std::prev(after)];
+	const bool rtl = (run.glyphs.bidiLevel & 1) != 0;
+	// Only this bounded run needs a glyph-order walk. Keep all glyphs in
+	// each cluster together, including marks, ligatures and emoji sequences.
+	const auto *first = &impl->At(run.text.textPosition);
+	const auto glyph = [&](UINT16 index) noexcept {
+		return run.text.clusterMap[first[index].start - run.text.textPosition];
+	};
+	std::array<UINT16, maximumAsciiTailUnits> indices;
+	UINT32 count = 0;
+	bool ordered = true;
+	for (UINT32 i = 0; i < run.text.stringLength; ++count) {
+		const auto index = static_cast<UINT16>(count);
+		indices[count] = index;
+		if (index && glyph(index) < glyph(index - 1)) ordered = false;
+		i += first[count].length;
+	}
+	if (!ordered) std::sort(indices.begin(), indices.begin() + count,
+		[&](UINT16 a, UINT16 b) { return glyph(a) < glyph(b); });
+	// Character queries always follow the drawn cluster. For insertion,
+	// preserve native affinity unless the run loses precision or an edge
+	// drifts by half a glyph. At 2^18 the float spacing reaches 1/32 DIP.
+	float edge = run.originX;
+	UINT32 native = count - 1, visual = count - 1;
+	bool usePainted = charPosition || run.left + run.width >= 0x1p18f;
+	for (UINT32 i = 0; i + 1 < count; ++i) {
+		const auto &current = first[indices[i]];
+		edge += rtl ? -current.width : current.width;
+		const float painted = rtl ? current.left : current.right;
+		const float tolerance = std::min(current.width, first[indices[i + 1]].width) / 2;
+		if (std::abs(edge - painted) >= tolerance) usePainted = true;
+		if (native == count - 1 && (rtl ? x >= edge : x < edge)) native = i;
+		if (visual == count - 1 && (rtl ? x >= painted : x < painted)) visual = i;
+	}
+	// The insertion midpoint uses local geometry, not the rounded hit edge.
+	const auto &cluster = first[indices[usePainted ? visual : native]];
+	const float left = rtl ? cluster.right - cluster.width : cluster.left;
+	trailing = (x >= left + cluster.width / 2) != rtl;
 	return impl->Metrics(cluster);
 }
 

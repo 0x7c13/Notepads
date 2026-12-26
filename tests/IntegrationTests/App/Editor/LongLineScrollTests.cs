@@ -35,12 +35,23 @@ internal static partial class LongLineScrollPerformanceTests
         try
         {
             log.AppendLine("Long-line correctness uses generated data only; no external input or performance threshold is required.");
+            await CheckResizedPreviewAsync(log, prefix, new string('x', 144 * 1024), false, 260, 900);
+            // Three combining marks per base letter keep the 768-byte
+            // lookahead too narrow for 900 pixels but wide enough for 420.
+            var marked = string.Concat(Enumerable.Repeat("x\u0301\u0301\u0301", 2400));
+            await CheckResizedPreviewAsync(log, prefix, marked, true, 260, 900, 420);
+            await CheckResizedPreviewAsync(log, prefix, marked, true, 900, 420);
+            await CheckRestoredPrefixEligibilityAsync(log, prefix);
             await CheckVisibleCaretReflowAsync(log);
             await CheckPreviewCaretReflowAsync(log);
             await CheckReplacementPanAsync(log);
             await CheckLargeAutomationValueAsync(log);
             await CheckLongUtf8HitTestingAsync(log);
             await CheckLongSegmentCollisionsAsync(log);
+            await CheckShortRowWidthsAsync(log);
+            // Even em sizes are exactly representable at 200% scaling.
+            await CheckDistantBoxEditAsync(log, 640, 20, 320, 127, "AAAאAAAא", "AאAAAAAא");
+            await CheckDistantBoxEditAsync(log, 11000, 18, 12, 40, "AAאAAא", "AאAAAא");
             await CheckImplicitRestoreRepairsAsync(log, prefix);
             await CheckImplicitCaretZeroRtlRestoreAsync(log, prefix);
             await CheckBackgroundParagraphAsync(log, prefix);
@@ -64,6 +75,13 @@ internal static partial class LongLineScrollPerformanceTests
             await CheckAnnotationOnlyFailureAsync(log, prefix);
             await CheckConcurrentPaintPhasesAsync(log, prefix);
             await CheckTailEligibilityGuardsAsync(log, prefix);
+            await CheckLoadedPreviewAsync(log, prefix);
+            await CheckPaintPreviewFailureAsync(prefix);
+            await CheckParallelPreviewEditAsync(prefix);
+            await CheckLoadedTabStopsAsync();
+            await CheckInitialIndexedPaintAsync();
+            await CheckPreviewSelectionEdgeAsync(log, prefix);
+            await CheckTruncatedGraphemeSelectionAsync(log, prefix);
             await CheckSnapshotCopyCancellationAsync(log);
             await CheckCrLfHalfDeletionAsync(log, prefix);
             await CheckBackgroundInvalidationAsync(log, prefix);
@@ -73,6 +91,624 @@ internal static partial class LongLineScrollPerformanceTests
             NativeMethods.PauseWorkers(0);
             Window.Current.Content = previous;
         }
+    }
+
+    // Block full-row snapshot copies on this editor only. A slow first
+    // paint must not let background validation mask a missing UI preview.
+    private const uint FreezeSnapshot = uint.MaxValue;
+
+    private static async Task CheckResizedPreviewAsync(StringBuilder log, string prefix, string row, bool exceedsAt900, params int[] widths)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = widths[0], Height = 240, FontSize = 11, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var rows = prefix.Replace('\n', '\r');
+        await core.LoadTextAsync(rows + row + "\r" + rows);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            for (var i = 0; i < widths.Length; ++i)
+            {
+                var width = widths[i];
+                var timing = new PaintTiming();
+                await AfterPaintAsync(editor, () =>
+                {
+                    if (i == 0) view.SetVerticalViewport(64, 0);
+                    else core.Width = width;
+                }, timing: timing, acceptsPaint: () => editor.FirstVisibleLine == 64 && Math.Abs(view.ActualWidth - width) < 40);
+                var state = NativeMethods.LeadingPaintState(editor.DirectPointer, 64);
+                var painted = NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 64) >= (ulong)timing.BeforeActionQpc;
+                log.AppendLine($"Viewport width={width}: state={state}, painted={painted}, top={editor.FirstVisibleLine}.");
+                if (width == 900 && exceedsAt900)
+                    Check(state == 7 || (i == 0 && state == 5), "The wide viewport must exceed the bounded preview.");
+                else
+                    Check(editor.XOffset == 0 && state == 3 && painted,
+                        "A resized viewport within preview range must show a verified prefix.");
+            }
+        }
+        finally { NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0); Window.Current.Content = null; }
+        await WaitForWorkersAsync();
+    }
+
+    private static string MakeNumericPreviewRow() =>
+        "[" + string.Join(",", Enumerable.Range(12010, 500)
+            .Select(i => $"{{\"counter\":{i},\"x\":\"汉abcdefghijklm\"}}")) + "]";
+
+    private static async Task CheckRestoredPrefixEligibilityAsync(StringBuilder log, string prefix)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        // The fullwidth comma is outside the loader's plain-text index.
+        var row = "工具，😀 " + new string('x', 16 * 1024);
+        var rows = prefix.Replace('\n', '\r');
+        // Repeated numeric fields produce more than 16 segments in 768 bytes,
+        // but the first few segments are enough for this viewport.
+        var numeric = MakeNumericPreviewRow();
+        var limit = row + new string('x', 128 * 1024 - Encoding.UTF8.GetByteCount(row));
+        // Each restore must start with a cold row, including the control
+        // with identical visible bytes and a distant RTL tail.
+        var cases = new[] { row, numeric, limit, limit + "x", row + "א" };
+        var stride = rows.Count(ch => ch == '\r') + 1;
+        var indexed = new string('x', 96 * 1024);
+        await core.LoadTextAsync(rows + string.Join("\r" + rows, cases) + "\r" + rows + indexed + "\r" + rows);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            async Task RestoreAsync(int top, bool expectPreview)
+            {
+                Check(NativeMethods.LeadingPaintState(editor.DirectPointer, top) == 0 &&
+                    NativeMethods.LastCorrectLinePaint(editor.DirectPointer, top) == 0,
+                    $"Row {top} must be cold before restore.");
+                var timing = new PaintTiming();
+                await AfterPaintAsync(editor, () => view.RestoreViewport(0, top, 0, 0, false),
+                    timing: timing, acceptsPaint: () => editor.FirstVisibleLine == top);
+                var state = NativeMethods.LeadingPaintState(editor.DirectPointer, top);
+                var painted = NativeMethods.LastCorrectLinePaint(editor.DirectPointer, top) >= (ulong)timing.BeforeActionQpc;
+                log.AppendLine($"Restored row {top}: state={state}, painted={painted}, x={editor.XOffset}.");
+                Check(editor.XOffset == 0 && (expectPreview ? state == 3 && painted : state == 5 && !painted),
+                    $"Unexpected first paint for restored row {top}, expected preview={expectPreview}.");
+            }
+            for (var i = 0; i < cases.Length; i++)
+            {
+                var top = (i + 1) * stride - 1;
+                await RestoreAsync(top, i < 3);
+                if (cases[i] == limit)
+                {
+                    await CheckPrefixSelectionAsync(log, editor, top, 4096);
+                    await CheckPrefixSelectionAsync(log, editor, top, 64);
+                }
+            }
+            var rtlLine = cases.Length * stride - 1;
+            await AfterPaintAsync(editor, () => NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0),
+                TimeSpan.FromSeconds(15), acceptsPaint: () =>
+                    NativeMethods.LastCorrectLinePaint(editor.DirectPointer, rtlLine) != 0);
+            await WaitForLayoutQuiescenceAsync(editor);
+            Check(NativeMethods.CompareGeometry(editor.DirectPointer, rtlLine) == 0, "Restored RTL row has incorrect geometry.");
+            // A representation disables the loader's proof, even when its
+            // key is absent from this row. Cold selected rows must wait.
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            editor.SetRepresentation("Z", "[letter]");
+            editor.SetSelection(0, editor.Length - 1);
+            await RestoreAsync(rtlLine + stride, false);
+            Check(editor.Anchor == editor.Length - 1, "Restore lost the active selection.");
+        }
+        finally
+        {
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0);
+            Window.Current.Content = null;
+        }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckPreviewSelectionEdgeAsync(StringBuilder log, string prefix)
+    {
+        using var core = new TextEditorCore
+        {
+            Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new Windows.UI.Xaml.Media.FontFamily("Segoe UI"), FontSize = 20
+        };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        // The first 100-byte lookahead leaves V for the next paint run.
+        // Shaping the selection across that boundary would kern the pair.
+        var row = new string('i', 98) + "AV" + new string('x', 16 * 1024);
+        await core.LoadTextAsync((prefix + row + "\n" + prefix).Replace('\n', '\r'));
+        var end = editor.PositionFromLine(64) + 100;
+        editor.SetSelection(0, end);
+        view.RestoreViewport(0, 0, 0, 0, false);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            await AfterPaintAsync(editor, () => view.SetVerticalViewport(64, 0),
+                acceptsPaint: () => editor.FirstVisibleLine == 64);
+            var preview = NativeMethods.LastSelectionRight(editor.DirectPointer, 64);
+            Check(preview > 0 && NativeMethods.LeadingPaintState(editor.DirectPointer, 64) == 3,
+                "Expected a selected indexed preview before exact measurement.");
+            // Reverse the same selection so the caret forces exact geometry.
+            await AfterPaintAsync(editor, () => editor.SetSelection(end, 0),
+                acceptsPaint: () => NativeMethods.LeadingPaintState(editor.DirectPointer, 64) == 0);
+            var exact = NativeMethods.LastSelectionRight(editor.DirectPointer, 64);
+            log.AppendLine(FormattableString.Invariant($"Selection right edge at AV boundary: preview={preview:F4}, exact={exact:F4}."));
+            Check(exact > 0 && Math.Abs(exact - preview) < 0.01,
+                $"Selection changed at a preview run boundary: preview={preview}, exact={exact}.");
+        }
+        finally
+        {
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0);
+            Window.Current.Content = null;
+        }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckTruncatedGraphemeSelectionAsync(StringBuilder log, string prefix)
+    {
+        using var core = new TextEditorCore
+        {
+            Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new Windows.UI.Xaml.Media.FontFamily("Segoe UI"), FontSize = 20
+        };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var cluster = string.Concat(Enumerable.Repeat("😀\u200d", 200)) + "😀";
+        var row = new string('i', 98) + "AV" + cluster + new string('x', 16 * 1024);
+        await core.LoadTextAsync((prefix + row + "\n" + prefix).Replace('\n', '\r'));
+        // The anchor is past the 768-byte preview, but inside a grapheme
+        // starting at byte 100. Full foreground paint isolates it after AV.
+        var anchor = editor.PositionFromLine(64) + 100 + 130 * 7 + 4;
+        editor.SetElementColour(Element.SelectionText, unchecked((int)0xffffffff));
+        editor.SetElementColour(Element.SelectionInactiveText, unchecked((int)0xffffffff));
+        editor.SetSelection(0, anchor);
+        view.RestoreViewport(0, 0, 0, 0, false);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            await AfterPaintAsync(editor, () => view.SetVerticalViewport(64, 0),
+                acceptsPaint: () => editor.FirstVisibleLine == 64);
+            var state = NativeMethods.LeadingPaintState(editor.DirectPointer, 64);
+            Check((state & 4) != 0 && NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 64) == 0,
+                $"A truncated selection grapheme cannot certify foreground segments. State={state}.");
+            await AfterPaintAsync(editor, () => NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0),
+                acceptsPaint: () => NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 64) != 0);
+            Check(editor.Anchor == anchor && editor.CurrentPos == 0,
+                "Completing the selected row must preserve both selection endpoints.");
+            log.AppendLine("PASS: deferred a truncated selection grapheme until its foreground boundaries were available.");
+        }
+        finally
+        {
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0);
+            Window.Current.Content = null;
+        }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckInitialIndexedPaintAsync()
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var row = "中文 😀 " + new string('x', 144 * 1024);
+        await core.LoadTextAsync(string.Join('\r', Enumerable.Repeat(row, 8)));
+        // Restoring the detached view measures visible widths before PaintText.
+        NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+        try
+        {
+            var timing = new PaintTiming();
+            ulong progress = 0;
+            var preview = false;
+            await AfterPaintAsync(editor, () => Window.Current.Content = core, timing: timing, acceptsPaint: () =>
+            {
+                if (timing.PaintedQpc == 0)
+                {
+                    progress = NativeMethods.SnapshotCopyProgress(editor.DirectPointer, 0);
+                    preview = (NativeMethods.LeadingPaintState(editor.DirectPointer, 0) & 2) != 0 &&
+                        NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 0) >= (ulong)timing.BeforeActionQpc;
+                }
+                return true;
+            });
+            Check(preview && (uint)progress == 0 && (progress >> 32) > 0 && editor.CurrentPos == 0 && editor.XOffset == 0,
+                $"Initial width measurement blocked the first indexed preview at caret zero. Copied {(uint)progress}/{progress >> 32} bytes.");
+        }
+        finally
+        {
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0);
+            Window.Current.Content = null;
+        }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckLoadedTabStopsAsync()
+    {
+        using var core = new TextEditorCore { Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        var row = "0\t" + string.Concat(Enumerable.Repeat("1234567\tmessage\t", 2048)) + "end";
+        await core.LoadTextAsync(row);
+        editor.CaretPeriod = 0;
+        try
+        {
+            var trace = EditorUiTrace.Start();
+            try
+            {
+                var timing = new PaintTiming();
+                await AfterPaintAsync(editor, () => Window.Current.Content = core, timing: timing);
+                var result = trace.Drain();
+                Check(result.Dropped == 0 && !HasPhase(result, 33) &&
+                    NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 0) >= (ulong)timing.BeforeActionQpc,
+                    "A medium TSV row must paint text without waiting for a worker to reject its tabs.");
+            }
+            finally { trace.Stop(); }
+            await EnsureWindowVisibleAsync(view);
+            await WaitForLayoutQuiescenceAsync(editor);
+            foreach (var tab in new[] { 1, 9, row.Length - 4 })
+            {
+                editor.SetSel(tab, tab + 1);
+                editor.ScrollCaret();
+                var left = editor.PointXFromPosition(tab);
+                var right = editor.PointXFromPosition(tab + 1);
+                var y = editor.PointYFromPosition(tab) + editor.TextHeight(0) / 2;
+                Check(right > left && core.GetSelectedText() == "\t", $"Tab {tab} has invalid geometry or selection.");
+                Check(editor.PositionFromPointClose(left + (right - left) / 4, y) == tab &&
+                    editor.PositionFromPointClose(right - (right - left) / 4, y) == tab + 1,
+                    $"Hit testing both sides of tab {tab} must match its measured advance.");
+            }
+            editor.ReplaceSel(" ");
+            editor.Undo();
+            Check(core.GetText() == row, "Tab replacement undo changed the row.");
+        }
+        finally { Window.Current.Content = null; }
+    }
+
+    private static async Task CheckPrefixSelectionAsync(StringBuilder log, Editor editor, int line, int offset)
+    {
+        // A selection ending inside or beyond the visible prefix must not
+        // blank a previously painted row.
+        var anchor = editor.PositionFromLine(line) + offset;
+        var timing = new PaintTiming();
+        await AfterPaintAsync(editor, () => editor.SetSelection(0, anchor), timing: timing);
+        var state = NativeMethods.LeadingPaintState(editor.DirectPointer, line);
+        var painted = NativeMethods.LastCorrectLinePaint(editor.DirectPointer, line) >= (ulong)timing.BeforeActionQpc;
+        log.AppendLine($"Selection row {line} offset={offset}: state={state}, painted={painted}, anchor={editor.Anchor}, caret={editor.CurrentPos}.");
+        Check(editor.CurrentPos == 0 && editor.Anchor == anchor && editor.FirstVisibleLine == line &&
+            editor.XOffset == 0 && (state == 3 || state == 0) && painted,
+            $"Selection must preserve visible text. State={state}, painted={painted}, x={editor.XOffset}, top={editor.FirstVisibleLine}.");
+        editor.SetSelection(0, 0);
+    }
+
+    private static async Task CheckLoadedPreviewAsync(StringBuilder log, string prefix)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var head = new string('x', 144 * 1024);
+        var safe = "中文 😀 " + head + "Z";
+        var numeric = MakeNumericPreviewRow() + head + "Z";
+        var text = prefix.Replace('\n', '\r') + string.Join('\r', safe, head + "\u202e", head + "א", head + "\t", head + "\u0001", numeric, prefix.Replace('\n', '\r'));
+        await core.LoadTextAsync(text);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            bool Preview(int line) => (NativeMethods.LeadingPaintState(editor.DirectPointer, line) & 2) != 0;
+            var show = new PaintTiming();
+            async Task ShowAsync(int top) => await AfterPaintAsync(editor, () => view.SetVerticalViewport(top, 0),
+                timing: show, acceptsPaint: () => editor.FirstVisibleLine == top);
+            bool PaintedPreview(int line) => NativeMethods.LeadingPaintState(editor.DirectPointer, line) == 3 &&
+                NativeMethods.LastCorrectLinePaint(editor.DirectPointer, line) >= (ulong)show.BeforeActionQpc;
+            void CheckNoPreview(int line)
+            {
+                var leading = NativeMethods.LeadingPaintState(editor.DirectPointer, line);
+                var painted = NativeMethods.LastCorrectLinePaint(editor.DirectPointer, line) >= (ulong)show.BeforeActionQpc;
+                Check((leading == 5 && !painted) || (leading == 0 && painted),
+                    $"Row {line} must defer or paint exact text, state={leading}, painted={painted}.");
+            }
+            // This row has never had a left-edge preview. A paint while
+            // panned away must not consume its first measurement attempt.
+            await AfterPaintAsync(editor, () =>
+            {
+                editor.ScrollWidth = 2_000_000;
+                editor.XOffset = 200_000;
+            });
+            await ShowAsync(69);
+            Check(editor.XOffset > 0 && NativeMethods.LeadingPaintState(editor.DirectPointer, 69) == 5,
+                "The numeric row must first appear at a distant offset without any prefix.");
+            await AfterPaintAsync(editor, () => editor.XOffset = 0, timing: show);
+            log.AppendLine($"Cold pan return: state={NativeMethods.LeadingPaintState(editor.DirectPointer, 69)}, paintedPreview={PaintedPreview(69)}.");
+            Check(editor.FirstVisibleLine == 69 && editor.XOffset == 0 && PaintedPreview(69),
+                "Returning to the left of a cold row must paint a verified prefix.");
+            await CheckPrefixSelectionAsync(log, editor, 69, 4096);
+            Check(Preview(69), "A distant numeric selection must not force full layout.");
+            await CheckPrefixSelectionAsync(log, editor, 69, 32);
+            Check(Preview(69), "A visible numeric selection must not force full layout.");
+            await ShowAsync(0);
+            await ShowAsync(64);
+            Check(PaintedPreview(64), "An indexed long row should paint immediately.");
+            // Repaint the same short prefix with both carets outside the viewport.
+            // A pending preview can still exist even when the paint was deferred.
+            var repaint = new PaintTiming();
+            await AfterPaintAsync(editor, () =>
+            {
+                editor.AddSelection(1, 1);
+                editor.ScrollWidth = 2_000_000;
+            }, timing: repaint);
+            var state = NativeMethods.LeadingPaintState(editor.DirectPointer, 64);
+            Check(editor.Selections == 2 && editor.FirstVisibleLine == 64 && state == 3 &&
+                NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 64) >= (ulong)repaint.BeforeActionQpc,
+                $"Offscreen carets must preserve the visible prefix. State={state}, selections={editor.Selections}, top={editor.FirstVisibleLine}.");
+            // A deep pan temporarily uncovers the prefix. Returning to the
+            // left restores it, so the next selection can need a longer tail.
+            await AfterPaintAsync(editor, () => editor.XOffset = 200_000);
+            Check(editor.XOffset > 0 && NativeMethods.LeadingPaintState(editor.DirectPointer, 64) == 7,
+                "The frozen snapshot must leave the distant viewport uncovered.");
+            await AfterPaintAsync(editor, () => editor.XOffset = 0);
+            Check(editor.XOffset == 0 && NativeMethods.LeadingPaintState(editor.DirectPointer, 64) == 3,
+                "Returning from a pan must repaint the original prefix.");
+            await CheckPrefixSelectionAsync(log, editor, 64, 4096);
+            Check(Preview(64), "A distant selection on an indexed row must not force full layout.");
+            await CheckPrefixSelectionAsync(log, editor, 64, 64);
+            Check(Preview(64), "A visible selection after a pan must not force full layout.");
+            // Give each unsafe tail the first row's full preview budget.
+            for (var line = 65; line <= 68; line++)
+            {
+                await ShowAsync(0);
+                await ShowAsync(line);
+                CheckNoPreview(line);
+            }
+            await ShowAsync(0);
+            await ShowAsync(64);
+            Check(Preview(64), "Revisiting an indexed row lost its prefix.");
+            var pos = editor.PositionFromLine(64) + Encoding.UTF8.GetByteCount("中文 😀 ") + 4;
+            var x = editor.PointXFromPosition(pos);
+            var y = editor.PointYFromPosition(pos) + editor.TextHeight(64) / 2;
+            Check(editor.PositionFromPointClose(x, y) == pos, "Hit testing a pending row lost the UTF-8 offset.");
+            // Leave the first 768 bytes contiguous. Otherwise the edit gap alone
+            // would suppress a preview even if the eligibility index went stale.
+            var tail = editor.PositionFromLine(65) - 4;
+            editor.SetSel(tail, tail + 2);
+            editor.ReplaceSel("א");
+            var changed = text.Replace(safe, safe[..^3] + "אZ");
+            Check(core.GetText() == changed, "Selection replacement during scroll lost text.");
+            editor.Undo();
+            Check(core.GetText() == text, "Undo did not restore the original long rows.");
+            editor.Redo();
+            Check(core.GetText() == changed, "Redo did not restore the RTL edit.");
+            editor.SetSelection(0, 0);
+            // Selecting the far end scrolls horizontally. The indexed prefix
+            // path being tested is only eligible at the left edge.
+            editor.XOffset = 0;
+            await ShowAsync(0);
+            await ShowAsync(64);
+            Check(editor.XOffset == 0 && !Preview(64), $"RTL edit preview={Preview(64)}, x={editor.XOffset}.");
+            await ShowAsync(0);
+            // Discard any exact layout retained by hit testing or editing.
+            // A new layout must independently reject the stale prefix proof.
+            editor.LayoutCache = LineCache.None;
+            editor.LayoutCache = LineCache.Page;
+            await ShowAsync(64);
+            Check(editor.XOffset == 0 && NativeMethods.LeadingPaintState(editor.DirectPointer, 64) == 5 &&
+                NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 64) < (ulong)show.BeforeActionQpc,
+                "A cold layout must reject the edited RTL tail while snapshots are frozen.");
+            await ShowAsync(0);
+            await ShowAsync(69);
+            Check(editor.XOffset == 0 && Preview(69),
+                $"Unchanged row lost its preview. State={NativeMethods.LeadingPaintState(editor.DirectPointer, 69)}, x={editor.XOffset}.");
+            await ShowAsync(0);
+            editor.SetRepresentation("Z", "[letter]");
+            await ShowAsync(69);
+            CheckNoPreview(69);
+        }
+        finally { NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0); Window.Current.Content = null; }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckPaintPreviewFailureAsync(string prefix)
+    {
+        await WaitForWorkersAsync();
+        using var core = new TextEditorCore { Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var rows = prefix.Replace('\n', '\r');
+        await core.LoadTextAsync(rows + new string('x', 144 * 1024) + "\r" + rows);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            NativeMethods.FailBackgroundStages(editor.DirectPointer, 8);
+            var timing = new PaintTiming();
+            await AfterPaintAsync(editor, () => view.SetVerticalViewport(64, 0), timing: timing,
+                acceptsPaint: () => editor.FirstVisibleLine == 64);
+            Check(NativeMethods.LeadingPaintState(editor.DirectPointer, 64) == 5 &&
+                NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 65) >= (ulong)timing.BeforeActionQpc,
+                "A failed preview must defer only its own row and finish painting the rest of the viewport.");
+            // The timer may stop as soon as the repair is scheduled, before
+            // the surface delivers its next paint callback.
+            await AfterPaintAsync(editor, () => NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0),
+                TimeSpan.FromSeconds(15), acceptsPaint: () =>
+                    NativeMethods.LastCorrectLinePaint(editor.DirectPointer, 64) >= (ulong)timing.BeforeActionQpc);
+            await WaitForLayoutQuiescenceAsync(editor);
+            Check(NativeMethods.CompareGeometry(editor.DirectPointer, 64) == 0,
+                "A failed paint preview must recover without another scroll.");
+        }
+        finally
+        {
+            NativeMethods.FailBackgroundStages(editor.DirectPointer, 0);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0);
+            Window.Current.Content = null;
+        }
+        await WaitForWorkersAsync();
+    }
+
+    private static async Task CheckShortRowWidthsAsync(StringBuilder log)
+    {
+        using var core = new TextEditorCore
+        {
+            Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new Windows.UI.Xaml.Media.FontFamily("Segoe UI"), FontSize = 16
+        };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        // On MSVC these 64-byte replacements collide in the 128-slot cache.
+        // Keep both ends and the UTF-8 byte length of each row identical.
+        const string prefix = "工具";
+        var narrow = prefix + new string('i', 143);
+        var wide = prefix + new string('W', 64) + new string('i', 79);
+        // Consecutive copies exercise reuse before the other key evicts it.
+        var text = string.Join('\r', Enumerable.Range(0, 96).Select(i => i % 4 < 2 ? narrow : wide));
+        await core.LoadTextAsync(text);
+        long CheckWidth(int line)
+        {
+            var start = editor.PositionFromLine(line);
+            var end = editor.PositionFromLine(line + 1) - 1;
+            var width = (long)editor.PointXFromPosition(end) - editor.PointXFromPosition(start);
+            Check(NativeMethods.ReferenceLineWidth(editor.DirectPointer, line, out var reference) == 0 &&
+                Math.Abs(width - reference) <= 2, $"Cached row {line} disagrees with independent measurement.");
+            return width;
+        }
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            var before = CheckWidth(0);
+            var changed = CheckWidth(2);
+            Check(changed > before, "The proportional font must distinguish i and W.");
+            foreach (var top in new[] { 64, 0 })
+            {
+                await AfterPaintAsync(editor, () => view.SetVerticalViewport(top, 0),
+                    acceptsPaint: () => editor.FirstVisibleLine == top);
+                Check(CheckWidth(top) == before && CheckWidth(top + 1) == before &&
+                    CheckWidth(top + 2) == changed && CheckWidth(top + 3) == changed,
+                    "Revisiting repeated rows changed their widths.");
+            }
+            var at = Encoding.UTF8.GetByteCount(prefix);
+            editor.SetSel(at, at + 64);
+            await AfterPaintAsync(editor, () => editor.ReplaceSel(new string('W', 64)));
+            Check(CheckWidth(0) == changed, "Same-length replacement retained stale advances.");
+            await AfterPaintAsync(editor, () => editor.Undo());
+            Check(CheckWidth(0) == before && core.GetText() == text, "Undo lost the original row or width.");
+            await AfterPaintAsync(editor, () => editor.Redo());
+            Check(CheckWidth(0) == changed, "Redo did not restore the wide row.");
+            await AfterPaintAsync(editor, () => core.FontSize = 22);
+            Check(CheckWidth(0) > changed, "Zoom retained the previous font's advances.");
+            log.AppendLine("PASS: short UTF-8 row width collisions, revisits, replacement, undo, redo and zoom.");
+        }
+        finally { Window.Current.Content = null; }
+    }
+
+    private static async Task CheckDistantBoxEditAsync(StringBuilder log, int records, int em, int groups, int tail,
+        string outerGroup, string middleGroup)
+    {
+        using var core = new TextEditorCore
+        {
+            Width = 900, Height = 240, TextWrapping = TextWrapping.NoWrap, RightToLeftReadingOrder = false,
+            FontFamily = new Windows.UI.Xaml.Media.FontFamily("Consolas")
+        };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var prefix = string.Concat(Enumerable.Range(0, records).Select(i => $"src/file-{i} (foo) العربية שלום "));
+        var suffix = "العربية" + new string('A', tail - 3) + "XYZ";
+        // Regroup identical glyphs to offset the edges without relying on a
+        // specific fallback font, on either side of the 2^18 insertion threshold.
+        var outer = prefix + string.Concat(Enumerable.Repeat(outerGroup, groups)) + suffix;
+        var middle = prefix + string.Concat(Enumerable.Repeat(middleGroup, groups)) + suffix;
+        var text = string.Join('\r', outer, middle, outer);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            // Match the DirectWrite fixture's em at the current display DPI.
+            var dpi = (uint)Windows.Graphics.Display.DisplayInformation.GetForCurrentView().LogicalDpi;
+            editor.Zoom = 0;
+            editor.StyleSetSizeFractional(0, (int)Math.Round(em * 7200.0 / dpi));
+            core.SetText(text);
+            editor.EmptyUndoBuffer();
+            var first = editor.GetLineEndPosition(0);
+            var second = editor.GetLineEndPosition(1);
+            var third = editor.GetLineEndPosition(2);
+            editor.RectangularSelectionAnchor = first - 2;
+            editor.RectangularSelectionCaret = third;
+            var ranges = Enumerable.Range(0, checked((int)editor.Selections))
+                .Select(i => (Start: editor.GetSelectionNStart(i), End: editor.GetSelectionNEnd(i)))
+                .OrderBy(range => range.Start).ToArray();
+            Check(ranges.SequenceEqual(new[] { (first - 2, first), (second - 2, second), (third - 2, third) }),
+                $"Expected YZ on all three rows at em={em}. Actual UTF-8 ranges {string.Join(", ", ranges)}.");
+            core.TypeText("!");
+            var expected = text.Replace("XYZ", "X!");
+            Check(core.GetText() == expected, "Distant box replacement changed text outside the selected glyphs.");
+            core.Undo();
+            Check(!core.CanUndo && core.GetText() == text, "One undo must restore all three distant edits.");
+            core.Redo();
+            Check(core.GetText() == expected, "Redo must replace the same distant characters.");
+            log.AppendLine($"PASS: distant mixed-direction box selection, replacement, undo and redo at em={em}.");
+        }
+        finally { Window.Current.Content = null; }
+    }
+
+    private static async Task CheckParallelPreviewEditAsync(string prefix)
+    {
+        using var core = new TextEditorCore { Width = 900, Height = 480, TextWrapping = TextWrapping.NoWrap };
+        var view = (EditorBaseControl)((Grid)core.Content).Children[0];
+        var editor = view.Editor;
+        editor.CaretPeriod = 0;
+        var tail = new string('x', 48 * 1024);
+        var text = prefix.Replace('\n', '\r') + string.Join('\r', Enumerable.Range(0, 64)
+            .Select(i => $"row{i:D2} 中文 😀 {tail}"));
+        await core.LoadTextAsync(text);
+        try
+        {
+            await AfterPaintAsync(editor, () => Window.Current.Content = core);
+            await EnsureWindowVisibleAsync(view);
+            NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, FreezeSnapshot);
+            try
+            {
+                // A tiled repaint can report the new top before it reaches the edited row.
+                await AfterPaintAsync(editor, () => view.SetVerticalViewport(64, 0),
+                    acceptsPaint: () => editor.FirstVisibleLine == 64 &&
+                        (NativeMethods.LeadingPaintState(editor.DirectPointer, 74) & 1) != 0);
+                Check((NativeMethods.LeadingPaintState(editor.DirectPointer, 74) & 1) != 0,
+                    "The row must still have pending layout work before editing.");
+                var start = editor.PositionFromLine(74) + Encoding.UTF8.GetByteCount("row10 中文 ");
+                editor.SetSel(start, start + 4);
+                Check(core.GetSelectedText() == "😀", "Wrong selection on a newly exposed UTF-8 row.");
+                editor.ReplaceSel("שלום");
+            }
+            finally { NativeMethods.SnapshotCopyChunkLimit(editor.DirectPointer, 0); }
+            var changed = text.Replace("row10 中文 😀", "row10 中文 שלום");
+            Check(core.GetText() == changed, "An edit on the lower part of the viewport changed another row.");
+            editor.Undo();
+            Check(core.GetText() == text, "Undo lost the original emoji.");
+            editor.Redo();
+            Check(core.GetText() == changed, "Redo lost the bidirectional replacement.");
+            await WaitForLayoutQuiescenceAsync(editor);
+            Check(NativeMethods.CompareGeometry(editor.DirectPointer, 74) == 0,
+                "The edited row must match a fresh bidirectional layout after redo.");
+            Check(NativeMethods.CompareGeometry(editor.DirectPointer, 75) == 0,
+                "The adjacent row changed geometry after a preview edit.");
+        }
+        finally { Window.Current.Content = null; }
+        await WaitForWorkersAsync();
     }
 
     private static async Task CheckPreviewCaretReflowAsync(StringBuilder log)
