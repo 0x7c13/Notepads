@@ -625,10 +625,16 @@ internal static partial class EditorSuite
             core.DisplayLineNumbers = false;
             Check(horizontalBar.Margin.Left == 0, "horizontal scrollbar reaches left edge without line numbers");
             core.DisplayLineNumbers = true;
+            await EditorTestLayout.EnsureWindowVisibleAsync(nativeView);
+            var overflowWidth = native.ScrollWidth;
             core.SelectAll();
             core.TypeText("short");
-            await Task.Delay(200);
-            Check(horizontalBar.Visibility == Visibility.Collapsed, "deleting overflow hides horizontal scrollbar");
+            Check(core.GetText() == "short" && !core.HasSelection, "replacing the overflowing line committed the short text");
+            // Deletion retains the old width until the visible editor's width timer runs.
+            await NotepadsWorkspaceTests.WorkspaceTestUI.UntilAsync(
+                () => native.ScrollWidth < overflowWidth, "deleting overflow remeasures the tracked width", milliseconds: 200);
+            Check(horizontalBar.Maximum == 0 && horizontalBar.Visibility == Visibility.Collapsed,
+                $"deleting overflow hides horizontal scrollbar (width={native.ScrollWidth}, offset={native.XOffset}, viewport={horizontalBar.ViewportSize})");
             core.SetText(new string('x', 50));
             await Task.Delay(100);
             Check(horizontalBar.Visibility == Visibility.Collapsed, "zoom-reset fixture fits at default font size");
