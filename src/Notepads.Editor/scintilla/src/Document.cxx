@@ -568,17 +568,37 @@ void Document::SetSavePoint() {
 	NotifySavePoint(true);
 }
 
+namespace {
+struct ModificationScope {
+	int &depth;
+	explicit ModificationScope(int &depth_) noexcept : depth(depth_) { ++depth; }
+	~ModificationScope() noexcept { --depth; }
+};
+}
+
 void Document::TentativeUndo() {
 	if (cb.IsReadLeaseActive()) return;
 	if (!TentativeActive())
 		return;
 	CheckReadOnly();
 	if (enteredModification == 0) {
-		enteredModification++;
+		ModificationScope modifying(enteredModification);
 		if (!cb.IsReadOnly()) {
 			const bool startSavePoint = cb.IsSavePoint();
 			bool multiLine = false;
 			const int steps = cb.TentativeSteps();
+			// CoreText has already retired the composition. If rollback
+			// fails, keep its edits undoable without blocking read leases.
+			struct EndTentative {
+				CellBuffer &buffer;
+				int initialSteps;
+				~EndTentative() noexcept {
+					// Even a partial rollback must discard the cancelled redo tail.
+					if (!initialSteps || buffer.TentativeSteps() < initialSteps) buffer.TentativeCommit();
+					else buffer.SetUndoTentative(-1);
+				}
+			} endTentative{cb, steps};
+			const auto storage = cb.ReserveReplay(false, steps);
 			//Platform::DebugPrintf("Steps=%d\n", steps);
 			for (int step = 0; step < steps; step++) {
 				const Sci::Line prevLinesTotal = LinesTotal();
@@ -594,7 +614,7 @@ void Document::TentativeUndo() {
 					NotifyModified(DocModification(
 									ModificationFlags::BeforeDelete | ModificationFlags::Undo, action));
 				}
-				cb.PerformUndoStep();
+				cb.PerformUndoStep(storage.ForStep(step));
 				if (action.at != ActionType::container) {
 					ModifiedAt(action.position);
 				}
@@ -623,10 +643,7 @@ void Document::TentativeUndo() {
 			const bool endSavePoint = cb.IsSavePoint();
 			if (startSavePoint != endSavePoint)
 				NotifySavePoint(endSavePoint);
-
-			cb.TentativeCommit();
 		}
-		enteredModification--;
 	}
 }
 
@@ -2084,11 +2101,7 @@ bool Document::DeleteChars(Sci::Position pos, Sci::Position len, std::string_vie
 	}
 	if (!joining && cb.IsCollectingUndo() && !cb.IsReadOnly())
 		cb.uh->ReserveReplacement(static_cast<size_t>(pos), static_cast<size_t>(len), replacement.size());
-	enteredModification++;
-	struct EndDeletion {
-		int &depth;
-		~EndDeletion() { --depth; }
-	} endDeletion{enteredModification};
+	ModificationScope modifying(enteredModification);
 	if (!cb.IsReadOnly()) {
 		if (cb.IsCollectingUndo() && cb.CanRedo()) {
 			// Abandoning some undo actions so truncate any later selections
@@ -2226,11 +2239,12 @@ Sci::Position Document::Undo() {
 	bool newPosAtInsertionEnd = false;
 	CheckReadOnly();
 	if ((enteredModification == 0) && (cb.IsCollectingUndo())) {
-		enteredModification++;
+		ModificationScope modifying(enteredModification);
 		if (!cb.IsReadOnly()) {
 			const bool startSavePoint = cb.IsSavePoint();
 			bool multiLine = false;
 			const int steps = cb.StartUndo();
+			const auto storage = cb.ReserveReplay(false, steps);
 			//Platform::DebugPrintf("Steps=%d\n", steps);
 			Range coalescedRemove;	// Default is empty at 0
 			for (int step = 0; step < steps; step++) {
@@ -2247,7 +2261,7 @@ Sci::Position Document::Undo() {
 					NotifyModified(DocModification(
 									ModificationFlags::BeforeDelete | ModificationFlags::Undo, action));
 				}
-				cb.PerformUndoStep();
+				cb.PerformUndoStep(storage.ForStep(step));
 				if (action.at != ActionType::container) {
 					if ((action.at == ActionType::insert) && (action.position >= LengthNoExcept()) && (action.position > 0))
 						ModifiedAt(NextPosition(action.position, -1));
@@ -2290,7 +2304,6 @@ Sci::Position Document::Undo() {
 			if (startSavePoint != endSavePoint)
 				NotifySavePoint(endSavePoint);
 		}
-		enteredModification--;
 	}
 	return newPos;
 }
@@ -2301,11 +2314,12 @@ Sci::Position Document::Redo() {
 	bool newPosAtInsertionEnd = false;
 	CheckReadOnly();
 	if ((enteredModification == 0) && (cb.IsCollectingUndo())) {
-		enteredModification++;
+		ModificationScope modifying(enteredModification);
 		if (!cb.IsReadOnly()) {
 			const bool startSavePoint = cb.IsSavePoint();
 			bool multiLine = false;
 			const int steps = cb.StartRedo();
+			const auto storage = cb.ReserveReplay(true, steps);
 			for (int step = 0; step < steps; step++) {
 				const Sci::Line prevLinesTotal = LinesTotal();
 				const Action action = cb.GetRedoStep();
@@ -2320,7 +2334,7 @@ Sci::Position Document::Redo() {
 					NotifyModified(DocModification(
 									ModificationFlags::BeforeDelete | ModificationFlags::Redo, action));
 				}
-				cb.PerformRedoStep();
+				cb.PerformRedoStep(storage.ForStep(step));
 				if (action.at != ActionType::container) {
 					ModifiedAt(action.position);
 					newPos = action.position;
@@ -2353,7 +2367,6 @@ Sci::Position Document::Redo() {
 			if (startSavePoint != endSavePoint)
 				NotifySavePoint(endSavePoint);
 		}
-		enteredModification--;
 	}
 	return newPos;
 }

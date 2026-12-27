@@ -213,6 +213,7 @@ public:
 	/// called that many times. Similarly for redo.
 	[[nodiscard]] bool CanUndo() const noexcept;
 	[[nodiscard]] int StartUndo() const noexcept;
+	[[nodiscard]] Action ReplayStep(bool redo, int step, ptrdiff_t &offset) const noexcept;
 	[[nodiscard]] Action GetUndoStep() const noexcept;
 	void CompletedUndoStep() noexcept;
 	[[nodiscard]] bool CanRedo() const noexcept;

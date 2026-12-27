@@ -893,19 +893,24 @@ int UndoHistory::StartUndo() const noexcept {
 	return currentAction - act;
 }
 
+// Inspect successive actions without moving the real history cursor. A relative
+// offset avoids rescanning the scrap stack for every step in a backwards group.
+Action UndoHistory::ReplayStep(bool redo, int step, ptrdiff_t &offset) const noexcept {
+	const int index = redo ? currentAction + step : PreviousAction() - step;
+	const auto type = actions.types[index];
+	const auto length = actions.Length(index);
+	const auto stored = type.joined ? 0 : length;
+	if (!redo) offset -= stored;
+	Action action{type.at, type.mayCoalesce, actions.Position(index), nullptr, length};
+	if (length)
+		action.data = type.joined ? JoinedText(index, replay) : scraps->CurrentText() + offset;
+	if (redo) offset += stored;
+	return action;
+}
+
 Action UndoHistory::GetUndoStep() const noexcept {
-	const int previousAction = PreviousAction();
-	Action acta {
-		actions.types[previousAction].at,
-		actions.types[previousAction].mayCoalesce,
-		actions.Position(previousAction),
-		nullptr,
-		actions.Length(previousAction)
-	};
-	if (acta.lenData) {
-		acta.data = actions.types[previousAction].joined ? JoinedText(previousAction, replay) : scraps->CurrentText() - acta.lenData;
-	}
-	return acta;
+	ptrdiff_t offset = 0;
+	return ReplayStep(false, 0, offset);
 }
 
 void UndoHistory::CompletedUndoStep() noexcept {
@@ -938,17 +943,8 @@ int UndoHistory::StartRedo() const noexcept {
 }
 
 Action UndoHistory::GetRedoStep() const noexcept {
-	Action acta{
-		actions.types[currentAction].at,
-		actions.types[currentAction].mayCoalesce,
-		actions.Position(currentAction),
-		nullptr,
-		actions.Length(currentAction)
-	};
-	if (acta.lenData) {
-		acta.data = actions.types[currentAction].joined ? JoinedText(currentAction, replay) : scraps->CurrentText();
-	}
-	return acta;
+	ptrdiff_t offset = 0;
+	return ReplayStep(true, 0, offset);
 }
 
 void UndoHistory::CompletedRedoStep() noexcept {

@@ -305,7 +305,8 @@ public:
 		starts.ReserveInsertion(extra);
 		if (startsUTF32.Active()) startsUTF32.starts.ReserveInsertion(extra);
 		if (startsUTF16.Active()) startsUTF16.starts.ReserveInsertion(extra);
-		if (perLine) perLine->ReserveLines(LineFromPosition(position) + 1, extra);
+		if (perLine && position != Sci::invalidPosition)
+			perLine->ReserveLines(LineFromPosition(position) + 1, extra);
 	}
 	void AllocateLines(Sci::Line lines) override {
 		if (lines > Lines()) {
@@ -1290,6 +1291,25 @@ CountWidths CountPreviewWidthsUTF8(std::string_view text, bool &plain) noexcept 
 InlineEdits::InlineEdits() = default;
 InlineEdits::~InlineEdits() = default;
 
+namespace {
+Sci::Line InsertionBreaks(const char *text, Sci::Position length, LineEndType endings) noexcept {
+	Sci::Line breaks = std::count(text, text + length, '\n');
+	if (!breaks) {
+		breaks = std::count(text, text + length, '\r');
+	} else {
+		// Complete CRLF pairs consume one row, even during bulk insertion.
+		for (Sci::Position i = 0; i + 1 < length; ++i)
+			breaks += text[i] == '\r' && text[i + 1] != '\n';
+		breaks += text[length - 1] == '\r';
+	}
+	if (endings == LineEndType::Unicode) {
+		// A multibyte line end may span either edge of the insertion.
+		breaks += 2 + std::count(text, text + length, '\xE2') + std::count(text, text + length, '\xC2');
+	}
+	return breaks;
+}
+}
+
 CellBuffer::ReplacementSize CellBuffer::ReserveInsertion(Sci::Position position, const char *text, Sci::Position length, Sci::Position removed) {
 #ifdef NOTEPADS_EDITOR_DIAGNOSTICS
 	CheckStyleAllocationForTesting(9);
@@ -1299,11 +1319,7 @@ CellBuffer::ReplacementSize CellBuffer::ReserveInsertion(Sci::Position position,
 	// Reserve both the byte and active character indexes before the first batch.
 	const auto end = position + removed;
 	Sci::Line extra = substance.ValueAt(position - 1) == '\r' && substance.ValueAt(end) == '\n';
-	extra += std::count(text, text + length, '\r') + std::count(text, text + length, '\n');
-	if (utf8LineEnds == LineEndType::Unicode) {
-		// A multibyte line end may span either edge of the insertion.
-		extra += 2 + std::count(text, text + length, '\xE2') + std::count(text, text + length, '\xC2');
-	}
+	extra += InsertionBreaks(text, length, utf8LineEnds);
 	if (extra) {
 		if (removed && removed == Length()) {
 			plv->AllocateLines(extra + 1);
@@ -1885,7 +1901,100 @@ Action CellBuffer::GetUndoStep() const noexcept {
 	return uh->GetUndoStep();
 }
 
-void CellBuffer::PerformUndoStep() {
+// Reserve before the first notification, even when a replacement starts with
+// a deletion. A whole-buffer deletion must retain room for the following steps.
+CellBuffer::ReplayStorage CellBuffer::ReserveReplay(bool redo, int steps) {
+	const auto inserting = redo ? ActionType::insert : ActionType::remove;
+	ReplayStorage storage;
+	auto bytes = Length();
+	auto breaks = Lines() - 1;
+	// Bytes outside the edited span still have their original values.
+	// Track where the last edit ruled out a CRLF split.
+	auto prefix = bytes, suffix = bytes;
+	Sci::Position plainStart = 0, plainEnd = -1;
+	bool resetMetadata = false;
+	ptrdiff_t offset = 0;
+	for (int step = 0; step < steps; ++step) {
+		const auto action = uh->ReplayStep(redo, step, offset);
+		if (action.at == ActionType::container || !action.lenData) continue;
+		const auto pos = action.position;
+		// Read the original neighbors before narrowing the untouched span.
+		// Multi-caret edits and replacements can run in either direction.
+		const auto mayBe = [&](Sci::Position at, char ch) {
+			if (at < prefix) return substance.ValueAt(at) == ch;
+			if (bytes - at <= suffix) return substance.ValueAt(Length() - (bytes - at)) == ch;
+			return true;
+		};
+		const auto maySplit = [&](Sci::Position end) {
+			return pos > 0 && end < bytes && mayBe(pos - 1, '\r') && mayBe(end, '\n');
+		};
+		if (action.at != inserting) {
+			// A single replacement can use the line index directly,
+			// without scanning the deleted text.
+			if (step == 0 && steps == 2 && action.lenData < bytes) {
+				auto lookahead = offset;
+				const auto next = uh->ReplayStep(redo, 1, lookahead);
+				if (next.at == inserting && next.position == pos && next.lenData) {
+					ReserveInsertion(pos, next.data, next.lenData, action.lenData);
+					return {};
+				}
+			}
+			const auto end = pos + action.lenData;
+			plainStart = pos;
+			plainEnd = maySplit(end) ? -1 : pos;
+			if (step + 1 < steps && breaks && action.lenData < bytes && utf8LineEnds == LineEndType::Default) {
+				// Reuse deleted rows, excluding any CRLF halves that may
+				// still have a line break on the other side of the deletion.
+				auto freed = InsertionBreaks(action.data, action.lenData, utf8LineEnds);
+				if (action.data[0] == '\n' && pos && mayBe(pos - 1, '\r')) --freed;
+				if (action.data[action.lenData - 1] == '\r' && end < bytes && mayBe(end, '\n')) --freed;
+				breaks -= freed;
+			}
+			prefix = std::min(prefix, pos);
+			bytes -= action.lenData;
+			suffix = std::min(suffix, bytes - pos);
+			breaks = std::min(breaks, bytes);
+			if (!bytes) {
+				// Only the final clear can release the group's peak capacity.
+				storage.lastClear = step;
+				storage.tail = {};
+				if (!storage.peak.lines) resetMetadata = true;
+			}
+			continue;
+		}
+		if (steps == 1) {
+			ReserveInsertion(pos, action.data, action.lenData);
+			return {};
+		}
+		const bool split = breaks && (pos < plainStart || pos > plainEnd) && maySplit(pos);
+		prefix = std::min(prefix, pos);
+		suffix = std::min(suffix, bytes - pos);
+		const auto added = InsertionBreaks(action.data, action.lenData, utf8LineEnds);
+		plainStart = pos;
+		plainEnd = added ? -1 : pos + action.lenData;
+		bytes += action.lenData;
+		storage.peak.bytes = std::max(storage.peak.bytes, bytes);
+		if (added || split) {
+			breaks = std::min(breaks + added + split, bytes);
+			storage.peak.lines = std::max(storage.peak.lines, breaks);
+		}
+		if (storage.lastClear >= 0) {
+			storage.tail.bytes = std::max(storage.tail.bytes, bytes);
+			storage.tail.lines = std::max(storage.tail.lines, breaks);
+		}
+	}
+	if (storage.peak.bytes) {
+		ReserveInlineCapacity(std::max<Sci::Position>(0, storage.peak.bytes - Length()));
+		// Sparse metadata can grow even if the line table shrinks, but
+		// untouched rows after the last edit need no new metadata.
+		if (storage.peak.lines)
+			plv->ReserveLineInsertion(resetMetadata ? Sci::invalidPosition : Length() - suffix,
+				storage.peak.lines - (Lines() - 1));
+	}
+	return storage;
+}
+
+void CellBuffer::PerformUndoStep(ReplacementSize replacement) {
 	if (readLease) return;
 	const Action previousStep = uh->GetUndoStep();
 	// PreviousBeforeSavePoint and AfterDetachPoint are called since acting on the previous action,
@@ -1902,7 +2011,7 @@ void CellBuffer::PerformUndoStep() {
 			changeHistory->DeleteRange(previousStep.position, previousStep.lenData,
 				uh->PreviousBeforeSavePoint() && !uh->AfterDetachPoint());
 		}
-		BasicDeleteChars(previousStep.position, previousStep.lenData);
+		BasicDeleteChars(previousStep.position, previousStep.lenData, replacement);
 	} else if (previousStep.at == ActionType::remove) {
 		BasicInsertString(previousStep.position, previousStep.data, previousStep.lenData);
 		if (changeHistory) {
@@ -1924,7 +2033,7 @@ Action CellBuffer::GetRedoStep() const noexcept {
 	return uh->GetRedoStep();
 }
 
-void CellBuffer::PerformRedoStep() {
+void CellBuffer::PerformRedoStep(ReplacementSize replacement) {
 	if (readLease) return;
 	const Action actionStep = uh->GetRedoStep();
 	if (actionStep.at == ActionType::insert) {
@@ -1938,7 +2047,7 @@ void CellBuffer::PerformRedoStep() {
 			changeHistory->DeleteRangeSavingHistory(actionStep.position, actionStep.lenData,
 				uh->BeforeReachableSavePoint(), uh->AfterOrAtDetachPoint());
 		}
-		BasicDeleteChars(actionStep.position, actionStep.lenData);
+		BasicDeleteChars(actionStep.position, actionStep.lenData, replacement);
 	}
 	if (changeHistory && uh->AfterSavePoint()) {
 		changeHistory->EndReversion();

@@ -230,6 +230,12 @@ private:
 	void CopyReplacementIndexes(const CellBuffer &source);
 	void ReserveInlineCapacity(Sci::Position extra);
 	ReplacementSize ReserveInsertion(Sci::Position position, const char *text, Sci::Position length, Sci::Position removed = 0);
+	struct ReplayStorage {
+		ReplacementSize peak{}, tail{};
+		int lastClear = -1;
+		ReplacementSize ForStep(int step) const noexcept { return step == lastClear ? tail : peak; }
+	};
+	ReplayStorage ReserveReplay(bool redo, int steps);
 	void PrepareInlineHistory(InlineEdits &plan, const std::function<void()> &check) const;
 	static void AppendInlineHistory(UndoHistory &history, const InlineEdits &plan);
 	[[nodiscard]] size_t InlineHistoryBytes(const InlineEdits &plan) const noexcept;
@@ -330,11 +336,11 @@ public:
 	[[nodiscard]] bool CanUndo() const noexcept;
 	int StartUndo() noexcept;
 	[[nodiscard]] Action GetUndoStep() const noexcept;
-	void PerformUndoStep();
+	void PerformUndoStep(ReplacementSize replacement = {});
 	[[nodiscard]] bool CanRedo() const noexcept;
 	int StartRedo() noexcept;
 	[[nodiscard]] Action GetRedoStep() const noexcept;
-	void PerformRedoStep();
+	void PerformRedoStep(ReplacementSize replacement = {});
 
 	[[nodiscard]] int UndoActions() const noexcept;
 	void SetUndoSavePoint(int action) noexcept;

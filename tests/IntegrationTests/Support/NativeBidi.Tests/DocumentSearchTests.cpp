@@ -2066,6 +2066,7 @@ size_t CheckNativeArgumentState() {
         void NotifyModified(Document *document, DocModification change, void *) override {
             if (FlagSet(change.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText)) ++edits;
             if (kind == 5 && FlagSet(change.modificationType, ModificationFlags::BeforeDelete)) throw std::bad_alloc();
+            if (kind == 8 && FlagSet(change.modificationType, ModificationFlags::DeleteText)) throw std::bad_alloc();
             if (!FlagSet(change.modificationType, ModificationFlags::InsertCheck)) return;
             if (kind == 0) document->ChangeInsertion("bad", -1);
             if (kind == 1) document->ChangeInsertion(nullptr, 1);
@@ -2075,7 +2076,7 @@ size_t CheckNativeArgumentState() {
         }
         void NotifyModifyAttempt(Document *, void *) override {}
         void NotifySavePoint(Document *, void *, bool atSavePoint) override {
-            if (kind == 6 && !atSavePoint) throw std::bad_alloc();
+            if ((kind == 6 && !atSavePoint) || (kind == 7 && atSavePoint)) throw std::bad_alloc();
         }
         void NotifyDeleted(Document *, void *) noexcept override {}
         void NotifyStyleNeeded(Document *, void *, Sci::Position) override {}
@@ -2130,6 +2131,253 @@ size_t CheckNativeArgumentState() {
             "Undo after a failed save-point notification must keep the snapshot aligned.");
     }
 #ifdef NOTEPADS_NATIVE_BIDI_TESTS
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        std::string crlf;
+        for (int i = 0; i < 65536; ++i) crlf += "\r\n";
+        document.InsertString(0, crlf);
+        document.DeleteUndoHistory();
+        document.DeleteChars(0, document.Length());
+        document.Allocate(131072);
+        document.AllocateLines(65540);
+        FailStyleAllocationForTesting(8);
+        document.Undo();
+        FailStyleAllocationForTesting(0);
+        require(document.Length() == 131072 && document.LinesTotal() == 65537,
+            "Undo should reuse sufficient line capacity for complete CRLF pairs.");
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, std::string(1000, '\r'));
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        document.DeleteChars(100, 900);
+        document.InsertString(100, std::string(5000, '\r'));
+        document.EndUndoAction();
+        // A lexer has read only the first row. Restoring fewer rows still
+        // needs additional space in its sparse line state.
+        document.GetLineState(0);
+        const auto cursor = document.UndoCurrent();
+        FailStyleAllocationForTesting(8);
+        bool failed = false;
+        try { document.Undo(); } catch (const std::bad_alloc &) { failed = true; }
+        FailStyleAllocationForTesting(0);
+        require(failed && document.UndoCurrent() == cursor && document.Length() == 5100 &&
+            document.LinesTotal() == 5101 && !document.ModificationInProgress(),
+            "Reserve sparse line state before a shrinking replacement changes any text.");
+        document.Undo();
+        require(document.Length() == 1000 && document.LinesTotal() == 1001,
+            "Retry after a sparse line-state failure must restore all rows.");
+    }
+    {
+        Insertion fault(7);
+        Document document(DocumentOption::StylesNone);
+        document.SetSavePoint();
+        document.TentativeStart();
+        document.InsertString(0, "x");
+        document.AddWatcher(&fault, nullptr);
+        bool failed = false;
+        try { document.TentativeUndo(); } catch (const std::bad_alloc &) { failed = true; }
+        document.RemoveWatcher(&fault, nullptr);
+        require(failed && document.IsSavePoint() && document.Length() == 0 && !document.CanRedo() &&
+            !document.TentativeActive() && !document.ModificationInProgress(),
+            "A late notification failure must not let Redo restore a cancelled composition.");
+    }
+    {
+        Insertion fault(8);
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, "A");
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        document.TentativeStart();
+        document.DeleteChars(0, 1);
+        document.InsertString(0, "x");
+        document.AddWatcher(&fault, nullptr);
+        bool failed = false;
+        try { document.TentativeUndo(); } catch (const std::bad_alloc &) { failed = true; }
+        document.RemoveWatcher(&fault, nullptr);
+        document.EndUndoAction();
+        require(failed && !document.TentativeActive() && document.Length() == 0 && !document.CanRedo(),
+            "A partially cancelled composition must not leave the unconfirmed text in Redo.");
+        document.Undo();
+        require(document.Length() == 1 && document.CharAt(0) == 'A',
+            "Undo must still restore the selection overwritten by the cancelled composition.");
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.SetDBCSCodePage(CpUtf8);
+        document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+        std::string original, replacement;
+        for (int i = 0; i < 4096; ++i) {
+            original += "a\r";
+            replacement += "b\r";
+        }
+        document.InsertString(0, original + std::string(original.size(), 'c'));
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        document.DeleteChars(0, static_cast<Sci::Position>(original.size()));
+        document.InsertString(0, replacement);
+        document.EndUndoAction();
+        FailStyleAllocationForTesting(8);
+        document.Undo();
+        require(document.CharAt(0) == 'a' && document.LinesTotal() == 4097,
+            "Undo of a partial replacement must reuse the deleted rows.");
+        document.Redo();
+        FailStyleAllocationForTesting(0);
+        require(document.CharAt(0) == 'b' && document.LinesTotal() == 4097,
+            "Redo of a partial replacement must reuse the deleted rows.");
+    }
+    for (const bool includeBreak : {false, true}) {
+        Document document(DocumentOption::StylesNone);
+        std::string original;
+        for (int i = 0; i < 1000; ++i) original += "ab\n";
+        document.InsertString(0, original);
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        for (int pos = 2998; pos > 0; pos -= 3) {
+            document.DeleteChars(pos, includeBreak ? 2 : 1);
+            document.InsertString(pos, includeBreak ? "x\n" : "x");
+        }
+        document.EndUndoAction();
+        if (!includeBreak) document.GetLineState(0);
+        FailStyleAllocationForTesting(8);
+        document.Undo();
+        require(document.LinesTotal() == 1001 && document.CharAt(1) == 'b',
+            "Undo of line-end replacements must reuse deleted rows without inventing CRLF splits.");
+        document.Redo();
+        FailStyleAllocationForTesting(0);
+        require(document.LinesTotal() == 1001 && document.CharAt(2998) == 'x',
+            "Redo of line-end replacements must reuse existing rows.");
+    }
+    for (const std::string_view initial : {"ab", "ab\r", "a\r\nb"}) {
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, initial);
+        document.DeleteUndoHistory();
+        const bool split = initial == "a\r\nb";
+        document.BeginUndoAction();
+        for (int i = 0; i < 1000; ++i) document.InsertString(split ? 2 : 1, "x");
+        document.EndUndoAction();
+        document.Undo();
+        FailStyleAllocationForTesting(8);
+        document.Redo();
+        FailStyleAllocationForTesting(0);
+        require(document.LinesTotal() == (split ? 3 : initial == "ab" ? 1 : 2) &&
+            document.Length() == static_cast<Sci::Position>(initial.size()) + 1000,
+            "Replay should reserve only the actual CRLF split for consecutive plain inserts.");
+    }
+    for (bool ascending : {false, true}) {
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, std::string(1000, '\r') + "xx\rxx\rxx");
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        for (int i = 0; i < 3; ++i)
+            document.InsertString(ascending ? 1000 + 4 * i : 1006 - 3 * i, "a");
+        document.EndUndoAction();
+        document.Undo();
+        document.GetLineState(0);
+        FailStyleAllocationForTesting(8);
+        document.Redo();
+        FailStyleAllocationForTesting(0);
+        require(document.Length() == 1011 && document.LinesTotal() == 1003,
+            "Multi-caret replay at CR-only line starts must not grow sparse line state.");
+    }
+    for (const int position : {1, 1000}) {
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, std::string(1000, '\r'));
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        document.InsertString(position, "x");
+        document.InsertString(position + 1, "y");
+        document.EndUndoAction();
+        document.Undo();
+        document.GetLineState(0);
+        FailStyleAllocationForTesting(8);
+        document.Redo();
+        FailStyleAllocationForTesting(0);
+        require(document.Length() == 1002 && document.LinesTotal() == 1001,
+            "Plain text edits must not expand sparse line state to the end of the file.");
+    }
+    for (bool replace : {false, true}) {
+        Document document(DocumentOption::StylesNone);
+        if (replace) document.InsertString(0, "a");
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        if (replace) document.DeleteChars(0, 1);
+        document.InsertString(0, std::string(65536, 'x'));
+        document.DeleteChars(65535, 1);
+        document.EndUndoAction();
+        document.Undo();
+        require(document.Length() == (replace ? 1 : 0) && document.TextCapacity() < 65536,
+            "Undo must release the intermediate large buffer after a full deletion.");
+    }
+    {
+        Document document(DocumentOption::StylesNone);
+        document.InsertString(0, "a");
+        document.DeleteUndoHistory();
+        document.BeginUndoAction();
+        document.DeleteChars(0, 1);
+        document.InsertString(0, std::string(65536, 'x'));
+        document.DeleteChars(0, 65536);
+        document.EndUndoAction();
+        document.Undo();
+        document.Redo();
+        require(document.Length() == 0 && document.TextCapacity() < 65536,
+            "A second full deletion must release the replay group's intermediate capacity.");
+    }
+    for (const bool redo : {false, true}) {
+        for (const bool tentative : {false, true}) {
+            if (redo && tentative) continue;
+            for (const bool replace : {false, true}) {
+                for (const bool failRows : {false, true}) {
+                    Insertion observer(-1);
+                    Document document(DocumentOption::StylesNone);
+                    document.SetDBCSCodePage(CpUtf8);
+                    document.AllocateLineCharacterIndex(LineCharacterIndexType::Utf16 | LineCharacterIndexType::Utf32);
+                    const std::string large(65536, '\r');
+                    const std::string shortText = replace ? "X" : "";
+                    const auto &before = redo ? shortText : large;
+                    const auto &after = redo ? large : shortText;
+                    document.InsertString(0, before);
+                    document.DeleteUndoHistory();
+                    document.SetSavePoint();
+                    document.BeginUndoAction();
+                    if (!before.empty()) document.DeleteChars(0, document.Length());
+                    document.InsertString(0, after);
+                    document.EndUndoAction();
+                    if (redo) document.Undo();
+                    if (tentative) document.SetUndoTentative(0);
+                    const auto cursor = document.UndoCurrent();
+                    // Leave only the line vectors needing growth in the second case.
+                    if (failRows) document.Allocate(65536);
+                    document.AddWatcher(&observer, nullptr);
+                    const auto replay = [&] {
+                        if (redo) document.Redo();
+                        else if (tentative) document.TentativeUndo();
+                        else document.Undo();
+                    };
+                    FailStyleAllocationForTesting(8);
+                    bool failed = false;
+                    try { replay(); } catch (const std::bad_alloc &) { failed = true; }
+                    FailStyleAllocationForTesting(0);
+                    require(failed && !document.ModificationInProgress() && !document.TentativeActive() && document.UndoCurrent() == cursor &&
+                        document.IsSavePoint() == redo && observer.edits == 0 && document.LinesTotal() == 1 &&
+                        document.Length() == (replace ? 1 : 0) && (!replace || document.CharAt(0) == 'X'),
+                        "A failed history reservation must preserve the entire group before replay.");
+                    if (tentative) document.SetUndoTentative(0);
+                    replay();
+                    require(!document.ModificationInProgress() && document.IsSavePoint() != redo &&
+                        document.Length() == 65536 && document.LinesTotal() == 65537 &&
+                        document.IndexLineStart(65537, LineCharacterIndexType::Utf16) == 65536 &&
+                        document.IndexLineStart(65537, LineCharacterIndexType::Utf32) == 65536 &&
+                        observer.edits == (replace ? 2 : 1) && !document.TentativeActive() &&
+                        document.InsertString(0, "!") == 1, "History retry must restore indexes and permit further edits.");
+                    document.RemoveWatcher(&observer, nullptr);
+                }
+            }
+        }
+    }
     for (bool deleting : {false, true}) {
         Insertion observer(-1);
         Document document(DocumentOption::StylesNone);
