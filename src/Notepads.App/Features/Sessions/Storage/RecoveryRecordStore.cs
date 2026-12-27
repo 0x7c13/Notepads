@@ -31,14 +31,15 @@ internal sealed class RecoveryRecordStore
 
     public RecoveryStoragePaths Paths { get; }
 
-    public RecoveryStamp CreatePublicationStamp(RecoveryArea area, RecoveryStamp epoch)
+    // A batch may advance from its last commit in this area while it still holds exclusive admission.
+    public RecoveryStamp CreatePublicationStamp(RecoveryArea area, RecoveryStamp epoch, ulong lastCommittedOrdinal = 0)
     {
         ArgumentNullException.ThrowIfNull(epoch);
         return new RecoveryStamp
         {
             ScopeId = epoch.ScopeId,
             EpochId = epoch.EpochId,
-            Ordinal = AllocateOrdinal(area),
+            Ordinal = lastCommittedOrdinal == 0 ? AllocateOrdinal(area) : NextOrdinal(lastCommittedOrdinal),
             OperationId = Guid.NewGuid()
         };
     }
@@ -63,7 +64,11 @@ internal sealed class RecoveryRecordStore
     {
         var scan = Enumerate(area);
         if (!scan.IsComplete) throw new IOException("Cannot allocate recovery order from an incomplete directory scan.", scan.Error);
-        var occupied = scan.HighestOccupiedOrdinal;
+        return NextOrdinal(scan.HighestOccupiedOrdinal);
+    }
+
+    private static ulong NextOrdinal(ulong occupied)
+    {
         if (occupied == ulong.MaxValue) throw new InvalidDataException("Recovery ordering is exhausted.");
         return occupied + 1;
     }

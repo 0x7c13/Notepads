@@ -415,8 +415,11 @@ internal static class SessionServiceTests
             }
             var store = RecoveryRootStore.CreateStore();
             TextEditorSessionDataV2 pending;
+            var decisions = store.GetScopeArea(owner, RecoveryAreaKind.Decisions);
             using (await SessionRecoveryTransaction.EnterAsync())
             {
+                Directory.CreateDirectory(store.Paths.AreaPath(decisions));
+                File.WriteAllText(store.Paths.TemporaryPath(new RecoveryAddress(decisions, 40, Guid.NewGuid()), "a"), "interrupted");
                 pending = (await SessionRecoveryCatalog.ReadScopeAsync(owner)).Rescues.Where(read => read.Record.Editor.Id == closed[0])
                     .MaxBy(read => read.Address.Ordinal).Record.Editor;
                 var area = store.GetScopeArea(owner, RecoveryAreaKind.Pending, closed[0]);
@@ -430,6 +433,10 @@ internal static class SessionServiceTests
             await PublishAsync();
             using (await SessionRecoveryTransaction.EnterAsync())
             {
+                var closeBatch = store.Enumerate(decisions).Entries.Where(entry => entry.Ordinal > 40).ToArray();
+                SessionTestProtocol.Check(closeBatch.Select(entry => entry.Ordinal).SequenceEqual(new ulong[] { 41, 42, 43 }) &&
+                    closeBatch.Select(entry => entry.OperationId).Distinct().Count() == closed.Length,
+                    "Bulk close must advance past interrupted writes and give each durable close its own order and identity.");
                 SessionTestProtocol.Check(closed.All(id => !Directory.Exists(store.Paths.AreaPath(store.GetScopeArea(owner, RecoveryAreaKind.Rescue, id)))),
                     "Maintenance kept the rescue history of a closed tab.");
                 SessionTestProtocol.Check(store.Enumerate(store.GetScopeArea(owner, RecoveryAreaKind.Rescue, kept)).Entries.Count == 3,

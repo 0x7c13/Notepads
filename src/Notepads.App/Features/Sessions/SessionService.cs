@@ -436,6 +436,7 @@ internal sealed partial class SessionService
             var expected = CurrentStamp;
             var store = _recordStore;
             var area = store.GetScopeArea(expected.ScopeId, RecoveryAreaKind.Decisions);
+            ulong lastCommittedOrdinal = 0;
             foreach (var editorId in editorIds)
             {
                 if (SessionRecoveryAuthority.IsClosed(expected, editorId, authority.Decisions.Select(read => read.Record)))
@@ -453,9 +454,10 @@ internal sealed partial class SessionService
                     read.Record.Session.TextEditors.Any(editor => editor.Id == editorId));
                 if (!durable) continue;
                 var published = await store.PublishAsync(area, new RecoveryRecord
-                { Kind = RecoveryRecordKind.Closed, Stamp = store.CreatePublicationStamp(area, expected), ClosedEditorId = editorId }, cancellation);
-                if (published.IsCommitted) closed?.Add(editorId);
+                { Kind = RecoveryRecordKind.Closed, Stamp = store.CreatePublicationStamp(area, expected, lastCommittedOrdinal), ClosedEditorId = editorId }, cancellation);
                 RecoveryRootStore.RequireCommitted(published);
+                lastCommittedOrdinal = published.Address.Ordinal;
+                closed?.Add(editorId);
             }
             return true;
         }

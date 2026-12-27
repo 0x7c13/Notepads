@@ -304,6 +304,15 @@ internal static class RecoveryStorageSuite
         var temporary = new RecoveryAddress(fixture.Area, 45, Guid.NewGuid());
         File.WriteAllText(fixture.Store.Paths.TemporaryPath(temporary, "a"), "interrupted temporary root");
         Check(fixture.Store.AllocateOrdinal(fixture.Area) == 46, "ordinal exceeds corrupt finals and interrupted temporaries");
+        var epoch = new RecoveryStamp { ScopeId = fixture.Owner, EpochId = fixture.Owner };
+        var first = fixture.Store.CreatePublicationStamp(fixture.Area, epoch);
+        var next = fixture.Store.CreatePublicationStamp(fixture.Area, epoch, first.Ordinal);
+        Check(first.Ordinal == 46 && next.Ordinal == 47 && next.OperationId != first.OperationId,
+            "within one admission only the first stamp scans the directory, then each operation advances the supplied ordinal");
+        Check(fixture.Store.CreatePublicationStamp(fixture.Area, epoch, ulong.MaxValue - 1).Ordinal == ulong.MaxValue,
+            "a batch may use the last available ordinal");
+        Throws<InvalidDataException>(() => fixture.Store.CreatePublicationStamp(fixture.Area, epoch, ulong.MaxValue),
+            "a batch cannot wrap to ordinal zero");
         Check(!fixture.Store.Enumerate(fixture.Area).Entries.Contains(temporary), "temporary paths reserve order without becoming restore candidates");
         var duplicateOrdinal = new RecoveryAddress(fixture.Area, occupied.Ordinal, Guid.NewGuid());
         File.WriteAllText(fixture.Store.Paths.CopyPath(duplicateOrdinal, "a"), "competing operation");
