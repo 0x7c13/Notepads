@@ -354,8 +354,11 @@ namespace Scintilla::Internal {
 		winrt::Windows::UI::ViewManagement::UISettings _scrollSettings{nullptr};
 		void CancelSmoothScroll() noexcept;
 		void CancelReplacementRestore() noexcept;
+		std::optional<Sci::Line> VerticalWrapCandidate();
+		void CancelWrapReservation();
 		void RememberVisibleCaret();
 		void KeepCaretRowVisible(int oldWidth, int oldHeight);
+		bool _deferWrapIdle{};
 		bool _revealCaretAfterReflow{};
 		bool _skipOriginReflow{};
 		Sci::Position TopDocumentPosition(const ReplacementBounds &bounds) const noexcept;

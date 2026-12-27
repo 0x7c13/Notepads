@@ -2373,6 +2373,10 @@ bool Editor::WrapLines(WrapScope ws, SelectionPosition priorityCaret) {
 		SetTopLine(position.row, position.offset);
 		SetVerticalScrollPos();
 		insideWrapScroll = false;
+	} else if (reservedWrapLine && !wrapPending.NeedsWrap()) {
+		// A cancelled wrap or a replacement document can leave the height
+		// unchanged. Release any provisional scrollbar in that case too.
+		SetScrollBars();
 	}
 
 	return wrapOccurred;

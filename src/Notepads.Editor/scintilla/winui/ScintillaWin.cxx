@@ -1357,6 +1357,7 @@ namespace Scintilla::Internal {
 		}
 		if (FlagSet(modification.modificationType, ModificationFlags::InsertText | ModificationFlags::DeleteText))
 		{
+			CancelWrapReservation();
 			CancelSmoothScroll();
 			// An aborted edit must not discard a pending first-paint anchor.
 			if (document->ReplacementUndoStart() < 0) CancelReplacementRestore();
@@ -1775,6 +1776,9 @@ namespace Scintilla::Internal {
 #endif
 		if (_idleSuspended || _idleFinalized) return;
 		if (workNeeded.items != WorkItems::none) IdleWork();
+		// A timer already queued during editing can beat XAML arrange.
+		// Yield once only, even if a custom template never changes width.
+		if (reservedWrapLine && !_layoutScrollBars.second && std::exchange(_deferWrapIdle, false)) return;
 		const auto more = [this] {
 			NOTEPADS_EDITOR_TRACE(idleTrace, EditorIdle);
 			return Idle();
@@ -6744,7 +6748,10 @@ namespace Scintilla::Internal {
 			const auto maximum = geometry.Maximum();
 			const double end = verticalScrollBarVisible ? maximum.row + maximum.offset / geometry.RowHeight() : 0;
 			const double page = std::max(0.0, GetTextRectangle().Height() / vs.lineHeight);
-			if (_mainWrapper->VerticalScrollBarMaximum() != end || _mainWrapper->VerticalScrollBarViewportSize() != page ||
+			const bool release = reservedWrapLine &&
+				(end > 0 || !verticalScrollBarVisible || vs.wrap.state != Wrap::Word || !wrapPending.NeedsWrap() ||
+				 _committingDocumentPointer || *reservedWrapLine >= pdoc->LinesTotal() || !pcs->GetVisible(*reservedWrapLine));
+			if (release || _mainWrapper->VerticalScrollBarMaximum() != end || _mainWrapper->VerticalScrollBarViewportSize() != page ||
 				_mainWrapper->VerticalScrollBarMinimum() != 0) {
 				_mainWrapper->VerticalScrollBarViewportSize(page);
 				_mainWrapper->VerticalScrollBarMinimum(0);
@@ -6754,7 +6761,8 @@ namespace Scintilla::Internal {
 				// so a later expansion cannot resurrect an obsolete thumb position.
 				_mainWrapper->VerticalScrollBarValue(std::clamp(
 					topLine + verticalOffset / geometry.RowHeight(), 0.0, end));
-				_mainWrapper->VerticalScrollBarVisible(end > 0);
+				if (release) reservedWrapLine.reset();
+				_mainWrapper->VerticalScrollBarVisible(end > 0 || reservedWrapLine);
 				modified = true;
 			}
 		}
@@ -7383,7 +7391,9 @@ namespace Scintilla::Internal {
 	{
 		// A hidden host releases its visible layouts. Querying an offscreen
 		// caret there can rebuild an entire uncached paragraph on every resize.
-		if (!_idleFinalized && Wrapping() && view.RetainsVisibleLayouts()) RememberVisibleCaret();
+		// SetWrapMode already captured the caret against the unwrapped row.
+		// Do not measure it again with the invalidated, pre-arrange width.
+		if (!_idleFinalized && !reservedWrapLine && Wrapping() && view.RetainsVisibleLayouts()) RememberVisibleCaret();
 	}
 
 	void ScintillaWinUI::SizeChanged(int oldWidth, int oldHeight)
@@ -7391,6 +7401,12 @@ namespace Scintilla::Internal {
 		if (_idleFinalized) return;
 		CancelSmoothScroll();
 		_layoutScrollBars = _mainWrapper->ScrollBarVisibility();
+		// The hint was measured before arrange. A much larger viewport may
+		// fit the paragraph at full width but overflow with the bar present.
+		// Allow for the horizontal bar disappearing on a normal wrap.
+		if (reservedWrapLine && (_mainWrapper->Width() > oldWidth ||
+			_mainWrapper->Height() - oldHeight > std::max(oldHeight / 2, 2 * vs.lineHeight)))
+			CancelWrapReservation();
 		ChangeSize();
 		if (_viewportRestore || _revealCaretAfterReflow) Redraw();
 		// Maximizing can finish with a second, height-only layout pass.
@@ -7559,6 +7575,63 @@ namespace Scintilla::Internal {
 		double ScrollTime() noexcept {
 			return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
+	}
+
+	std::optional<Sci::Line> ScintillaWinUI::VerticalWrapCandidate()
+	{
+		// A newly visible vertical bar narrows the XAML viewport. Avoid a
+		// second full DirectWrite layout only for a measured, overflowing row.
+		constexpr int longParagraph = 32 * 1024;
+		if (pdoc->Length() < longParagraph || pdoc->dbcsCodePage != CpUtf8 ||
+			!verticalScrollBarVisible || !horizontalScrollBarVisible || !BidirectionalEnabled() || BidirectionalR2L() ||
+			!_mainWrapper->HasScrollBars()) return std::nullopt;
+		const auto bars = _mainWrapper->ScrollBarVisibility();
+		const auto rect = GetTextRectangle();
+		if (bars.second || rect.Empty() || vs.lineHeight <= 0) return std::nullopt;
+		const double pageWidth = rect.Width() * (LinesOnScreen() + 2.0);
+		for (const auto &[line, ll] : view.llc.VisibleLayouts()) {
+			if (!ll || ll->validity != LineLayout::ValidLevel::lines || !ll->paragraph || !ll->requiresParagraph ||
+				ll->paragraphWrap != Wrap::None || ll->paragraphRightToLeft || !ll->chars ||
+				ll->paragraph->Length() < longParagraph || ll->paragraph->Lines().size() != 1 ||
+				ll->paragraph->WidthIncludingTrailingWhitespace() <= 4 * pageWidth ||
+				line < 0 || line >= pdoc->LinesTotal() || !pcs->GetVisible(line)) continue;
+
+			// The host can grow before the first wrap. Require a long body
+			// even without hanging spaces, controls and zero-width padding.
+			// Only printable ASCII contributes to the two-page width test.
+			const int limit = std::min(ll->numCharsBeforeEOL, 64 * 1024);
+			const auto bytes = reinterpret_cast<const unsigned char *>(ll->chars.get());
+			int contentBytes = 0;
+			double printed = 0;
+			for (int i = 0; i < limit;) {
+				const int start = i;
+				const auto ch = bytes[i];
+				if (UTF8IsAscii(ch)) {
+					++i;
+					if (ch <= ' ' || ch == 0x7f) continue;
+				} else {
+					const int length = UTF8Classify(bytes + i, limit - i);
+					if (length & UTF8MaskInvalid) break;
+					i += length;
+					if (CategoriseCharacter(UnicodeFromUTF8(bytes + start)) >= ccZs) continue;
+				}
+				// Ignore rounding noise in the compressed position cache.
+				const auto advance = ll->GetWidth(i, start);
+				if (advance < 0.5) continue;
+				contentBytes += i - start;
+				if (UTF8IsAscii(ch)) printed += advance;
+				if (contentBytes >= longParagraph && printed > 2 * pageWidth) return line;
+			}
+		}
+		return std::nullopt;
+	}
+
+	void ScintillaWinUI::CancelWrapReservation()
+	{
+		if (!reservedWrapLine) return;
+		reservedWrapLine.reset();
+		if (_mainWrapper->HasScrollBars() && _mainWrapper->VerticalScrollBarMaximum() == 0)
+			_mainWrapper->VerticalScrollBarVisible(false);
 	}
 
 	void ScintillaWinUI::RememberVisibleCaret()
@@ -9434,11 +9507,18 @@ namespace Scintilla::Internal {
 			return __super::WndProc(iMessage, wParam, lParam);
 
 		case Message::StyleSetSizeFractional:
-			if (wParam == StyleDefault && vs.styles[StyleDefault].size != lParam) RememberVisibleCaret();
+			if (wParam == StyleDefault && vs.styles[StyleDefault].size != lParam) {
+				RememberVisibleCaret();
+				// A zoom-out can also invalidate the pre-wrap overflow estimate.
+				if (lParam < vs.styles[StyleDefault].size) CancelWrapReservation();
+			}
 			return __super::WndProc(iMessage, wParam, lParam);
 
-		case Message::SetWrapMode:
+		case Message::SetWrapMode: {
 			if (wParam != static_cast<uptr_t>(vs.wrap.state)) RememberVisibleCaret();
+			const auto revision = _documentRevision;
+			const auto candidate = !Wrapping() && wParam == static_cast<uptr_t>(Wrap::Word) ?
+				VerticalWrapCandidate() : std::nullopt;
 			if (wParam != static_cast<uptr_t>(Wrap::None)) {
 				_displayViewport.reset();
 				_horizontalViewport.reset();
@@ -9447,7 +9527,16 @@ namespace Scintilla::Internal {
 				// at its leading edge once the new measurements are available.
 				_horizontalViewport = { 0, _mainWrapper->LogicalDpi() / 96.0, 0 };
 			}
-			return __super::WndProc(iMessage, wParam, lParam);
+			const auto result = __super::WndProc(iMessage, wParam, lParam);
+			if (vs.wrap.state != Wrap::Word) CancelWrapReservation();
+			if (candidate && revision == _documentRevision && vs.wrap.state == Wrap::Word && wrapPending.NeedsWrap()) {
+				// Reserve only space. Range and thumb still come from real rows.
+				reservedWrapLine = candidate;
+				_deferWrapIdle = true;
+				_mainWrapper->VerticalScrollBarVisible(true);
+			}
+			return result;
+		}
 
 		case Message::SetXOffset:
 		{

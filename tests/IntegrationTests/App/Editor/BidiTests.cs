@@ -56,6 +56,8 @@ internal static partial class BidiTests
                 Window.Current.Content = host;
                 Window.Current.Activate();
             });
+            await CheckLongParagraphWrapAsync(core, native, view);
+            log.AppendLine("PASS: long mixed paragraphs reserve space before wrapping and release the vertical scrollbar on cancellation and replacement.");
             Progress("live RTL viewport");
             await CheckLiveRtlViewportAsync();
             log.AppendLine("PASS: lazy RTL canvas growth preserves the live leading offset while explicit physical scrolling remains authoritative.");
@@ -130,6 +132,187 @@ internal static partial class BidiTests
             Progress("completed");
         }
         finally { Window.Current.Content = previousContent; }
+    }
+
+    private static async Task CheckLongParagraphWrapAsync(TextEditorCore core, Editor native, EditorBaseControl view)
+    {
+        var text = string.Concat(Enumerable.Repeat("ABC אבג مرحبا 123 😀 ", 1600));
+        await LoadAsync(core, native, text, false);
+        var vertical = FindElement<ScrollBar>(view, "VerticalScrollBar");
+        await AfterPaintAsync(native, () => native.SetEmptySelection(3));
+        Check(vertical.Visibility == Visibility.Collapsed, "Unwrapped fixture fits vertically");
+        await AfterPaintAsync(native, () =>
+        {
+            core.TextWrapping = TextWrapping.Wrap;
+            Check(vertical.Visibility == Visibility.Visible && vertical.Maximum == 0,
+                "Reserve space before the first wrap without publishing estimated rows");
+        });
+        Check(native.CurrentPos == 3 && native.PointYFromPosition(3) >= 0 &&
+            native.PositionFromPointClose(native.PointXFromPosition(3), native.PointYFromPosition(3) + native.TextHeight(0) / 2) == 3,
+            "The interior caret stays visible and hit-testable across the width change");
+        await AfterPaintAsync(native, () => native.SetSelection(0, 3));
+        Check(vertical.Visibility == Visibility.Visible && vertical.Maximum > 0 && native.WrapCount(0) > native.LinesOnScreen &&
+            native.SelectionStart == 0 && native.SelectionEnd == 3 && core.GetText() == text,
+            "Real wrapped rows supply the scrollbar range without changing the selected bytes");
+        await AfterPaintAsync(native, () => core.TextWrapping = TextWrapping.NoWrap);
+        await AfterPaintAsync(native, () =>
+        {
+            core.TextWrapping = TextWrapping.Wrap;
+            core.TextWrapping = TextWrapping.NoWrap;
+            Check(vertical.Visibility == Visibility.Collapsed, "Cancel the provisional bar before arrange");
+            native.SetEmptySelection(0);
+        });
+        Check(vertical.Visibility == Visibility.Collapsed && vertical.Maximum == 0 && native.WrapCount(0) == 1,
+            "Cancelling wrap before paint releases reserved space");
+        await AfterPaintAsync(native, () =>
+        {
+            core.TextWrapping = TextWrapping.Wrap;
+            Check(vertical.Visibility == Visibility.Visible && vertical.Maximum == 0, "Replacement starts with a reservation");
+            core.SetText("short");
+            Check(vertical.Visibility == Visibility.Collapsed, "Replacement cancels the provisional bar before arrange");
+        });
+        Check(vertical.Visibility == Visibility.Collapsed && vertical.Maximum == 0 && native.WrapCount(0) == 1,
+            "Replacing the document before paint releases reserved space even if row count never changed");
+        await AfterPaintAsync(native, () => core.TextWrapping = TextWrapping.NoWrap);
+
+        var padded = "א" + new string(' ', 32768) + new string('x', 970);
+        await LoadAsync(core, native, padded, false);
+        await AfterPaintAsync(native, () => native.SetEmptySelection(2));
+        await AfterPaintAsync(native, () =>
+        {
+            core.TextWrapping = TextWrapping.Wrap;
+            Check(vertical.Visibility == Visibility.Collapsed, "Interior spaces cannot justify a narrower first layout");
+        });
+        Check(core.GetText() == padded, "Wrapping preserves the interior whitespace");
+        await CheckWrapDuringResizeAsync(core, native, vertical);
+        await CheckReservedWrapRescaleAsync(core, native, vertical);
+
+        foreach (var padding in new[] { new string(' ', 32768), new string('\u3000', 16384), new string('\u200B', 16384) })
+        {
+            await AfterPaintAsync(native, () => core.TextWrapping = TextWrapping.NoWrap);
+            var sparse = "א" + padding + new string('x', 12000);
+            await LoadAsync(core, native, sparse, false);
+            await AfterPaintAsync(native, () => native.SetEmptySelection(2));
+            await AfterPaintAsync(native, () =>
+            {
+                core.TextWrapping = TextWrapping.Wrap;
+                Check(vertical.Visibility == Visibility.Collapsed, $"Padding U+{(int)padding[0]:X4} cannot justify reservation");
+            });
+            Check(vertical.Maximum > 0 && core.GetText() == sparse, "Actual overflow still scrolls after fallback");
+        }
+        await AfterPaintAsync(native, () => core.TextWrapping = TextWrapping.NoWrap);
+    }
+
+    private static async Task CheckWrapDuringResizeAsync(TextEditorCore core, Editor native, ScrollBar vertical)
+    {
+        // Calibrate a full page at the actual font and DPI. Interior spaces
+        // make the unwrapped line very wide but hang off the first wrapped row.
+        var prefix = "א" + new string(' ', 32768);
+        var width = core.Width;
+        var height = core.Height;
+        await AfterPaintAsync(native, () =>
+        {
+            native.VScrollBar = false;
+            core.UpdateLayout();
+            native.SetEmptySelection(3);
+        });
+        var page = native.LinesOnScreen;
+        var fits = 0;
+        // The 970-character tail from the preceding check exceeds this fixed 620 x 420 page.
+        var overflows = 970;
+        Check(native.WrapCount(0) > page, "Calibration starts above one full page");
+        while (overflows - fits > 1)
+        {
+            var length = (fits + overflows) / 2;
+            await AfterPaintAsync(native, () => core.SetText(prefix + new string('x', length)));
+            if (native.WrapCount(0) <= page) fits = length;
+            else overflows = length;
+        }
+
+        var text = prefix + new string('x', fits);
+        var size = core.FontSize;
+        var surface = FindElement<FrameworkElement>(core, "ImageTarget");
+        foreach (var (initialWidth, initialHeight, initialSize) in new[]
+            { (200d, 165d, size), (width, 100d, size), (width, height, size * 2) })
+        {
+            await AfterPaintAsync(native, () =>
+            {
+                core.TextWrapping = TextWrapping.NoWrap;
+                native.VScrollBar = true;
+                core.Width = initialWidth;
+                core.Height = initialHeight;
+                core.FontSize = initialSize;
+                core.SetText(text);
+                native.SetEmptySelection(2);
+            });
+            await AfterPaintAsync(native, () => native.SetEmptySelection(3));
+            var reserved = false;
+            await AfterPaintAsync(native, () =>
+            {
+                core.TextWrapping = TextWrapping.Wrap;
+                reserved = vertical.Visibility == Visibility.Visible;
+                core.Width = width;
+                core.Height = height;
+                core.FontSize = size;
+                // Apply both changes before idle can wrap the original small page.
+                core.UpdateLayout();
+            });
+            var rows = native.WrapCount(0);
+            Progress($"Resize {initialWidth}x{initialHeight}, font {initialSize}, fits {fits}, reserved {reserved}, width {surface.ActualWidth}, rows {rows}/{page}");
+            Check(!reserved && vertical.Visibility == Visibility.Collapsed && vertical.Maximum == 0 &&
+                rows == page && native.LinesOnScreen == page && core.GetText() == text,
+                $"Restore the full-width page after enabling wrap at {initialWidth}x{initialHeight}, font {initialSize}, reserved {reserved}, width {surface.ActualWidth}, rows {rows}/{page}");
+        }
+    }
+
+    private static async Task CheckReservedWrapRescaleAsync(TextEditorCore core, Editor native, ScrollBar vertical)
+    {
+        // Dense text qualifies for the hint even after excluding whitespace.
+        // Measure its full-width height before testing a same-frame zoom or resize.
+        var text = "א" + new string('x', 34000);
+        var (width, height, size) = (core.Width, core.Height, core.FontSize);
+        const double smallFont = 4;
+        await AfterPaintAsync(native, () =>
+        {
+            native.VScrollBar = false;
+            core.FontSize = smallFont;
+            core.SetText(text);
+            core.UpdateLayout();
+        });
+        var rows = native.WrapCount(0);
+        var fullHeight = Math.Ceiling((rows + 0.45) * native.TextHeight(0) / core.XamlRoot.RasterizationScale);
+        foreach (var zoom in new[] { true, false })
+        {
+            await AfterPaintAsync(native, () =>
+            {
+                core.TextWrapping = TextWrapping.NoWrap;
+                native.VScrollBar = true;
+                core.Width = zoom ? width : 380;
+                core.Height = zoom ? fullHeight : 230;
+                core.FontSize = zoom ? size : smallFont;
+                native.SetEmptySelection(2);
+                core.UpdateLayout();
+            });
+            await AfterPaintAsync(native, () => native.SetEmptySelection(3));
+            await AfterPaintAsync(native, () =>
+            {
+                core.TextWrapping = TextWrapping.Wrap;
+                Check(vertical.Visibility == Visibility.Visible && vertical.Maximum == 0,
+                    "Dense text starts with a provisional scrollbar");
+                core.Width = width;
+                core.Height = fullHeight;
+                core.FontSize = smallFont;
+                core.UpdateLayout();
+            });
+            Check(vertical.Visibility == Visibility.Collapsed && vertical.Maximum == 0 &&
+                native.WrapCount(0) == rows && native.LinesOnScreen == rows && core.GetText() == text,
+                $"Release the provisional scrollbar on same-frame {(zoom ? "zoom-out" : "resize")}");
+        }
+        await AfterPaintAsync(native, () =>
+        {
+            core.FontSize = size;
+            core.Height = height;
+        });
     }
 
     private static async Task LoadAsync(TextEditorCore core, Editor native, string text, bool rtl)

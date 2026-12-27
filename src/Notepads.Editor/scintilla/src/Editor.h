@@ -315,6 +315,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	WrapPending wrapPending;
 	ActionDuration durationWrapOneByte;
 	bool insideWrapScroll;
+	std::optional<Sci::Line> reservedWrapLine;
 	struct LineDocSub {
 		Scintilla::Line lineDoc = 0;
 		Scintilla::Line subLine = 0;
