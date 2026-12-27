@@ -2215,7 +2215,9 @@ namespace Scintilla::Internal {
 				sel.MainCaret() == AcpToDocPosition(result.insertionEnd) &&
 				SelectRectangularInput(AcpToDocPosition(start, &roundedStart), AcpToDocPosition(end, &roundedEnd));
 		} else if (validSelection) {
-			SetTextStoreSelection(AcpToDocPosition(end, &roundedEnd), AcpToDocPosition(start, &roundedStart));
+			const auto anchor = AcpToDocPosition(start, &roundedStart);
+			const auto caret = start == end ? anchor : AcpToDocPosition(end, &roundedEnd);
+			SetTextStoreSelection(caret, anchor);
 		}
 		if (!validSelection || roundedStart || roundedEnd) {
 			// The text was accepted. Report the actual selection when a requested
@@ -4426,6 +4428,26 @@ namespace Scintilla::Internal {
 				"A multi-character non-ASCII CoreText commit threw after changing the document.");
 			++scenarios;
 		}
+		// Mixed text defeats the byte=ACP shortcut. The new caret is beyond
+		// both the edit gap and a supplementary character.
+		{
+			_tsfCore = false;
+			multipleSelection = additionalSelectionTyping = false;
+			const auto text = std::string("\xe4\xb8\xad") + std::string(8192, 'x') + "\xf0\x9f\x98\x80" + std::string(8192, 'y');
+			WndProc(Message::SetText, 0, reinterpret_cast<sptr_t>(text.c_str()));
+			auto context = winrt::make_self<EditContext>();
+			_editContext = context.as<CoreTextEditContext>();
+			_tsfCore = true;
+			auto args = winrt::make_self<TextUpdate>();
+			args->range = {6000, 6000}; args->selection = {9000, 9000}; args->text = L"Z";
+			OnTextUpdating(context.as<CoreTextEditContext>(), args.as<CoreTextTextUpdatingEventArgs>());
+			bool midpoint = false;
+			require(args->result == CoreTextTextUpdatingResult::Succeeded && settled() &&
+				pdoc->CharAt(6002) == 'Z' && sel.MainCaret() == 9004 && sel.MainAnchor() == 9004 &&
+				AcpToDocPosition(8195, &midpoint) == 8200 && midpoint,
+				"Mixed-line CoreText edit lost an ACP boundary across the gap or a surrogate pair.");
+			++scenarios;
+		}
 		// The attachment test above replaced the document. Reapply the host's
 		// CR policy on the new document before simulating multiline input.
 		WndProc(Message::SetEOLMode, static_cast<uptr_t>(EndOfLine::Cr), 0);
@@ -6028,7 +6050,7 @@ namespace Scintilla::Internal {
 		if (_tsfCore && IsComposing() && !_coreTextComposition) _coreTextComposition = std::make_unique<CoreTextComposition>(pdoc, sel);
 
 		const auto startPos{ AcpToDocPosition(acpStart) };
-		const auto endPos{ AcpToDocPosition(acpEnd) };
+		const auto endPos{ acpStart == acpEnd ? startPos : AcpToDocPosition(acpEnd) };
 
 		const auto utf16Len{ pdoc->CountUTF16(startPos, endPos) + replacement.overwritten };
 		// An IME may leave the caret at the end, then replace or clear the
@@ -6523,8 +6545,20 @@ namespace Scintilla::Internal {
 			}
 		}
 
+		// A single non-ASCII scalar disables the whole-line shortcut. Skip
+		// contiguous ASCII spans without moving the gap or crossing the target.
+		const auto source = pdoc->AllView();
 		while (c < acp)
 		{
+			const auto offset = static_cast<size_t>(p);
+			if (acp - c >= 64 && offset < source.length && UTF8IsAscii(source.CharAt(offset))) {
+				const auto limit = offset < source.length1 ? source.length1 : source.length;
+				const auto count = std::min(limit - offset, static_cast<size_t>(acp - c));
+				const auto ascii = static_cast<Sci::Position>(ASCIIPrefixLength({source.ContiguousData(offset, count), count}));
+				c += ascii;
+				p += ascii;
+				continue;
+			}
 			Sci::Position lp{ p };
 			p = pdoc->NextPosition(p, 1);
 			if (p - lp > 3)
