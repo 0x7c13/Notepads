@@ -178,6 +178,15 @@ namespace Scintilla::Internal {
 		uint64_t DocumentSequence() const noexcept;
 		uint64_t DocumentRevision() const noexcept { return _documentRevision; }
 		uint64_t SelectionRevision() const noexcept { return selectionRevision; }
+		void ResetSelectionSlots(size_t count) {
+			CancelSmoothScroll();
+			CancelReplacementRestore();
+			const bool moved = sel.MainCaret() != 0 || sel.MainAnchor() != 0;
+			sel.ResetSelectionSlots(count);
+			ContainerNeedsUpdate(Scintilla::Update::Selection);
+			Redraw();
+			if (moved) ClaimSelection();
+		}
 		uint64_t DocumentAttachmentGeneration() const noexcept { return _documentAttachmentGeneration; }
 		bool IsSelectionFromScroll() const noexcept;
 		Range AutomationUnitRange(Sci::Position position, bool word);

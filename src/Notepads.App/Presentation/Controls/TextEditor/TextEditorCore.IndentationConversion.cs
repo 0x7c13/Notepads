@@ -122,18 +122,10 @@ public sealed partial class TextEditorCore
             // by visual column; a stream caret inside a new tab resolves to its edge.
             if (!rectangle)
             {
-                // Allocate slots before assigning endpoints. AddSelection trims
-                // intersecting ranges, so adding collapsed endpoints directly can
-                // remove earlier slots and invalidate the saved main index. The
-                // temporary ranges are beyond EOF in virtual space; each new range
-                // starts at EOF itself and cannot trim any of the existing slots.
-                Native.SetSelection(Native.Length, Native.Length);
-                for (var i = 0; i < selections.Length; i++)
-                {
-                    if (i != 0) Native.AddSelection(Native.Length, Native.Length);
-                    Native.SetSelectionNAnchorVirtualSpace(i, 1);
-                    Native.SetSelectionNCaretVirtualSpace(i, 1);
-                }
+                // Reuse projected Thin rows when possible. After reflow the row
+                // count may differ, and adding slots one at a time would trim
+                // against every earlier range.
+                if (Native.Selections != selections.Length) _view.ResetSelectionSlots(selections.Length);
                 var emptyCarets = selections.Length > 1 ? new Dictionary<(long Position, long Virtual), int>() : null;
                 var count = 0;
                 var restoredMain = 0;

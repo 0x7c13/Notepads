@@ -85,5 +85,7 @@ namespace WinUIEditor
 		// During a native edit callback use ReadAsync to resume after the mutation.
 		EditorUtf8Reader AcquireSaveReader();
 		event ModificationSummaryHandler ModificationSummary;
+		// Prepare indexed selection writes without trimming earlier ranges.
+		void ResetSelectionSlots(Int32 count);
 	}
 }

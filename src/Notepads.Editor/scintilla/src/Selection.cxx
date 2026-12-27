@@ -677,6 +677,12 @@ void Selection::SetSelection(SelectionRange range) noexcept {
 	mainRange = 0;
 }
 
+void Selection::ResetSelectionSlots(size_t count) {
+	ranges.assign(count, SelectionRange(0));
+	historyBlocks.clear();
+	mainRange = 0;
+}
+
 void Selection::AddSelection(SelectionRange range) {
 	TrimSelection(range);
 	ranges.push_back(range);

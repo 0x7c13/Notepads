@@ -37,6 +37,7 @@ internal static class IndentationTests
             CheckBackspace(core, native);
             await CheckDocumentOverrideAndConversionAsync(core, native);
             await CheckConversionSelectionsAsync(core, native, log);
+            await CheckLargeSelectionConversionAsync(core, native, log);
             await CheckConversionSelectionModesAsync(core, native);
         }
         finally
@@ -167,6 +168,36 @@ internal static class IndentationTests
         core.Undo();
         Check(core.GetText() == text.ToString() && !core.CanUndo, "One undo restores a large conversion exactly.");
         log.AppendLine($"MEASURE: convert 20,000 indentation prefixes: {watch.ElapsedMilliseconds} ms; UI-thread managed allocation {allocated} bytes. Explicit command cost, not a timing gate.");
+    }
+
+    private static async Task CheckLargeSelectionConversionAsync(TextEditorCore core, WinUIEditor.Editor native, StringBuilder log)
+    {
+        const int rows = 4096, main = rows / 2;
+        var text = new StringBuilder();
+        var carets = new StringBuilder($"#{main}");
+        for (var row = 0; row < rows; row++)
+        {
+            text.Append("\txy\r");
+            carets.Append(',').Append(row * 4 + 1);
+        }
+        foreach (var mode in new[] { WinUIEditor.SelectionMode.Stream, WinUIEditor.SelectionMode.Thin })
+        {
+            core.SetText(text.ToString());
+            native.SetSelectionSerialized(mode == WinUIEditor.SelectionMode.Thin
+                ? $"T#{main},1-{(rows - 1) * 4 + 1}" : carets.ToString());
+            Check(native.SelectionMode == mode && native.Selections == rows && native.MainSelection == main,
+                $"The {mode} fixture spans every row with an interior main caret.");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await core.ConvertIndentationAsync(false, Guid.NewGuid());
+            watch.Stop();
+            Check(native.SelectionMode == mode && native.Selections == rows && native.MainSelection == main &&
+                native.GetSelectionNCaret(0) == 4 && native.GetSelectionNCaret(main) == main * 7 + 4 &&
+                native.GetSelectionNCaret(rows - 1) == (rows - 1) * 7 + 4 && native.SelectionEmpty,
+                $"Conversion restores all {mode} carets by column and retains the main index.");
+            log.AppendLine($"MEASURE: convert {rows} {mode} carets: {watch.ElapsedMilliseconds} ms.");
+        }
+        native.ChangeSelectionMode(WinUIEditor.SelectionMode.Stream);
+        native.SetEmptySelection(0);
     }
 
     private static async Task CheckConversionSelectionModesAsync(TextEditorCore core, WinUIEditor.Editor native)

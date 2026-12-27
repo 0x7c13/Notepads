@@ -100,6 +100,12 @@ namespace winrt::WinUIEditor::implementation
 		uint64_t DocumentSequence() const noexcept;
 		uint64_t DocumentRevision() const noexcept;
 		uint64_t SelectionRevision() const noexcept;
+		void ResetSelectionSlots(int32_t count)
+		{
+			RequireLiveControl();
+			if (count < 1) throw winrt::hresult_invalid_argument();
+			_scintilla->ResetSelectionSlots(static_cast<size_t>(count));
+		}
         bool IsSelectionFromScroll() const noexcept;
         uint64_t DocumentAttachmentGeneration() const noexcept;
 		Scintilla::Internal::Range AutomationUnitRange(int64_t position, bool word)
