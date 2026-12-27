@@ -4910,8 +4910,11 @@ std::optional<SelectionPosition> Editor::BidiPositionMove(Message message, Selec
 	}
 	std::optional<Sci::Position> partTarget;
 	int partDirection = 0;
+	// Keep short words local, but avoid a DirectWrite hit test per character
+	// for word commands scanning a very long token.
+	size_t steps = 0;
 	while (layout->paragraph) {
-		const auto next = layout->paragraph->VisualNeighbor(visualCaret, direction);
+		const auto next = layout->paragraph->VisualNeighbor(visualCaret, direction, steps++ >= 64);
 		if (!next) break;
 		const Sci::Position previous = start + static_cast<Sci::Position>(visualCaret.position);
 		visualCaret = *next;

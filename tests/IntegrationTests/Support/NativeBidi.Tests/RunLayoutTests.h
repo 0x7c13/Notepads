@@ -59,8 +59,7 @@ void CheckAnalyzedLargeParagraph() {
         const UINT32 first = repeat * unitLength + 4;
         const size_t byte = static_cast<size_t>(repeat) * unit.size() + 4;
         for (const bool trailing : {false, true}) checkCaret({byte, trailing}, byte, first, trailing);
-        // This builds the complete lazy navigation index and queries its distant
-        // stops in both directions, including the two visual homes at run edges.
+        // Exercise both visual homes at distant run edges, in both directions.
         for (const int direction : {-1, 1}) {
             auto caret = ParagraphCaret{byte + (direction > 0 ? 6 : 0), direction > 0};
             for (UINT32 step = 1; step <= 3; ++step) {
@@ -111,6 +110,7 @@ void CheckAnalyzedLargeParagraph() {
         CheckHR(picture.target->EndDraw(), "Finish regular CI large paragraph raster");
         CheckRendererPictures(picture.Pixels(), oracle.Pixels(), "Large paragraph distant pixels match Windows");
     }
+    Require(!paragraph.HasNavigationStopsForTesting(), "Analyzed arrows reuse existing shaped clusters");
     checkCaret({text.size(), false}, text.size(), length, false);
     std::cout << "PASS: regular CI 256K analyzed paragraph navigation, selection and distant pixels match Windows.\n";
 }
@@ -920,6 +920,170 @@ void CheckRunLayout(Environment &env) {
     CheckParagraphEdits();
     CheckAnalyzedLargeParagraph();
     CheckRunAdmission();
+    {
+        const auto text = std::string(256 * 1024, 'x') + Bytes(u8"אב");
+        DirectWriteParagraph row(env.factory.Get(), text, env.format.Get(), {}, {}, Options(false));
+        Require(row.IsValid() && row.Layout(), "Sparse RTL suffix exercises native DirectWrite");
+        for (const size_t offset : {size_t{0}, size_t{131072}, size_t{262142}}) {
+            const auto first = row.VisualNeighbor({offset, false}, 1);
+            Require(first == ParagraphCaret{offset + 1, true}, "Single right arrow lands at the trailing edge");
+            Require(row.VisualNeighbor(*first, 1) == ParagraphCaret{offset + 2, true},
+                "Distant consecutive right arrows do not round-trip through an unrelated glyph");
+            Require(row.VisualNeighbor(*first, -1) == ParagraphCaret{offset, false},
+                "Reverse movement returns to the original cluster");
+        }
+        Require(!row.HasNavigationStopsForTesting(), "Sparse single arrows must not build a paragraph-wide stop table");
+        const auto suffix = row.VisualNeighbor({text.size() - 4, false}, -1);
+        Require(suffix == ParagraphCaret{text.size() - 2, true}, "Long native RTL cluster preserves trailing affinity");
+        Require(row.VisualNeighbor({text.size(), false}, -1) == ParagraphCaret{text.size() - 5, false},
+            "Left from logical EOF crosses into the adjacent LTR run");
+        Require(row.VisualNeighbor({text.size() - 4, true}, 1) == ParagraphCaret{text.size() - 2, false},
+            "Right from the LTR run crosses the visually first RTL cluster");
+        Require(row.VisualEdge(0, false) == ParagraphCaret{0, false} &&
+            row.VisualEdge(0, true) == ParagraphCaret{text.size() - 4, false} && !row.HasNavigationStopsForTesting(),
+            "Entering the long line from either side preserves visual affinity without a stop table");
+        Require(row.VisualNeighbor({64, true}, 1, true) == ParagraphCaret{65, true} && row.HasNavigationStopsForTesting(),
+            "Long word scans can switch to the indexed navigation path");
+    }
+    {
+        constexpr size_t boundary = 16392;
+        ComPtr<IDWriteTextFormat> format;
+        CheckHR(env.factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 17.0f, L"en-US", &format), "Create fractional navigation font");
+        for (const auto wrap : {ParagraphWrap::None, ParagraphWrap::Word}) {
+            const auto mixed = std::string(600, 'W') + Bytes(u8"אב");
+            DirectWriteParagraph shortRow(env.factory.Get(), mixed, format.Get(), {}, {}, Options(false, wrap, 20000.0f));
+            Require(shortRow.VisualNeighbor({599, false}, 1) == ParagraphCaret{600, true} &&
+                shortRow.VisualNeighbor({600, true}, 1) == ParagraphCaret{602, false} &&
+                shortRow.VisualNeighbor({604, true}, -1) == ParagraphCaret{599, false},
+                "Fractional widths must not introduce an extra stop between touching native runs.");
+        }
+        const auto text = std::string(boundary, 'W') + Bytes(u8"אב");
+        DirectWriteParagraph row(env.factory.Get(), text, format.Get(), {}, {}, Options(false));
+        Require(row.IsValid() && row.Layout(), "Fractional advances exercise native layout");
+        for (const bool indexed : {false, true}) {
+            Require(row.VisualNeighbor({boundary, true}, 1, indexed) == ParagraphCaret{boundary + 2, false} &&
+                row.VisualNeighbor({text.size(), true}, -1) == ParagraphCaret{boundary - 1, false} &&
+                !row.VisualNeighbor({boundary, false}, 1),
+                "A long run cannot overlap the adjacent RTL run after indexing.");
+        }
+        float x{}, y{};
+        DWRITE_HIT_TEST_METRICS glyph{};
+        CheckHR(row.Layout()->HitTestTextPosition(321, FALSE, &x, &y, &glyph), "Native W bounds");
+        const float centre = glyph.left + glyph.width / 2;
+        const auto box = row.VisualRanges(0, centre - 0.25f, centre + 0.25f);
+        Require(box.size() == 1 && box.front().start == 321 && box.front().length == 1,
+            "Scaling keyboard stops must not shift a painted glyph out of a rectangular selection.");
+        const auto suffix = row.VisualRanges(0, row.CaretPoint({boundary, true}).x, row.CaretPoint({boundary, false}).x);
+        Require(suffix.size() == 1 && suffix.front().start == boundary && suffix.front().length == 4,
+            "Selecting the RTL suffix must not include the last painted W.");
+        const auto marked = std::string(8000, 'W') + Bytes(u8"\u200c") + text.substr(8000);
+        DirectWriteParagraph controls(env.factory.Get(), marked, format.Get(), {}, {}, Options(false));
+        Require(controls.VisualNeighbor({8000, false}, 1) == ParagraphCaret{8004, true} &&
+            controls.VisualNeighbor({8000, false}, -1, true) == ParagraphCaret{7999, false} &&
+            controls.VisualNeighbor({8000, false}, 1) == ParagraphCaret{8004, true},
+            "A zero-width control must not shift left or right movement to a different glyph.");
+        for (const auto tail : {u8"a\u200bב", u8"a\u202e123\u202cב"}) {
+            const auto rtlText = std::string(boundary, 'W') + Bytes(tail);
+            auto options = Options(true);
+            options.leadingPadding = 2;
+            options.trailingPadding = 8.75f;
+            // The editor expands the RTL canvas to fit the measured line.
+            DirectWriteParagraph measured(env.factory.Get(), rtlText, format.Get(), {}, {}, options);
+            options.width = measured.WidthIncludingPadding();
+            DirectWriteParagraph rtlRow(env.factory.Get(), rtlText, format.Get(), {}, {}, options);
+            for (const bool indexed : {false, true}) {
+                Require(rtlRow.VisualNeighbor({boundary + 1, false}, -1, indexed) == ParagraphCaret{boundary, false},
+                    "Left before a zero-width control must cross the same glyph when native edges round apart.");
+            }
+        }
+        // A short RTL row shares the canvas width of the longest line.
+        DirectWriteParagraph narrow(env.factory.Get(), Bytes(u8"i\u0301W"), format.Get(), {}, {},
+            Options(true, ParagraphWrap::None, 40000000.0f));
+        Require(narrow.VisualNeighbor({1, false}, 1) == ParagraphCaret{3, true},
+            "An exact cluster edge must win even when the opposite edge is one float step away.");
+        auto wideCanvas = Options(true, ParagraphWrap::None, 80000000.0f);
+        wideCanvas.leadingPadding = 2;
+        wideCanvas.trailingPadding = 8.75f;
+        const auto thinText = Bytes(u8"iiiאב") + std::string(boundary, 'W');
+        DirectWriteParagraph thin(env.factory.Get(), thinText, format.Get(), {}, {}, wideCanvas);
+        Require(thin.VisualNeighbor({2, true}, 1) == ParagraphCaret{3, true} &&
+            thin.VisualNeighbor({1, true}, 1, true) == ParagraphCaret{2, true},
+            "Rounding narrow glyphs to the same X must not make Right leave the row or skip a glyph.");
+        wideCanvas.width = 40000000.0f;
+        wideCanvas.tabWidth = 32;
+        const auto tabText = Bytes(u8"אב i\t") + std::string(boundary, 'W');
+        DirectWriteParagraph tabbed(env.factory.Get(), tabText, format.Get(), {}, {}, wideCanvas);
+        Require(tabbed.VisualNeighbor({6, false}, 1) == ParagraphCaret{6, true} &&
+            tabbed.VisualNeighbor({6, false}, 1, true) == ParagraphCaret{6, true},
+            "When two run edges round together, Right from the tab must cross only the adjacent i.");
+        auto tied = Bytes(u8"iי") + std::string(boundary, 'W');
+        // Exceed the local run buffer so an ambiguous X cannot masquerade as the row edge.
+        for (int i = 0; i < 20; ++i) tied += Bytes(u8"יW");
+        DirectWriteParagraph coincident(env.factory.Get(), tied, format.Get(), {}, {},
+            Options(true, ParagraphWrap::None, 160000000.0f));
+        Require(coincident.VisualNeighbor({1, false}, 1) == ParagraphCaret{1, true} &&
+            coincident.VisualNeighbor({1, false}, 1, true) == ParagraphCaret{1, true} &&
+            coincident.VisualEdge(0, true) == ParagraphCaret{1, true},
+            "Runs with equal rounded origins must follow bidi order instead of leaving the line.");
+        const auto wrapped = std::string(300, 'W') + Bytes(u8"\u200c\u200c\u200c") + text;
+        DirectWriteParagraph wrappedRow(env.factory.Get(), wrapped, format.Get(), {}, {},
+            Options(false, ParagraphWrap::Word, 12000.0f));
+        Require(wrappedRow.Lines().size() > 1 &&
+            wrappedRow.VisualNeighbor({303, false}, -1) == ParagraphCaret{299, false} &&
+            wrappedRow.VisualNeighbor({303, false}, 1) == ParagraphCaret{310, true},
+            "Navigation inside consecutive zero-width controls must stay on the correct wrapped row.");
+        const auto emoji = Bytes(u8"אב 👩‍💻 x") + std::string(boundary, 'W');
+        DirectWriteParagraph clusters(env.factory.Get(), emoji, format.Get(), {}, {}, Options(false));
+        const auto inside = Bytes(u8"אב 👩").size();
+        Require(clusters.VisualNeighbor({inside, true}, 1) == ParagraphCaret{Bytes(u8"אב 👩‍💻 ").size(), true} &&
+            !clusters.HasNavigationStopsForTesting(),
+            "Moving right from inside the emoji must step past the cluster without indexing the line.");
+        Require(clusters.VisualNeighbor({inside, true}, -1) == ParagraphCaret{5, false} &&
+            clusters.VisualNeighbor({inside, true}, -1, true) == ParagraphCaret{5, false},
+            "A selection ending inside an emoji moves left to the same cluster edge after indexing.");
+    }
+    {
+        // At this scale adjacent native run edges can differ by one float step.
+        constexpr size_t boundary = 127 * 1024;
+        std::string text(boundary, 'x');
+        for (int i = 0; i < 40; ++i) text += Bytes(u8"אב x");
+        ComPtr<IDWriteTextFormat> format;
+        CheckHR(env.factory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-US", &format), "Create mixed-direction navigation font");
+        DirectWriteParagraph row(env.factory.Get(), text, format.Get(), {}, {}, Options(false));
+        Require(row.IsValid() && row.Layout() &&
+            !row.VisualNeighbor({0, false}, -1) && !row.VisualNeighbor({text.size(), true}, 1) &&
+            !row.HasNavigationStopsForTesting(),
+            "Arrows leaving either edge do not require all directional runs to fit the local buffer.");
+        Require(row.VisualNeighbor({boundary, true}, 1, true) == ParagraphCaret{boundary + 2, false} &&
+            row.VisualNeighbor({boundary + 4, true}, -1) == ParagraphCaret{boundary - 1, false},
+            "Indexed navigation crosses exactly one cluster at a distant directional boundary.");
+        for (size_t pos = boundary + 6; pos < text.size(); pos += 6) {
+            Require(row.VisualNeighbor({pos - 1, true}, 1) == ParagraphCaret{pos, true} &&
+                row.VisualNeighbor({pos, true}, 1) == ParagraphCaret{pos + 2, false} &&
+                row.VisualNeighbor({pos, true}, -1) == ParagraphCaret{pos - 1, false},
+                "Touching native runs must not introduce an extra arrow step.");
+        }
+        Require(!row.VisualNeighbor({text.size(), false}, 1) &&
+            row.VisualNeighbor({text.size(), false}, -1) == ParagraphCaret{text.size() - 1, false},
+            "A warm index resolves logical EOF to the final trailing stop.");
+    }
+    {
+        const std::string prefix(65536, 'x');
+        const auto rtlText = prefix + Bytes(u8"אב");
+        DirectWriteParagraph rtlRow(env.factory.Get(), rtlText, env.format.Get(), {}, {},
+            Options(true, ParagraphWrap::None, 721297.0f));
+        Require(rtlRow.IsValid() && rtlRow.VisualEdge(0, true) == ParagraphCaret{prefix.size(), true} &&
+            rtlRow.VisualEdge(0, false) == ParagraphCaret{rtlText.size(), true} && !rtlRow.HasNavigationStopsForTesting(),
+            "Entering a long RTL paragraph must reach the outer glyph even when native metrics fall short.");
+        const auto marked = prefix + Bytes(u8"\u200e");
+        DirectWriteParagraph markedRow(env.factory.Get(), marked, env.format.Get(), {}, {}, Options(false));
+        const auto edge = markedRow.VisualEdge(0, true);
+        Require(edge == ParagraphCaret{prefix.size(), true} &&
+            markedRow.VisualNeighbor(edge, -1) == ParagraphCaret{prefix.size() - 1, false},
+            "A trailing direction mark must not consume a visible arrow step.");
+    }
     for (const size_t length : {16383U, 16384U, 16385U, 32768U}) {
         std::string text;
         const auto letter = Bytes(u8"א");

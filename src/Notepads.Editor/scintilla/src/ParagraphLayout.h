@@ -69,7 +69,7 @@ public:
 	[[nodiscard]] virtual std::vector<ParagraphRange> VisualRanges(size_t line, float left, float right) const = 0;
 	// Return nullopt at the paragraph's outer edge; the editor owns transitions
 	// to the preceding or following physical document line.
-	[[nodiscard]] virtual std::optional<ParagraphCaret> VisualNeighbor(ParagraphCaret caret, int direction) const = 0;
+	[[nodiscard]] virtual std::optional<ParagraphCaret> VisualNeighbor(ParagraphCaret caret, int direction, bool useIndex = false) const = 0;
 	[[nodiscard]] virtual ParagraphCaret VisualEdge(size_t line, bool right) const = 0;
 };
 

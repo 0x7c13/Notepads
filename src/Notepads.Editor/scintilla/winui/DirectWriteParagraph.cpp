@@ -31,6 +31,11 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+// DirectWrite can round two queries for a shared edge one float step apart.
+float CaretTolerance(float x) noexcept {
+	return std::max(0.001f, std::abs(x) * std::numeric_limits<float>::epsilon());
+}
+
 struct DecodedCharacter {
 	uint32_t value;
 	size_t length;
@@ -176,10 +181,22 @@ public:
 	std::vector<const Stop *> logicalStops;
 	std::vector<std::vector<VisualCluster>> visualClusters;
 	std::once_flag stopsReady;
+	std::atomic<bool> stopsBuilt{false};
 	float textWidth = 0;
 	float scrollWidth = 0;
 	float hitLeft = 0;
 	float hitRight = 0;
+
+	// An RTL row can be shifted so far right by a wider line that native
+	// floats no longer resolve subpixels. Use line-relative stops there.
+	float StopOrigin() const noexcept {
+		return options.rtl && lines.size() == 1 && hitLeft >= 0x1p23f ? hitLeft + DrawOriginX() : 0;
+	}
+
+	bool LocalNavigation() const noexcept {
+		return wide.size() >= DirectWriteRunLayout::MinimumLength &&
+			options.wrap == ParagraphWrap::None && lines.size() == 1;
+	}
 
 	float DrawOriginX() const noexcept {
 		return options.rtl ? options.trailingPadding : options.leadingPadding;
@@ -432,13 +449,13 @@ public:
 		visualClusters.assign(lines.size(), {});
 		logicalStops.clear();
 		const auto appendCluster = [&](UINT32 start, UINT32 end, float leading, float trailing, bool rtl,
-			size_t rowIndex) {
+			size_t rowIndex, float paintedCentre = 0) {
 			const size_t startByte = BytePosition(start);
 			const size_t endByte = BytePosition(end);
 			auto &row = stops[rowIndex];
 			row.push_back({{startByte, false}, leading, rtl ? 1 : -1, rowIndex});
 			row.push_back({{endByte, true}, trailing, rtl ? -1 : 1, rowIndex});
-			if (!analyzed) visualClusters[rowIndex].push_back({{startByte, endByte - startByte}, (leading + trailing) / 2});
+			if (!analyzed) visualClusters[rowIndex].push_back({{startByte, endByte - startByte}, paintedCentre});
 		};
 		if (analyzed) {
 			const auto runs = analyzed->GlyphRuns();
@@ -479,21 +496,39 @@ public:
 				result = layout->HitTestTextRange(0, static_cast<UINT32>(wide.size()), 0, 0, runs.data(), runCount, &runCount);
 				if (FAILED(result)) return result;
 			}
+			const float stopOrigin = StopOrigin();
+			if (stopOrigin)
+				ReorderBidiRuns(runs, [](const auto &run) { return static_cast<int>(run.bidiLevel); });
+			double origin = 0;
 			for (const auto &run : runs) {
 				const bool rtl = (run.bidiLevel & 1) != 0;
-				float edge = run.left + DrawOriginX() + (rtl ? run.width : 0);
+				float painted = run.left + DrawOriginX() + (rtl ? run.width : 0);
+				double edge = (stopOrigin ? origin : static_cast<double>(run.left) + DrawOriginX()) + (rtl ? run.width : 0);
+				if (stopOrigin) origin += run.width;
 				const auto first = std::lower_bound(clusterStarts.begin(), clusterStarts.end(), run.textPosition);
 				const size_t rowIndex = CaretLine({BytePosition(run.textPosition), false});
-				for (size_t i = static_cast<size_t>(first - clusterStarts.begin());
-					i < clusters.size() && clusterStarts[i] < run.textPosition + run.length; ++i) {
+				const size_t begin = static_cast<size_t>(first - clusterStarts.begin());
+				// Native run widths can drift from the sum of the advances.
+				// Fit keyboard stops to each run but retain DirectWrite's float
+				// accumulation for rectangular selection over the painted glyphs.
+				double width = 0;
+				for (size_t i = begin; i < clusters.size() && clusterStarts[i] < run.textPosition + run.length; ++i)
+					width += clusters[i].width;
+				const double scale = width > 0 ? run.width / width : 1.0;
+				for (size_t i = begin; i < clusters.size() && clusterStarts[i] < run.textPosition + run.length; ++i) {
 					const auto &cluster = clusters[i];
-					const float next = edge + (rtl ? -cluster.width : cluster.width);
+					const float advance = rtl ? -cluster.width : cluster.width;
+					const float paintedNext = painted + advance;
+					const double next = edge + scale * advance;
 					// The full-range rectangles already carry resolved bidi levels and
 					// origins. Cluster advances avoid a quadratic hit-test per glyph.
 					if (cluster.width > 0.001f) {
-						appendCluster(clusterStarts[i], clusterStarts[i + 1], edge, next, rtl, rowIndex);
+						appendCluster(clusterStarts[i], clusterStarts[i + 1],
+							static_cast<float>(edge), static_cast<float>(next), rtl, rowIndex,
+							(painted + paintedNext) / 2);
 					}
 					edge = next;
+					painted = paintedNext;
 				}
 			}
 		}
@@ -506,11 +541,20 @@ public:
 			std::stable_sort(row.begin(), row.end(), [](const Stop &a, const Stop &b) {
 				return a.x < b.x;
 			});
+			if (!analyzed) {
+				// Each cluster contributes two stops. At a shared edge, adjacent
+				// native runs can disagree by one float step after rounding.
+				for (size_t j = 1; j + 1 < row.size(); j += 2) {
+					if (row[j + 1].x - row[j].x <= std::abs(row[j].x) * std::numeric_limits<float>::epsilon())
+						row[j + 1].x = row[j].x;
+				}
+			}
 			for (const auto &stop : row) logicalStops.push_back(&stop);
 		}
+		// At a shared byte, the previous cluster ends before the next begins.
 		std::sort(logicalStops.begin(), logicalStops.end(), [](const Stop *a, const Stop *b) {
 			return a->byte < b->byte ||
-				(a->byte == b->byte && a->trailing < b->trailing);
+				(a->byte == b->byte && a->trailing > b->trailing);
 		});
 		return S_OK;
 	}
@@ -518,6 +562,7 @@ public:
 	void EnsureStops() {
 		std::call_once(stopsReady, [this]() {
 			if (FAILED(BuildStops())) throw std::runtime_error("DirectWrite visual caret layout failed.");
+			stopsBuilt = true;
 		});
 	}
 
@@ -525,9 +570,30 @@ public:
 		const auto match = std::lower_bound(logicalStops.begin(), logicalStops.end(), caret,
 			[](const Stop *stop, ParagraphCaret position) {
 				return stop->byte < position.position ||
-					(stop->byte == position.position && stop->trailing < position.trailing);
+					(stop->byte == position.position && stop->trailing > position.trailing);
 			});
 		if (match != logicalStops.end() && (*match)->Caret() == caret) return *match;
+		if (layout) {
+			// A caret inside a shaped cluster or a sequence of zero-width
+			// controls can share a native point with either bounding stop.
+			const auto line = CaretLine(caret);
+			const float x = Point(caret).x;
+			// On a wide RTL canvas a narrow glyph can be one float step wide.
+			// Prefer an exact match over a rounded neighbor.
+			const Stop *nearest = nullptr;
+			float best = CaretTolerance(x);
+			const auto consider = [&](const Stop *stop) {
+				if (stop->line != line) return;
+				const float distance = std::abs(Point(stop->Caret()).x - x);
+				if (distance <= best) {
+					best = distance;
+					nearest = stop;
+				}
+			};
+			if (match != logicalStops.end()) consider(*match);
+			if (best > 0 && match != logicalStops.begin()) consider(*std::prev(match));
+			return nearest;
+		}
 		return nullptr;
 	}
 
@@ -684,7 +750,7 @@ std::vector<ParagraphRect> DirectWriteParagraph::RangeRectangles(size_t start, s
 }
 
 #if defined(NOTEPADS_NATIVE_BIDI_TESTS)
-bool DirectWriteParagraph::HasNavigationStopsForTesting() const noexcept { return !impl->logicalStops.empty(); }
+bool DirectWriteParagraph::HasNavigationStopsForTesting() const noexcept { return impl->stopsBuilt; }
 #endif
 
 std::vector<ParagraphRange> DirectWriteParagraph::VisualRanges(size_t line, float left, float right) const {
@@ -730,12 +796,84 @@ std::vector<ParagraphRange> DirectWriteParagraph::VisualRanges(size_t line, floa
 	return ranges;
 }
 
-std::optional<ParagraphCaret> DirectWriteParagraph::VisualNeighbor(ParagraphCaret caret, int direction) const {
+std::optional<ParagraphCaret> DirectWriteParagraph::VisualNeighbor(ParagraphCaret caret, int direction, bool useIndex) const {
 	if (!IsValid() || !direction) return std::nullopt;
+	// Cross one shaped cluster on long unwrapped lines. HitTestPoint can
+	// drift from HitTestTextPosition by many characters at distant X, so
+	// use logical adjacency within a native run, not a round trip through X.
+	if (!useIndex && impl->LocalNavigation() && !impl->stopsBuilt) {
+		const bool right = direction > 0;
+		const float x = impl->Point(caret).x - impl->DrawOriginX();
+		const float probe = std::nextafter(x + (right ? 0.001f : -0.001f),
+			right ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity());
+		DWRITE_HIT_TEST_METRICS hit{};
+		const float tolerance = CaretTolerance(x);
+		if (impl->analyzed) {
+			bool trailing = false;
+			hit = impl->analyzed->HitPoint(probe, trailing, true);
+		} else {
+			const UINT32 pos = impl->WidePosition(caret.position);
+			float left{}, top{};
+			const auto clusterAt = [&](UINT32 unit, DWRITE_HIT_TEST_METRICS &m) {
+				return unit < impl->wide.size() &&
+					SUCCEEDED(impl->layout->HitTestTextPosition(unit, FALSE, &left, &top, &m));
+			};
+			DWRITE_HIT_TEST_METRICS current{};
+			const bool atEnd = pos && (caret.trailing || pos == impl->wide.size());
+			if (clusterAt(atEnd ? pos - 1 : pos, current)) {
+				const bool forward = right != ((current.bidiLevel & 1) != 0);
+				if (forward != atEnd) hit = current;
+				else if (!clusterAt(forward ? current.textPosition + current.length : current.textPosition - 1, hit) ||
+					hit.bidiLevel != current.bidiLevel)
+					hit = {};
+			}
+			if (!hit.length && !impl->StopOrigin()) {
+				// At a bidi boundary the logical neighbor may be on the
+				// opposite side of its run. Look up the touching visual run.
+				DWRITE_HIT_TEST_METRICS runs[32]{};
+				UINT32 count{};
+				if (SUCCEEDED(impl->layout->HitTestTextRange(0, static_cast<UINT32>(impl->wide.size()),
+					0, 0, runs, static_cast<UINT32>(std::size(runs)), &count))) {
+					for (UINT32 i = 0; i < count; ++i) {
+						const auto &run = runs[i];
+						const float nearX = right ? run.left : run.left + run.width;
+						if (run.width <= 0.001f || std::abs(nearX - x) > tolerance) continue;
+						const bool forward = right != ((run.bidiLevel & 1) != 0);
+						if (clusterAt(run.textPosition + (forward ? 0 : run.length - 1), hit)) break;
+					}
+				}
+				// Even when the run buffer was too small, leaving the row
+				// needs only its visual edge. A byte offset can have two homes.
+				if (!hit.length && impl->Point(VisualEdge(0, right)).x == impl->Point(caret).x)
+					return std::nullopt;
+			}
+		}
+		if (hit.length && hit.width > 0.001f) {
+			const bool trailing = right != ((hit.bidiLevel & 1) != 0);
+			const ParagraphCaret next{impl->BytePosition(hit.textPosition + (trailing ? hit.length : 0)), trailing};
+			const float farX = impl->Point(next).x - impl->DrawOriginX();
+			// A remote point can hit a non-adjacent glyph. Never jump over
+			// intervening stops. Allow one float rounding step at each edge.
+			const float distance = right ? farX - x : x - farX;
+			if (distance > 0.001f && std::abs(distance - hit.width) <= tolerance) {
+				if (!impl->analyzed) return next;
+				// At very large X, one float step can span a narrow glyph.
+				const ParagraphCaret nearEdge{impl->BytePosition(hit.textPosition + (trailing ? 0 : hit.length)), !trailing};
+				if (std::abs(impl->Point(nearEdge).x - impl->DrawOriginX() - x) <= 0.001f)
+					return next;
+			}
+			// Native neighbors can round to the same X without reaching the
+			// row edge. Only the analyzed hit test clamps to the outer glyph.
+			if (impl->analyzed && farX == x && (right ? x >= impl->analyzed->VisualWidth() : x <= impl->hitLeft))
+				return std::nullopt;
+		}
+	}
 	impl->EnsureStops();
+	// At EOF the only indexed stop is the trailing edge of the last cluster.
+	if (caret.position == impl->text.size() && impl->LocalNavigation()) caret.trailing = true;
 	const auto currentStop = impl->FindStop(caret);
 	const auto point = currentStop ? ParagraphPoint{} : impl->Point(caret);
-	const float currentX = currentStop ? currentStop->x : point.x;
+	const float currentX = currentStop ? currentStop->x : point.x - impl->StopOrigin();
 	const size_t line = currentStop ? currentStop->line : impl->CaretLine(caret);
 	const auto &row = impl->stops[line];
 	const Impl::Stop *candidate = nullptr;
@@ -771,6 +909,23 @@ std::optional<ParagraphCaret> DirectWriteParagraph::VisualNeighbor(ParagraphCare
 
 ParagraphCaret DirectWriteParagraph::VisualEdge(size_t line, bool right) const {
 	if (!IsValid()) return {};
+	if (impl->LocalNavigation() && !impl->StopOrigin()) {
+		if (impl->analyzed)
+			return HitTest(right ? std::numeric_limits<float>::max() : std::numeric_limits<float>::lowest(),
+				impl->options.lineHeight / 2);
+		// Native text metrics can stop hundreds of glyphs short on long
+		// RTL rows. Probe just outside and keep the indexed fallback for
+		// zero-width controls, which are not visual stops.
+		const float margin = std::max(1.0f, impl->textWidth / 64);
+		const float x = right ? impl->hitRight + margin : impl->hitLeft - margin;
+		DWRITE_HIT_TEST_METRICS hit{};
+		BOOL trailing{}, inside{};
+		if (SUCCEEDED(impl->layout->HitTestPoint(x, impl->options.lineHeight / 2, &trailing, &inside, &hit)) &&
+			!inside && hit.width > 0.001f && hit.length) {
+			const bool end = right != ((hit.bidiLevel & 1) != 0);
+			return {impl->BytePosition(hit.textPosition + (end ? hit.length : 0)), end};
+		}
+	}
 	impl->EnsureStops();
 	return impl->Edge(line, right);
 }

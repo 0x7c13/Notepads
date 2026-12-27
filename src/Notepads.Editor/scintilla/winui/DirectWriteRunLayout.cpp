@@ -932,21 +932,8 @@ public:
 		auto &order = visualRuns;
 		order.resize(runs.size());
 		std::iota(order.begin(), order.end(), 0);
-		UINT8 maximum = 0, minimumOdd = UINT8_MAX;
-		for (const auto &run : runs) {
-			maximum = std::max(maximum, run.level);
-			if (run.level & 1) minimumOdd = std::min(minimumOdd, run.level);
-		}
 		if (!std::isfinite(width)) return E_INVALIDARG;
-		for (int level = maximum; level >= minimumOdd; --level) {
-			for (size_t start = 0; start < order.size();) {
-				if (runs[order[start]].level < level) { ++start; continue; }
-				size_t end = start + 1;
-				while (end < order.size() && runs[order[end]].level >= level) ++end;
-				std::reverse(order.begin() + start, order.begin() + end);
-				start = end;
-			}
-		}
+		ReorderBidiRuns(order, [&](UINT32 index) { return runs[index].level; });
 		// DirectWrite accumulates logical glyph advances and visual run
 		// origins separately. Rounding can put the last run beyond Width().
 		for (const auto runIndex : order) {

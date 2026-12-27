@@ -7,13 +7,36 @@
 #define DIRECTWRITERUNLAYOUT_H
 
 #include <dwrite.h>
+#include <algorithm>
 #include <atomic>
+#include <climits>
 #include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
 
 namespace Scintilla::Internal {
+
+// Unicode bidi rule L2. Reorder logical runs by their resolved levels so
+// adjacent runs stay distinguishable even when their pixel origins coincide.
+template <typename Run, typename Level>
+void ReorderBidiRuns(std::vector<Run> &runs, Level levelOf) {
+	int maximum = 0, minimumOdd = INT_MAX;
+	for (const auto &run : runs) {
+		const int level = levelOf(run);
+		maximum = std::max(maximum, level);
+		if (level & 1) minimumOdd = std::min(minimumOdd, level);
+	}
+	for (int level = maximum; level >= minimumOdd; --level) {
+		for (size_t start = 0; start < runs.size();) {
+			if (levelOf(runs[start]) < level) { ++start; continue; }
+			size_t end = start + 1;
+			while (end < runs.size() && levelOf(runs[end]) >= level) ++end;
+			std::reverse(runs.begin() + start, runs.begin() + end);
+			start = end;
+		}
+	}
+}
 
 struct ParagraphOptions;
 struct ParagraphRunCache;

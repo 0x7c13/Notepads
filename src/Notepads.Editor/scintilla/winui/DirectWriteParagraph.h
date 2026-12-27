@@ -97,7 +97,7 @@ public:
 	[[nodiscard]] std::vector<ParagraphRange> VisualRanges(size_t line, float left, float right) const override;
 	// Visual moves stay within this paragraph and return nullopt at its outer
 	// edge. The editor owns transitions to adjacent document paragraphs.
-	[[nodiscard]] std::optional<ParagraphCaret> VisualNeighbor(ParagraphCaret caret, int direction) const override;
+	[[nodiscard]] std::optional<ParagraphCaret> VisualNeighbor(ParagraphCaret caret, int direction, bool useIndex = false) const override;
 	[[nodiscard]] ParagraphCaret VisualEdge(size_t line, bool right) const override;
 };
 
