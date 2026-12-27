@@ -354,6 +354,7 @@ public sealed class DocumentTextCodecTests
         Assert.Equal(Encoding.UTF8.GetBytes(expected), output.ToArray());
         Assert.Equal(LineEnding.Crlf, result.LineEnding);
         Assert.Equal(original.Length, result.InputBytes);
+        Assert.True(result.UsedFallback);
         Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original)), result.SourceSha256);
     }
 
@@ -370,6 +371,27 @@ public sealed class DocumentTextCodecTests
                 cancellationToken: TestContext.Current.CancellationToken));
     }
 
+    [Theory]
+    [InlineData(65001, "EFBFBD", false)]
+    [InlineData(65001, "F09F98", true)]
+    [InlineData(1200, "FDFF", false)]
+    [InlineData(1200, "410042", true)]
+    [InlineData(12000, "4100000042", true)]
+    [InlineData(932, "82A0", false)]
+    [InlineData(932, "4181", true)]
+    public async Task DecodeTracksOnlyActualFallback(int codePage, string hex, bool expected)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var encoding = Encoding.GetEncoding(codePage);
+        var bytes = Convert.FromHexString(hex);
+        using var input = new ShortReadStream(bytes, 1);
+        using var output = new MemoryStream();
+        var result = await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, encoding,
+            cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(expected, result.UsedFallback);
+        Assert.Equal(encoding.GetString(bytes), Encoding.UTF8.GetString(output.ToArray()));
+    }
+
     [Fact]
     public async Task Utf8CustomReplacementRetainsItsTextAndEndings()
     {
@@ -379,6 +401,8 @@ public sealed class DocumentTextCodecTests
         using var output = new MemoryStream();
         var result = await DocumentTextCodec.DecodeToCanonicalUtf8Async(input, output, encoding,
             cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(result.UsedFallback);
+        Assert.Same(encoding.DecoderFallback, result.Encoding.DecoderFallback);
         Assert.Equal("a!\r?b", Encoding.UTF8.GetString(output.ToArray()));
         Assert.Equal(LineEnding.Crlf, result.LineEnding);
     }

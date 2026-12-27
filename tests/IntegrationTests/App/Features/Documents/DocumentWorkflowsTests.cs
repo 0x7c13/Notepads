@@ -52,6 +52,7 @@ internal static class DocumentWorkflowsTests
         await IndependentSaveTargetsAsync(host, log);
         await DeletePendingSaveLockAsync(host, log);
         await UnverifiedVersionAsync(host, log);
+        await LossyDecodeAsync(host, log);
         await PickedTargetChangedAsync(host, log);
         await ParentDirectoryCasingTests.RunAsync(host, log);
         await RetargetedSaveTests.RunAsync(host, log);
@@ -485,6 +486,47 @@ internal static class DocumentWorkflowsTests
         Check(editor.FileModificationState == FileModificationState.Untouched && editor.LastSavedSnapshot.DateModifiedFileTime >= 0,
             "Reload establishes a new verified version.");
         log.AppendLine("PASS: unverified status, save dialog, disk preservation and reload agree.");
+    }
+
+    private static async Task LossyDecodeAsync(FeatureTestHost host, StringBuilder log)
+    {
+        byte[] raw = [0xef, 0xbb, 0xbf, 0x41, 0xe9, 0x42];
+        var editor = await OpenAsync(host, "mixed-encoding.txt", raw);
+        var original = editor.EditingFile;
+        Check(editor.GetText() == "A\uFFFDB" && editor.FileModificationState == FileModificationState.Unverified,
+            "Opening malformed BOM text must disclose that the file cannot be overwritten directly.");
+        editor.TestNativeCore.SetTextSelectionPosition(0, 0);
+        editor.TypeText("!");
+        var save = host.Page.TestSaveDocumentAsync(editor);
+        await ChooseDialogAsync(save, "CloseButton", ResourceLoader.GetForCurrentView().GetString("FileSaveErrorDialog_Unverified"));
+        Check(!await save && editor.IsModified && editor.GetTextEditorStateMetaData().SavedFileSha256 == null,
+            "Canceling must keep the dirty draft unverified across recovery.");
+        await BytesAsync(original, raw, "A save after decoder replacement must preserve the original bytes");
+
+        var copy = await host.Folder.CreateFileAsync("mixed-encoding-copy.txt");
+        TestFileSavePicker.Reset();
+        TestFileSavePicker.Results.Enqueue(copy);
+        Check(await host.Page.TestSaveDocumentAsync(editor, saveAs: true) && !editor.IsModified &&
+            editor.LastSavedSnapshot.FileVersion.IsVerified, "Saving a copy must establish a verified baseline.");
+        await BytesAsync(copy, [0xef, 0xbb, 0xbf, 0x21, 0x41, 0xef, 0xbf, 0xbd, 0x42], "Save As retains the displayed text");
+        await BytesAsync(original, raw, "Saving a copy must leave the malformed input alone");
+        await editor.TestStopFileChecksAsync();
+        var external = await OpenAsync(host, "mixed-encoding-external.txt", raw);
+        await external.TestCheckFileStatusAsync();
+        Check(external.FileModificationState == FileModificationState.Unverified,
+            "A matching timestamp cannot verify a lossy decode.");
+        await FileIO.WriteBytesAsync(external.EditingFile, "fixed"u8.ToArray());
+        File.SetLastWriteTimeUtc(external.EditingFilePath,
+            DateTime.FromFileTimeUtc(external.LastSavedSnapshot.DateModifiedFileTime).AddMinutes(2));
+        await external.TestCheckFileStatusAsync();
+        Check(external.FileModificationState == FileModificationState.Modified &&
+            !external.LastSavedSnapshot.FileVersion.IsVerified && external.GetText() == "A\uFFFDB",
+            "An external repair must signal a change without granting overwrite permission.");
+        await external.ReloadFromEditingFileAsync();
+        await external.TestStopFileChecksAsync();
+        Check(external.GetText() == "fixed" && external.LastSavedSnapshot.FileVersion.IsVerified,
+            "Reloading the repaired file should restore a verified baseline.");
+        log.AppendLine("PASS: decoder replacements require an explicit destination and preserve external change detection.");
     }
 
     private static async Task PickedTargetChangedAsync(FeatureTestHost host, StringBuilder log)

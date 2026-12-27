@@ -703,7 +703,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             {
                 newState = FileModificationState.RenamedMovedOrDeleted;
             }
-            else if (!savedSnapshot.FileVersion.IsVerified)
+            else if (savedSnapshot.DateModifiedFileTime < 0)
             {
                 newState = FileModificationState.Unverified;
             }
@@ -713,8 +713,11 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
                 BeforeFileStatusMetadataRead(file, cancellationToken, ref metadataObservation);
                 if (metadataObservation != null) await metadataObservation;
                 long fileModifiedTime = await FileStorage.GetDateModifiedAsync(file, cancellationToken);
-                newState = fileModifiedTime != savedSnapshot.DateModifiedFileTime ?
-                    FileModificationState.Modified : FileModificationState.Untouched;
+                // Decoding may have replaced bytes. The timestamp still detects
+                // external changes, but cannot authorize an in-place save.
+                newState = fileModifiedTime != savedSnapshot.DateModifiedFileTime
+                    ? FileModificationState.Modified
+                    : savedSnapshot.FileVersion.IsVerified ? FileModificationState.Untouched : FileModificationState.Unverified;
             }
 
             await Dispatcher.CallOnUIThreadAsync(() =>

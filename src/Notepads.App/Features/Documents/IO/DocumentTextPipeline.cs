@@ -156,20 +156,21 @@ internal static class DocumentTextPipeline
             // lease; it cannot accidentally observe a newly opened file.
             await validateSourceAsync().ConfigureAwait(false);
             source.Position = 0;
-            var effectiveEncoding = DocumentTextCodec.DetectPreamble(sample.AsSpan(0, sampleCount), candidateEncoding, out var preambleLength);
+            var encoding = DocumentTextCodec.DetectPreamble(sample.AsSpan(0, sampleCount), candidateEncoding, out var preambleLength);
             DocumentDecodeResult decoded = null;
             var baseline = await DocumentBaseline.CreateAsync(async canonical =>
             {
                 decoded = await DocumentTextCodec.DecodeToCanonicalUtf8Async(source, canonical,
-                    effectiveEncoding, preambleLength, progress, cancellationToken).ConfigureAwait(false);
+                    encoding, preambleLength, progress, cancellationToken).ConfigureAwait(false);
             }, ownerId, cancellationToken).ConfigureAwait(false);
             try
             {
                 await validateSourceAsync().ConfigureAwait(false);
                 if ((ulong)decoded.InputBytes != expectedInputBytes)
                     throw new IOException("The file changed while its document was being loaded.");
-                var savedEncoding = decoded.Encoding is UTF8Encoding ? new UTF8Encoding(preambleLength == 3) : decoded.Encoding;
-                return new DocumentSnapshot(baseline, savedEncoding, decoded.LineEnding, getDateModifiedFileTime(), decoded.SourceSha256, targetPath);
+                var savedEncoding = encoding is UTF8Encoding ? new UTF8Encoding(preambleLength == 3) : encoding;
+                return new DocumentSnapshot(baseline, savedEncoding, decoded.LineEnding, getDateModifiedFileTime(),
+                    decoded.UsedFallback ? null : decoded.SourceSha256, targetPath);
             }
             finally { await baseline.DisposeAsync().ConfigureAwait(false); }
         }

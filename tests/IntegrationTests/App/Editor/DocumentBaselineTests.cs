@@ -64,7 +64,22 @@ internal static class DocumentBaselineTests
             mutable.DecoderFallback = DecoderFallback.ExceptionFallback;
             await FileIO.WriteBytesAsync(input, [0xFF]);
             using (var snapshot = await DocumentTextPipeline.DecodeFileAsync(input, isolated, owner))
-                Assert(await snapshot.ReadTextAsync() == "[bad]", "Loading options retained the caller's mutable encoding policy.");
+                Assert(await snapshot.ReadTextAsync() == "[bad]" && !snapshot.FileVersion.IsVerified,
+                    "A custom replacement must retain its display policy without authorizing overwrite.");
+            var utf8Default = new DocumentLoadOptions(configuredDefaultEncoding: new UTF8Encoding(false));
+            var prefix = new string('x', DocumentTextCodec.BufferSize - 1);
+            await FileIO.WriteBytesAsync(input, [.. Encoding.UTF8.GetBytes(prefix), 0xe9, 0x21]);
+            using (var snapshot = await DocumentTextPipeline.DecodeFileAsync(input, utf8Default, owner))
+                Assert(await snapshot.ReadTextAsync() == prefix + "\uFFFD!" && !snapshot.FileVersion.IsVerified,
+                    "A broken sequence across chunks must preserve the prefix and prevent silent overwrite.");
+            await FileIO.WriteBytesAsync(input, [0xff, 0xfe, 0x41, 0x00, 0x42]);
+            using (var snapshot = await DocumentTextPipeline.DecodeFileAsync(input, utf8Default, owner))
+                Assert(await snapshot.ReadTextAsync() == "A\uFFFD" && !snapshot.FileVersion.IsVerified,
+                    "A trailing partial UTF-16 code unit must prevent silent overwrite.");
+            await FileIO.WriteBytesAsync(input, [0xef, 0xbb, 0xbf, 0x41, 0xef, 0xbf, 0xbd, 0x42]);
+            using (var snapshot = await DocumentTextPipeline.DecodeFileAsync(input, utf8Default, owner))
+                Assert(await snapshot.ReadTextAsync() == "A\uFFFDB" && snapshot.FileVersion.IsVerified,
+                    "A literal replacement character is lossless and must remain saveable in place.");
             var raw = new UTF8Encoding(false).GetBytes("abcd\r\n");
             await FileIO.WriteBytesAsync(input, raw);
             var configured = new UnicodeEncoding(false, false);

@@ -43,6 +43,7 @@ internal sealed class DocumentDecodeResult
     public long InputBytes { get; }
     public long CanonicalBytes { get; }
     public string SourceSha256 { get; }
+    public bool UsedFallback { get; init; }
 }
 
 /// <summary>
@@ -51,6 +52,28 @@ internal sealed class DocumentDecodeResult
 /// </summary>
 internal static class DocumentTextCodec
 {
+    // Record actual decoder fallback without mistaking a literal U+FFFD for lost bytes.
+    private sealed class TrackedFallback(DecoderFallback original) : DecoderFallback
+    {
+        public bool Used { get; private set; }
+        public override int MaxCharCount => original.MaxCharCount;
+        public override DecoderFallbackBuffer CreateFallbackBuffer() => new Buffer(this, original.CreateFallbackBuffer());
+
+        private sealed class Buffer(TrackedFallback owner, DecoderFallbackBuffer inner) : DecoderFallbackBuffer
+        {
+            public override bool Fallback(byte[] bytesUnknown, int index)
+            {
+                owner.Used = true;
+                return inner.Fallback(bytesUnknown, index);
+            }
+
+            public override int Remaining => inner.Remaining;
+            public override char GetNextChar() => inner.GetNextChar();
+            public override bool MovePrevious() => inner.MovePrevious();
+            public override void Reset() => inner.Reset();
+        }
+    }
+
     internal const int BufferSize = 64 * 1024;
     private static readonly Encoding CanonicalEncoding = new UTF8Encoding(false, true);
 
@@ -73,6 +96,13 @@ internal static class DocumentTextCodec
         // A custom decoder can change valid text as well as malformed input.
         var directUtf8 = sourceEncoding.GetType() == typeof(UTF8Encoding) &&
             sourceEncoding.DecoderFallback is DecoderExceptionFallback or DecoderReplacementFallback { DefaultString: "\uFFFD" };
+        // Some code pages consult the encoding's fallback even after GetDecoder.
+        var originalFallback = sourceEncoding.DecoderFallback;
+        // Direct UTF-8 already validates each chunk. Wrapping its built-in
+        // replacement would allocate a byte array for every malformed scalar.
+        var invalidUtf8 = false;
+        var fallback = directUtf8 || originalFallback is DecoderExceptionFallback ? null : new TrackedFallback(originalFallback);
+        if (fallback != null) sourceEncoding.DecoderFallback = fallback;
         var decoder = sourceEncoding.GetDecoder();
         var inputCapacity = directUtf8 ? BufferSize + 3 : BufferSize;
         var characterCapacity = sourceEncoding.GetMaxCharCount(inputCapacity);
@@ -120,6 +150,7 @@ internal static class DocumentTextCodec
             {
                 // A known UTF-8 chunk ends before any pending scalar. Use the
                 // original decoder for malformed bytes and its exact fallback.
+                if (directUtf8) invalidUtf8 = true;
                 var flush = final || directUtf8;
                 var offset = 0;
                 bool converted;
@@ -152,7 +183,9 @@ internal static class DocumentTextCodec
 
         endings.Complete();
         cancellationToken.ThrowIfCancellationRequested();
-        return new DocumentDecodeResult(sourceEncoding, endings.DetectedEnding, inputBytes, writer.BytesWritten, Convert.ToHexString(hash.GetHashAndReset()));
+        if (fallback != null) sourceEncoding.DecoderFallback = originalFallback;
+        return new DocumentDecodeResult(sourceEncoding, endings.DetectedEnding, inputBytes, writer.BytesWritten,
+            Convert.ToHexString(hash.GetHashAndReset())) { UsedFallback = invalidUtf8 || fallback?.Used == true };
     }
 
     private static int IncompleteUtf8Suffix(ReadOnlySpan<byte> bytes)
