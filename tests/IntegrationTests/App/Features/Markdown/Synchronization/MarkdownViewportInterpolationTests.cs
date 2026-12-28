@@ -167,6 +167,28 @@ internal static class MarkdownViewportInterpolationTests
                 ReferenceEquals(focused, FocusManager.GetFocusedElement()),
                 "Read-only batch mappings and inverse-span reconstruction preserve selection and keyboard focus.");
             log.AppendLine("PASS: Markdown.ViewportContinuity — batch endpoints equal the old point APIs in both directions; current published inverse span reconstructs the held interior viewport within one physical pixel, preserving selection/focus. This does not certify actual source-follow motion.");
+
+            const string hidden = "---\na: 1\n---\n\n- first\n\n<!-- hidden -->\n\n- second\n\ntext[^n]\n\n[^n]: note";
+            var next = await preview.SetDocumentWithExtensionsAsync(document, 2, Encoding.UTF8.GetBytes(hidden),
+                MarkdownExtensions.FrontMatterHide | MarkdownExtensions.HtmlBlocks | MarkdownExtensions.HtmlInline |
+                MarkdownExtensions.Footnotes).AsTask().WaitAsync(TimeSpan.FromSeconds(25));
+            Check(next.Published && next.Status == DocumentUpdateStatus.Ready && preview.DisplayedText.Contains("note"),
+                "The projection includes a real footnote.");
+            var generation = preview.GetSelection().TextGeneration;
+            foreach (var token in new[] { "a", "hidden" })
+            foreach (var affinity in new[] { MarkdownPositionAffinity.Before, MarkdownPositionAffinity.After })
+            {
+                var first = (ulong)hidden.IndexOf(token, StringComparison.Ordinal);
+                var mapped = await preview.MapSourceSpanAsync(document, 2, generation, first,
+                    first + (ulong)token.Length, affinity);
+                Check(mapped.Start.DocumentId == document && mapped.Start.Revision == 2 &&
+                    mapped.Start.TextGeneration == generation && mapped.Start.SourceByteOffset == first &&
+                    mapped.End.SourceByteOffset == first + (ulong)token.Length &&
+                    !mapped.IsDiscontinuous && mapped.Start.PreviewUtf16Offset == mapped.End.PreviewUtf16Offset &&
+                    (token != "hidden" || mapped.Start.PreviewUtf16Offset > 0),
+                    $"A hidden {token} range in a footnote document maps to a single boundary ({affinity}).");
+            }
+            log.AppendLine("PASS: Markdown.HiddenFootnoteRanges preserves collapsed YAML and comment ranges.");
         }
         finally
         {

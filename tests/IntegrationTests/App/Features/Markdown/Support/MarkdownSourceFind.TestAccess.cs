@@ -51,6 +51,8 @@ public sealed partial class MarkdownExtensionView
         ready.TrySetResult(true);
     }
 
+    internal void TestRefreshSourceAvailability() => LinkSourceAvailability(_linkEditor, EventArgs.Empty);
+
     internal bool TestSourceFindBusy => !_linkCompletion.IsCompleted || _linkCoordinator.HasPending || _linkRendering;
     internal bool TestOwnsSourceMatch => _linkOwnedMatch.HasValue;
     internal void TestBeginViewportScroll(bool preview) => SetLinkPane(preview, LinkIntent.Scroll);

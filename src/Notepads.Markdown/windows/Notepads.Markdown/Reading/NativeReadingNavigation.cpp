@@ -753,7 +753,11 @@ namespace Notepads::Markdown::Native
             anchor = active = Snap(active, true);
         else
         {
+            // A folded body has no interior caret stops. Keep its logical selection exact
+            // when publishing a new frame, including reverse and partly hidden ranges.
             auto forward = anchor < active;
+            if (_visibility && _visibility->FirstHidden({forward ? anchor : active, forward ? active : anchor}))
+                return;
             anchor = SnapTextBoundary(anchor, !forward);
             active = SnapTextBoundary(active, forward);
         }

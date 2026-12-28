@@ -141,10 +141,21 @@ namespace Notepads::Markdown::Native
             Check(status);
             auto response = Pod<notepads_markdown_core_query_summary_result>();
             Check(notepads_markdown_core_query_summary(query.value, &response, &error));
-            if (response.ranges != 1 || response.selections != 1)
+            if (response.ranges != 1)
+                throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
+            notepads_markdown_core_range range{};
+            auto read = Pod<notepads_markdown_core_read_result>();
+            Check(notepads_markdown_core_query_read(query.value, NOTEPADS_MARKDOWN_CORE_RANGES, 0, 1,
+                                                    sizeof(range), &range, &read, &error));
+            if (read.written != 1 || range.rows.start != 0 || range.rows.count != 1)
+                throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
+            // A nonempty source span inside a hidden projection can become a single boundary.
+            if (range.kind == NOTEPADS_MARKDOWN_CORE_RANGE_BOUNDARY && response.points == 1 && response.selections == 0)
+                return false;
+            if (range.kind != NOTEPADS_MARKDOWN_CORE_RANGE_SELECTION || response.points != 0 || response.selections != 1)
                 throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
             notepads_markdown_core_selection selection{};
-            auto read = Pod<notepads_markdown_core_read_result>();
+            read = Pod<notepads_markdown_core_read_result>();
             Check(notepads_markdown_core_query_read(query.value, NOTEPADS_MARKDOWN_CORE_SELECTIONS, 0, 1,
                                                   sizeof(selection), &selection, &read, &error));
             if (read.written != 1)

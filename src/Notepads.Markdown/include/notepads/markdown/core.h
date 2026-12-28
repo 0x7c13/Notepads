@@ -97,6 +97,7 @@ enum notepads_markdown_core_direction { NOTEPADS_MARKDOWN_CORE_SOURCE_TO_TARGET 
 enum notepads_markdown_core_correspondence { NOTEPADS_MARKDOWN_CORE_EXACT = 0, NOTEPADS_MARKDOWN_CORE_ATOMIC = 1, NOTEPADS_MARKDOWN_CORE_HIDDEN = 2, NOTEPADS_MARKDOWN_CORE_SYNTHETIC = 3, NOTEPADS_MARKDOWN_CORE_OBJECT = 4 };
 enum notepads_markdown_core_atom_kind { NOTEPADS_MARKDOWN_CORE_COPY_ATOM = 0, NOTEPADS_MARKDOWN_CORE_TRANSFORM_ATOM = 1, NOTEPADS_MARKDOWN_CORE_HIDDEN_ATOM = 2, NOTEPADS_MARKDOWN_CORE_SYNTHETIC_ATOM = 3, NOTEPADS_MARKDOWN_CORE_OBJECT_ATOM = 4 };
 enum notepads_markdown_core_effect { NOTEPADS_MARKDOWN_CORE_EFFECT_ATOMIC = 1, NOTEPADS_MARKDOWN_CORE_EFFECT_HIDDEN = 2, NOTEPADS_MARKDOWN_CORE_EFFECT_SYNTHETIC = 4, NOTEPADS_MARKDOWN_CORE_EFFECT_OBJECT = 8 };
+enum notepads_markdown_core_range_kind { NOTEPADS_MARKDOWN_CORE_RANGE_BOUNDARY = 1, NOTEPADS_MARKDOWN_CORE_RANGE_SELECTION = 2 };
 enum notepads_markdown_core_table
 {
     NOTEPADS_MARKDOWN_CORE_POINTS = 1, NOTEPADS_MARKDOWN_CORE_RANGES = 2, NOTEPADS_MARKDOWN_CORE_SELECTIONS = 3,
@@ -388,7 +389,7 @@ extern "C"
     int32_t NOTEPADS_MARKDOWN_FFI_CALL notepads_markdown_core_query_summary(notepads_markdown_core_query* query, notepads_markdown_core_query_summary_result* output, notepads_markdown_core_error* error);
     // Exact wire row_size, <=256 rows, buffer aligned8 and count*row_size bytes.
     // next is a row index. No internal borrowed pointer is returned. Point batch
-    // POINTS=results; range batch POINTS=boundaries, RANGES tags 1=boundary/2=selection.
+    // POINTS=results; range batch POINTS=boundaries, RANGES tags use notepads_markdown_core_range_kind.
     // Embedded Rows refer to this response's corresponding complete table.
     // An envelope is diagnostic and does not authorize its interior. Failed
     // buffer contents are invalid and must be discarded; query fault is latched.

@@ -477,7 +477,10 @@ internal static partial class MarkdownFeatureTests
             "Visible after both.\n";
         var editor = await OpenAsync(host, "disclosure.md", Encoding.UTF8.GetBytes(source));
         editor.ShowHideContentPreview();
-        var preview = (await CurrentAsync(editor)).PreviewView;
+        var extension = await CurrentAsync(editor);
+        var preview = extension.PreviewView;
+        await UntilAsync(() => !extension.TestSessionViewportRestoring && !extension.TestSourceFindBusy &&
+            preview.GetViewportAnchor().IsAvailable, "Initial source synchronization finishes before UI Automation.");
         var canonical = editor.GetText();
         var initial = preview.GetSelection();
         var peer = FrameworkElementAutomationPeer.FromElement(preview) ?? FrameworkElementAutomationPeer.CreatePeerForElement(preview);
@@ -499,6 +502,35 @@ internal static partial class MarkdownFeatureTests
         Pattern(htmlSummary).Expand();
         await UntilAsync(() => preview.GetViewportAnchor().IsAvailable && Visible(htmlBody),
             "Expanding HTML details reveals its original Markdown body.");
+        await UntilAsync(() => !extension.TestSourceFindBusy && Visible(htmlBody),
+            "Source synchronization settles after expanding the HTML body.");
+        document.FindText("text in HTML", false, false).Select();
+        var exact = preview.GetSelection();
+        Check(exact.IsAvailable && reading.GetSelection().Single().GetText(-1) == "text in HTML",
+            "The preview selected the exact substring before folding.");
+        Pattern(htmlSummary).Collapse();
+        await UntilAsync(() => preview.GetViewportAnchor().IsAvailable &&
+            Pattern(htmlSummary)?.ExpandCollapseState == ExpandCollapseState.Collapsed && !Visible(htmlBody),
+            "The selected HTML body finishes folding.");
+        extension.TestRefreshSourceAvailability();
+        await UntilAsync(() => !extension.TestSourceFindBusy && preview.GetViewportAnchor().IsAvailable,
+            "The source link rebinds with the same caret while the selection is hidden.");
+        var folded = preview.GetSelection();
+        Check(folded.Start == exact.Start && folded.Length == exact.Length &&
+            reading.GetSelection().Single().GetText(-1) == "text in HTML",
+            $"Folding preserves the exact selected substring despite missing interior caret stops. " +
+            $"Before={exact.Start}+{exact.Length}, folded={folded.Start}+{folded.Length}, " +
+            $"available={folded.IsAvailable}, sourceBusy={extension.TestSourceFindBusy}, focus={preview.FocusState}.");
+        Pattern(htmlSummary).Expand();
+        await UntilAsync(() => preview.GetViewportAnchor().IsAvailable && Visible(htmlBody),
+            "The selected HTML body reopens.");
+        await UntilAsync(() => !extension.TestSourceFindBusy && Visible(htmlBody),
+            "Source synchronization settles after reopening the selected body.");
+        var reopened = preview.GetSelection();
+        Check(reopened.Start == exact.Start && reopened.Length == exact.Length &&
+            reading.GetSelection().Single().GetText(-1) == "text in HTML",
+            $"Expanding preserves the selection. Before={exact.Start}+{exact.Length}, reopened={reopened.Start}+{reopened.Length}.");
+        preview.SelectRange(initial.DocumentId, initial.Revision, initial.TextGeneration, 0, 0);
         Pattern("Outer disclosure").Expand();
         await UntilAsync(() => preview.GetViewportAnchor().IsAvailable &&
             Pattern("Outer disclosure")?.ExpandCollapseState == ExpandCollapseState.Expanded &&

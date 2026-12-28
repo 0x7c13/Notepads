@@ -56,6 +56,36 @@ internal static partial class MarkdownFeatureTests
         Check(core.GoTo(1), "The source-only reflow case begins with a real Go To Line command.");
         await UntilAsync(() => !extension.TestSourceFindBusy && Visible("REFLOW0000") && !Visible("REFLOW0120"),
             "The initial target is visible and the later navigation target is outside the preview.");
+        // Rebinding alone preserves an unfocused UIA selection. A later Go To at
+        // the same line start must still supersede it without a selection revision bump.
+        var caret = preview.GetSelection();
+        var selectionRevision = native.SelectionRevision;
+        Check(caret.IsAvailable && caret.Length == 0 && native.CurrentPos == 0,
+            "The source and preview have a caret at the first heading.");
+        reading.DocumentRange.FindText("REFLOW0001", false, false).Select();
+        extension.TestRefreshSourceAvailability();
+        await UntilAsync(() => !extension.TestSourceFindBusy && preview.GetSelection().IsAvailable,
+            "The external selection settles after an ordinary rebind.");
+        Check(reading.GetSelection().Single().GetText(-1) == "REFLOW0001",
+            "An unchanged source caret must not overwrite a newer UIA selection.");
+
+        var pending = extension.TestHoldNextSourceCaret(out var resume);
+        try
+        {
+            Check(core.GoTo(1), "Repeat Go To on the current line.");
+            await pending.WaitAsync(TimeSpan.FromSeconds(15));
+            Check(native.SelectionRevision == selectionRevision && preview.GetSelection().Length > 0,
+                "The explicit command is pending with the same source selection revision.");
+            extension.TestRefreshSourceAvailability();
+        }
+        finally { resume(); }
+        await UntilAsync(() => !extension.TestSourceFindBusy && preview.GetSelection().IsAvailable,
+            "The source link settles after rebinding during Go To.");
+        var synced = preview.GetSelection();
+        Check(synced.Length == 0 && synced.Start == caret.Start && native.SelectionRevision == selectionRevision,
+            "Rebinding must honor the newer same-position Go To over the earlier UIA selection.");
+        log.AppendLine("PASS: Markdown.SamePositionGoTo preserves UIA selection until explicit navigation supersedes it across a rebind.");
+
         var before = preview.GetViewportAnchor();
         Check(before.IsAvailable, "The preview exposes an admitted initial layout.");
         int geometry = 0;

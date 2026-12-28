@@ -45,6 +45,7 @@ public sealed partial class MarkdownExtensionView
     private long _linkSearchNavigate;
     private (long Byte, ulong NativeRevision, ulong SelectionRevision)? _linkSourceNavigation;
     private LinkSelection? _linkOwnedMatch;
+    private (LinkSelection Preview, ulong SourceRevision)? _externalPreviewSelection;
     private LinkPublication _linkPublication;
     private bool LinkPreviewPane => _linkCoordinator.Pane == MarkdownFollowPane.Preview;
     private bool PreservingPreviewViewport => _linkPreservedViewportRevision != 0 &&
@@ -118,6 +119,7 @@ public sealed partial class MarkdownExtensionView
         CancelSourceLink();
         _linkSearchNavigate = 0;
         _linkSourceNavigation = null;
+        _externalPreviewSelection = null;
         ClearOwnedLinkMatch();
         editor?.StopMarkdownViewportSampling();
         if (!_linkRunning) return;
@@ -205,6 +207,12 @@ public sealed partial class MarkdownExtensionView
             navigation.SelectionRevision == context.Editor.MarkdownSelectionRevision;
         _linkSourceNavigation = null;
         CaptureLinkCaret(context, pendingGoTo, true);
+        // A layout change can temporarily make the preview unavailable. Rebinding
+        // must not replay an unchanged source caret over a newer UIA selection.
+        if (!pendingGoTo && !LinkPreviewPane && _externalPreviewSelection is { } external &&
+            external.SourceRevision == context.Editor.MarkdownSelectionRevision &&
+            external.Preview == ReadLinkSelection(context.View.GetSelection()))
+            _linkCoordinator.DiscardSourceCaret();
         CaptureLinkViewport(context);
         // Reopening/follow-on/restoration replays selection without granting it a second reveal.
         // A new explicit Find that waited for this source revision keeps its one reveal.
@@ -222,6 +230,7 @@ public sealed partial class MarkdownExtensionView
             if (_linkFollowEnabled != FollowSource)
             {
                 _linkFollowEnabled = FollowSource;
+                _externalPreviewSelection = null;
                 _linkSearchNavigate = 0;
                 CancelSourceLink();
             }
@@ -321,6 +330,8 @@ public sealed partial class MarkdownExtensionView
     }
     private void LinkSourceNavigate(object sender, EventArgs args)
     {
+        // Go To can target the current line without advancing the selection revision.
+        _externalPreviewSelection = null;
         SetLinkPane(false, LinkIntent.Navigate);
         if (_linkRunning && !_disposed && FollowSource && _linkContext == null)
             _linkSourceNavigation = (_linkEditor.MarkdownCaretByte, _linkEditor.MarkdownNativeRevision,
@@ -446,6 +457,7 @@ public sealed partial class MarkdownExtensionView
 
     private void LinkPreviewSelection(MarkdownView sender, MarkdownSelection selection)
     {
+        _externalPreviewSelection = null;
         if (_linkPublication is { } publication)
         {
             ++publication.Notifications;
@@ -465,8 +477,9 @@ public sealed partial class MarkdownExtensionView
             if (selection.IsAvailable && selection.Length > 0 && ReferenceEquals(sender, _linkView) &&
                 ReadLinkSelection(selection) == ReadLinkSelection(sender.GetSelection()) &&
                 TryReadLinkContext(out var current) && current.Document == selection.DocumentId &&
-                current.Revision == selection.Revision && current.TextGeneration == selection.TextGeneration)
-                _linkCoordinator.DiscardSourceCaret();
+                current.Revision == selection.Revision && current.TextGeneration == selection.TextGeneration &&
+                _linkCoordinator.DiscardSourceCaret())
+                _externalPreviewSelection = (ReadLinkSelection(selection), current.Editor.MarkdownSelectionRevision);
             return;
         }
         try
