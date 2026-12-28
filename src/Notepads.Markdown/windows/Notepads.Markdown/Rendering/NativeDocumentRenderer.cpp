@@ -3802,6 +3802,19 @@ namespace Notepads::Markdown::Native
     {
         _measuring = true;
         ReadVisibility();
+        // BindMath/BindDiagram number all descriptors, including folded bodies.
+        // Seed the same slots before measuring only the visible blocks. Before
+        // descriptors are published there are no bound attempts to look up.
+        if (_descriptors && _visibility && !_visibility->hidden.empty())
+        {
+            for (auto const &object : _descriptors->objects)
+            {
+                if (object.kind == ReadingObjectKind::Math && _mathObjectCount < _mathObjects.size())
+                    _mathObjects[_mathObjectCount++] = object.object;
+                else if (object.kind == ReadingObjectKind::Diagram && _diagramObjectCount < _diagramObjects.size())
+                    _diagramObjects[_diagramObjectCount++] = object.object;
+            }
+        }
         if (!_reading->textPrewarm)
             _reading->textPrewarm = NativeTextBitmapCache::CreatePrewarm();
         NativeTextBitmapCache::BeginPrewarm(_reading->textPrewarm, _key, _theme, _main);

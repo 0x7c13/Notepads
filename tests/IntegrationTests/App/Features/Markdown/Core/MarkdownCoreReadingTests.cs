@@ -45,6 +45,7 @@ internal static class MarkdownCoreReadingTests
             "reading_wide_table_lines_address_their_materialized_cell",
             "reading_math_fallback_normalizes_mandatory_line_breaks",
             "reading_visible_line_index_includes_nested_script_geometry",
+            "reading_folded_derived_attempt_ordinals",
             "reading_edit_image_width_proof_matches_measured_tables",
             "reading_cached_preview_after_stale_native_unload", "reading_math_help_text_on_relayout",
             "reading_ui_begun_worker_resumed_surface_pixels_and_cleanup"

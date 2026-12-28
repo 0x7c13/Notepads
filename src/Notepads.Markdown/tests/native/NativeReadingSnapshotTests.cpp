@@ -421,6 +421,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
             WideTableLineIndex,
             MathFallbackLineBreak,
             ScriptLineIndex,
+            FoldedDerived,
             EditImageWidths,
             FinalSurfaceThread
         };
@@ -432,7 +433,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                                     Case::LongParagraph, Case::StaticTextBitmap, Case::ListMarkers, Case::TablePageNavigation,
                                     Case::WrappedTablePageNavigation, Case::SpanningCellNavigation,
                                     Case::SpanningCellPageNavigation, Case::WrappedPointerCaret, Case::WideTableLineIndex,
-                                    Case::MathFallbackLineBreak, Case::ScriptLineIndex, Case::EditImageWidths, Case::FinalSurfaceThread};
+                                    Case::MathFallbackLineBreak, Case::ScriptLineIndex, Case::FoldedDerived, Case::EditImageWidths, Case::FinalSurfaceThread};
 
         struct Fixture
         {
@@ -452,6 +453,14 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
         {
             switch (kind)
             {
+            case Case::FoldedDerived:
+                return {L"reading_folded_derived_attempt_ordinals",
+                        "<details>\n<summary>More</summary>\n\n$x$\n\n"
+                        "```mermaid\nflowchart LR\nA --> B\n```\n\n</details>\n\n"
+                        "$y$\n\n```mermaid\nflowchart LR\nC --> D\n```\n",
+                        L"More\n\xfffc\n\xfffc\n\xfffc\n\xfffc",
+                        NOTEPADS_MARKDOWN_CORE_EXTENSIONS_HTML_BLOCKS | NOTEPADS_MARKDOWN_CORE_EXTENSIONS_HTML_INLINE |
+                            NOTEPADS_MARKDOWN_CORE_EXTENSIONS_MATH | NOTEPADS_MARKDOWN_CORE_EXTENSIONS_MERMAID};
             case Case::EditImageWidths:
                 return {L"reading_edit_image_width_proof_matches_measured_tables",
                         "![plain](plain)\n\n"
@@ -1747,6 +1756,39 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
             return key;
         }
 
+        void CheckFoldedDerived(std::shared_ptr<ReadingMemory> const &memory,
+                                std::shared_ptr<MainTextSnapshot const> const &snapshot)
+        {
+            auto cancel = std::make_shared<PreviewCancellation>(memory->ModelOwner().Get());
+            auto reading = std::allocate_shared<ReadingSourceState>(ReadingAllocator<ReadingSourceState>{memory},
+                memory, cancel, snapshot->SourceGeneration(), snapshot->TextGeneration());
+            reading->PublishMain(snapshot);
+            auto key = ListMarkerKey(*snapshot, 640);
+            // The first layout publishes the complete descriptor directory before binding.
+            (void)NativeDocumentRenderer::Create({}, cancel, key, PreviewTheme{}, reading);
+            auto descriptors = reading->Descriptors();
+            Require(descriptors && descriptors->objects.size() == 4);
+            PreviewMathSnapshot math;
+            PreviewDiagramSnapshot diagram;
+            math.enabled = diagram.enabled = true;
+            math.key.identity = diagram.key.identity = key.model;
+            math.key.sourceGeneration = diagram.key.sourceGeneration = reading->sourceGeneration;
+            math.key.textGeneration = diagram.key.textGeneration = reading->textGeneration;
+            math.attempts[0] = NativeMathState::Pending;
+            diagram.attempts[0] = NativeDiagramState::Pending;
+            math.attempts[1] = NativeMathState::Failed;
+            diagram.attempts[1] = NativeDiagramState::Failed;
+            ++key.layout_generation;
+            auto renderer = NativeDocumentRenderer::Create({}, cancel, key, PreviewTheme{}, reading, {}, math, diagram);
+            std::atomic<uint64_t> latest{1};
+            auto frame = renderer->CreateFrame(0, 1000, 1, latest);
+            Require(frame && frame->visibility && !frame->visibility->hidden.empty());
+            Require(frame->mathStates[1] == NativeMathState::Failed &&
+                    frame->diagramStates[1] == NativeDiagramState::Failed &&
+                    frame->MathState(descriptors->objects[2].object) == NativeMathState::Failed &&
+                    frame->DiagramState(descriptors->objects[3].object) == NativeDiagramState::Failed);
+        }
+
         void CheckEditImageWidths(std::shared_ptr<ReadingMemory> const &memory,
                                   std::shared_ptr<MainTextSnapshot const> const &snapshot)
         {
@@ -2343,6 +2385,8 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                     staticHtmlCheckboxDetail = TaskInteractionTests::RunStaticHtmlCheckbox(snapshot, sourceFlag);
                 if (kind == Case::HtmlTables)
                     htmlTableDetail = InlineCodeTests::RunHtmlTables(snapshot, sourceFlag);
+                if (kind == Case::FoldedDerived)
+                    CheckFoldedDerived(memory, snapshot);
                 if (kind == Case::EditImageWidths)
                     CheckEditImageWidths(memory, snapshot);
                 if (kind == Case::TextBitmap)
