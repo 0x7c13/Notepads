@@ -38,11 +38,6 @@ namespace Notepads::Markdown::Native
         struct ConstructionKey
         {
         };
-        struct ResultDeleter
-        {
-            void operator()(notepads_markdown_highlight_snapshot *value) const noexcept;
-        };
-        using ResultOwner = std::unique_ptr<notepads_markdown_highlight_snapshot, ResultDeleter>;
 
       public:
         static std::shared_ptr<NativeHighlightSnapshot const> Build(std::shared_ptr<ReadingMemory> memory,
@@ -50,7 +45,7 @@ namespace Notepads::Markdown::Native
                                                                     std::span<uint32_t const> nodes = {},
                                                                     NativeHighlightCache *cache = nullptr,
                                                                     uint32_t *reusedBlocks = nullptr);
-        NativeHighlightSnapshot(ConstructionKey, std::shared_ptr<ReadingMemory> memory, ResultOwner result,
+        NativeHighlightSnapshot(ConstructionKey, std::shared_ptr<ReadingMemory> memory,
                                 notepads_markdown_highlight_summary const &summary, ReadingVector<notepads_markdown_highlight_block> blocks,
                                 ReadingVector<notepads_markdown_highlight_span> spans) noexcept;
         NativeHighlightSnapshot(NativeHighlightSnapshot const &) = delete;
@@ -65,11 +60,9 @@ namespace Notepads::Markdown::Native
         std::shared_ptr<ReadingMemory> const &Memory() const noexcept;
 
       private:
-        // Reverse destruction frees native capacities before the Rust result,
-        // then the model-root owner, with the module held throughout cleanup.
+        // Keep the model root and module alive until both native vectors are freed.
         ModuleLifetime _module;
         std::shared_ptr<ReadingMemory> _memory;
-        ResultOwner _result;
         notepads_markdown_highlight_summary _summary{};
         ReadingVector<notepads_markdown_highlight_block> _blocks;
         ReadingVector<notepads_markdown_highlight_span> _spans;

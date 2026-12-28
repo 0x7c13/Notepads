@@ -122,12 +122,16 @@ namespace Notepads::Markdown::Native
             Require(consumed == spans.size() && complete == summary.complete_blocks &&
                     skipped == summary.skipped_blocks && failed == summary.failed_blocks);
         }
-    }
 
-    void NativeHighlightSnapshot::ResultDeleter::operator()(notepads_markdown_highlight_snapshot *value) const noexcept
-    {
-        if (value)
-            (void)notepads_markdown_highlight_destroy(value);
+        struct ResultDeleter
+        {
+            void operator()(notepads_markdown_highlight_snapshot *value) const noexcept
+            {
+                if (value)
+                    (void)notepads_markdown_highlight_destroy(value);
+            }
+        };
+        using ResultOwner = std::unique_ptr<notepads_markdown_highlight_snapshot, ResultDeleter>;
     }
 
     void NativeHighlightCache::Deleter::operator()(notepads_markdown_highlight_cache *value) const noexcept
@@ -208,20 +212,20 @@ namespace Notepads::Markdown::Native
             for (size_t index = 0; index < nodes.size(); ++index)
                 Require(nodes[index] == blocks[index].node);
         }
+        // The validated wire rows are values. Only the native copies survive publication.
+        result.reset();
         if (reusedBlocks)
             *reusedBlocks = reused;
         auto allocator = ReadingAllocator<NativeHighlightSnapshot>{memory};
         return std::allocate_shared<NativeHighlightSnapshot>(allocator, ConstructionKey{}, std::move(memory),
-                                                             std::move(result), copied, std::move(blocks),
-                                                             std::move(spans));
+                                                             copied, std::move(blocks), std::move(spans));
     }
 
     NativeHighlightSnapshot::NativeHighlightSnapshot(ConstructionKey, std::shared_ptr<ReadingMemory> memory,
-                                                     ResultOwner result, notepads_markdown_highlight_summary const &summary,
+                                                     notepads_markdown_highlight_summary const &summary,
                                                      ReadingVector<notepads_markdown_highlight_block> blocks,
                                                      ReadingVector<notepads_markdown_highlight_span> spans) noexcept
-        : _memory(std::move(memory)), _result(std::move(result)), _summary(summary), _blocks(std::move(blocks)),
-          _spans(std::move(spans))
+        : _memory(std::move(memory)), _summary(summary), _blocks(std::move(blocks)), _spans(std::move(spans))
     {
     }
 

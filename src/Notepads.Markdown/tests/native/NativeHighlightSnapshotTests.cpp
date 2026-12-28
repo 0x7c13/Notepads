@@ -429,6 +429,9 @@ namespace Notepads::Markdown::Native::HighlightSnapshotTests
                 memory = ReadingMemory::Create(std::move(pin), sourceFlag, summary.identity);
                 main = MainTextSnapshot::Build(memory, sourceFlag, 31, NextReadingTextToken());
                 std::wstring const original{main->Text()};
+                auto usage = Pod<notepads_markdown_core_budget_usage_result>();
+                Check(notepads_markdown_core_model_budget_usage(memory->ModelOwner().Get(), &usage, &error));
+                auto before = usage.auxiliary_capacity;
                 snapshot = NativeHighlightSnapshot::Build(memory, sourceFlag);
                 if (kind == Case::Skipped)
                     CheckSkipped(*snapshot, *main);
@@ -439,6 +442,12 @@ namespace Notepads::Markdown::Native::HighlightSnapshotTests
                 frozen = std::make_unique<Frozen>(*snapshot);
                 if (kind == Case::Ownership)
                 {
+                    Check(notepads_markdown_core_model_budget_usage(memory->ModelOwner().Get(), &usage, &error));
+                    auto rows = snapshot->Blocks().size_bytes() +
+                        uint64_t{snapshot->Summary().spans} * sizeof(notepads_markdown_highlight_span);
+                    // Allow the shared owner, three allocation prefixes, leases and heap rounding.
+                    Require(rows > 4096 && usage.auxiliary_capacity <= before + rows + 2048,
+                            L"Published highlights must not retain another full Rust result.");
                     Check(notepads_markdown_preview_cancel_create(&foreignFlag, &error));
                     ExpectStatus(NOTEPADS_MARKDOWN_CORE_WRONG_BUDGET,
                                  [&] { (void)NativeHighlightSnapshot::Build(memory, foreignFlag); });
@@ -505,7 +514,7 @@ namespace Notepads::Markdown::Native::HighlightSnapshotTests
                 L"Real G3 on a worker; one whole Rust token batch, fixed JSON/Rust UTF16/scalar-role oracle "
                 L"or explicit unknown/overlong-line skips, unchanged Main text, and immutable reads after source/"
                 L"controller retirement. Native capacities use model-root HeapAlloc reserve/admit; native pin and "
-                L"last-owner observations do not measure Rust auxiliary totals, codec/driver memory or process RSS."};
+                L"last-owner observations do not measure codec/driver memory or process RSS."};
             if (failure)
                 SetFailure(check, failure);
             else if (!check.passed)
