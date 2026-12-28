@@ -348,7 +348,8 @@ internal static partial class MarkdownFeatureTests
             {
                 if (cleared || range.Start != 0 || range.Length != 5) return;
                 cleared = true;
-                if (closeQuery) editor.HideFindAndReplaceControl();
+                // Esc returns focus to the source. Hiding alone can deliver preview GotFocus during the next Find.
+                if (closeQuery) editor.TestEscape();
                 else editor.TestNativeCore.ClearMarkdownSearchMatch();
             }
             view.SelectionChanged += ClearDuringPublication;
@@ -372,7 +373,8 @@ internal static partial class MarkdownFeatureTests
                     !extension.TestOwnsSourceMatch && (!closeQuery || !editor.TestFindVisible),
                     "Follow-off clear/close during the first publication folds its proved tuple and leaves no owned or pending match.");
                 view.SelectRange(selection.DocumentId, selection.Revision, selection.TextGeneration, 6, 4);
-                editor.HideFindAndReplaceControl();
+                if (closeQuery) editor.HideFindAndReplaceControl();
+                else editor.TestEscape();
                 selection = view.GetSelection();
                 Check(selection.Start == 6 && selection.Length == 4 && !extension.TestOwnsSourceMatch,
                     "A later source-query clear cannot fold an external beta selection after reentrant clear/close.");

@@ -149,7 +149,9 @@ namespace winrt::Notepads::Markdown::implementation
         control->CheckUiThread();
         auto state = Observe(view);
         auto frame = control->_presented.frame;
-        if (!state.current || !state.found || !frame || !frame->navigation || !control->_previewScroll ||
+        // A deferred image has a descriptor but may not have a policy row yet.
+        if (!state.current || (!state.found && !control->_resourceRenderingDeferred) ||
+            !frame || !frame->navigation || !control->_previewScroll ||
             !control->CurrentViewportFrame(*frame, control->_viewportGeometry))
             return false;
         int64_t pixelRow{};
@@ -162,6 +164,8 @@ namespace winrt::Notepads::Markdown::implementation
         auto const &line = frame->navigation->Line(frame->navigation->LineAt(state.textStart));
         if (!viewport || viewport->Near(line.y, line.y + line.height) == offscreen)
             return false;
+        if (control->_resourceRenderingDeferred)
+            return true;
         // Run the real warm trim at this published viewport. No row, lease,
         // pixels or admission state is manufactured by the test.
         control->PumpImages();
@@ -1036,7 +1040,8 @@ namespace Notepads::Markdown::Native::ImageReuseControlTests
                 host.UpdateLayout();
                 if (view.VerticalScrollProgress() != 1)
                     (void)view.TrySetVerticalScrollProgress(1);
-                return Access::Observe(view).current && view.VerticalScrollProgress() == 1;
+                // The ScrollViewer can reach the bottom before its frame is presented.
+                return view.VerticalScrollProgress() == 1 && Access::PumpImageAtCurrentViewport(view, true);
             });
             stage = L"scrolled duplicate loads only lower current occurrence";
             view.IsResourceRenderingDeferred(false);

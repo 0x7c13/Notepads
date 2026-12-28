@@ -193,9 +193,10 @@ namespace NotepadsIntegrationTests
                 view.SetImageProvider(provider, 1);
                 await LoadedAsync(view);
                 await SetAsync(view, Source("held.png"));
-                // Finish the standalone view's initial template arrangement
-                // before observing a fixed base frame.
+                // Initial XAML arrangement may still be replacing the base frame.
                 await TurnsAsync();
+                await UntilAsync(() => view.GetViewportAnchor().IsAvailable && view.GetSelection().IsAvailable,
+                    "The arranged deferred view publishes a current base frame.");
                 await HeldAcrossTurnsAsync(view);
                 Check(provider.Total == 0, "Deferral admits no image provider request while the published base remains readable.");
                 view.IsResourceRenderingDeferred = false;
@@ -414,7 +415,7 @@ namespace NotepadsIntegrationTests
                     return;
                 }
                 var held = extension.TestHoldNextSourceViewport(out release,
-                    holdUntilRelease: mode is "unload-reload" or "source-replaced" or "fallback",
+                    holdUntilRelease: mode is "top" or "unload-reload" or "source-replaced" or "fallback",
                     pauseRestoreDeadline: mode is "unload-reload" or "source-replaced");
                 stage = "wait-held-viewport-map";
                 await held.WaitAsync(TimeSpan.FromSeconds(20));
