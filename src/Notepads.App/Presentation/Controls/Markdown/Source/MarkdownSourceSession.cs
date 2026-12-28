@@ -278,14 +278,18 @@ internal sealed partial class MarkdownSourceSession : IDisposable
         if (_failedPublication is not { } failed || !_enabled || _disposed ||
             Status != MarkdownSessionStatus.Failed || !_waitForChange || !_needsFull || _pending.HasChanges ||
             failed.Revision != AcceptedRevision || failed.Stamp != AcceptedStamp || failed.Extensions != _extensions ||
-            !Matches(failed.Stamp) || !MatchesAcceptedSource() || !_preview.IsLoaded || !_preview.IsSurfaceReady ||
-            !string.IsNullOrEmpty(_preview.RenderingError) || _preview.DisplayedDocumentId != DocumentId ||
-            _preview.DisplayedRevision != failed.Revision) return;
-        var selection = _preview.GetSelection();
-        if (!selection.IsAvailable || selection.DocumentId != DocumentId || selection.Revision != failed.Revision) return;
+            !Matches(failed.Stamp) || !MatchesAcceptedSource() || !HasPublishedRevision(failed.Revision)) return;
         _failedPublication = null;
         _needsFull = _waitForChange = false;
         SetStatus(MarkdownSessionStatus.Ready);
+    }
+
+    private bool HasPublishedRevision(ulong revision)
+    {
+        if (!_preview.IsLoaded || !_preview.IsSurfaceReady || !string.IsNullOrEmpty(_preview.RenderingError) ||
+            _preview.DisplayedDocumentId != DocumentId || _preview.DisplayedRevision != revision) return false;
+        var selection = _preview.GetSelection();
+        return selection.IsAvailable && selection.DocumentId == DocumentId && selection.Revision == revision;
     }
 
     internal void Wake()
@@ -440,8 +444,20 @@ internal sealed partial class MarkdownSourceSession : IDisposable
         if (!_needsFull && (_logicalLength != stamp.Length || _logicalNativeRevision != stamp.NativeRevision ||
             _logicalContentVersion != stamp.ContentVersion)) RequireFullSync();
 
-        var full = _needsFull || !_pending.HasChanges ||
-            (_pending.DeleteLength == 0 && _pending.ReplacementLength == 0) || !HasAcceptedSource();
+        var full = _needsFull || !_pending.HasChanges || !HasAcceptedSource();
+        if (!full && _pending.DeleteLength == 0 && _pending.ReplacementLength == 0)
+        {
+            // An insertion removed within this debounce window changed only the editor stamp.
+            // Preserve the published source, but still recover an unavailable preview by full sync.
+            if (stamp.Length == AcceptedStamp.Length && HasPublishedRevision(AcceptedRevision))
+            {
+                _pending.Clear();
+                AcceptedStamp = stamp;
+                SetStatus(MarkdownSessionStatus.Ready);
+                return null;
+            }
+            full = true;
+        }
         var start = full ? 0 : _pending.Start;
         var deleteLength = full ? 0 : _pending.DeleteLength;
         var count = full ? stamp.Length : _pending.ReplacementLength;

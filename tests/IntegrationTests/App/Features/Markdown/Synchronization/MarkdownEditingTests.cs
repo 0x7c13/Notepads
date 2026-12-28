@@ -84,6 +84,22 @@ internal static partial class MarkdownFeatureTests
         var tinyFull = session.FullSubmissions;
         var tinyDelta = session.DeltaSubmissions;
         var tinyCopied = session.CopiedBytes;
+        var revision = session.AcceptedRevision;
+        var generation = extension.PreviewView.GetSelection().TextGeneration;
+        var length = native.Length;
+        native.SetSel(length, length);
+        editor.TypeText("😀");
+        Check(native.Length == length + 4, "The transient edit inserted one UTF-8 scalar.");
+        native.DeleteBack();
+        Check(native.Length == length && !session.IsCurrent, "Undoing the insertion still invalidates the editor stamp.");
+        await CurrentAsync(editor);
+        Check(session.FullSubmissions == tinyFull && session.DeltaSubmissions == tinyDelta &&
+            session.CopiedBytes == tinyCopied && session.AcceptedRevision == revision &&
+            session.AcceptedStamp.NativeRevision == native.DocumentRevision &&
+            session.AcceptedStamp.ContentVersion == core.ContentVersion &&
+            extension.PreviewView.GetSelection().TextGeneration == generation,
+            "A canceled-out insertion updates the editor stamp without copying or republishing the source.");
+
         native.SetSel(native.Length, native.Length);
         editor.TypeText("Ω😀");
         await CurrentAsync(editor);
