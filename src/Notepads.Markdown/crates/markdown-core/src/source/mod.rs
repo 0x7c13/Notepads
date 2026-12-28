@@ -15,7 +15,7 @@ pub use normalize::{InputPiece, InputPieceKind, ParseInput};
 use crate::error::{CoreError, LimitKind};
 use crate::identity::{SourceKey, SourceSpan};
 use crate::memory::{ChargedString, OwnerLease};
-use crate::policy::{Operation, SourceBudget};
+use crate::policy::{Lease, Operation, SourceBudget};
 use std::sync::Arc;
 
 struct SnapshotData {
@@ -128,6 +128,25 @@ impl SourceDocument {
         let owner = OwnerLease::new(op)?;
         let mut text = ChargedString::source(utf8.len(), op)?;
         utf8::visit(utf8, None, op, |chunk, op| text.append(chunk, op))?;
+        Ok(Self {
+            current: snapshot(key, text, owner, op)?,
+        })
+    }
+
+    pub(crate) fn from_projection(
+        key: SourceKey,
+        buffer: (String, Lease),
+        op: &mut Operation,
+    ) -> Result<Self, CoreError> {
+        // Keep the previous admission cost if a projection overestimated its output.
+        if buffer.0.capacity() != buffer.0.len() {
+            return Self::new(key, buffer.0.as_bytes(), op);
+        }
+        op.checkpoint_now()?;
+        check_source_length(buffer.0.len(), op)?;
+        let owner = OwnerLease::new(op)?;
+        let text = ChargedString::adopt_source(buffer.0, op)?;
+        drop(buffer.1);
         Ok(Self {
             current: snapshot(key, text, owner, op)?,
         })

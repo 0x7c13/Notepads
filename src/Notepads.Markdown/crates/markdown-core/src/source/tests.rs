@@ -320,6 +320,63 @@ fn invalid_utf8_reports_original_offset_and_releases_private_source() {
 }
 
 #[test]
+fn projection_transfers_its_utf8_buffer_without_copying_or_retaining_slack() {
+    let budget = SourceBudget::source_fixture();
+    let original = "中😀\r\n".repeat(8192);
+    for extra in [0, 4096] {
+        let mut op = operation(&budget);
+        let reservation = budget
+            .reserve_auxiliary((original.len() + extra) as u64)
+            .unwrap();
+        let mut text = String::with_capacity(original.len() + extra);
+        text.push_str(&original);
+        let ptr = text.as_ptr();
+        let source = SourceDocument::from_projection(key(1), (text, reservation), &mut op)
+            .unwrap()
+            .snapshot();
+        assert_eq!(source.text(), original);
+        assert_eq!(budget.usage().source_capacity, original.len() as u64);
+        assert_eq!(budget.usage().source_owners, 1);
+        assert_eq!(budget.usage().auxiliary_capacity, 0);
+        if extra == 0 {
+            assert_eq!(source.text().as_ptr(), ptr);
+            assert_eq!(op.stats().unwrap().copied_bytes(), 0);
+            assert_eq!(op.stats().unwrap().scanned_bytes(), 0);
+        }
+        drop(source);
+        assert_released(&budget);
+    }
+}
+
+#[test]
+fn projection_rejection_releases_private_owner_and_retains_original_source() {
+    let budget = SourceBudget::new(SourceLimits {
+        retained_source_capacity: 7,
+        ..SourceLimits::default()
+    })
+    .unwrap();
+    let original = document(b"data", &budget);
+    let reservation = budget.reserve_auxiliary(4).unwrap();
+    let projected = SourceDocument::from_projection(
+        key(1),
+        ("text".into(), reservation),
+        &mut operation(&budget),
+    );
+    assert!(matches!(
+        projected.err(),
+        Some(CoreError::ResourceLimit {
+            kind: LimitKind::SourceCapacity,
+            ..
+        })
+    ));
+    assert_eq!(original.snapshot().text(), "data");
+    assert_eq!(budget.usage().source_capacity, 4);
+    assert_eq!(budget.usage().source_owners, 1);
+    drop(original);
+    assert_released(&budget);
+}
+
+#[test]
 fn validation_prefix_rechecks_are_metered_and_copy_is_once() {
     let budget = SourceBudget::source_fixture();
     let bytes = format!("{}😀Z", "x".repeat(CHECKPOINT_BYTES as usize - 1));

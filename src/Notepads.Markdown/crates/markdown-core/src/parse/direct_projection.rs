@@ -742,21 +742,19 @@ fn sort_html_projection_blocks<'id>(
 
 fn contains_paragraph_marker(text: &str, work: &mut OwnedWork<'_, '_>) -> Result<bool, CoreError> {
     const WINDOW: usize = 4096;
-    const PREFIX: &[u8] = b"<label";
+    const LABEL: &[u8] = b"label";
     work.checkpoint_now()?;
     let bytes = text.as_bytes();
     for start in (0..bytes.len()).step_by(WINDOW) {
         // Five overlap bytes cover a prefix split by a window or UTF-8 scalar.
-        let end = (start + WINDOW + PREFIX.len() - 1).min(bytes.len());
+        let end = (start + WINDOW + LABEL.len()).min(bytes.len());
         let window = &bytes[start..end];
         work.scan(window.len() as u64)?;
-        if window
-            .windows(PREFIX.len())
-            .any(|part| part.eq_ignore_ascii_case(PREFIX))
-            || window
-                .windows(3)
-                .any(|part| part[..2].eq_ignore_ascii_case(b"<a") && part[2].is_ascii_whitespace())
-        {
+        if crate::html::any_tag_candidate(window, |tag| {
+            tag.get(..LABEL.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(LABEL))
+                || matches!(tag, [b'a' | b'A', space, ..] if space.is_ascii_whitespace())
+        }) {
             return Ok(true);
         }
     }
@@ -778,8 +776,15 @@ mod label_probe_tests {
             "<label\x0c>",
             "<label\r\n>",
             "<label/>",
+            "<a href=x>",
+            "<<A\tid=x>",
+            "<a\r",
+            "<A\n",
+            "<a\x0c",
         ] {
-            for offset in [0, 4093, 4095, 4096, 8191] {
+            // The emoji occupies four bytes before the tag. Split both the tag
+            // and the emoji across a window boundary in separate cases.
+            for offset in [0, 4087, 4090, 4091, 4092, 4093, 4095, 8187, 8191] {
                 let text = format!("{}😀{prefix}中", "a".repeat(offset));
                 let budget = SourceBudget::preview();
                 let mut op = budget.begin(CancellationToken::new());
@@ -794,6 +799,10 @@ mod label_probe_tests {
             "<div>HTML remains native</div>",
             "<la bel>",
             "<labe>",
+            "<la<bel>",
+            "<a>",
+            "<a\x0b>",
+            "<A",
         ] {
             let budget = SourceBudget::preview();
             let mut op = budget.begin(CancellationToken::new());

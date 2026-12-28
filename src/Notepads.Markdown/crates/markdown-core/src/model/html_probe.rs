@@ -29,9 +29,10 @@ pub(super) fn block_candidates(
             found.0 = bytes[start..end].contains(&b'<');
         }
         if directives && !found.1 {
-            found.1 = bytes[start..candidate_end]
-                .windows(3)
-                .any(|value| value == b":::");
+            // A partial UTF-8 character at either edge cannot contain an ASCII colon.
+            found.1 = bytes[start..candidate_end].contains(&b':')
+                && text[text.ceil_char_boundary(start)..text.floor_char_boundary(candidate_end)]
+                    .contains(":::");
         }
         if (!html || found.0) && (!directives || found.1) {
             break;
@@ -53,7 +54,13 @@ pub(super) fn contains_inline_region(text: &str, op: &mut Operation) -> Result<b
         let end = (start + WINDOW_BYTES + 7).min(bytes.len());
         let window = &bytes[start..end];
         op.scan(window.len() as u64)?;
-        if crate::html::ruby::marker(window) || crate::html::picture::marker(window) {
+        if crate::html::any_tag_candidate(window, |tag| {
+            tag.get(..4)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"ruby"))
+                || tag
+                    .get(..7)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"picture"))
+        }) {
             op.checkpoint_now()?;
             return Ok(true);
         }
@@ -80,6 +87,55 @@ mod tests {
         let mut op = budget.begin(CancellationToken::new());
         assert!(!contains_marker(&text, &mut op).unwrap());
         assert_eq!(op.stats().unwrap().scanned_bytes(), text.len() as u64);
+    }
+
+    #[test]
+    fn probes_keep_split_markers_and_exact_window_charges() {
+        let budget =
+            SourceBudget::new_with_model_limits(SourceLimits::default(), ModelLimits::default())
+                .unwrap();
+        // The first window ends inside the emoji and the second begins inside it.
+        for tail in ["::", ":::", ":::end"] {
+            let text = format!(":{}😀{tail}", "a".repeat(WINDOW_BYTES - 2));
+            let mut op = budget.begin(CancellationToken::new());
+            assert_eq!(
+                block_candidates(&text, true, true, &mut op),
+                Ok((false, tail.contains(":::")))
+            );
+            assert_eq!(op.stats().unwrap().scanned_bytes(), (text.len() + 2) as u64);
+        }
+        for offset in WINDOW_BYTES - 7..=WINDOW_BYTES + 1 {
+            let prefix = "a".repeat(offset);
+            for tag in [
+                "<RuBy",
+                "<PICture",
+                "<<<ruby",
+                "<pic<ture",
+                "picture",
+                "<rub",
+            ] {
+                let text = format!("{prefix}{tag}😀");
+                let expected = text.to_ascii_lowercase();
+                let mut op = budget.begin(CancellationToken::new());
+                assert_eq!(
+                    contains_inline_region(&text, &mut op).unwrap(),
+                    expected.contains("<ruby") || expected.contains("<picture")
+                );
+            }
+            let text = format!("{prefix}:::😀");
+            let mut op = budget.begin(CancellationToken::new());
+            assert_eq!(
+                block_candidates(&text, false, true, &mut op),
+                Ok((false, true))
+            );
+            let first = text.len().min(WINDOW_BYTES + 2);
+            let second = if offset >= WINDOW_BYTES {
+                text.len() - WINDOW_BYTES
+            } else {
+                0
+            };
+            assert_eq!(op.stats().unwrap().scanned_bytes(), (first + second) as u64);
+        }
     }
 
     #[test]

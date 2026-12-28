@@ -90,12 +90,6 @@ pub(super) fn parse_at(source: &str, start: usize) -> Option<Ruby> {
     }
 }
 
-pub(crate) fn marker(window: &[u8]) -> bool {
-    window
-        .windows(5)
-        .any(|name| name.eq_ignore_ascii_case(b"<ruby"))
-}
-
 pub(crate) fn is_opening(raw: &[u8]) -> bool {
     tag(raw, 0, b"<ruby") == Some(raw.len())
 }

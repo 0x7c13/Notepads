@@ -19,12 +19,6 @@ pub(crate) fn is_inline_delimiter(raw: &[u8], closing: bool) -> bool {
             .is_some_and(|tail| tail.iter().all(|byte| matches!(byte, b' ' | b'\t')))
 }
 
-pub(crate) fn marker(window: &[u8]) -> bool {
-    window
-        .windows(8)
-        .any(|name| name.eq_ignore_ascii_case(b"<picture"))
-}
-
 #[derive(Debug)]
 pub(super) struct Source {
     pub source: Range<usize>,

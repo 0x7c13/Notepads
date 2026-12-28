@@ -864,9 +864,9 @@ impl AcceptedModel {
                 return Self::parse_once(source, config, generation, op, progress);
             }
         };
-        let projected = SourceDocument::new(html.original.key(), text.as_bytes(), op)?.snapshot();
-        drop(text);
-        drop(reservation);
+        let projected =
+            SourceDocument::from_projection(html.original.key(), (text, reservation), op)?
+                .snapshot();
         let mut model = Self::parse_with_projection_once(
             projected,
             config,

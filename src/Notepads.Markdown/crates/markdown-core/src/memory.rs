@@ -67,6 +67,19 @@ impl ChargedString {
         Self::new(capacity, op, true)
     }
 
+    // The caller holds the projection's auxiliary reservation through this handoff.
+    pub(crate) fn adopt_source(text: String, op: &mut Operation) -> Result<Self, CoreError> {
+        op.events(1)?;
+        let lease = op
+            .budget()
+            .reserve_source(text.capacity() as u64)
+            .map_err(|error| op.fail(error))?;
+        Ok(Self {
+            text,
+            _lease: lease,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn auxiliary(capacity: usize, op: &mut Operation) -> Result<Self, CoreError> {
         Self::new(capacity, op, false)

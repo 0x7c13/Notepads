@@ -55,6 +55,11 @@ const MAX_FRAGMENTS: usize = 256;
 const MAX_SEGMENTS: usize = 16_384;
 const MAX_RUBY_UNITS: usize = 1024;
 
+/// Skip plain windows in bulk. Only bytes following '<' can start a tag name.
+pub(crate) fn any_tag_candidate(window: &[u8], matches: impl FnMut(&[u8]) -> bool) -> bool {
+    window.contains(&b'<') && window.split(|&byte| byte == b'<').skip(1).any(matches)
+}
+
 fn charge_events(op: &mut impl ProjectionWork, mut count: u64) -> Result<(), CoreError> {
     while count != 0 {
         let chunk = count.min(crate::policy::CHECKPOINT_EVENTS);
@@ -860,7 +865,7 @@ impl HtmlProjection {
                 front_matter_table,
                 _storage: storage,
             },
-            // Keep the buffer's reservation through the caller's source copy.
+            // Keep the reservation until the source budget takes over the buffer.
             builder.preview,
             text_storage,
         )))
