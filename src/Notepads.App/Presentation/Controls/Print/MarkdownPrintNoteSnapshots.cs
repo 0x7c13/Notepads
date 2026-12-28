@@ -24,14 +24,10 @@ internal sealed partial class MarkdownPrintNoteSnapshots : IAsyncDisposable
 
     internal async ValueTask<bool> SameFileAsync(NoteOrigin left, NoteOrigin right, CancellationToken cancellation)
     {
-        if (!SameNoteFile(left, right))
-            return false;
+        if (CompareNoteFile(left, right) is bool known) return known;
 
         var leftPath = left.DocumentPath;
         var rightPath = right.DocumentPath;
-        if (string.Equals(leftPath, rightPath, StringComparison.Ordinal) ||
-            !string.Equals(leftPath, rightPath, StringComparison.OrdinalIgnoreCase))
-            return true;
 
         // Keep proven case-only identity across reflow and equivalent origins.
         // Each path still matches ordinally, including on case-sensitive NTFS.

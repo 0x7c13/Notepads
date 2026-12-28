@@ -150,14 +150,29 @@ internal static class MarkdownNoteSource
         return (await DocumentSaveTarget.ResolveAsync(file, cancellation), false);
     }
 
-    internal static bool SameNoteFile(NoteOrigin left, NoteOrigin right)
+    // A case-only path match needs proof before choosing an open draft or rejecting a cycle.
+    internal static bool? CompareNoteFile(NoteOrigin left, NoteOrigin right)
     {
         if (left.Grant == null || right.Grant == null) return left.Grant == null && right.Grant == null;
-        if (left.RelativePath == null && right.RelativePath == null) return left.Grant.IsEqual(right.Grant);
-        if (left.Grant.IsEqual(right.Grant) &&
-            string.Equals(left.RelativePath, right.RelativePath, StringComparison.OrdinalIgnoreCase))
-            return true;
-        var path = left.DocumentPath;
-        return !string.IsNullOrEmpty(path) && string.Equals(path, right.DocumentPath, StringComparison.OrdinalIgnoreCase);
+        var leftPath = left.DocumentPath;
+        var rightPath = right.DocumentPath;
+        var samePath = !string.IsNullOrEmpty(leftPath) && string.Equals(leftPath, rightPath, StringComparison.OrdinalIgnoreCase);
+        if (left.RelativePath == null && right.RelativePath == null)
+        {
+            if (!left.Grant.IsEqual(right.Grant)) return false;
+        }
+        else if (!samePath && !(left.Grant.IsEqual(right.Grant) &&
+            string.Equals(left.RelativePath, right.RelativePath, StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        return samePath && leftPath != rightPath ? null : true;
+    }
+
+    internal static async ValueTask<bool> SameNoteFileAsync(NoteOrigin left, NoteOrigin right, CancellationToken cancellation)
+    {
+        if (CompareNoteFile(left, right) is bool same) return same;
+        var verified = await ProveNoteFileIdentityAsync(left, right, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        return verified ?? true;
     }
 }

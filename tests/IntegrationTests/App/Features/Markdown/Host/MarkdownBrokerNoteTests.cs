@@ -26,11 +26,35 @@ internal static partial class MarkdownFeatureTests
 {
     internal static async Task RunBrokerNotesAsync(StringBuilder log)
     {
+        await CaseVariantNoteAsync(log, sensitive: false);
+        await CaseVariantNoteAsync(log, sensitive: true);
         await BrokerNoteDescendantsAsync(log);
         await BrokerNoteProtocolFallbackAsync(log);
         await BrokerEmptyNoteAsync(log);
         await BrokerNoteContainmentAsync(log);
         await BrokerNoteCancellationAsync(log);
+    }
+
+    private static async Task CaseVariantNoteAsync(StringBuilder log, bool sensitive)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        if (sensitive && !NotepadsEditorTests.DocumentFileWriterTests.TryEnableCaseSensitivity(host.Folder, log))
+            return;
+        var editor = await OpenAsync(host, "note.md", Encoding.UTF8.GetBytes(
+            "![[NOTE#Section]]\n\n# Section\n\nRoot section."));
+        editor.TestNativeCore.SetText("![[NOTE#Section]]\r\r# Section\r\rDraft-only section.");
+        if (sensitive)
+        {
+            using var output = new FileStream(Path.Combine(host.Folder.Path, "NOTE.md"), FileMode.CreateNew, FileAccess.Write);
+            output.Write(Encoding.UTF8.GetBytes("# Section\n\nSibling section."));
+        }
+
+        editor.ShowHideContentPreview();
+        var preview = (await CurrentAsync(editor)).PreviewView;
+        var expected = sensitive ? "Sibling section." : "Draft-only section.";
+        await UntilAsync(() => BrokerChildren(preview).Any(child => child.DisplayedText.Contains(expected, StringComparison.Ordinal)),
+            "A case-only section reference must use the correct file.");
+        log.AppendLine($"PASS: Markdown.CaseVariantNote resolved {expected}");
     }
 
     private static async Task BrokerNoteDescendantsAsync(StringBuilder log)

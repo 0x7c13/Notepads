@@ -350,10 +350,12 @@ public sealed partial class MarkdownExtensionView
                     return;
                 targetOrigin = new NoteOrigin(origin.Grant, relative);
             }
-            if (!CanContinueNoteLoad(note) || IsNoteCycle(note, origin, targetOrigin, heading)) return;
+            if (!CanContinueNoteLoad(note)) return;
+            var targetFile = await ClassifyNoteAsync(note, targetOrigin, heading, cancellation);
+            if (!CanContinueNoteLoad(note) || targetFile.Cycle) return;
 
             byte[] source;
-            if (SameNoteFile(targetOrigin, new NoteOrigin(_owner.EditingFile)))
+            if (targetFile.Root)
             {
                 if (!ReserveNoteBytes(note, _session.AcceptedStamp.Length)) return;
                 var draftRevision = _session.AcceptedRevision;
@@ -366,10 +368,13 @@ public sealed partial class MarkdownExtensionView
                 if (decoded == null) return;
                 try
                 {
-                    if (!CanContinueNoteLoad(note) ||
-                        (resolved != targetOrigin && IsNoteCycle(note, origin, resolved, heading)) ||
-                        !ReserveNoteBytes(note, decoded.Baseline.ByteLength))
-                        return;
+                    if (!CanContinueNoteLoad(note)) return;
+                    if (resolved != targetOrigin)
+                    {
+                        var resolvedFile = await ClassifyNoteAsync(note, resolved, heading, cancellation);
+                        if (!CanContinueNoteLoad(note) || resolvedFile.Cycle) return;
+                    }
+                    if (!ReserveNoteBytes(note, decoded.Baseline.ByteLength)) return;
                     targetOrigin = resolved;
                     using var stream = await decoded.Baseline.OpenReadStreamAsync(cancellation);
                     source = new byte[checked((int)note.SourceBytes)];
@@ -442,17 +447,22 @@ public sealed partial class MarkdownExtensionView
 
     partial void BeforeNoteDocumentSubmission(MarkdownView child, ref Task<DocumentUpdateResult> submission);
 
-    private bool IsNoteCycle(MountedNote note, NoteOrigin origin, NoteOrigin file, string heading)
+    private async ValueTask<(bool Root, bool Cycle)> ClassifyNoteAsync(MountedNote note, NoteOrigin file,
+        string heading, CancellationToken cancellation)
     {
-        var isLocalSection = heading != null && SameNoteFile(file, origin);
-        if (SameNoteFile(file, new NoteOrigin(_owner.EditingFile)) && !isLocalSection) return true;
-        for (var ancestor = note.Parent; ancestor != null; ancestor = ancestor.Parent)
+        var root = await SameNoteFileAsync(file, new NoteOrigin(_owner.EditingFile), cancellation);
+        var parent = note.Parent;
+        var local = parent == null ? root : await SameNoteFileAsync(file, parent.Origin, cancellation);
+        var localSection = heading != null && local;
+        if (root && !localSection) return (root, true);
+        for (var ancestor = parent; ancestor != null; ancestor = ancestor.Parent)
         {
-            if (!SameNoteFile(file, ancestor.Origin)) continue;
-            if (!isLocalSection || string.Equals(heading, ancestor.Heading, StringComparison.OrdinalIgnoreCase))
-                return true;
+            if (localSection && !string.Equals(heading, ancestor.Heading, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (ancestor == parent ? local : await SameNoteFileAsync(file, ancestor.Origin, cancellation))
+                return (root, true);
         }
-        return false;
+        return (root, false);
     }
 
     private static bool IsNoteBranchVisible(MountedNote note)
