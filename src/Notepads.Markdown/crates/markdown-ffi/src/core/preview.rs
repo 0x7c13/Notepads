@@ -9,8 +9,8 @@ use super::*;
 use markdown_core::identity::LogicalSpan;
 use markdown_core::ir::{Alignment, Rows};
 use markdown_core::layout::{
-    BlockKind, Disclosure, DisclosureOverride, DocumentLayout, LayoutDraft, LayoutKey, LayoutStyle,
-    MeasuredBlock, MeasurementBatch, Viewport,
+    BlockKind, BlockRequest, Disclosure, DisclosureOverride, DocumentLayout, LayoutDraft,
+    LayoutKey, LayoutStyle, MeasuredBlock, MeasurementBatch, Viewport,
 };
 use markdown_core::presentation::{self, PresentationBatch};
 
@@ -441,6 +441,19 @@ fn blob(value: presentation::BlobSlice) -> PreviewBlob {
     }
 }
 
+fn placement_row(request: BlockRequest, y: f64, height: f64) -> PreviewBlock {
+    PreviewBlock {
+        node: request.node.value(),
+        logical_start: request.logical.start(),
+        logical_end: request.logical.end(),
+        x: request.x,
+        width: request.available_width,
+        y,
+        height,
+        ..Default::default()
+    }
+}
+
 fn block_row(layout: &PreviewLayout, index: usize) -> Result<PreviewBlock, CoreError> {
     let batch = layout.batch.as_ref().ok_or(CoreError::InvalidState)?;
     let block = &batch.blocks()[index];
@@ -459,7 +472,6 @@ fn block_row(layout: &PreviewLayout, index: usize) -> Result<PreviewBlock, CoreE
         (0.0, 0.0)
     };
     Ok(PreviewBlock {
-        node: request.node.value(),
         kind: match request.kind {
             BlockKind::Paragraph => 1,
             BlockKind::Heading => 2,
@@ -469,12 +481,6 @@ fn block_row(layout: &PreviewLayout, index: usize) -> Result<PreviewBlock, CoreE
             BlockKind::Table => 6,
             BlockKind::EmptyListItem => 7,
         },
-        logical_start: request.logical.start(),
-        logical_end: request.logical.end(),
-        x: request.x,
-        width: request.available_width,
-        y,
-        height,
         quote_depth: request.context.quote_depth,
         item_depth: request.context.item_depth,
         heading_level: block.heading_level,
@@ -488,6 +494,7 @@ fn block_row(layout: &PreviewLayout, index: usize) -> Result<PreviewBlock, CoreE
         code_first_line_number: block.code_first_line_number,
         code_reserved: 0,
         code_highlight_lines: blob(block.code_highlight_lines),
+        ..placement_row(request, y, height)
     })
 }
 
@@ -534,6 +541,43 @@ pub unsafe extern "C" fn notepads_markdown_preview_read(
         layout_action(handle, error, |layout, op| {
             let start = usize::try_from(start).map_err(|_| CoreError::ArithmeticOverflow)?;
             let count = usize::try_from(count).map_err(|_| CoreError::ArithmeticOverflow)?;
+            let checked_end = |size: usize, total: usize, limit: usize| {
+                let end = start
+                    .checked_add(count)
+                    .ok_or(CoreError::ArithmeticOverflow)?;
+                if row_size as usize != size || count > limit || end > total {
+                    return Err(CoreError::InvalidRange);
+                }
+                Ok(end)
+            };
+            let finish_read = |op: &mut Operation, end: usize, total: usize| {
+                op.external_write(size_of::<WireReadResult>() as u64)?;
+                op.boundary_work().checkpoint_now()?;
+                output.write(WireReadResult {
+                    header: WireHeader::of::<WireReadResult>(),
+                    written: count as u64,
+                    next: end as u64,
+                    done: u32::from(end == total),
+                    reserved: 0,
+                });
+                Ok(())
+            };
+            if table == PREVIEW_PLACEMENTS {
+                let LayoutState::Complete(complete) = &layout.state else {
+                    return Err(CoreError::InvalidState);
+                };
+                let total = complete.requests().len();
+                let end = checked_end(size_of::<PreviewBlock>(), total, 256)?;
+                write_rows(buffer, count, op, |i| {
+                    let position = complete.placements()[start + i];
+                    Ok(placement_row(
+                        complete.requests()[start + i],
+                        position.y,
+                        position.height,
+                    ))
+                })?;
+                return finish_read(op, end, total);
+            }
             if matches!(table, PREVIEW_DISCLOSURES | PREVIEW_HIDDEN_RANGES) {
                 let (disclosures, hidden) = layout.visibility()?;
                 let (size, total) = if table == PREVIEW_DISCLOSURES {
@@ -541,12 +585,7 @@ pub unsafe extern "C" fn notepads_markdown_preview_read(
                 } else {
                     (size_of::<PreviewHiddenRange>(), hidden.len())
                 };
-                let end = start
-                    .checked_add(count)
-                    .ok_or(CoreError::ArithmeticOverflow)?;
-                if row_size as usize != size || count > 256 || end > total {
-                    return Err(CoreError::InvalidRange);
-                }
+                let end = checked_end(size, total, 256)?;
                 if table == PREVIEW_DISCLOSURES {
                     write_rows(buffer, count, op, |i| {
                         let row = disclosures[start + i];
@@ -571,16 +610,7 @@ pub unsafe extern "C" fn notepads_markdown_preview_read(
                         })
                     })?;
                 }
-                op.external_write(size_of::<WireReadResult>() as u64)?;
-                op.boundary_work().checkpoint_now()?;
-                output.write(WireReadResult {
-                    header: WireHeader::of::<WireReadResult>(),
-                    written: count as u64,
-                    next: end as u64,
-                    done: u32::from(end == total),
-                    reserved: 0,
-                });
-                return Ok(());
+                return finish_read(op, end, total);
             }
             let batch = layout.batch.as_ref().ok_or(CoreError::InvalidState)?;
             let (size, total, limit) = match table {
@@ -606,12 +636,7 @@ pub unsafe extern "C" fn notepads_markdown_preview_read(
                 PREVIEW_RUBY_UNITS => (size_of::<PreviewRubyUnit>(), batch.ruby_units().len(), 256),
                 _ => return Err(CoreError::UnknownId),
             };
-            let end = start
-                .checked_add(count)
-                .ok_or(CoreError::ArithmeticOverflow)?;
-            if row_size as usize != size || count > limit || end > total {
-                return Err(CoreError::InvalidRange);
-            }
+            let end = checked_end(size, total, limit)?;
             match table {
                 1 => write_rows(buffer, count, op, |i| block_row(layout, start + i))?,
                 11 => write_rows(buffer, count, op, |i| {
@@ -813,16 +838,7 @@ pub unsafe extern "C" fn notepads_markdown_preview_read(
                 }
                 _ => return Err(CoreError::UnknownId),
             }
-            op.external_write(size_of::<WireReadResult>() as u64)?;
-            op.boundary_work().checkpoint_now()?;
-            output.write(WireReadResult {
-                header: WireHeader::of::<WireReadResult>(),
-                written: count as u64,
-                next: end as u64,
-                done: u32::from(end == total),
-                reserved: 0,
-            });
-            Ok(())
+            finish_read(op, end, total)
         })
     }
 }

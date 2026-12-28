@@ -4255,9 +4255,12 @@ namespace winrt::Notepads::Markdown::implementation
         ReleaseGraphics();
     }
 
-    void MarkdownView::OnSizeChanged(IInspectable const &, SizeChangedEventArgs const &)
+    void MarkdownView::OnSizeChanged(IInspectable const &, SizeChangedEventArgs const &args)
     {
-        ClearMeasurementCache();
+        // A height-only resize normally needs just a new frame. If the scrollbar
+        // changes the wrapping width, the measurement key already distinguishes it.
+        if (args.PreviousSize().Width != args.NewSize().Width)
+            ClearMeasurementCache();
         if (_documentAccepted)
         {
             if (!_previewModelReady)

@@ -33,6 +33,7 @@
 #define NOTEPADS_MARKDOWN_PREVIEW_DISCLOSURES 13u
 #define NOTEPADS_MARKDOWN_PREVIEW_HIDDEN_RANGES 14u
 #define NOTEPADS_MARKDOWN_PREVIEW_RUBY_UNITS 15u
+#define NOTEPADS_MARKDOWN_PREVIEW_PLACEMENTS 16u
 #define NOTEPADS_MARKDOWN_PREVIEW_LAYOUT_VISIBLE 0u
 #define NOTEPADS_MARKDOWN_PREVIEW_LAYOUT_MARKERS 1u
 #define NOTEPADS_MARKDOWN_PREVIEW_LAYOUT_SEMANTICS 2u
@@ -416,7 +417,9 @@ extern "C"
         notepads_markdown_preview_summary* output, notepads_markdown_core_error* error);
     // At most 256 fixed rows or 65536 blob bytes. Exact row_size; byte blob uses 1.
     // read_result.written/next are row counts/indices, or bytes for BLOB.
-    // DISCLOSURES and HIDDEN_RANGES are independent of the current batch.
+    // DISCLOSURES, HIDDEN_RANGES and PLACEMENTS are independent of the current batch.
+    // PLACEMENTS uses absolute block indices after finish. Each preview_block contains
+    // node, logical_start/end, x, width, y and height only. All other fields are zero.
     int32_t NOTEPADS_MARKDOWN_FFI_CALL notepads_markdown_preview_read(notepads_markdown_preview_layout* layout, uint32_t table, uint64_t start,
         uint64_t count, uint32_t row_size, void* buffer, notepads_markdown_core_read_result* output, notepads_markdown_core_error* error);
     int32_t NOTEPADS_MARKDOWN_FFI_CALL notepads_markdown_preview_submit(notepads_markdown_preview_layout* layout, const notepads_markdown_preview_key* key,

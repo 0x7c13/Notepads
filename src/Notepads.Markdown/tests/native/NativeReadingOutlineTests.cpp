@@ -868,7 +868,8 @@ namespace Notepads::Markdown::Native::ReadingOutlineTests
 
         std::string navigationSource = "# Navigation start\n\n";
         for (uint32_t index = 0; index < 40; ++index)
-            navigationSource += "A real paragraph supplies scroll extent and cached measurements.\n\n";
+            navigationSource += "A real paragraph supplies scroll extent and cached measurements " +
+                                std::to_string(index) + ".\n\n";
         auto load = [&](Extensions extensions = Extensions::None) -> winrt::Windows::Foundation::IAsyncAction
         {
             auto receipt = co_await view.SetDocumentWithExtensionsAsync(document, ++revision,
@@ -882,12 +883,25 @@ namespace Notepads::Markdown::Native::ReadingOutlineTests
         Require(view.GetMeasurementStatistics().EntryCount > 0, L"the initial real control fills its measurement cache");
         view.DiscardCachedDocument();
         co_await load();
-        Require(view.GetMeasurementStatistics().EntryCount > 0, L"discard and reload create a usable measurement cache");
+        auto metrics = view.GetMeasurementStatistics();
+        Require(metrics.EntryCount > 0, L"discard and reload create a usable measurement cache");
+        auto height = view.Height();
+        auto arrangedHeight = view.ActualHeight();
+        view.Height(height - 20);
+        view.UpdateLayout();
+        co_await wait([&] { return view.ActualHeight() < arrangedHeight && Access::ExtentReady(view); });
+        Require(view.GetMeasurementStatistics().Epoch == metrics.Epoch,
+                L"height-only resize preserves cached paragraph measurements");
         auto hits = view.GetMeasurementStatistics().HitCount;
         auto layout = view.GetViewportAnchor().LayoutGeneration();
         Access::Remeasure(view);
         co_await wait([&] { return Access::ExtentReady(view) && view.GetViewportAnchor().LayoutGeneration() > layout; });
-        Require(view.GetMeasurementStatistics().HitCount > hits, L"a subsequent real layout hits the recreated measurement cache");
+        auto reused = view.GetMeasurementStatistics();
+        Require(reused.Epoch == metrics.Epoch && reused.HitCount > hits,
+                L"a subsequent layout reuses distinct paragraphs across a height-only resize");
+        view.Height(height);
+        view.UpdateLayout();
+        co_await wait([&] { return view.ActualHeight() == arrangedHeight && Access::ExtentReady(view); });
         scroll = owner->ReadingScrollViewer();
         for (bool cached : {true, false})
             for (bool sameRow : {false, true})

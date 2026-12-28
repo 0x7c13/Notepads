@@ -3909,27 +3909,18 @@ namespace Notepads::Markdown::Native
         {
             auto count = static_cast<uint32_t>(std::min<uint64_t>(256, _extent.blocks - start));
             std::array<notepads_markdown_preview_block, 256> rows{};
-            // Only y and height change after measurement. If the sole paragraph
-            // fills the final extent, there is no inset and no need to project
-            // its entire text again just to obtain the placement.
-            if (_measuredParagraph && _measuredParagraph->measuredHeight == _extent.height)
-            {
-                rows[0] = _measuredParagraph->block;
-                rows[0].y = 0;
-                rows[0].height = _extent.height;
-            }
-            else
-            {
-                auto summary = PreviewPod<notepads_markdown_preview_summary>();
-                Check(notepads_markdown_preview_present(_layout, start, count, &summary, &error), L"presentation batch");
-                auto read = CorePod<notepads_markdown_core_read_result>();
-                Check(notepads_markdown_preview_read(_layout, NOTEPADS_MARKDOWN_PREVIEW_BLOCKS, 0, count,
-                    sizeof(notepads_markdown_preview_block), rows.data(), &read, &error));
-                if (read.written != count)
-                    throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
-            }
+            // Navigation and prewarming only need final positions, not another
+            // projection of the document's text, runs and resources.
+            auto read = CorePod<notepads_markdown_core_read_result>();
+            Check(notepads_markdown_preview_read(_layout, NOTEPADS_MARKDOWN_PREVIEW_PLACEMENTS, start, count,
+                sizeof(notepads_markdown_preview_block), rows.data(), &read, &error));
+            if (read.written != count)
+                throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
             if (_measuredParagraph)
-                _measuredParagraph->block = rows[0];
+            {
+                _measuredParagraph->block.y = rows[0].y;
+                _measuredParagraph->block.height = rows[0].height;
+            }
             NativeTextBitmapCache::PositionPrewarm(_reading->textPrewarm, {rows.data(), count});
             for (uint32_t i = 0; i < count; ++i)
                 _navigation->AddBlock(rows[i]);

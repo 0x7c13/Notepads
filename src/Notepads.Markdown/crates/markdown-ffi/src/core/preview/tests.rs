@@ -179,6 +179,71 @@ fn draft_prefix_presents_exact_blocks_and_continues_the_same_layout() {
 }
 
 #[test]
+fn completed_placements_match_presentation_without_building_or_replacing_a_batch() {
+    let text = "# Heading\n\n- > item Ω😀\n\n|a|b|\n|---|---|\n|x|y|\n\n```rs\nlet x = 1;\n```\n\n";
+    let f = Fixture::new(&text.repeat(70));
+    let budget = f.budget.clone();
+    loop {
+        let batch = f.batch(32);
+        if batch.blocks == 0 {
+            break;
+        }
+        f.submit(&batch, &vec![13.5; batch.blocks as usize]);
+    }
+    let extent = f.finish();
+    assert!(extent.blocks > 256);
+    let base = budget.usage().auxiliary_capacity;
+    let mut positions = f.read::<PreviewBlock>(PREVIEW_PLACEMENTS, 256);
+    positions.extend(f.read_from::<PreviewBlock>(PREVIEW_PLACEMENTS, 256, extent.blocks - 256));
+    assert_eq!(budget.usage().auxiliary_capacity, base);
+    for (page, expected) in positions.chunks(256).enumerate() {
+        let mut summary = PreviewSummary {
+            header: prefix::<PreviewSummary>(),
+            ..Default::default()
+        };
+        // SAFETY: exclusive completed layout, valid independent output and error PODs.
+        unsafe {
+            assert_eq!(
+                notepads_markdown_preview_present(
+                    f.layout,
+                    (page * 256) as u64,
+                    expected.len() as u32,
+                    &mut summary,
+                    &mut WireError::default(),
+                ),
+                0
+            );
+        }
+        assert_eq!(summary.blocks, expected.len() as u64);
+        assert_eq!(
+            f.read::<PreviewBlock>(PREVIEW_PLACEMENTS, 1)[0],
+            positions[0]
+        );
+        for (block, position) in f
+            .read::<PreviewBlock>(1, summary.blocks)
+            .iter()
+            .zip(expected)
+        {
+            assert_eq!(
+                *position,
+                PreviewBlock {
+                    node: block.node,
+                    logical_start: block.logical_start,
+                    logical_end: block.logical_end,
+                    x: block.x,
+                    width: block.width,
+                    y: block.y,
+                    height: block.height,
+                    ..Default::default()
+                }
+            );
+        }
+    }
+    drop(f);
+    released(&budget);
+}
+
+#[test]
 fn quote_directory_pages_more_than_256_rows_and_releases_all_storage() {
     let f = Fixture::new(&"> quote Ω😀\n\noutside\n\n".repeat(300));
     let budget = f.budget.clone();
@@ -2131,7 +2196,8 @@ fn html_table_checks_row_size_range_unknown_id_and_cancellation() {
         (PREVIEW_HTML_CELLS, 0, 257, row_bytes, CoreError::InvalidRange),
         (PREVIEW_HTML_CELLS, 4, 1, row_bytes, CoreError::InvalidRange),
         (PREVIEW_HTML_CELLS, u64::MAX, 1, row_bytes, CoreError::ArithmeticOverflow),
-        (16, 0, 1, row_bytes, CoreError::UnknownId),
+        (u32::MAX, 0, 1, row_bytes, CoreError::UnknownId),
+        (PREVIEW_PLACEMENTS, 0, 1, row_bytes, CoreError::InvalidState),
     ] {
         let f = Fixture::new("|a|b|\n|---|---|\n|x|y|\n");
         let budget = f.budget.clone();
