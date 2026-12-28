@@ -1840,9 +1840,9 @@ namespace Notepads::Markdown::Native
         std::shared_ptr<ImagePixels> decoded;
         std::shared_ptr<ImageReadState> reads;
         uint32_t stage = NOTEPADS_MARKDOWN_IMAGE_PROVIDER_ERROR;
+        auto cancellation = co_await winrt::get_cancellation_token();
         try
         {
-            auto cancellation = co_await winrt::get_cancellation_token();
             cancellation.enable_propagation();
             Require(request && memory, NOTEPADS_MARKDOWN_IMAGE_DECODE_ERROR, E_INVALIDARG);
             if (!owner.stream)
@@ -2004,6 +2004,9 @@ namespace Notepads::Markdown::Native
         // The actual read/decode/close work is finished. A completed WinRT
         // coroutine can outlive its completion callback; do not let that frame
         // keep a physical IO permit after the caller drops its request owner.
+        // The action may outlive completion. Its weak cancellation captures
+        // would still pin the model-funded read and SVG task control blocks.
+        cancellation.callback(nullptr);
         request.reset();
         reads.reset();
         memory.reset();

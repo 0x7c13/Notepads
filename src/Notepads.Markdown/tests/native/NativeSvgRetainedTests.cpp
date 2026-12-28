@@ -224,6 +224,8 @@ namespace Notepads::Markdown::Native::SvgRetainedTests
         struct FreeObservation
         {
             notepads_markdown_svg_retained *owner{};
+            NativeImagePolicy *policy{};
+            uint64_t encodedOnFailure{};
             std::array<ReadingMemoryTestEvent, 8> events{};
             std::array<notepads_markdown_svg_retained_snapshot, 8> snapshots{};
             uint32_t written{};
@@ -241,6 +243,8 @@ namespace Notepads::Markdown::Native::SvgRetainedTests
                     }
                     self.events[self.written] = event;
                     self.snapshots[self.written] = Read(self.owner);
+                    if (event == ReadingMemoryTestEvent::FreeFailed)
+                        self.encodedOnFailure = self.policy->Snapshot().header.encoded_bytes;
                     ++self.written;
                 }
                 catch (...)
@@ -365,23 +369,29 @@ namespace Notepads::Markdown::Native::SvgRetainedTests
             Require(duplicateRejected && Read(owner).refs == before.refs);
             clone.Reset();
             auto pointer = encoded.Get();
-            auto moduleBefore = static_cast<uint32_t>(winrt::get_module_lock());
-            FreeObservation observation{owner};
+            auto original = ReadingMemory::InspectAllocation(pointer);
+            FreeObservation observation{owner, fixture.policy.get()};
             ReadingMemoryTestHooks hooks{pointer, false, false, true, &observation, FreeObservation::Observe};
             {
                 HookScope scope{hooks};
                 // Stop all payload reads. Hold only the Rust borrow reference
                 // to observe metadata retirement after the physical ref drops.
                 encoded.Reset();
-                auto failed = Read(owner);
-                Require(failed.phase == before.phase && failed.root_live_bytes == before.root_live_bytes &&
-                        failed.control_bytes == before.control_bytes &&
-                        fixture.policy->Snapshot().header.encoded_bytes == 128 &&
-                        ReadingMemory::InspectAllocation(pointer).hasAction &&
-                        static_cast<uint32_t>(winrt::get_module_lock()) == moduleBefore);
-                result.failedFreePreserved = true;
+                // Only the injected failure leaves a live prefix. Retry before
+                // asserting the observations so a failed check cannot strand it.
+                Require(!hooks.failNextFree);
+                auto restored = ReadingMemory::InspectAllocation(pointer);
+                // Check this allocation's lease and callback independently of other DLL users.
+                bool preserved = restored.lease == original.lease && restored.requestedTotal == original.requestedTotal &&
+                                 restored.hasAction && restored.action.context == original.action.context &&
+                                 restored.action.afterFree == original.action.afterFree;
                 Require(ReadingMemory::TryFree(pointer));
+                Require(preserved);
             }
+            auto const &failed = observation.snapshots[1];
+            Require(failed.phase == before.phase && failed.root_live_bytes == before.root_live_bytes &&
+                    failed.control_bytes == before.control_bytes && observation.encodedOnFailure == 128);
+            result.failedFreePreserved = true;
             auto after = Read(owner);
             Require(after.phase == 3 && after.refs == 1 &&
                     after.control_bytes + before.native_bytes + before.preview_bytes == before.control_bytes &&
@@ -565,6 +575,8 @@ namespace Notepads::Markdown::Native::SvgRetainedTests
         }
         Require(gauge.Live() == runBaseline);
 
+        // Keep the completed operation alive across the root-budget check.
+        winrt::Windows::Foundation::IAsyncAction completed{nullptr};
         {
             Fixture fixture{model};
             constexpr std::array<uint8_t, 70> bmp{'B', 'M', 70, 0,   0,   0,   0, 0, 0, 0, 54,  0, 0,   0, 40, 0, 0,  0,
@@ -580,7 +592,8 @@ namespace Notepads::Markdown::Native::SvgRetainedTests
             writer.DetachStream();
             stream.Seek(0);
             auto decoded = std::make_shared<NativeImageDecodeResult>();
-            DecodeImageAsync(fixture.request, memory, stream, ImageMaximumDecodeSide, decoded).get();
+            completed = DecodeImageAsync(fixture.request, memory, stream, ImageMaximumDecodeSide, decoded);
+            completed.get();
             Require(decoded->Ready() && !decoded->encoded && decoded->pixels->pixels.size() == expected.size() &&
                     std::equal(expected.begin(), expected.end(), decoded->pixels->pixels.begin()) &&
                     fixture.policy->Snapshot().header.encoded_bytes == 0);
@@ -592,6 +605,7 @@ namespace Notepads::Markdown::Native::SvgRetainedTests
             ++result.checks;
         }
         Require(gauge.Live() == runBaseline);
+        completed = nullptr;
 
         {
             Fixture fixture{model};
