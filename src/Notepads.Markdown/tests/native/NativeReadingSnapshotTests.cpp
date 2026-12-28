@@ -45,6 +45,189 @@ namespace winrt::Notepads::Markdown::implementation
 {
     struct PreviewPublicationTestAccess
     {
+        static Windows::Foundation::IAsyncAction CheckEditSource(Markdown::MarkdownView view, guid document)
+        {
+            using namespace Windows::UI::Xaml::Controls;
+            using Status = Markdown::DocumentUpdateStatus;
+            auto owner = get_self<MarkdownView>(view);
+            auto full = [&](uint64_t revision, std::string_view text)
+            {
+                return view.SetDocumentAsync(document, revision,
+                    {reinterpret_cast<uint8_t const *>(text.data()), static_cast<uint32_t>(text.size())});
+            };
+            auto check = [&](uint64_t revision, std::string_view text)
+            {
+                auto state = view.GetSourceState();
+                if (state.NeedsResync || !state.HasSource || state.DocumentId != document || state.Revision != revision ||
+                    owner->_acceptedRevision != revision || !owner->_acceptedSource ||
+                    owner->_acceptedSource->size() != text.size() ||
+                    std::memcmp(owner->_acceptedSource->data(), text.data(), text.size()) != 0)
+                    throw hresult_error(E_FAIL, L"Edit receipt and recovery bytes disagree at " + std::to_wstring(revision));
+            };
+
+            std::string text(1024, 'a');
+            auto initial = co_await full(2, text);
+            if (!initial.Published())
+                throw hresult_error(E_FAIL, L"Edit fixture failed to publish.");
+            auto storage = reinterpret_cast<uintptr_t>(owner->_acceptedSource->data());
+            Markdown::MarkdownSourceEdit append{1024, 0, 0, 1};
+            uint8_t pool[]{'x', 0, 0xe4, 0xb8, 0xad};
+            auto first = view.ApplyEditsAsync(document, 2, 3, {&append, 1}, pool);
+            check(3, text += 'x');
+            Markdown::MarkdownSourceEdit insert{1, 0, 1, 4};
+            auto second = view.ApplyEditsAsync(document, 3, 4, {&insert, 1}, pool);
+            check(4, text.insert(1, "\0\xe4\xb8\xad", 4));
+            Markdown::MarkdownSourceEdit shrink{1, 4, 0, 0};
+            auto third = view.ApplyEditsAsync(document, 4, 5, {&shrink, 1}, {});
+            check(5, text.erase(1, 4));
+            if (reinterpret_cast<uintptr_t>(owner->_acceptedSource->data()) != storage)
+                throw hresult_error(E_FAIL, L"Small edits did not reuse the exclusive recovery buffer.");
+
+            // A reader held across an edit must continue to see its exact old bytes.
+            auto pinned = owner->_acceptedSource;
+            Markdown::MarkdownSourceEdit replace{0, 1, 0, 1};
+            auto fourth = view.ApplyEditsAsync(document, 5, 6, {&replace, 1}, pool);
+            if (pinned == owner->_acceptedSource || pinned->size() != text.size() ||
+                std::memcmp(pinned->data(), text.data(), text.size()) != 0)
+                throw hresult_error(E_FAIL, L"An edit changed a pinned source.");
+            check(6, text.replace(0, 1, "x"));
+            Markdown::MarkdownSourceEdit batch[]{{0, 1, 0, 0}, {1024, 1, 2, 3}};
+            auto latest = view.ApplyEditsAsync(document, 6, 7, batch, pool);
+            text.erase(0, 1);
+            check(7, text.replace(1023, 1, "\xe4\xb8\xad"));
+            first.Cancel();
+            auto published = co_await latest;
+            if ((co_await second).Status() != Status::Superseded || (co_await third).Status() != Status::Superseded ||
+                (co_await fourth).Status() != Status::Superseded)
+                throw hresult_error(E_FAIL, L"Coalesced edits did not retire their own receipts.");
+            if (!published.Published() || view.DisplayedRevision() != 7)
+                throw hresult_error(E_FAIL, L"Superseded edits displaced the latest source.");
+
+            // Structurally valid, but Rust must refuse the malformed replacement.
+            uint8_t invalid[]{0xff};
+            auto rejected = co_await view.ApplyEditsAsync(document, 7, 8, {&replace, 1}, invalid);
+            if (rejected.Status() != Status::InvalidInput || !view.GetSourceState().NeedsResync ||
+                owner->_acceptedRevision != 7 || owner->_acceptedSource->size() != text.size() ||
+                std::memcmp(owner->_acceptedSource->data(), text.data(), text.size()) != 0)
+                throw hresult_error(E_FAIL, L"Rejected edit damaged the recovery source.");
+            view.Refresh();
+            if (!view.GetSourceState().NeedsResync)
+                throw hresult_error(E_FAIL, L"An internal refresh cleared the required full sync.");
+            auto recovered = co_await full(9, text);
+            if (!recovered.Published())
+                throw hresult_error(E_FAIL, L"Explicit source recovery failed.");
+            check(9, text);
+
+            // A real XAML property callback submits a newer source inside StopPreview.
+            Button button;
+            owner->_codeCopyButton = button;
+            auto property = Control::IsEnabledProperty();
+            auto nested = std::make_shared<Windows::Foundation::IAsyncOperation<Markdown::DocumentUpdateResult>>(nullptr);
+            auto token = button.RegisterPropertyChangedCallback(property,
+                [weak = make_weak(view), document, nested](auto const &, auto const &)
+                {
+                    uint8_t next[]{'n', 'e', 'w'};
+                    if (auto target = weak.get(); target && !*nested)
+                        *nested = target.SetDocumentAsync(document, 11, next);
+                });
+            auto outer = view.ApplyEditsAsync(document, 9, 10, {&replace, 1}, pool);
+            button.UnregisterPropertyChangedCallback(property, token);
+            auto retired = co_await outer;
+            if (!*nested || retired.Status() != Status::Superseded)
+                throw hresult_error(E_FAIL, L"An obsolete edit survived reentrant submission.");
+            auto winner = co_await *nested;
+            check(11, "new");
+            if (!winner.Published() || view.DisplayedRevision() != 11)
+                throw hresult_error(E_FAIL, L"Edit teardown canceled the reentrant document.");
+
+            // A valid edit can be accepted before parsing exceeds the model depth limit.
+            std::string const plain(1024, 'a');
+            auto reset = co_await full(12, plain);
+            if (!reset.Published())
+                throw hresult_error(E_FAIL, L"Could not publish the edit recovery fixture.");
+            std::string deep;
+            for (size_t i = 0; i < 400; ++i)
+                deep += "> ";
+            deep.resize(plain.size(), 'x');
+            Markdown::MarkdownSourceEdit block{0, plain.size(), 0, deep.size()};
+            storage = reinterpret_cast<uintptr_t>(owner->_acceptedSource->data());
+            auto pending = view.ApplyEditsAsync(document, 12, 13, {&block, 1},
+                {reinterpret_cast<uint8_t const *>(deep.data()), static_cast<uint32_t>(deep.size())});
+            check(13, deep);
+            if (reinterpret_cast<uintptr_t>(owner->_acceptedSource->data()) != storage)
+                throw hresult_error(E_FAIL, L"Depth failure did not exercise exclusive buffer reuse.");
+            auto failed = co_await pending;
+            if (failed.Published() || failed.Status() != Status::ResourceLimit)
+                throw hresult_error(E_FAIL, L"Expected a depth limit after accepting the edit.");
+            check(13, deep);
+
+            auto retry = co_await full(14, plain);
+            if (!retry.Published())
+                throw hresult_error(E_FAIL, L"Full sync after the depth limit failed.");
+            check(14, plain);
+            // Cancel the current request before the UI can publish its frame.
+            auto current = view.ApplyEditsAsync(document, 14, 15, {&replace, 1}, pool);
+            current.Cancel();
+            try
+            {
+                auto result = co_await current;
+                if (result.Status() != Status::Canceled || result.Published())
+                    throw hresult_error(E_FAIL, L"The current edit was not canceled.");
+            }
+            catch (hresult_canceled const &)
+            {
+                // WinRT can surface operation cancellation instead of a receipt.
+            }
+            auto edited = plain;
+            edited[0] = 'x';
+            check(15, edited);
+            auto resumed = co_await full(16, plain);
+            if (!resumed.Published())
+                throw hresult_error(E_FAIL, L"Full sync after canceling the current edit failed.");
+            check(16, plain);
+
+            // The first ownership check sees an exclusive source. XAML then pins
+            // that source and changes both borrowed input arrays during teardown.
+            struct EditInputs
+            {
+                Markdown::MarkdownSourceEdit row{0, 1, 0, 1};
+                uint8_t bytes[1]{'x'};
+                std::shared_ptr<std::vector<uint8_t> const> pin;
+            };
+            auto inputs = std::make_shared<EditInputs>();
+            Button pinButton;
+            owner->_codeCopyButton = pinButton;
+            auto pinToken = pinButton.RegisterPropertyChangedCallback(property,
+                [weak = make_weak(view), inputs](auto const &, auto const &)
+                {
+                    if (auto target = weak.get())
+                        inputs->pin = get_self<MarkdownView>(target)->_acceptedSource;
+                    inputs->row.Start = 3;
+                    inputs->bytes[0] = 'z';
+                });
+            if (owner->_acceptedSource.use_count() != 1)
+                throw hresult_error(E_FAIL, L"Expected an exclusive source before teardown.");
+            auto late = view.ApplyEditsAsync(document, 16, 17, {&inputs->row, 1}, inputs->bytes);
+            pinButton.UnregisterPropertyChangedCallback(property, pinToken);
+            if (!inputs->pin || inputs->pin == owner->_acceptedSource || inputs->pin->size() != plain.size() ||
+                std::memcmp(inputs->pin->data(), plain.data(), plain.size()) != 0)
+                throw hresult_error(E_FAIL, L"An edit overwrote a source pinned during teardown.");
+            check(17, edited);
+            auto committed = co_await late;
+            if (!committed.Published())
+                throw hresult_error(E_FAIL, L"Could not publish the edit after a late source pin.");
+
+            std::string const large(8000, 'A');
+            auto loaded = co_await full(18, large);
+            if (!loaded.Published())
+                throw hresult_error(E_FAIL, L"Could not publish the large deletion fixture.");
+            Markdown::MarkdownSourceEdit cut{1, large.size() - 1, 0, 0};
+            auto trimmed = co_await view.ApplyEditsAsync(document, 18, 19, {&cut, 1}, {});
+            check(19, "A");
+            if (!trimmed.Published() || owner->_acceptedSource->capacity() > 1 + MarkdownView::MaximumSpareBytes)
+                throw hresult_error(E_FAIL, L"Large deletion retained excess source capacity.");
+        }
+
         static std::wstring ViewportWaitDetail(Markdown::MarkdownView const &view)
         {
             auto owner = get_self<MarkdownView>(view);
@@ -2217,6 +2400,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
                 auto generation = Access::Generation(view);
                 Access::DeliverLoad(view);
                 Require(Access::Generation(view) == generation && view.IsSurfaceReady());
+                co_await Access::CheckEditSource(view, document);
                 co_return;
             }
 
@@ -2263,7 +2447,7 @@ namespace Notepads::Markdown::Native::ReadingSnapshotTests
             CoreValidation::CheckResult check{
                 math ? L"reading_math_help_text_on_relayout" : L"reading_cached_preview_after_stale_native_unload",
                 true, 0, math ? L"Same peer and artifact generation, with HelpText notifications on Ready–Limited–Ready."
-                              : L"Explicit task property deltas, exact UIA payloads, failure retry and nested-mode ABA; no obsolete tail. Forced NotLoaded Refresh preserves its terminal receipt and reaches an independent Ready frame. Real native teardown while XAML is still attached; visible matching cache resumes, hidden and wrong revision do not."};
+                              : L"Explicit task property deltas, exact UIA payloads, failure retry and nested-mode ABA; no obsolete tail. Forced NotLoaded Refresh preserves its terminal receipt and reaches an independent Ready frame. Real native teardown while XAML is still attached; visible matching cache resumes, hidden and wrong revision do not. Edit buffer reuse and trimming, early and late pins, rejected input, recovery after parse failure and cancellation, and reentrant submission."};
             try
             {
                 co_await CheckLivePublication(dispatcher, context, math);

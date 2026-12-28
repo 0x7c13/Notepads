@@ -645,7 +645,7 @@ namespace winrt::Notepads::Markdown::implementation
         auto const frontMatterMode = extensionBits & 0x600u;
         if ((extensionBits & ~supportedExtensions) != 0 ||
             (frontMatterMode != 0 && (extensionBits & 0x100u) == 0) || frontMatterMode == 0x600u || revision == 0 ||
-            source.size() > 4u * 1024u * 1024u ||
+            source.size() > MaximumSourceBytes ||
             _generation == UINT64_MAX || _previewSourceGeneration == UINT64_MAX ||
             (_acceptedSource && _acceptedDocument == document && revision <= _acceptedRevision))
         {
@@ -656,7 +656,9 @@ namespace winrt::Notepads::Markdown::implementation
             return AwaitPreview(std::move(update));
         }
         // Capture borrowed input before template attachment can reenter the host.
-        auto owned = std::make_shared<std::vector<uint8_t> const>(source.begin(), source.end());
+        auto owned = std::make_shared<std::vector<uint8_t>>();
+        owned->reserve(SourceCapacity(source.size()));
+        owned->insert(owned->end(), source.begin(), source.end());
         if (_cachedPresentationSuspended)
         {
             const auto generation = _generation;
@@ -2698,12 +2700,23 @@ namespace winrt::Notepads::Markdown::implementation
     }
 
     void MarkdownView::StopPreview(Markdown::DocumentUpdateStatus status, bool stopController, bool wakeOwner,
-                                   bool keepImageReuse, bool keepNoteEmbeds, bool keepDerivedReuse)
+                                   bool keepImageReuse, bool keepNoteEmbeds, bool incrementalEdit)
     {
+        // An edit keeps the controller. XAML teardown can synchronously submit
+        // a newer document, whose ticket and presentation must survive this stop.
+        auto const sourceGeneration = _previewSourceGeneration;
+        auto const previous = _previewUpdate.get();
+        auto editSuperseded = [&]
+        {
+            return incrementalEdit && (!_previewController || sourceGeneration != _previewSourceGeneration ||
+                                       (_previewUpdate && _previewUpdate.get() != previous));
+        };
         _previewDeviceRetry = false;
         _derivedLayoutDeviceRecovery = false;
         if (!keepNoteEmbeds)
             ClearNoteEmbeds();
+        if (editSuperseded())
+            return;
         ClearInitialViewport();
         _lastPreviewScrollOffset = 0;
         _lastPreviewScrollAt = 0;
@@ -2713,6 +2726,8 @@ namespace winrt::Notepads::Markdown::implementation
             _readingLinkPoint.reset();
         SetReadingLinkCursor(false);
         ClearReadingHover();
+        if (editSuperseded())
+            return;
         CancelWheelScroll();
         CancelViewportRendering();
         _viewportDesired.reset();
@@ -2721,11 +2736,13 @@ namespace winrt::Notepads::Markdown::implementation
         _readingSearch.Invalidate();
         if (status != Markdown::DocumentUpdateStatus::Superseded)
             ClearMeasurementCache();
-        auto derivedBeforeEdit = keepDerivedReuse ? TakeDerivedEditReuse() : std::nullopt;
+        auto derivedBeforeEdit = incrementalEdit ? TakeDerivedEditReuse() : std::nullopt;
         RetireDiagram();
         RetireMath();
         _derivedEditReuse = std::move(derivedBeforeEdit);
         RetireImages(keepImageReuse && status == Markdown::DocumentUpdateStatus::Superseded && !stopController);
+        if (editSuperseded())
+            return;
         if (_previewUpdate)
             _previewUpdate->Complete(status);
         _previewTicket.Cancel();
@@ -2741,7 +2758,7 @@ namespace winrt::Notepads::Markdown::implementation
         _previewHighlights.reset();
         _previewLegacyHighlightsAttempted = false;
         _previewHighlightFailed.reset();
-        if (!keepDerivedReuse)
+        if (!incrementalEdit)
             _previewHighlightCache.reset();
         _disclosureOverrides.reset();
         _noteEmbedExtents.reset();
@@ -2768,6 +2785,8 @@ namespace winrt::Notepads::Markdown::implementation
                 catch (...) {}
                 try { ReleasePointerCaptures(); }
                 catch (...) {}
+                if (editSuperseded())
+                    return;
                 _readingPeers.reset();
             }
         }
@@ -2779,6 +2798,8 @@ namespace winrt::Notepads::Markdown::implementation
         _previewRenderer.reset();
         _presented = {};
         RetireCodeCopyButton();
+        if (editSuperseded())
+            return;
         _previewCancel.reset();
         _previewModelReady = false;
         _cachedPreviewModel.Reset();

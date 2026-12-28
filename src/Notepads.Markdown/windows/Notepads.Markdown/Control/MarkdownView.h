@@ -657,7 +657,7 @@ namespace winrt::Notepads::Markdown::implementation
             std::shared_ptr<::Notepads::Markdown::Native::PreviewFrame> const &frame) noexcept;
         void ClearInitialViewport() noexcept;
         void StopPreview(Markdown::DocumentUpdateStatus status, bool stopController = true, bool wakeOwner = true,
-                         bool keepImageReuse = false, bool keepNoteEmbeds = false, bool keepDerivedReuse = false);
+                         bool keepImageReuse = false, bool keepNoteEmbeds = false, bool incrementalEdit = false);
         void OnPreviewLayoutUpdated(Windows::Foundation::IInspectable const &,
                                     Windows::Foundation::IInspectable const &);
         void OnPreviewViewChanged(Windows::Foundation::IInspectable const &,
@@ -951,7 +951,11 @@ namespace winrt::Notepads::Markdown::implementation
         Windows::UI::Xaml::UIElement::PreviewKeyDown_revoker _scrollKeyDown;
         Windows::UI::Xaml::Controls::ScrollViewer::ViewChanged_revoker _previewScrollRevoker;
         Windows::UI::Core::CoreDispatcher _owningDispatcher{nullptr};
-        std::shared_ptr<std::vector<uint8_t> const> _acceptedSource;
+        static constexpr size_t MaximumSourceBytes = 4u * 1024u * 1024u;
+        static constexpr size_t MaximumSpareBytes = 4096;
+        static size_t SourceCapacity(size_t bytes) noexcept;
+        // UI thread only. A copied owner pins immutable bytes across reentrant calls.
+        std::shared_ptr<std::vector<uint8_t>> _acceptedSource;
         notepads_markdown_core_submit_result _previewSourceState{};
         bool _editChannelNeedsResync{true};
         void RecordPreviewSourceState(::Notepads::Markdown::Native::CoreSubmitResult const &result) noexcept;
