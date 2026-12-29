@@ -5,9 +5,9 @@
 
 use super::storage::LayoutRows;
 use crate::error::CoreError;
-use crate::ir::{NodeId, NodeRow};
+use crate::ir::{NodeId, NodeKind, NodeRow};
 use crate::model::AcceptedModel;
-use crate::outline::Outline;
+use crate::outline::heading_level;
 use crate::policy::Operation;
 
 const EXCLUDED: u8 = 0;
@@ -25,31 +25,7 @@ impl Section {
         first: NodeId,
         op: &mut Operation,
     ) -> Result<Self, CoreError> {
-        let outline = Outline::build(model.clone(), op)?;
-        let mut headings = outline.headings().iter();
-        let level = loop {
-            op.events(1)?;
-            let heading = headings
-                .next()
-                .ok_or_else(|| op.fail(CoreError::UnknownId))?;
-            if heading.node == first {
-                break heading.level;
-            }
-        };
-        let mut stop = None;
-        for heading in headings {
-            op.events(1)?;
-            if heading.level <= level {
-                stop = Some(heading.node);
-                break;
-            }
-        }
-        drop(outline);
         let nodes = model.ir().nodes();
-        let mut members = LayoutRows::new(nodes.len(), op)?;
-        for _ in 0..nodes.len() {
-            members.push(EXCLUDED, op)?;
-        }
         let row = |node: NodeId, op: &mut Operation| -> Result<NodeRow, CoreError> {
             op.events(1)?;
             op.scan(size_of::<NodeRow>() as u64)?;
@@ -58,7 +34,16 @@ impl Section {
                 .copied()
                 .ok_or_else(|| op.fail(CoreError::UnknownId))
         };
-        let mut ancestor = row(first, op)?.parent;
+        let start = row(first, op)?;
+        if start.flow != model.main_flow_id() || start.kind != NodeKind::Heading {
+            return Err(op.fail(CoreError::UnknownId));
+        }
+        let level = heading_level(model, start, op)?;
+        let mut members = LayoutRows::new(nodes.len(), op)?;
+        for _ in 0..nodes.len() {
+            members.push(EXCLUDED, op)?;
+        }
+        let mut ancestor = start.parent;
         while let Some(node) = ancestor {
             op.copy(1)?;
             members.values[node.index()] = ANCESTOR;
@@ -66,7 +51,13 @@ impl Section {
         }
         let mut current = first;
         loop {
-            if Some(current) == stop {
+            // The accepted main tree is already in outline order. Stop while
+            // marking members, without generating labels or fragment targets.
+            let current_row = row(current, op)?;
+            if current != first
+                && current_row.kind == NodeKind::Heading
+                && heading_level(model, current_row, op)? <= level
+            {
                 // Containers entered solely to reach the stopping heading have no excerpt content.
                 while let Some(parent) = row(current, op)?.parent {
                     if members.values[parent.index()] != BODY
@@ -82,7 +73,7 @@ impl Section {
             }
             op.copy(1)?;
             members.values[current.index()] = BODY;
-            if let Some(child) = row(current, op)?.first_child {
+            if let Some(child) = current_row.first_child {
                 current = child;
                 continue;
             }

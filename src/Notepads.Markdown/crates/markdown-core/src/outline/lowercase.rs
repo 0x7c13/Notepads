@@ -56,9 +56,14 @@ impl Lowercase {
         // queried by at most both adjacent Sigma contexts. 512 scan bytes and
         // 1536 events/query, plus <=n cased queries (128 each) and main64n,
         // fit4096n; no-Sigma executes none of those context property queries.
-        scan(work, op)?;
-        copy(writes, op)?;
-        events(work, op)?;
+        // Task access has no cumulative work quota. These estimates describe
+        // one indivisible std call, not actual loops between clock reads.
+        // reserve_boundary and the two std checkpoints still check the deadline.
+        if !op.uses_task_access() {
+            scan(work, op)?;
+            copy(writes, op)?;
+            events(work, op)?;
+        }
         let mut reservation = op.reserve_boundary(requested)?;
         op.checkpoint_now()?;
         #[cfg(test)]

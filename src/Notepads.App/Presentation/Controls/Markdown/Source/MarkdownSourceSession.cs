@@ -326,8 +326,7 @@ internal sealed partial class MarkdownSourceSession : IDisposable
             _cancellation = cancellation;
             _completion = RunAsync(previous, _generation, cancellation);
         }
-        SetStatus(MarkdownSessionStatus.Updating);
-        RaiseChanged();
+        SetStatus(MarkdownSessionStatus.Updating, notifyIfUnchanged: true);
     }
 
     private async Task RunAsync(Task previous, long generation, CancellationTokenSource cancellation,
@@ -593,8 +592,8 @@ internal sealed partial class MarkdownSourceSession : IDisposable
             if (!_waitForChange) _lastChangeTicks = Stopwatch.GetTimestamp();
             return;
         }
-        SetStatus(_needsFull || _pending.HasChanges ? MarkdownSessionStatus.Updating : MarkdownSessionStatus.Ready);
-        RaiseChanged();
+        SetStatus(_needsFull || _pending.HasChanges ? MarkdownSessionStatus.Updating : MarkdownSessionStatus.Ready,
+            notifyIfUnchanged: true);
     }
 
     private bool RecordAcceptance(Submission submission, ulong baseRevision, ulong revision)
@@ -618,9 +617,9 @@ internal sealed partial class MarkdownSourceSession : IDisposable
         return true;
     }
 
-    private void SetStatus(MarkdownSessionStatus status)
+    private void SetStatus(MarkdownSessionStatus status, bool notifyIfUnchanged = false)
     {
-        if (Status == status) return;
+        if (Status == status && !notifyIfUnchanged) return;
         Status = status;
         RaiseChanged();
     }

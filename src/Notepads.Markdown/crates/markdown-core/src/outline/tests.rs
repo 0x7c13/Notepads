@@ -580,6 +580,44 @@ fn cancelled_and_expired_operations_cannot_publish_partial_catalogs() {
 }
 
 #[test]
+fn section_uses_heading_identity_without_rebuilding_anchors() {
+    use crate::layout::{LayoutDraft, LayoutKey, LayoutStyle};
+
+    let budget = SourceBudget::preview();
+    let model = parse(
+        &budget,
+        "# Σ\n\nskip\n\n# Σ\n\n## Child\n\n> # Stop\n",
+        Extensions::NONE,
+    );
+    let mut op = budget.begin(CancellationToken::new());
+    let outline = Outline::build(model.clone(), &mut op).unwrap();
+    let [_, start, child, _] = outline.headings() else {
+        panic!("expected two identical titles, a child and a stopping heading")
+    };
+    let key = LayoutKey::new(
+        model.identity(),
+        1,
+        2,
+        3,
+        200.0,
+        LayoutStyle::new(16.0, 3.0).unwrap(),
+    )
+    .unwrap();
+    let calls = lowercase::calls().0;
+    let draft =
+        LayoutDraft::section(model.clone(), key, start.node.value(), None, &mut op).unwrap();
+    assert_eq!(lowercase::calls().0, calls);
+    assert_eq!(draft.requests().len(), 2);
+    assert_eq!(draft.requests()[0].node, start.node);
+    assert_eq!(draft.requests()[1].node, child.node);
+    let root = model.ir().flows()[model.main_flow_id().index()].root;
+    assert!(matches!(
+        LayoutDraft::section(model, key, root.value(), None, &mut op),
+        Err(CoreError::UnknownId)
+    ));
+}
+
+#[test]
 fn lowercase_low_work_never_enters_std_and_keeps_first_fault() {
     let budget = SourceBudget::new(SourceLimits {
         max_work: 100,
@@ -627,6 +665,22 @@ fn lowercase_precharges_both_branches_with_long_sigma_counterexample() {
         );
         drop(lower);
         assert_eq!(budget.usage().auxiliary_capacity, 0);
+    }
+}
+
+#[test]
+fn preview_lowercase_checks_boundaries_without_polling_estimated_work() {
+    let budget = SourceBudget::preview();
+    for (input, sigma) in [("AΣ".repeat(256), true), ("ABC".repeat(256), false)] {
+        let mut op = budget.begin(CancellationToken::new());
+        op.set_clock_samples_for_test(&[4_999_999_999]);
+        let lower = Lowercase::new(&input, sigma, &mut op).unwrap();
+        assert_eq!(lower.text, input.to_lowercase());
+        assert!((3..=4).contains(&op.clock_read_count_for_test()));
+        assert_eq!(
+            budget.usage().auxiliary_capacity,
+            lower.text.capacity() as u64
+        );
     }
 }
 

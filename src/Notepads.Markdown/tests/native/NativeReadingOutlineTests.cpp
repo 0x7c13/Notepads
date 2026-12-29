@@ -503,6 +503,15 @@ namespace Notepads::Markdown::Native::ReadingOutlineTests
             Require(inverse.start == last.text.start && inverse.end == navigation.CanonicalCaret(end) &&
                         std::abs(inverse.progress - 0.5) < 0.001,
                     L"scoped inverse follow retains the same final-line half-progress and section endpoint");
+            auto published = reading->Descriptors();
+            PreviewEditResources edit;
+            ++key.layout_generation;
+            key.width = 320;
+            NativeDocumentRenderer::Create({}, cancel, key, PreviewTheme{}, reading,
+                {}, {}, {}, {}, nullptr, {}, L"a-1", {}, &edit);
+            Require(published && published->outline && edit.descriptors &&
+                        edit.descriptors->outline == published->outline && edit.main == main,
+                    L"section edit projection reuses the immutable outline of the same reading source");
             Require(Headroom(model, allocationFlag.value) < headroom,
                     L"actual native outline payload remains charged while its snapshot is held");
         }

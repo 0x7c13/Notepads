@@ -745,9 +745,10 @@ namespace Notepads::Markdown::Native
         void CollectSemantics(Presentation const &batch, notepads_markdown_preview_block const &block);
         void ReadVisibility();
         bool ReadUnfilteredSemantics(PreviewImageWidths *imageWidths = nullptr);
-        void FinishSemantics();
-        void PrepareEditResources(PreviewEditResources &resources);
-        void Measure(InitialViewport const *initialViewport);
+        void FinishSemantics(std::shared_ptr<ReadingOutline const> const &sectionOutline);
+        void PrepareEditResources(PreviewEditResources &resources,
+                                  std::shared_ptr<ReadingOutline const> const &sectionOutline);
+        void Measure(InitialViewport const *initialViewport, std::shared_ptr<ReadingOutline const> const &sectionOutline);
         std::shared_ptr<PreviewFrame> BuildFrame(double y, double height, uint64_t token,
             std::atomic<uint64_t> const &latestToken, bool prefix);
         void ReadQuotes();

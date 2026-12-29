@@ -286,23 +286,7 @@ impl Outline {
                 )?;
                 anchor
             };
-            let detail_id = row
-                .detail
-                .ok_or_else(|| op.fail(CoreError::InvalidProvenance))?;
-            op.events(1)?;
-            op.scan(size_of::<DetailRow>() as u64)?;
-            let detail = model
-                .ir()
-                .details()
-                .get(detail_id.index())
-                .copied()
-                .ok_or_else(|| op.fail(CoreError::UnknownId))?;
-            let DetailRow::Heading { level, .. } = detail else {
-                return Err(op.fail(CoreError::InvalidProvenance));
-            };
-            if !(1..=6).contains(&level) {
-                return Err(op.fail(CoreError::InvalidProvenance));
-            }
+            let level = heading_level(&model, row, op)?;
             rows.push(
                 Heading {
                     node,
@@ -603,6 +587,31 @@ fn walk(
             };
         }
     }
+}
+
+pub(crate) fn heading_level(
+    model: &AcceptedModel,
+    row: NodeRow,
+    op: &mut Operation,
+) -> Result<u8, CoreError> {
+    let detail_id = row
+        .detail
+        .ok_or_else(|| op.fail(CoreError::InvalidProvenance))?;
+    op.events(1)?;
+    op.scan(size_of::<DetailRow>() as u64)?;
+    let detail = model
+        .ir()
+        .details()
+        .get(detail_id.index())
+        .copied()
+        .ok_or_else(|| op.fail(CoreError::UnknownId))?;
+    let DetailRow::Heading { level, .. } = detail else {
+        return Err(op.fail(CoreError::InvalidProvenance));
+    };
+    if !(1..=6).contains(&level) {
+        return Err(op.fail(CoreError::InvalidProvenance));
+    }
+    Ok(level)
 }
 
 fn main_nodes(

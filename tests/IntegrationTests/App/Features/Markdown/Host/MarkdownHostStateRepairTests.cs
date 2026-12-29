@@ -8,6 +8,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using Notepads.Markdown;
+using Notepads.Presentation.Controls.Markdown;
 using Notepads.Presentation.Controls.TextEditor;
 using NotepadsWorkspaceTests;
 using Windows.Storage;
@@ -26,12 +27,55 @@ internal static partial class MarkdownFeatureTests
 {
     internal static async Task RunHostStateRepairAsync(StringBuilder log)
     {
+        await SourceNotificationsAsync(log);
         await DiffQueuedOwnershipAsync(log);
         await SessionPreviewRestorationAsync(log);
         await CodeFontFamilyAsync(log);
         await PreviewInputAndHiddenRestoreAsync(log);
         await EvictedPreviewImmediateReselectionAsync(log);
         await RunDeviceRecoveryAsync(log);
+    }
+
+    private static async Task SourceNotificationsAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync();
+        var editor = await OpenAsync(host, "notifications.md", Encoding.UTF8.GetBytes("# Title\r\rbody"));
+        editor.ShowHideContentPreview();
+        var session = (await CurrentAsync(editor)).SourceSession;
+        var native = editor.TestNativeCore.TestFeatureNative;
+        var changes = 0;
+        var ready = 0;
+        var edits = 0;
+        void OnChanged(object sender, EventArgs args)
+        {
+            changes++;
+            if (session.Status == MarkdownSessionStatus.Ready) ready++;
+        }
+        void OnAccepted(MarkdownSourceSession.AcceptedEdit edit) => edits++;
+        session.Changed += OnChanged;
+        session.EditAccepted += OnAccepted;
+        try
+        {
+            native.GotoPos(native.Length);
+            editor.TypeText("x");
+            var dirty = changes;
+            await CurrentAsync(editor);
+            log.AppendLine($"Markdown.SourceNotifications dirty={dirty}, total={changes}, ready={ready}, edits={edits}");
+            Check(dirty == 1 && changes <= 4 && ready == 1 && edits == 1,
+                "One edit signals dirty and ready once each and forwards one accepted delta.");
+
+            changes = 0;
+            editor.TypeText("y");
+            editor.TypeText("z");
+            Check(changes == 2 && session.Status == MarkdownSessionStatus.Updating,
+                "Each pending edit signals a change even while the source is already updating.");
+            await CurrentAsync(editor);
+        }
+        finally
+        {
+            session.Changed -= OnChanged;
+            session.EditAccepted -= OnAccepted;
+        }
     }
 
     private static async Task DiffQueuedOwnershipAsync(StringBuilder log)

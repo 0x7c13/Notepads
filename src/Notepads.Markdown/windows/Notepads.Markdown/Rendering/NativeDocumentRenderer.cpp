@@ -1206,11 +1206,15 @@ namespace Notepads::Markdown::Native
         if (std::memcmp(&reading->Main()->Identity(), &key.model, sizeof(notepads_markdown_core_identity)) != 0)
             throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_STALE_RESULT};
         std::optional<ReadingSection> section;
+        std::shared_ptr<ReadingOutline const> sectionOutline;
         if (!sectionTitle.empty())
         {
             auto main = reading->Main();
-            auto outline = ReadingOutline::Build(*main, cancel->Get());
-            section = outline->Section(sectionTitle, main->Length());
+            // This immutable catalog belongs to the reading source, independent
+            // of width, disclosure state or the selected section.
+            auto descriptors = reading->Descriptors();
+            sectionOutline = descriptors ? descriptors->outline : ReadingOutline::Build(*main, cancel->Get());
+            section = sectionOutline->Section(sectionTitle, main->Length());
             if (!section)
                 throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_UNKNOWN_ID};
         }
@@ -1357,7 +1361,7 @@ namespace Notepads::Markdown::Native
         {
             // This extra edit-only projection is optional. Its allocation
             // failure must not latch a fault before the ordinary layout runs.
-            result->PrepareEditResources(*editResources);
+            result->PrepareEditResources(*editResources, sectionOutline);
             return result;
         }
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
@@ -1367,7 +1371,7 @@ namespace Notepads::Markdown::Native
         {
             try
             {
-                result->Measure(initialViewport);
+                result->Measure(initialViewport, sectionOutline);
                 return;
             }
             catch (winrt::hresult_error const &failure)
@@ -1387,7 +1391,7 @@ namespace Notepads::Markdown::Native
             model = std::move(result->_model);
             result.reset();
             result = createRenderer();
-            result->Measure(nullptr);
+            result->Measure(nullptr, sectionOutline);
         });
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
         StartupTrace::Mark(StartupTrace::Phase::MeasureReady, key.layout_generation);
@@ -3698,20 +3702,21 @@ namespace Notepads::Markdown::Native
         return provenWidths;
     }
 
-    void NativeDocumentRenderer::FinishSemantics()
+    void NativeDocumentRenderer::FinishSemantics(std::shared_ptr<ReadingOutline const> const &sectionOutline)
     {
         if (_visibility)
             for (auto const &row : _visibility->disclosures)
                 _semanticBuilder->disclosures.push_back({row.node, row.summary,
                     {static_cast<uint32_t>(row.summary_start), static_cast<uint32_t>(row.body_start)}});
-        _semanticBuilder->outline = ReadingOutline::Build(*_main, _cancel->Get());
+        _semanticBuilder->outline = sectionOutline ? sectionOutline : ReadingOutline::Build(*_main, _cancel->Get());
         _semanticBuilder->Finish(*_main);
         _descriptors = _semanticBuilder;
         _reading->PublishDescriptors(_descriptors);
         _semanticBuilder.reset();
     }
 
-    void NativeDocumentRenderer::PrepareEditResources(PreviewEditResources &resources)
+    void NativeDocumentRenderer::PrepareEditResources(PreviewEditResources &resources,
+        std::shared_ptr<ReadingOutline const> const &sectionOutline)
     {
         ReadVisibility();
         auto memory = _reading->memory;
@@ -3720,7 +3725,7 @@ namespace Notepads::Markdown::Native
         auto widths = std::allocate_shared<PreviewImageWidths>(ReadingAllocator<PreviewImageWidths>{memory},
                                                                ReadingAllocator<PreviewImageWidth>{memory});
         const bool provenWidths = ReadUnfilteredSemantics(widths.get());
-        FinishSemantics();
+        FinishSemantics(sectionOutline);
         resources.main = _main;
         resources.descriptors = _descriptors;
         auto imageCount = std::count_if(_descriptors->objects.begin(), _descriptors->objects.end(),
@@ -3798,7 +3803,8 @@ namespace Notepads::Markdown::Native
         _quotes = std::move(quotes);
     }
 
-    void NativeDocumentRenderer::Measure(InitialViewport const *initialViewport)
+    void NativeDocumentRenderer::Measure(InitialViewport const *initialViewport,
+        std::shared_ptr<ReadingOutline const> const &sectionOutline)
     {
         _measuring = true;
         ReadVisibility();
@@ -3931,7 +3937,7 @@ namespace Notepads::Markdown::Native
         {
             if (unfilteredSemantics)
                 ReadUnfilteredSemantics();
-            FinishSemantics();
+            FinishSemantics(sectionOutline);
         }
         _measuring = false;
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)

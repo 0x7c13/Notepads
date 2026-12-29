@@ -157,6 +157,50 @@ fn finish_fixed_height_geometry(
 }
 
 #[test]
+#[ignore = "manual release comparison of outline and section construction"]
+fn outline_and_section_cost() {
+    for prefix in ["AA", "AΣ"] {
+        let budget = SourceBudget::preview();
+        let mut source = String::new();
+        for i in 0..1024 {
+            source.push_str(&format!("# {prefix}{i:04}{}\n\ntext\n\n", "x".repeat(58)));
+        }
+        let model = parse_model(&budget, &source);
+        let mut op = budget.begin(CancellationToken::new());
+        let outline = crate::outline::Outline::build(model.clone(), &mut op).unwrap();
+        let first = outline.headings()[512].node.value();
+        drop(outline);
+        for section in [false, true] {
+            let mut samples = Vec::new();
+            for _ in 0..15 {
+                let mut op = budget.begin(CancellationToken::new());
+                let start = std::time::Instant::now();
+                if section {
+                    let draft = LayoutDraft::section(
+                        model.clone(),
+                        key(&model, 200.0, 16.0, 3.0),
+                        first,
+                        Some(&[]),
+                        &mut op,
+                    )
+                    .unwrap();
+                    assert_eq!(draft.requests().len(), 2);
+                } else {
+                    let outline = crate::outline::Outline::build(model.clone(), &mut op).unwrap();
+                    assert_eq!(outline.headings().len(), 1024);
+                }
+                samples.push(start.elapsed().as_micros());
+            }
+            samples.sort_unstable();
+            println!(
+                "{prefix} section={section} median={} us {samples:?}",
+                samples[7]
+            );
+        }
+    }
+}
+
+#[test]
 fn selected_section_keeps_model_references_and_accepted_heading_identity() {
     let budget = SourceBudget::preview();
     let model = parse_model(
