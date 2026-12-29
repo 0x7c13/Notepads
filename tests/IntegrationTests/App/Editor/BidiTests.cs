@@ -1057,6 +1057,169 @@ internal static partial class BidiTests
         Equal("אבג", core.GetText(), "Direction change does not consume an undo action");
         Check(!core.IsDocumentModified, "Undo after direction change returns to saved state");
 
+        Progress("direction: short RTL line beside a wide row");
+        await LoadAsync(core, native, "العمل بالعربية 123\r" + new string('x', 370), false);
+        core.SetTextSelectionPosition(11, 11);
+        await AfterPaintAsync(native, () => core.RightToLeftReadingOrder = true,
+            acceptsPaint: () => !view.IsViewportRestorePending);
+        var surfaceWidth = FindElement<Border>(view, "ImageTarget").ActualWidth * view.XamlRoot.RasterizationScale;
+        core.GetScrollViewerPosition(out var leadingOffset, out _);
+        Check(Math.Abs(leadingOffset) <= 1 && native.PointXFromPosition(native.CurrentPos) > 0 &&
+            native.PointXFromPosition(0) <= surfaceWidth + 1,
+            $"Switching to RTL with a mid-line caret keeps the short row's leading edge visible: offset={leadingOffset}");
+
+        Progress("direction: overtype at a wide mixed-direction boundary");
+        await LoadAsync(core, native, new string('x', 34), false);
+        core.TypeText(new string('א', 32)); // Preserve the trailing affinity of the inserted run.
+        var boundary = native.CurrentPos;
+        native.Overtype = true;
+        try
+        {
+            await AfterPaintAsync(native, () => core.RightToLeftReadingOrder = true,
+                acceptsPaint: () => !view.IsViewportRestorePending);
+            core.GetScrollViewerPosition(out var overtypeOffset, out _);
+            Check(overtypeOffset > 1, "The mixed row overflows and must not snap to the RTL leading edge.");
+            var nextX = native.PointXFromPosition(boundary + 1);
+            Check(native.CurrentPos == boundary && nextX > 0 && nextX < surfaceWidth,
+                $"Switching to RTL must keep the first English overtype glyph visible: nextX={nextX}");
+        }
+        finally { native.Overtype = false; }
+
+        Progress("direction: vertical arrows between wide and short RTL rows");
+        await LoadAsync(core, native, "العمل بالعربية\rمرحبا بالعالم\r" + new string('x', 370), false);
+        var longColumn = native.PositionFromLine(2) + 11;
+        native.GotoPos(longColumn);
+        await AfterPaintAsync(native, () => core.RightToLeftReadingOrder = true,
+            acceptsPaint: () => !view.IsViewportRestorePending);
+        core.GetScrollViewerPosition(out var startOffset, out _);
+        Check(startOffset > 1, "The wide row starts scrolled away from the RTL leading edge.");
+        for (var row = 1; row >= 0; row--)
+        {
+            await AfterPaintAsync(native, () => native.LineUp());
+            core.GetScrollViewerPosition(out var offset, out _);
+            var right = native.PointXFromPosition(native.PositionFromLine(row));
+            var left = native.PointXFromPosition(native.PositionFromLine(row + 1) - 1);
+            Check(native.LineFromPosition(native.CurrentPos) == row && Math.Abs(offset) <= 1 &&
+                left >= 0 && left < right && right <= surfaceWidth + 1,
+                $"Up must reveal both edges of short RTL row {row}: left={left}, right={right}, width={surfaceWidth}, offset={offset}");
+        }
+        native.LineDown();
+        await AfterPaintAsync(native, () => native.LineDown());
+        Check(native.CurrentPos == longColumn && native.PointXFromPosition(longColumn) >= 0 &&
+            native.PointXFromPosition(longColumn) < surfaceWidth, "Down returns to the visible preferred column of the wide row.");
+
+        Progress("direction: RTL overtype returning to a wide row");
+        await LoadAsync(core, native, new string('א', 30) + "\r" + new string('א', 66), true);
+        var target = native.PositionFromLine(1) + 48 * 2; // Hebrew letters occupy two UTF-8 bytes each.
+        native.Overtype = true;
+        try
+        {
+            await AfterPaintAsync(native, () => { native.GotoPos(target); native.XOffset = 0; });
+            native.ChooseCaretX(); // Pick the column on the measured RTL canvas, as a click would.
+            await AfterPaintAsync(native, () => native.LineUp());
+            Check(native.LineFromPosition(native.CurrentPos) == 0 && native.XOffset > 0,
+                "Up must scroll from the wide row to reveal the short RTL row.");
+            await AfterPaintAsync(native, () => native.LineDown());
+            var glyphLeft = native.PointXFromPosition(native.PositionAfter(target));
+            var glyphRight = native.PointXFromPosition(target);
+            Check(native.CurrentPos == target && glyphLeft >= native.MarginLeft && glyphLeft < glyphRight &&
+                glyphRight <= surfaceWidth - native.MarginRight,
+                $"Down must reveal the entire RTL overtype glyph at the preferred column: left={glyphLeft}, right={glyphRight}");
+        }
+        finally { native.Overtype = false; }
+
+        Progress("direction: RTL overtype at a line or document end");
+        foreach (var suffix in new[] { "", "\rabc" })
+        {
+            await LoadAsync(core, native, new string('א', 30) + "\r" + new string('א', 60) + suffix, true);
+            var end = native.GetLineEndPosition(1);
+            native.Overtype = true;
+            try
+            {
+                await AfterPaintAsync(native, () => { native.GotoPos(end); native.XOffset = 0; });
+                native.ChooseCaretX();
+                var endX = native.PointXFromPosition(end);
+                await AfterPaintAsync(native, () => native.LineUp());
+                Check(native.XOffset > 0, "The short row moves the RTL viewport away from the line end.");
+                await AfterPaintAsync(native, () => native.LineDown());
+                Check(native.CurrentPos == end && native.PointXFromPosition(end) >= endX - 1,
+                    "Returning to an RTL line end must leave the full overtype cell visible.");
+                if (suffix.Length == 0)
+                {
+                    native.LineUp();
+                    await AfterPaintAsync(native, () => native.DocumentEnd());
+                    Check(native.CurrentPos == end && native.PointXFromPosition(end) >= endX - 1,
+                        "Ctrl+End must leave the full RTL overtype cell visible.");
+                }
+            }
+            finally { native.Overtype = false; }
+        }
+
+        Progress("direction: RTL overtype after Backspace joins two lines");
+        var firstLine = new string('א', 60);
+        foreach (var tail in new[] { "אבג", "" })
+        {
+            await LoadAsync(core, native, firstLine + "\r" + tail, true);
+            var join = native.GetLineEndPosition(0);
+            var endX = native.PointXFromPosition(join) + native.XOffset;
+            native.Overtype = true;
+            try
+            {
+                native.GotoPos(native.PositionFromLine(1));
+                Check(native.XOffset > 0, "The second line starts on the right of a wide RTL canvas.");
+                core.TestDeleteBack();
+                Check(core.GetText() == firstLine + tail && native.CurrentPos == join && native.SelectionEmpty,
+                    "Backspace removes only the line break and leaves the caret at the join.");
+                if (tail.Length == 0)
+                    Check(native.PointXFromPosition(join) >= endX - 1, "Backspace must reveal the whole RTL end cell.");
+                else
+                    Check(native.PointXFromPosition(native.PositionAfter(join)) >= native.MarginLeft,
+                        "Backspace must reveal the left edge of the next RTL overtype glyph.");
+            }
+            finally { native.Overtype = false; }
+        }
+
+        Progress("direction: toggling overtype across a wide bidi boundary");
+        await LoadAsync(core, native, new string('x', 150), false);
+        core.TypeText(new string('א', 8));
+        var split = native.CurrentPos;
+        var provider = (ITextProvider2)FrameworkElementAutomationPeer.CreatePeerForElement(view)
+            .GetPattern(PatternInterface.Text);
+        native.Overtype = true;
+        try
+        {
+            await AfterPaintAsync(native, () => core.RightToLeftReadingOrder = true,
+                acceptsPaint: () => !view.IsViewportRestorePending);
+            // The leading edge of the English glyph and the trailing insertion point are a screen apart.
+            foreach (var toggle in new[] { true, false })
+            {
+                if (!toggle) native.EditToggleOvertype();
+                Check(native.Overtype && native.PointXFromPosition(split) >= native.MarginLeft &&
+                    native.PointXFromPosition(split + 1) < surfaceWidth, "Overtype reveals the English glyph.");
+                if (toggle) native.EditToggleOvertype();
+                else native.Overtype = false;
+                Check(!native.Overtype && native.CurrentPos == split && native.PointXFromPosition(split) < native.MarginLeft &&
+                    Rectangles(provider.GetCaretRange(out _)).Length == 4,
+                    "Leaving overtype must reveal the trailing insertion caret without moving it.");
+            }
+        }
+        finally
+        {
+            native.Overtype = false;
+        }
+
+        await LoadAsync(core, native, new string('x', 150) + "אבג", true);
+        native.GotoPos(149);
+        native.Overtype = true;
+        try
+        {
+            Check(native.PrivateLexerCall(0x4e50000e, 23) == 1 && native.CurrentPos == 150,
+                "Direct overtype advances from English to Hebrew.");
+            Check(native.PointXFromPosition(152) >= native.MarginLeft && native.PointXFromPosition(150) < surfaceWidth,
+                "Continued overtype reveals the next Hebrew glyph across a wide bidi boundary.");
+        }
+        finally { native.Overtype = false; }
+
         Progress("direction: inherited RTL UI");
         host.FlowDirection = FlowDirection.RightToLeft;
         host.UpdateLayout();

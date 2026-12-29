@@ -1275,7 +1275,7 @@ SelectionPosition Editor::MovePositionOutsideChar(SelectionPosition pos, Sci::Po
 }
 
 void Editor::MovedCaret(SelectionPosition newPos, SelectionPosition previousPos,
-	bool ensureVisible, CaretPolicies policies) {
+	bool ensureVisible, CaretPolicies policies, XYScrollOptions options) {
 	const Sci::Line currentLine = pdoc->SciLineFromPosition(newPos.Position());
 	if (ensureVisible) {
 		// In case in need of wrapping to ensure DisplayFromDoc works.
@@ -1285,7 +1285,7 @@ void Editor::MovedCaret(SelectionPosition newPos, SelectionPosition previousPos,
 			}
 		}
 		const XYScrollPosition newXY = XYScrollToMakeVisible(
-			SelectionRange(posDrag.IsValid() ? posDrag : newPos), XYScrollOptions::all, policies);
+			SelectionRange(posDrag.IsValid() ? posDrag : newPos), options, policies);
 		if (previousPos.IsValid() && (newXY.xOffset == xOffset)) {
 			// simple vertical scroll then invalidate
 			if (newXY.topLine != topLine || newXY.verticalOffset != verticalOffset) ScrollTo(newXY.topLine);
@@ -1634,14 +1634,20 @@ slop | strict | jumps | even | Caret can go to the margin                 | When
 */
 
 Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &range,
-	const XYScrollOptions options, CaretPolicies policies, bool revealInput, const Point *knownCaret) {
+	const XYScrollOptions options, CaretPolicies policies, bool revealInput,
+	const Point *knownCaret, std::shared_ptr<IParagraphLayout> paragraph) {
 	const PRectangle rcClient = GetTextRectangle();
 	const Point ptOrigin = GetVisibleOriginInMain();
 	// Large lines can bypass the page cache. Use the paragraph from the
 	// last endpoint query instead of looking it up or laying it out again.
-	std::shared_ptr<IParagraphLayout> paragraph;
+	const bool revealRow = FlagSet(options, XYScrollOptions::revealShortRow);
+	// During selection the next mouse tick hit-tests the same viewport coordinates.
+	// Wait for button-up before following a distant overtype glyph.
+	const bool revealOverstrike = inOverstrike && BidirectionalR2L() && !Wrapping() && !posDrag.IsValid() &&
+		sel.Count() == 1 && sel.Empty() && !range.caret.VirtualSpace() && range == sel.RangeMain() && !HaveMouseCapture();
+	const bool needParagraph = revealInput || revealRow || revealOverstrike;
 	const Point pt = (knownCaret && !revealInput ? *knownCaret :
-		LocationFromPosition(range.caret, PointEnd::start, revealInput ? &paragraph : nullptr)) + ptOrigin;
+		LocationFromPosition(range.caret, PointEnd::start, needParagraph ? &paragraph : nullptr)) + ptOrigin;
 	const Point ptAnchor = range.caret == range.anchor ? pt :
 		LocationFromPosition(range.anchor, PointEnd::start, &paragraph) + ptOrigin;
 	const Point ptBottomCaret(pt.x, pt.y + vs.lineHeight - 1);
@@ -1908,6 +1914,27 @@ Editor::XYScrollPosition Editor::XYScrollToMakeVisible(const SelectionRange &ran
 				}
 			}
 		}
+		// Up/Down from a wide row can leave only the trailing caret visible.
+		// Reuse its layout and keep the preferred column for the return trip.
+		if (revealRow && paragraph && paragraph->WidthIncludingPadding() <= rcClient.Width()) {
+			const int leading = static_cast<int>(std::round(BidiLayoutWidth() - rcClient.Width()));
+			const auto caretX = pt.x + xOffset - leading;
+			if (caretX >= rcClient.left && caretX < rcClient.right)
+				newXY.xOffset = leading;
+		}
+		// The overtype bar follows the glyph, which can extend left of the insertion point.
+		if (revealOverstrike && paragraph) {
+			const Sci::Position pos = range.caret.Position();
+			if (pdoc->IsLineEndPosition(pos)) {
+				// At EOL DrawCarets paints a synthetic cell to the left of the caret.
+				const auto width = std::max<XYPOSITION>(3.0f, vs.aveCharWidth);
+				const auto left = pt.x + xOffset - width - rcClient.left;
+				newXY.xOffset = std::min(newXY.xOffset, static_cast<int>(std::floor(left)));
+			} else {
+				const SelectionRange glyph(pos, pos + pdoc->LenChar(pos));
+				newXY.xOffset = ParagraphRangeOffset(*paragraph, glyph, rcClient, pt, pt, newXY.xOffset);
+			}
+		}
 		if (newXY.xOffset < 0) {
 			newXY.xOffset = 0;
 		}
@@ -2032,6 +2059,20 @@ void Editor::EnsureCaretVisible(bool useMargin, bool vert, bool horiz) {
 		(vert?XYScrollOptions::vertical:XYScrollOptions::none)|
 		(horiz?XYScrollOptions::horizontal:XYScrollOptions::none),
 		caretPolicies));
+}
+
+void Editor::SetOverstrike(bool enabled) {
+	if (inOverstrike == enabled)
+		return;
+	inOverstrike = enabled;
+	ContainerNeedsUpdate(Update::Selection);
+	// At a bidi boundary the insertion caret and overtype glyph may be a whole run apart.
+	if (BidirectionalR2L() && !Wrapping() && sel.Count() == 1 && sel.Empty() &&
+		!posDrag.IsValid() && !sel.CaretForDisplay().VirtualSpace()) {
+		EnsureCaretVisible(false, false);
+	}
+	ShowCaretAtCurrentPosition();
+	SetIdle(true);
 }
 
 void Editor::ShowCaretAtCurrentPosition() {
@@ -4669,7 +4710,11 @@ void Editor::CursorUpOrDown(int direction, Selection::SelTypes selt) {
 				SelectionRange(posNew, sel.Range(r).anchor) : SelectionRange(posNew);
 		}
 		sel.RemoveDuplicates();
-		MovedCaret(sel.RangeMain().caret, caretToUse, true, caretPolicies);
+		auto options = XYScrollOptions::all;
+		if (selt == Selection::SelTypes::none && sel.Count() == 1 && BidirectionalR2L() &&
+			!Wrapping() && !posDrag.IsValid() && !sel.RangeMain().caret.VirtualSpace())
+			options = options | XYScrollOptions::revealShortRow;
+		MovedCaret(sel.RangeMain().caret, caretToUse, true, caretPolicies, options);
 	}
 }
 
@@ -5476,10 +5521,7 @@ int Editor::KeyCommand(Message iMessage) {
 		PageMove(1, Selection::SelTypes::rectangle);
 		break;
 	case Message::EditToggleOvertype:
-		inOverstrike = !inOverstrike;
-		ContainerNeedsUpdate(Update::Selection);
-		ShowCaretAtCurrentPosition();
-		SetIdle(true);
+		SetOverstrike(!inOverstrike);
 		break;
 	case Message::Cancel:            	// Cancel any modes - handled in subclass
 		// Also unselect text
@@ -5494,13 +5536,15 @@ int Editor::KeyCommand(Message iMessage) {
 	case Message::DeleteBackNotLine:
 		DelCharBack(iMessage == Message::DeleteBack);
 		if (AnyOf(caretSticky, CaretSticky::Off, CaretSticky::WhiteSpace)) {
-			// Outside the page cache a second lookup can lay out the whole
-			// line again. Reuse this point only until the viewport changes.
+			// Reuse the same layout for the preferred column and the overtype glyph.
+			// Outside the page cache a second lookup can lay out the whole line again.
 			const SelectionRange range(sel.CaretForDisplay());
-			const Point caretPoint = LocationFromPosition(range.caret);
+			std::shared_ptr<IParagraphLayout> paragraph;
+			const Point caretPoint = LocationFromPosition(range.caret, PointEnd::start, inOverstrike ? &paragraph : nullptr);
 			lastXChosen = PreferredTextXFromPoint(caretPoint);
 			if (!posDrag.IsValid()) {
-				SetXYScroll(XYScrollToMakeVisible(range, XYScrollOptions::all, caretPolicies, false, &caretPoint));
+				SetXYScroll(XYScrollToMakeVisible(range, XYScrollOptions::all, caretPolicies, false,
+					&caretPoint, std::move(paragraph)));
 				break;
 			}
 		}
@@ -10238,12 +10282,7 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
 		}
 
 	case Message::SetOvertype:
-		if (inOverstrike != (wParam != 0)) {
-			inOverstrike = wParam != 0;
-			ContainerNeedsUpdate(Update::Selection);
-			ShowCaretAtCurrentPosition();
-			SetIdle(true);
-		}
+		SetOverstrike(wParam != 0);
 		break;
 
 	case Message::GetOvertype:

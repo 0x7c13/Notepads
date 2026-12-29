@@ -183,6 +183,7 @@ enum class XYScrollOptions {
 	useMargin = 0x1,
 	vertical = 0x2,
 	horizontal = 0x4,
+	revealShortRow = 0x8,
 	all = useMargin | vertical | horizontal
 };
 
@@ -423,7 +424,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 	Sci::Position MovePositionOutsideChar(Sci::Position pos, Sci::Position moveDir, bool checkLineEnd=true) const;
 	SelectionPosition MovePositionOutsideChar(SelectionPosition pos, Sci::Position moveDir, bool checkLineEnd=true) const;
 	void MovedCaret(SelectionPosition newPos, SelectionPosition previousPos,
-		bool ensureVisible, CaretPolicies policies);
+		bool ensureVisible, CaretPolicies policies, XYScrollOptions options = XYScrollOptions::all);
 	void MovePositionTo(SelectionPosition newPos, Selection::SelTypes selt=Selection::SelTypes::none, bool ensureVisible=true, SelectionOrigin origin = SelectionOrigin::Ordinary);
 	void MovePositionTo(Sci::Position newPos, Selection::SelTypes selt=Selection::SelTypes::none, bool ensureVisible=true, SelectionOrigin origin = SelectionOrigin::Ordinary);
 	SelectionPosition MovePositionSoVisible(SelectionPosition pos, int moveDir);
@@ -472,13 +473,15 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 		}
 	};
 	XYScrollPosition XYScrollToMakeVisible(const SelectionRange &range,
-		const XYScrollOptions options, CaretPolicies policies, bool revealInput = false, const Point *knownCaret = nullptr);
+		const XYScrollOptions options, CaretPolicies policies, bool revealInput = false,
+		const Point *knownCaret = nullptr, std::shared_ptr<IParagraphLayout> paragraph = {});
 	int ParagraphRangeOffset(const IParagraphLayout &paragraph, const SelectionRange &range,
 		PRectangle client, Point caret, Point anchor, int proposed);
 	void SetXYScroll(XYScrollPosition newXY);
 	void RevealInputCaret();
 	void EnsureCaretVisible(bool useMargin=true, bool vert=true, bool horiz=true);
 	void ScrollRange(SelectionRange range);
+	void SetOverstrike(bool enabled);
 	void ShowCaretAtCurrentPosition();
 	void DropCaret();
 	void CaretSetPeriod(int period);

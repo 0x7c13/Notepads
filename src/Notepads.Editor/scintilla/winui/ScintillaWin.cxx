@@ -8410,8 +8410,14 @@ namespace Scintilla::Internal {
 					}
 				}
 				// Only verified leading geometry may omit an exact caret query.
-				if (!confirmedLeadingCaret)
-					x = XYScrollToMakeVisible(SelectionRange(sel.CaretForDisplay()), XYScrollOptions::horizontal, caretPolicies).xOffset;
+				if (!confirmedLeadingCaret) {
+					const SelectionRange caretRange(sel.CaretForDisplay());
+					auto options = XYScrollOptions::horizontal;
+					// At a bidi boundary the overtype glyph can be far from the insertion point.
+					if (BidirectionalR2L() && !caretRange.caret.VirtualSpace())
+						options = options | XYScrollOptions::revealShortRow;
+					x = XYScrollToMakeVisible(caretRange, options, caretPolicies).xOffset;
+				}
 			} else if (BidirectionalR2L()) {
 				// A fresh editor may have a much narrower canvas than the previous
 				// session. Project the saved leading offset onto the current text.
