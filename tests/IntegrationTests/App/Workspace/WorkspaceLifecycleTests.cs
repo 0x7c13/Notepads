@@ -24,7 +24,6 @@ using Notepads.Presentation.Views.MainPage;
 using Notepads.Presentation.Workspace;
 using Windows.Storage;
 using Windows.Storage.AccessCache;
-using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation;
 using Windows.UI.Xaml.Controls;
@@ -170,27 +169,12 @@ internal static class WorkspaceLifecycleTests
             "The first visual Loaded discarded the saved horizontal viewport.");
         Check(page.TestStatusModified,
             $"Restored modified indicator is missing: editor modified={tabs[0].ReadyEditor.IsModified}, " +
-            $"tab modified={tabs[0].IsModified}, title=[{ActualWindowTitle()}].");
-        await UntilAsync(() => ActualWindowTitle().Contains(Names[0], StringComparison.Ordinal),
-            "The restored document must appear in the actual system window title.");
-        Check(ActualWindowTitle().Contains(Names[0], StringComparison.Ordinal),
-            $"Restored title mismatch: title=[{ActualWindowTitle()}], " +
-            $"editor title=[{tabs[0].ReadyEditor.DisplayTitle}].");
-        // Negative control: a stale or hard-coded observer must fail to report
-        // this deliberately different caption before we restore the real title.
-        var view = ApplicationView.GetForCurrentView();
-        const string alternateTitle = "Workspace title observer negative control";
-        try
-        {
-            view.Title = alternateTitle;
-            await UntilAsync(() => ActualWindowTitle().Contains(alternateTitle, StringComparison.Ordinal),
-                "The title observer must detect a deliberately changed system caption.");
-            Check(!ActualWindowTitle().Contains(Names[0], StringComparison.Ordinal),
-                "The title observer must not retain a stale restored document title.");
-        }
-        finally { view.Title = tabs[0].ReadyEditor.DisplayTitle; }
-        await UntilAsync(() => ActualWindowTitle().Contains(Names[0], StringComparison.Ordinal),
-            "The real restored document title must return after the negative control.");
+            $"tab modified={tabs[0].IsModified}, title=[{tabs[0].Title}].");
+        var selectedItem = page.TestContainer(tabs[0]);
+        Check(tabs[0].ReadyEditor.DisplayTitle == Names[0] && tabs[0].Title == Names[0] &&
+            selectedItem.Header?.ToString() == Names[0] && AutomationProperties.GetName(selectedItem) == Names[0],
+            "Restoring the selected document restores its tab and accessible title.");
+        CheckDefaultWindowTitle();
         log.AppendLine($"PASS: a fresh MainPage process restores document line {expectedLine}, horizontal offset and selection.");
         log.AppendLine("PASS: selected-first production MainPage paints every header with exactly one native editor, correct title/modified state and restored caret/viewport.");
 
@@ -231,10 +215,11 @@ internal static class WorkspaceLifecycleTests
             "A restored pending tab has no empty position button in the status bar.");
         page.TestRefreshMenu();
         Check(!page.TestSaveAsEnabled && !page.TestFindEnabled, "Pending content commands remained enabled.");
-        await UntilAsync(() => ActualWindowTitle().Contains(Names[2], StringComparison.Ordinal),
-            "Selecting a pending tab must update the actual system window title.");
-        Check(page.TestStatusPath == tabs[2].EditingFilePath && ActualWindowTitle().Contains(Names[2], StringComparison.Ordinal),
-            "Selecting a pending tab left another document's path or title visible.");
+        var pendingItem = page.TestContainer(tabs[2]);
+        Check(page.TestStatusPath == tabs[2].EditingFilePath && tabs[2].Title == Names[2] &&
+            pendingItem.Header?.ToString() == Names[2] && AutomationProperties.GetName(pendingItem) == Names[2],
+            "Selecting a pending tab shows its path, header and accessible title.");
+        CheckDefaultWindowTitle();
         Check(!await page.TestSaveSelectedAsAsync().WaitAsync(TimeSpan.FromSeconds(2)), "Direct Save As entered the picker for a pending selection.");
         var cancelClose = page.TestCloseTabAsync(tabs[2]);
         await ChooseDialogAsync(cancelClose, "CloseButton", Names[2]);

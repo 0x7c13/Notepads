@@ -22,9 +22,16 @@ namespace NotepadsWorkspaceTests;
 
 internal static partial class WorkspaceTestUI
 {
-    // ApplicationView.Title reads empty on this Windows host even when the
-    // visible shell caption is correct. Read the actual window, not setter intent.
-    internal static unsafe string ActualWindowTitle()
+    // Publishing document titles through ApplicationView.Title can leave global
+    // atoms behind. Its getter can return empty, so check the actual caption.
+    internal static void CheckDefaultWindowTitle()
+    {
+        var caption = ActualWindowTitle();
+        var expected = Windows.ApplicationModel.Package.Current.DisplayName;
+        Check(caption == expected, $"Expected the default app caption [{expected}], got [{caption}].");
+    }
+
+    private static unsafe string ActualWindowTitle()
     {
         using var interop = ((IWinRTObject)Window.Current.CoreWindow).NativeObject.As<IUnknownVftbl>(
             new Guid("45D64A29-A63E-4CB6-B498-5781D298CB4F")); // ICoreWindowInterop, CoreWindow.h

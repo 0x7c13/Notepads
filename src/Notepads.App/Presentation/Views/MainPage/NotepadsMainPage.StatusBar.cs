@@ -56,7 +56,6 @@ public sealed partial class NotepadsMainPage
             LineColumnIndicator.Visibility = FontZoomIndicator.Visibility = LineEndingIndicator.Visibility =
                 EncodingIndicator.Visibility = LanguageIndicator.Visibility = IndentationIndicator.Visibility = Visibility.Visible;
         }
-        UpdateApplicationTitle(textEditor);
         UpdateFileModificationStateIndicator(textEditor);
         UpdatePathIndicator(textEditor);
         UpdateEditorModificationIndicator(textEditor);
@@ -76,7 +75,6 @@ public sealed partial class NotepadsMainPage
             SetupStatusBar(editor);
             return;
         }
-        ApplicationView.GetForCurrentView().Title = tab?.Title ?? string.Empty;
         if (StatusBar == null) return;
         SetStatusBarInteractive(false);
         PathIndicator.Text = tab?.EditingFilePath ?? tab?.Title ?? string.Empty;

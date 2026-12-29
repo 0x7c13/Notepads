@@ -80,7 +80,6 @@ internal static class InteractiveEditorHost
                 Children = { _panel }
             };
             Window.Current.Activate();
-            ApplicationView.GetForCurrentView().Title = "Notepads isolated editor automation test";
             ApplicationView.GetForCurrentView().TryResizeView(new Windows.Foundation.Size(800, 600));
             await ResetAsync("", false, 520, 340, 18);
             _lastCommand = DateTime.UtcNow;

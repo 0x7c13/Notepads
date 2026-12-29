@@ -199,7 +199,7 @@ internal static partial class SessionControllerTests
         public event EventHandler<WorkspaceTab> TabClosing, TabStateChanged;
         public event EventHandler<ITextEditor> TextEditorLoaded, TextEditorLanguageChanged, TextEditorIndentationChanged,
             TextEditorEditorModificationStateChanged, TextEditorFileModificationStateChanged, TextEditorSaved,
-            TextEditorRenamed, TextEditorTitleChanged, TextEditorSelectionChanged, TextEditorFontZoomFactorChanged, TextEditorEncodingChanged,
+            TextEditorRenamed, TextEditorSelectionChanged, TextEditorFontZoomFactorChanged, TextEditorEncodingChanged,
             TextEditorLineEndingChanged, TextEditorMovedToAnotherAppInstance;
         public event EventHandler<IReadOnlyList<IStorageItem>> StorageItemsDropped;
         public event KeyEventHandler TextEditorKeyDown;

@@ -13,7 +13,6 @@ using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Workspace;
 using Windows.ApplicationModel.Resources;
 using Windows.Storage;
-using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation;
 using Windows.UI.Xaml.Automation.Peers;
@@ -33,7 +32,7 @@ internal static class DocumentTitleFeatureTests
         var editor = (TextEditor)tab.ReadyEditor;
         // Startup can create the tab before its first presentation.
         await UntilAsync(() => tab.HasBeenPresented && editor.IsLoaded && editor.TestNativeCore.IsLoaded,
-            "The selected draft and its editor must load before checking the window title.");
+            "The selected draft and its editor must load before checking tab titles.");
         var native = editor.TestNativeCore.TestFeatureNative;
         var resources = ResourceLoader.GetForCurrentView();
         var defaultName = resources.GetString("TextEditor_DefaultNewFileName");
@@ -43,36 +42,13 @@ internal static class DocumentTitleFeatureTests
         TextBox RenameInput(FileRenameDialog dialog) => Descendants(dialog).OfType<TextBox>().Single();
         TextBlock RenameError(FileRenameDialog dialog) => ((Panel)dialog.Content).Children.OfType<TextBlock>().Single();
 
-        static async Task ExpectWindowTitleAsync(string title)
-        {
-            var viewTitle = ApplicationView.GetForCurrentView().Title;
-            if (!string.IsNullOrEmpty(viewTitle))
-            {
-                Check(viewTitle == title, $"Expected window title [{title}], got [{viewTitle}].");
-                return;
-            }
-
-            // Some Windows builds return an empty Title. The shell publishes
-            // its caption asynchronously and can append a direction mark
-            // before the separator. Match the complete title, not a substring.
-            var app = Windows.ApplicationModel.Package.Current.DisplayName;
-            await UntilAsync(() =>
-            {
-                var caption = ActualWindowTitle();
-                return caption == title || caption == $"{title} - {app}" ||
-                    caption == $"{title} \u200e- {app}" || caption == $"{title} \u200f- {app}";
-            }, $"Expected window caption for [{title}], initially [{ActualWindowTitle()}].");
-        }
-
-        async Task ExpectAsync(string title)
+        void CheckDraftTitle(string title)
         {
             var item = host.Page.TestContainer(tab);
             Check(editor.DisplayTitle == title && tab.Title == title && item.Header?.ToString() == title &&
                 AutomationProperties.GetName(item) == title, "Native text updates the tab and its accessible title: " + title);
             var peer = FrameworkElementAutomationPeer.CreatePeerForElement(item);
             Check(peer?.GetName() == title, "The tab's native automation peer exposes the new title.");
-            if (host.Core.GetSelectedTab() == tab)
-                await ExpectWindowTitleAsync(title);
             Check(editor.FileNamePlaceholder == defaultName, "Automatic titles never overwrite the filename placeholder.");
         }
         void Replace(string text)
@@ -81,19 +57,25 @@ internal static class DocumentTitleFeatureTests
             editor.TypeText(text);
         }
 
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         Replace(" \t\r\n中文 😀 first\t title\rsecond");
-        await ExpectAsync("中文 😀 first title");
+        CheckDraftTitle("中文 😀 first title");
+        Replace("draft one");
+        CheckDraftTitle("draft one");
+        Replace("draft two");
+        CheckDraftTitle("draft two");
+        Replace("中文 😀 first title");
+        CheckDraftTitle("中文 😀 first title");
         Replace(string.Empty);
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         native.Undo();
-        await ExpectAsync("中文 😀 first title");
+        CheckDraftTitle("中文 😀 first title");
         native.Redo();
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         Replace(" \t\r\n");
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         Replace("report.cs\r" + new string('x', 100_000));
-        await ExpectAsync("report.cs");
+        CheckDraftTitle("report.cs");
         Check(editor.DocumentLanguage.Id == "plaintext", "A content title resembling an extension does not change syntax.");
         var titleChanges = 0;
         void Changed(object sender, EventArgs args) => titleChanges++;
@@ -120,34 +102,37 @@ internal static class DocumentTitleFeatureTests
             "A durable index restores the title before any native editor or snapshot is opened.");
         pending.MarkClosed();
 
+        CheckDefaultWindowTitle();
         var second = await NewTabAsync(host.Page);
         native.SetSel(0, native.Length);
         editor.TypeText("background draft");
-        await ExpectWindowTitleAsync(second.Title);
-        Check(tab.Title == "background draft" && host.Page.TestContainer(tab).Header?.ToString() == "background draft",
-            "An inactive document changes its own header without overwriting the active window title.");
+        CheckDraftTitle("background draft");
+        Check(host.Core.GetSelectedTab() == second && second.Title == defaultName &&
+            host.Page.TestContainer(second).Header?.ToString() == defaultName,
+            "Editing an inactive draft leaves the selected tab and its title unchanged.");
+        CheckDefaultWindowTitle();
         host.Core.SwitchTo(tab);
-        await ExpectAsync("background draft");
+        CheckDraftTitle("background draft");
         TestFileSavePicker.Results.Enqueue(null);
         Check(!await host.Page.TestSaveDocumentAsync(editor, saveAs: true) &&
             TestFileSavePicker.LastCreated.SuggestedFileName == defaultName,
             "Save As cancellation retains the automatic title and uses a safe filename suggestion.");
-        await ExpectAsync("background draft");
+        CheckDraftTitle("background draft");
 
         var other = (TextEditor)second.ReadyEditor;
         other.TypeText("other draft");
         var beforeRevert = editor.GetText();
         await ChooseDialogAsync(host.Page.TestRevertAllChangesAsync(), "CloseButton", "background draft");
-        await ExpectAsync("background draft");
+        CheckDraftTitle("background draft");
         Check(editor.GetText() == beforeRevert && editor.IsModified && other.GetText() == "other draft",
             "Canceling the real revert confirmation preserves both drafts and the automatic title.");
         await ChooseDialogAsync(host.Page.TestRevertAllChangesAsync(), "PrimaryButton", "background draft");
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         Check(editor.IsDocumentEmpty && !editor.IsModified && other.GetText() == "other draft" &&
             host.Core.GetSelectedTab() == tab,
             "Confirming revert clears only the captured draft and restores its default title and save state.");
         native.Undo();
-        await ExpectAsync("background draft");
+        CheckDraftTitle("background draft");
         Check(editor.GetText() == beforeRevert && editor.IsModified,
             "Undoing the confirmed revert restores the draft's exact text and automatic title.");
 
@@ -167,7 +152,7 @@ internal static class DocumentTitleFeatureTests
         foreach (var invalidTitle in new[] { "notes: todo", "notes/next" })
         {
             Replace(invalidTitle);
-            await ExpectAsync(invalidTitle);
+            CheckDraftTitle(invalidTitle);
             await ChooseDialogAsync(host.Page.TestRenameDocumentAsync(editor), "CloseButton", whileDialogOpen: () =>
             {
                 var dialog = RenameDialog();
@@ -178,7 +163,7 @@ internal static class DocumentTitleFeatureTests
                     "An invalid content title is preserved and immediately shows the localized filename error.");
                 return Task.CompletedTask;
             });
-            await ExpectAsync(invalidTitle);
+            CheckDraftTitle(invalidTitle);
             Check(editor.UsesContentBasedTitle && editor.GetText() == invalidTitle,
                 "Canceling an invalid proposed name preserves automatic naming and document text.");
         }
@@ -193,14 +178,14 @@ internal static class DocumentTitleFeatureTests
         await UntilAsync(() => renameDialog.IsPrimaryButtonEnabled && RenameError(renameDialog).Visibility == Visibility.Collapsed,
             "Correcting the proposed filename clears its error and enables confirmation.");
         await ChooseDialogAsync(renameToDefault, "PrimaryButton");
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         Replace("manual title wins");
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         var metadata = editor.GetTextEditorStateMetaData();
         Check(metadata.UseContentBasedTitle == false && metadata.ContentTitle == null,
             "Explicitly renaming to the default name pins that name and persists false.");
         editor.ResetEditorState(metadata);
-        await ExpectAsync(defaultName);
+        CheckDraftTitle(defaultName);
         var renameAgain = host.Page.TestRenameDocumentAsync(editor);
         await ChooseDialogAsync(renameAgain, "CloseButton", whileDialogOpen: () =>
         {
@@ -212,7 +197,7 @@ internal static class DocumentTitleFeatureTests
 
         metadata.UseContentBasedTitle = null;
         editor.ResetEditorState(metadata);
-        await ExpectAsync("manual title wins");
+        CheckDraftTitle("manual title wins");
         await editor.RenameAsync("my draft.py", null);
         metadata = editor.GetTextEditorStateMetaData();
         metadata.UseContentBasedTitle = null;
@@ -227,9 +212,9 @@ internal static class DocumentTitleFeatureTests
         TestFileSavePicker.Results.Enqueue(destination);
         Check(await host.Page.TestSaveDocumentAsync(editor, saveAs: true), "Save As commits the real file.");
         Replace("different text after saving");
-        await ExpectWindowTitleAsync(destination.Name);
+        var savedItem = host.Page.TestContainer(tab);
         Check(tab.Title == destination.Name && editor.DisplayTitle == destination.Name &&
-            host.Page.TestContainer(tab).Header?.ToString() == destination.Name,
+            savedItem.Header?.ToString() == destination.Name && AutomationProperties.GetName(savedItem) == destination.Name,
             "Saved filenames take precedence permanently, including later edits.");
         await ChooseDialogAsync(host.Page.TestRevertAllChangesAsync(), "CloseButton", destination.Name);
         Check(editor.GetText() == "different text after saving" && editor.DisplayTitle == destination.Name,
@@ -242,6 +227,8 @@ internal static class DocumentTitleFeatureTests
                 "An existing file still prefills its real filename and rejects an unchanged rename.");
             return Task.CompletedTask;
         });
+        CheckDefaultWindowTitle();
+        log.AppendLine("PASS: WorkspaceCommands.ContentTitles — drafts, tab switches and saved files keep the default system caption.");
         log.AppendLine("PASS: WorkspaceCommands.ContentTitles — native edits/undo, Unicode, safe names, inactive tabs and UIA.");
         log.AppendLine("PASS: WorkspaceCommands.ContentTitles — durable pending cache, V1 inference, pinned names and Save As.");
         log.AppendLine("PASS: WorkspaceCommands.ContentTitles — revert dialogs identify drafts/files; Cancel, Confirm and Undo preserve identity.");

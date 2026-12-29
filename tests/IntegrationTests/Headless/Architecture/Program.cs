@@ -43,6 +43,15 @@ internal static class ArchitectureSuite
         var reader = pe.GetMetadataReader();
         var provider = new TypeReferences(reader);
         var failures = new SortedSet<string>(StringComparer.Ordinal);
+        // Custom UWP captions can leave session-wide atoms behind even after the window closes.
+        foreach (var handle in reader.MemberReferences)
+        {
+            var member = reader.GetMemberReference(handle);
+            if (member.Parent.Kind == HandleKind.TypeReference && reader.StringComparer.Equals(member.Name, "set_Title") &&
+                provider.Resolve(member.Parent).Contains("Windows.UI.ViewManagement.ApplicationView"))
+                failures.Add("Keep document titles in tabs. Do not set ApplicationView.Title.");
+        }
+
         var graph = new Dictionary<string, HashSet<string>>();
         var opcodes = typeof(OpCodes).GetFields(BindingFlags.Static | BindingFlags.Public)
             .Select(f => (OpCode)f.GetValue(null)!).ToDictionary(o => unchecked((ushort)o.Value));

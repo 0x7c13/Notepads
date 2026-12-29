@@ -49,7 +49,6 @@ public sealed partial class NotepadsCore : INotepadsCore
     public event EventHandler<ITextEditor> TextEditorFileModificationStateChanged;
     public event EventHandler<ITextEditor> TextEditorSaved;
     public event EventHandler<ITextEditor> TextEditorRenamed;
-    public event EventHandler<ITextEditor> TextEditorTitleChanged;
     public event EventHandler<ITextEditor> TextEditorSelectionChanged;
     public event EventHandler<ITextEditor> TextEditorFontZoomFactorChanged;
     public event EventHandler<ITextEditor> TextEditorLanguageChanged;
@@ -791,7 +790,6 @@ public sealed partial class NotepadsCore : INotepadsCore
     {
         if (sender is not ITextEditor editor || GetTextEditorSetsViewItem(editor) is not SetsViewItem item) return;
         SetTabTitle(item, editor.DisplayTitle);
-        TextEditorTitleChanged?.Invoke(this, editor);
     }
 
     private static void SetTabTitle(SetsViewItem item, string title)
