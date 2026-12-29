@@ -162,6 +162,17 @@ namespace Notepads::Markdown::Native
         float left{}, baseline{};
     };
 
+    // Borrow one layout's line metrics for inline objects in text order.
+    struct MathLineCursor
+    {
+        std::span<DWRITE_LINE_METRICS const> lines;
+        // Match DirectWrite's single-precision line origins, including rounding on each line.
+        float top;
+        uint32_t offset{};
+
+        MathTextAnchor TextAnchor(IDWriteTextLayout *layout, uint32_t objectOffset);
+    };
+
     class NativeMathDrawing final
     {
         struct ConstructionKey
@@ -212,10 +223,10 @@ namespace Notepads::Markdown::Native
                                                                       MathPlacement const &placement,
                                                                       std::wstring_view layoutText,
                                                                       uint32_t objectOffset);
-        // Uses measured line baselines, not hit-test rectangle height/leading.
-        // The finalized math route uses a fixed stack buffer for <=256 lines;
-        // a larger layout is explicitly ResourceLimit, without a guessed anchor.
+#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
+        // Standalone geometry probes have no renderer-owned line table.
         MathTextAnchor TextAnchor(IDWriteTextLayout *layout, uint32_t objectOffset) const;
+#endif
         HRESULT Replay(ID2D1RenderTarget *target, MathPlacement const &placement, MathTextAnchor anchor,
                        D2D1_COLOR_F foreground, bool forceForeground) const noexcept;
 

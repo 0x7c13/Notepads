@@ -520,15 +520,11 @@ namespace Notepads::Markdown::Native
         return result;
     }
 
+#if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
     MathTextAnchor NativeMathDrawing::TextAnchor(IDWriteTextLayout *layout, uint32_t objectOffset) const
     {
         if (!layout)
             throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_ARGUMENT};
-        winrt::com_ptr<IDWriteInlineObject> object;
-        DWRITE_TEXT_RANGE range{};
-        winrt::check_hresult(layout->GetInlineObject(objectOffset, object.put(), &range));
-        if (!object || range.startPosition != objectOffset || range.length != 1)
-            throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_RANGE};
         UINT32 count{};
         auto status = layout->GetLineMetrics(nullptr, 0, &count);
         if (FAILED(status) && status != HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
@@ -554,16 +550,26 @@ namespace Notepads::Markdown::Native
             winrt::check_hresult(layout->GetLineMetrics(lines.data(), count, &count));
         DWRITE_TEXT_METRICS metrics{};
         winrt::check_hresult(layout->GetMetrics(&metrics));
-        if (!FloatValue(metrics.top))
+        return MathLineCursor{lines, metrics.top}.TextAnchor(layout, objectOffset);
+    }
+#endif
+
+    MathTextAnchor MathLineCursor::TextAnchor(IDWriteTextLayout *layout, uint32_t objectOffset)
+    {
+        if (!layout || !FloatValue(top) || objectOffset < offset)
             throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_RANGE};
-        uint64_t offset{};
-        double top = metrics.top;
-        for (auto const &line : lines)
+        winrt::com_ptr<IDWriteInlineObject> object;
+        DWRITE_TEXT_RANGE range{};
+        winrt::check_hresult(layout->GetInlineObject(objectOffset, object.put(), &range));
+        if (!object || range.startPosition != objectOffset || range.length != 1)
+            throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_RANGE};
+        while (!lines.empty())
         {
+            auto const &line = lines.front();
             if (!FloatValue(line.height) || line.height < 0 || !FloatValue(line.baseline) || line.baseline < 0 ||
                 line.baseline > line.height || line.length > UINT32_MAX - offset)
                 throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_RANGE};
-            if (objectOffset >= offset && objectOffset - offset < line.length)
+            if (objectOffset - offset < line.length)
             {
                 FLOAT x{}, y{};
                 DWRITE_HIT_TEST_METRICS hit{};
@@ -572,6 +578,7 @@ namespace Notepads::Markdown::Native
             }
             offset += line.length;
             top += line.height;
+            lines = lines.subspan(1);
         }
         throw ReadingFailure{NOTEPADS_MARKDOWN_CORE_INVALID_RANGE};
     }

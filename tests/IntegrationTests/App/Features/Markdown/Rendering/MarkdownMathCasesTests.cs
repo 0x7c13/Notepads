@@ -83,6 +83,16 @@ internal static class MarkdownMathCasesTests
         ];
         await RunCaseAsync("authored", source, expected, log, relayout: true);
 
+        // Hard breaks keep all three formulas in one paragraph beyond 256 visual lines.
+        var longParagraph = string.Join("\\\r", Enumerable.Range(0, 257).Select(line => line switch
+        {
+            0 => "a $x$ z",
+            128 => "a $y$ z",
+            256 => "a $z$ z",
+            _ => "plain"
+        }));
+        await RunCaseAsync("long-paragraph", longParagraph, [Formula("x"), Formula("y"), Formula("z")], log, relayout: true);
+
         // A mixed overflow fixture reserves five of 128 residents for diagrams,
         // so separately prove successful native completion at ordinals 64/127.
         var boundaryInputs = Enumerable.Range(0, 128).Select(index => "x_{" + index + "}+1").ToArray();
@@ -217,7 +227,7 @@ internal static class MarkdownMathCasesTests
                         objects.Count(item => item.State == "Limited") == 1 && objects[128].State == "Limited",
                         "The standalone 129-formula fixture renders the first 128 and limits only ordinal 128 while retaining its exact input and atomic UIA range: " + label);
             }
-            else
+            else if (label.StartsWith("authored", StringComparison.Ordinal))
                 Check(preview.DisplayedText.Contains("错误样例后应继续显示正文和正常公式 \uFFFC。", StringComparison.Ordinal) &&
                     preview.DisplayedText.Contains("公式后的第二项。", StringComparison.Ordinal),
                     "Normal text, a valid formula after the unknown command, and the following list item remain visible: " + label);

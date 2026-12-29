@@ -2344,18 +2344,25 @@ namespace Notepads::Markdown::Native
             scriptDrawing = NativeScriptDrawing::Create(_layout, scripts, _factory.get(), textRuns);
             scriptDrawing->Prepare(result.layout.get(), result.links, result.images);
         }
+        DWRITE_TEXT_METRICS metrics{};
         // Uniform line height overrides inline metrics. Content-based spacing
         // lets loaded images and measured placeholders determine their lines;
         // ordinary paragraphs keep the theme's existing uniform text spacing.
         if (!result.images.empty() || !result.math.empty() || !result.diagrams.empty())
         {
             winrt::check_hresult(result.layout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_DEFAULT, 0, 0));
-            // Anchor can fail after an inline was installed (notably the
-            // funded 256-line bound). Replace only that object, then repeat
-            // against the final layout so prior anchors cannot become stale.
+            PreviewVector<DWRITE_LINE_METRICS> lines{PreviewAllocator<DWRITE_LINE_METRICS>{_layout}};
             bool replaced{};
             do
             {
+                winrt::check_hresult(result.layout->GetMetrics(&metrics));
+                lines.resize(metrics.lineCount);
+                UINT32 count{};
+                winrt::check_hresult(result.layout->GetLineMetrics(lines.data(), metrics.lineCount, &count));
+                if (count != metrics.lineCount)
+                    throw PreviewFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
+
+                MathLineCursor cursor{lines, metrics.top};
                 replaced = false;
                 for (auto &math : result.math)
                 {
@@ -2363,7 +2370,7 @@ namespace Notepads::Markdown::Native
                         continue;
                     try
                     {
-                        math.anchor = math.presentation->Drawing()->TextAnchor(result.layout.get(), math.offset);
+                        math.anchor = cursor.TextAnchor(result.layout.get(), math.offset);
                     }
                     catch (NativeFailure const &error)
                     {
@@ -2383,19 +2390,14 @@ namespace Notepads::Markdown::Native
                     }
                     if (math.state != NativeMathState::Ready)
                     {
+                        // Replacing an inline can reflow even earlier formulas.
+                        // Reacquire the line table before using any more anchors.
                         fallback(math);
                         replaced = true;
+                        break;
                     }
                 }
             } while (replaced);
-            UINT32 count{};
-            auto status = result.layout->GetLineMetrics(nullptr, 0, &count);
-            if (FAILED(status) && status != HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
-                winrt::check_hresult(status);
-            PreviewVector<DWRITE_LINE_METRICS> lines{PreviewAllocator<DWRITE_LINE_METRICS>{_layout}};
-            lines.resize(count);
-            if (count)
-                winrt::check_hresult(result.layout->GetLineMetrics(lines.data(), count, &count));
             size_t imageIndex{};
             size_t mathIndex{};
             size_t diagramIndex{};
@@ -2420,10 +2422,15 @@ namespace Notepads::Markdown::Native
                 while (mathIndex < result.math.size() && result.math[mathIndex].offset < lineStart + line.length)
                 {
                     auto &math = result.math[mathIndex++];
-                    FLOAT x{}, y{};
-                    DWRITE_HIT_TEST_METRICS hit{};
-                    winrt::check_hresult(result.layout->HitTestTextPosition(math.offset, FALSE, &x, &y, &hit));
-                    math.x = hit.left;
+                    if (math.state == NativeMathState::Ready)
+                        math.x = math.anchor.left;
+                    else
+                    {
+                        FLOAT x{}, y{};
+                        DWRITE_HIT_TEST_METRICS hit{};
+                        winrt::check_hresult(result.layout->HitTestTextPosition(math.offset, FALSE, &x, &y, &hit));
+                        math.x = hit.left;
+                    }
                     math.y = lineY + line.baseline - math.baseline;
                 }
                 while (diagramIndex < result.diagrams.size() &&
@@ -2448,6 +2455,8 @@ namespace Notepads::Markdown::Native
                 diagramIndex != result.diagrams.size())
                 throw PreviewFailure{NOTEPADS_MARKDOWN_CORE_INTERNAL_INVARIANT};
         }
+        else
+            winrt::check_hresult(result.layout->GetMetrics(&metrics));
         if (scripts)
         {
             // Resolve only after character spacing and all object fallback/reflow.
@@ -2469,8 +2478,6 @@ namespace Notepads::Markdown::Native
             // Measurement can retain this sealed drawing for loading-stage raster preparation.
             result.scriptDrawing = std::move(scriptDrawing);
         }
-        DWRITE_TEXT_METRICS metrics{};
-        winrt::check_hresult(result.layout->GetMetrics(&metrics));
         result.width = std::max(1.0f, width);
         // Uniformly spaced code keeps its original text layout and clusters. A terminal
         // line break adds an empty DirectWrite row after the last visible code line.

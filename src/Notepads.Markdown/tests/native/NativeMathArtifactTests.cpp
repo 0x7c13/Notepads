@@ -54,7 +54,7 @@ namespace Notepads::Markdown::Native::MathArtifactTests
                 Require(std::isfinite(anchor.left) && std::isfinite(anchor.baseline) && anchor.baseline > 0,
                         L"finalized funded TextAnchor uses real DWrite line baseline without heap growth");
             }
-            // 257 actual lines: the first contains the formula, then 256 x lines.
+            // 257 actual lines with formulas at both ends.
             // No trailing newline or wrapping ambiguity enters this boundary.
             std::array<wchar_t, 513> text{};
             text[0] = L'\ufffc';
@@ -63,11 +63,31 @@ namespace Notepads::Markdown::Native::MathArtifactTests
                 text[1 + index * 2] = L'\n';
                 text[2 + index * 2] = L'x';
             }
+            text.back() = L'\ufffc';
             auto object = NativeMathDrawing::CreateInlineObject(memory, placement, {text.data(), text.size()}, 0);
             winrt::com_ptr<IDWriteTextLayout> layout;
             winrt::check_hresult(factory->CreateTextLayout(text.data(), static_cast<uint32_t>(text.size()),
                                                            format.get(), 640, 100000, layout.put()));
             winrt::check_hresult(layout->SetInlineObject(object.get(), {0, 1}));
+            constexpr uint32_t last = 512;
+            // Fractional advances expose divergence from DirectWrite's accumulated line origins.
+            winrt::check_hresult(layout->SetFontSize(17.6f, {1, last - 1}));
+            auto tail = NativeMathDrawing::CreateInlineObject(memory, placement, {text.data(), text.size()}, last);
+            winrt::check_hresult(layout->SetInlineObject(tail.get(), {last, 1}));
+            std::array<DWRITE_LINE_METRICS, 257> lines{};
+            UINT32 count{};
+            winrt::check_hresult(layout->GetLineMetrics(lines.data(), static_cast<UINT32>(lines.size()), &count));
+            Require(count == lines.size(), L"one layout with exactly 257 lines");
+            MathLineCursor cursor{lines, 0};
+            auto firstAnchor = cursor.TextAnchor(layout.get(), 0);
+            auto lastAnchor = cursor.TextAnchor(layout.get(), last);
+            FLOAT x{}, y{};
+            DWRITE_HIT_TEST_METRICS hit{};
+            winrt::check_hresult(layout->HitTestTextPosition(last, FALSE, &x, &y, &hit));
+            Require(firstAnchor.baseline == lines.front().baseline &&
+                        std::abs(lastAnchor.baseline - (hit.top + lines.back().baseline)) < 0.002f,
+                    L"shared line table preserves first and last baselines beyond the standalone stack limit");
+
             bool limited{};
             try
             {
