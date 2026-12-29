@@ -1179,6 +1179,30 @@ internal static partial class BidiTests
             finally { native.Overtype = false; }
         }
 
+        Progress("direction: mouse hold and double-click at a wide RTL overtype boundary");
+        var hebrew = new string('א', 8);
+        await LoadAsync(core, native, hebrew + string.Concat(Enumerable.Repeat("abc def ", 19)), true);
+        native.Overtype = true;
+        try
+        {
+            native.GotoPos(0);
+            // Hit the trailing half of the final Hebrew letter. The first English glyph is offscreen.
+            var last = native.PointXFromPosition(14);
+            var hitX = last - 3 * (native.PointXFromPosition(12) - last) / 4;
+            Check(native.PositionFromPointClose(hitX, native.TextHeight(0) / 2) == 16 &&
+                native.PointXFromPosition(16) < native.MarginLeft, "The two sides of the bidi boundary are a screen apart.");
+            Check(native.PrivateLexerCall(0x4e500011, (ulong)hitX) == 1 && native.CurrentPos == 16 && native.SelectionEmpty,
+                "Holding the mouse still across scroll ticks must not select text.");
+            Check(native.PointXFromPosition(16) >= native.MarginLeft && native.PointXFromPosition(17) < surfaceWidth,
+                "Button-up reveals the English overtype glyph after capture ends.");
+
+            native.GotoPos(0);
+            Check(native.PrivateLexerCall(0x4e500012, (ulong)hitX) == 1, "Holding the second click must preserve the initial word and release capture on button-up.");
+            Equal(hebrew + "abc", core.GetSelectedText(),
+                "Double-click selects only the original word even when the first release scrolls to the overtype glyph");
+        }
+        finally { native.Overtype = false; }
+
         Progress("direction: toggling overtype across a wide bidi boundary");
         await LoadAsync(core, native, new string('x', 150), false);
         core.TypeText(new string('א', 8));

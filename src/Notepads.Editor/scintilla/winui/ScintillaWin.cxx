@@ -7299,8 +7299,8 @@ namespace Scintilla::Internal {
 	void ScintillaWinUI::SetMouseCapture(bool on)
 	{
 #if defined(NOTEPADS_EDITOR_DIAGNOSTICS)
-		if (_probeSelectionCapture && !on) {
-			_probeSelectionCapture = false;
+		if (_probeSelectionCapture) {
+			_probeSelectionCapture = on;
 			return;
 		}
 #endif
@@ -9268,6 +9268,28 @@ namespace Scintilla::Internal {
 			if (wParam == 0x4e500008) return ProbeTextStoreLock();
 			if (wParam == 0x4e500009) return ProbeTextStoreBoundaries();
 			if (wParam == 0x4e50000a) return ProbeTextStoreDeferred(lParam);
+			if (wParam == 0x4e500011 || wParam == 0x4e500012) {
+				// Hold or double-click at the same point on the first row.
+				if (HaveMouseCapture()) return 0;
+				const Point pt{ static_cast<float>(lParam), vs.lineHeight / 2.0f };
+				_probeSelectionCapture = true;
+				ButtonDownWithModifiers(pt, lastClickTime + 5000, KeyMod::Norm);
+				const auto pressed = sel.MainCaret();
+				if (wParam == 0x4e500011) {
+					for (int tick = 0; tick < 3; tick++)
+						TickFor(TickReason::scroll);
+					ButtonUpWithModifiers(pt, lastClickTime + 300, KeyMod::Norm);
+					return !HaveMouseCapture() && sel.MainCaret() == pressed && sel.Empty();
+				}
+				ButtonUpWithModifiers(pt, lastClickTime + 60, KeyMod::Norm);
+				_probeSelectionCapture = true;
+				ButtonDownWithModifiers(pt, lastClickTime + 90, KeyMod::Norm);
+				const auto word = sel.RangeMain();
+				for (int tick = 0; tick < 5; tick++)
+					TickFor(TickReason::scroll);
+				ButtonUpWithModifiers(pt, lastClickTime + 500, KeyMod::Norm);
+				return !HaveMouseCapture() && sel.RangeMain() == word;
+			}
 			if (wParam == 0x4e50000e)
 			{
 				if (lParam == 23) {

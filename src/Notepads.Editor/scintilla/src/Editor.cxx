@@ -6417,6 +6417,13 @@ void Editor::RetireReplacementGesture() noexcept {
 }
 
 void Editor::ButtonDownWithModifiers(Point pt, unsigned int curTime, KeyMod modifiers) {
+	const bool repeatClick = curTime < lastClickTime + Platform::DoubleClickTime() && Close(pt, lastClick, doubleClickCloseThreshold);
+	// Revealing the next overtype glyph on release can scroll a bidi boundary
+	// off screen. Hit-test the second click in the first click's viewport.
+	const int previousOffset = std::exchange(xOffsetBeforeOvertypeReveal, -1);
+	if (previousOffset >= 0 && repeatClick && !selectionGestureRetired)
+		HorizontalScrollTo(previousOffset);
+
 	SetHoverIndicatorPoint(pt);
 	//Platform::DebugPrintf("ButtonDown %d %d = %d alt=%d %d\n", curTime, lastClickTime, curTime - lastClickTime, alt, inDragDrop);
 	ptMouseLast = pt;
@@ -6435,7 +6442,7 @@ void Editor::ButtonDownWithModifiers(Point pt, unsigned int curTime, KeyMod modi
 
 	NotifyIndicatorClick(true, newPos.Position(), modifiers);
 
-	const bool multiClick = !selectionGestureRetired && (curTime < (lastClickTime + Platform::DoubleClickTime())) && Close(pt, lastClick, doubleClickCloseThreshold);
+	const bool multiClick = !selectionGestureRetired && repeatClick;
 	selectionGestureRetired = false;
 	lastClickTime = curTime;
 	lastClick = pt;
@@ -6772,7 +6779,12 @@ void Editor::ButtonMoveWithModifiers(Point pt, unsigned int, KeyMod modifiers) {
 			ScrollTo(lineMove);
 			Redraw();
 		}
-		EnsureCaretVisible(false, false, true);
+		// A mixed-direction word can end a screen away. Don't scroll it
+		// under a stationary pointer and turn the next tick into a drag.
+		const bool holdingWord = selectionUnit == TextUnit::word && wordSelectInitialCaretPos >= 0 &&
+			BidirectionalR2L() && rcClient.Contains(pt);
+		if (!holdingWord)
+			EnsureCaretVisible(false, false, true);
 
 		if (!hotspot.Empty() && !PointIsHotspot(pt))
 			ClearHotSpotRange();
@@ -6873,7 +6885,11 @@ void Editor::ButtonUpWithModifiers(Point pt, unsigned int curTime, KeyMod modifi
 			SetLastXChosen();
 		}
 		inDragDrop = DragDrop::none;
+		const int beforeReveal = xOffset;
 		EnsureCaretVisible(false);
+		if (beforeReveal != xOffset && inOverstrike && BidirectionalR2L() &&
+			selectionUnit == TextUnit::character && sel.Count() == 1 && sel.Empty())
+			xOffsetBeforeOvertypeReveal = beforeReveal;
 	}
 }
 

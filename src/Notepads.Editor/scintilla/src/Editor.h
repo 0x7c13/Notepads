@@ -258,6 +258,7 @@ protected:	// ScintillaBase subclass needs access to much of Editor
 
 	Point lastClick;
 	unsigned int lastClickTime;
+	int xOffsetBeforeOvertypeReveal = -1;
 	Point doubleClickCloseThreshold;
 	int dwellDelay;
 	int ticksToDwell;
