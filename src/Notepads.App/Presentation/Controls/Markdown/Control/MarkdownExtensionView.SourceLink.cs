@@ -305,8 +305,11 @@ public sealed partial class MarkdownExtensionView
         if (intent == LinkIntent.Focus) CancelPendingFragment();
         SetLinkPane(false, intent);
     }
+    internal int PreviewInputVersion { get; private set; }
+
     private void LinkPreviewPointer(object sender, PointerRoutedEventArgs args)
     {
+        PreviewInputVersion++;
         bool scrollBar = IsScrollBarPointer(args.OriginalSource, _linkView);
         // A touch on the restored preview can be a tap. Let the first actual viewport
         // movement claim scroll authority, as opposed to mapping back on pointer down.
@@ -315,7 +318,11 @@ public sealed partial class MarkdownExtensionView
         SetLinkPane(true, scroll ? LinkIntent.Scroll : LinkIntent.Focus);
     }
     private void LinkSourceWheel(object sender, PointerRoutedEventArgs args) => SetLinkPane(false, LinkIntent.Scroll);
-    private void LinkPreviewWheel(object sender, PointerRoutedEventArgs args) => SetLinkPane(true, LinkIntent.Scroll);
+    private void LinkPreviewWheel(object sender, PointerRoutedEventArgs args)
+    {
+        PreviewInputVersion++;
+        SetLinkPane(true, LinkIntent.Scroll);
+    }
     private void LinkSourceKey(object sender, KeyRoutedEventArgs args)
     {
         CancelPendingFragment();
@@ -326,7 +333,15 @@ public sealed partial class MarkdownExtensionView
     private void ApplyPreviewKeyIntent(Windows.System.VirtualKey key)
     {
         if (key is Key.Left or Key.Right or Key.Up or Key.Down or Key.PageUp or Key.PageDown or Key.Home or Key.End or Key.Space)
+        {
+            PreviewInputVersion++;
             SetLinkPane(true, LinkIntent.Scroll);
+        }
+        else if (key is Key.Tab or Key.Enter || (key is Key.A or Key.C &&
+            Window.Current.CoreWindow.GetKeyState(Key.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)))
+        {
+            PreviewInputVersion++;
+        }
     }
     private void LinkSourceNavigate(object sender, EventArgs args)
     {

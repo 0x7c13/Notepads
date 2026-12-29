@@ -39,6 +39,27 @@ public sealed partial class TextEditor
         return true;
     }
 
+    // Tab between the preview and splitter need not send a key event to the preview.
+    private bool IsSplitterFocused => GridSplitter is { FocusState: not FocusState.Unfocused };
+
+    // Disabling the source can move focus to the preview automatically.
+    internal int? CapturePreviewInputVersion() =>
+        _markdownPreview is { } preview && !IsSplitterFocused && !IsMarkdownPreviewFocused(preview)
+            ? preview.PreviewInputVersion : null;
+
+    internal bool ShouldKeepPreviewFocus(int? beforeReload, bool reloading)
+    {
+        if (_markdownPreview is not { } preview) return false;
+        if (IsSplitterFocused) return true;
+        var usedPreview = beforeReload != preview.PreviewInputVersion;
+        if (IsMarkdownPreviewFocused(preview))
+            return usedPreview || preview.PreviewView.FocusState == FocusState.Pointer;
+
+        // Tab can take focus past the splitter while the source is disabled.
+        // A queued reload may disable the source late, without any user navigation.
+        return reloading && usedPreview && FocusManager.GetFocusedElement(XamlRoot) is Windows.UI.Xaml.Controls.Control;
+    }
+
     private bool IsMarkdownPreviewFocused(MarkdownExtensionView preview)
     {
         if (_disposed) return false;

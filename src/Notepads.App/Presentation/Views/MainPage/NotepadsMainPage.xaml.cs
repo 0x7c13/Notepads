@@ -51,6 +51,7 @@ public sealed partial class NotepadsMainPage : Page
     private volatile bool _viewClosed;
     private volatile bool _viewEventsBound;
     private bool _lifecycleEventsBound;
+    private Guid? _tabFocusId;
     private WindowContext _context;
     private SettingsContext _settingsContext;
     private Window _window;
@@ -188,6 +189,7 @@ public sealed partial class NotepadsMainPage : Page
         _window.SizeChanged += WindowSizeChanged;
         _window.VisibilityChanged += WindowVisibilityChangedEventHandler;
         PreviewKeyDown += OnMainPagePreviewKeyDown;
+        GettingFocus += OnMainPageGettingFocus;
         if (PrintManager.IsSupported()) PrintArgs.RegisterForPrinting(this);
     }
 
@@ -203,6 +205,7 @@ public sealed partial class NotepadsMainPage : Page
         _window.SizeChanged -= WindowSizeChanged;
         _window.VisibilityChanged -= WindowVisibilityChangedEventHandler;
         PreviewKeyDown -= OnMainPagePreviewKeyDown;
+        GettingFocus -= OnMainPageGettingFocus;
         PrintArgs.UnregisterForPrinting(this);
     }
 
@@ -690,12 +693,24 @@ public sealed partial class NotepadsMainPage : Page
         UpdateMainMenuCommands();
     }
 
-    private void RestoreEditorFocus()
+    private void OnMainPageGettingFocus(UIElement sender, GettingFocusEventArgs args)
+    {
+        // Only the latest traversal matters. Disabling the source can also move
+        // focus, so ignore navigation from a control that is no longer enabled.
+        _tabFocusId = args.Direction is FocusNavigationDirection.Next or FocusNavigationDirection.Previous &&
+            args.OldFocusedElement is Control { IsEnabled: true } ? args.CorrelationId : null;
+    }
+
+    private void RestoreEditorFocus(ITextEditor expectedEditor = null, int? previewVersion = null, Guid? tabFocusId = null)
     {
         if (!IsEnabled || _isAppClosing || _viewClosed || RootSplitView.IsPaneOpen) return;
         var editor = NotepadsCore.GetSelectedReadyEditor();
-        // A late PaneClosed or Loaded can follow an explicit Find or Go To command.
-        if (editor is TextEditor textEditor && textEditor.HasFocusedCommandPanel()) return;
+        if (expectedEditor != null && editor != expectedEditor) return;
+        if (expectedEditor != null && _tabFocusId.HasValue && _tabFocusId != tabFocusId &&
+            FocusManager.GetFocusedElement(XamlRoot) is Control) return;
+        // A late load or pane close must not steal focus from another active editor surface.
+        if (editor is TextEditor textEditor &&
+            (textEditor.HasFocusedCommandPanel() || textEditor.ShouldKeepPreviewFocus(previewVersion, expectedEditor != null))) return;
         NotepadsCore.FocusOnTextEditor(editor);
     }
 

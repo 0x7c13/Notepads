@@ -226,6 +226,7 @@ public sealed partial class NotepadsMainPage
                 await selectedTextEditor.OpenSideBySideDiffViewerAsync();
                 break;
             case "RevertAllChanges":
+                var previewVersion = (selectedTextEditor as TextEditor)?.CapturePreviewInputVersion();
                 var confirmed = false;
                 var revertAllChangesConfirmationDialog = new RevertAllChangesConfirmationDialog(
                     selectedTextEditor.DisplayTitle,
@@ -233,12 +234,18 @@ public sealed partial class NotepadsMainPage
                 await DialogManager.OpenDialogAsync(revertAllChangesConfirmationDialog, awaitPreviousDialog: true);
                 if (confirmed && !revertAllChangesConfirmationDialog.IsAborted && CanReloadEditor(selectedTextEditor))
                 {
-                    try { await selectedTextEditor.RevertAllChangesAsync(); }
+                    var tabFocusId = _tabFocusId;
+                    try
+                    {
+                        await selectedTextEditor.RevertAllChangesAsync();
+                        if (CanReloadEditor(selectedTextEditor)) RestoreEditorFocus(selectedTextEditor, previewVersion, tabFocusId);
+                    }
                     catch (Exception ex)
                     {
                         if (!CanReloadEditor(selectedTextEditor)) return;
                         var errorDialog = new FileOpenErrorDialog(selectedTextEditor.EditingFilePath, ex.Message);
                         await OpenFileErrorDialogAsync(errorDialog);
+                        if (!errorDialog.IsAborted && CanReloadEditor(selectedTextEditor)) RestoreEditorFocus(selectedTextEditor, previewVersion, tabFocusId);
                     }
                 }
                 break;
@@ -256,10 +263,13 @@ public sealed partial class NotepadsMainPage
     {
         if (!CanReloadEditor(editor) || editor.EditingFile == null ||
             editor.FileModificationState == FileModificationState.RenamedMovedOrDeleted) return;
+        var previewVersion = (editor as TextEditor)?.CapturePreviewInputVersion();
+        var tabFocusId = _tabFocusId;
         try
         {
             await editor.ReloadFromEditingFileAsync(encoding, decodingMode);
             if (!CanReloadEditor(editor)) return;
+            RestoreEditorFocus(editor, previewVersion, tabFocusId);
             NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileReloaded"), 1500);
         }
         catch (Exception ex)
@@ -267,7 +277,7 @@ public sealed partial class NotepadsMainPage
             if (!CanReloadEditor(editor)) return;
             var dialog = new FileOpenErrorDialog(editor.EditingFilePath, ex.Message);
             await OpenFileErrorDialogAsync(dialog);
-            if (!dialog.IsAborted && CanReloadEditor(editor)) NotepadsCore.FocusOnSelectedTextEditor();
+            if (!dialog.IsAborted && CanReloadEditor(editor)) RestoreEditorFocus(editor, previewVersion, tabFocusId);
         }
     }
 

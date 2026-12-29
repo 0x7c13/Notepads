@@ -33,6 +33,7 @@ public sealed partial class NotepadsMainPage
     }
 
     internal void TestCopyFullPath() => CopyFullPath(null, null);
+    internal Task TestReloadSelectedAsync() => ReloadEditorAsync(NotepadsCore.GetSelectedReadyEditor());
     internal void TestRestoreEditorFocus() => RestoreEditorFocus();
     internal bool TestViewClosed => _viewClosed;
     internal bool TestLifecycleEventsBound => _lifecycleEventsBound;

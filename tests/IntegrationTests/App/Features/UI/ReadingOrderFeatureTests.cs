@@ -15,6 +15,7 @@ using NotepadsEditorTests;
 using NotepadsWorkspaceTests;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
+using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
 using WinUIEditor;
 using static NotepadsIntegrationTests.FeatureUI;
@@ -77,6 +78,7 @@ internal static class ReadingOrderFeatureTests
         await RestoreCapturedDirectionAsync(host, editor, log);
         await CheckDiffAsync(editor, log);
         await CheckPrintingAsync(host, editor, Editor(second), log);
+        await CheckPlainTextReloadAsync(host, log);
         await CheckReloadAsync(host, log);
         CheckTextStoreIndex(core, log);
         await CheckSavedSelectionAsync(host, log);
@@ -617,14 +619,160 @@ internal static class ReadingOrderFeatureTests
         log.AppendLine("PASS: Print All and continuation content retain independent LTR/RTL document directions.");
     }
 
+    private static async Task CheckPlainTextReloadAsync(FeatureTestHost host, StringBuilder log)
+    {
+        var editor = await DocumentFeatureAssertions.OpenAsync(host, "reload-plain.txt", "plain text"u8.ToArray());
+        var source = (EditorBaseControl)((Grid)editor.TestNativeCore.Content).Children[0];
+        var reloads = 0;
+        editor.FileReloaded += (_, _) => reloads++;
+        editor.Focus();
+        Check(!editor.TestMarkdownPanelOpen && source.FocusState != FocusState.Unfocused,
+            "Plain text reload starts in the source without a preview.");
+        await host.Page.TestReloadSelectedAsync();
+        Check(reloads == 1 && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "Without Tab, reload must undo the automatic focus move caused by disabling the source.");
+
+        var lineColumn = Named<Button>(host.Page, "LineColumnIndicatorButton");
+        var pending = host.Page.TestReloadSelectedAsync();
+        Check(lineColumn.FocusState == FocusState.Unfocused, "The line/column button is not the automatic focus target.");
+        // An optional notification and the path button precede the line/column button.
+        for (var step = 0; step < 3 && lineColumn.FocusState == FocusState.Unfocused; step++)
+            Check(FocusManager.TryMoveFocus(FocusNavigationDirection.Next), "Tab to the line/column button.");
+        Check(!pending.IsCompleted && !source.IsEnabled && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), lineColumn),
+            "Tab reaches the status bar while the source is disabled.");
+        await pending;
+        Check(reloads == 2 && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), lineColumn),
+            "Plain text reload must preserve the user's Tab destination.");
+
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = editor.TestHoldDocumentOperationAsync(() => release.Task);
+        pending = host.Page.TestReloadSelectedAsync();
+        try
+        {
+            Check(!pending.IsCompleted && source.IsEnabled && FocusManager.TryMoveFocus(FocusNavigationDirection.Previous),
+                "Shift+Tab moves focus while reload is still queued.");
+            Check(source.Focus(FocusState.Pointer), "Return to the source before the queued read starts.");
+        }
+        finally { release.SetResult(); }
+        await held;
+        await pending;
+        Check(reloads == 3 && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "A prior Tab must not suppress focus restoration after returning to the source.");
+        await editor.TestStopFileChecksAsync();
+        log.AppendLine("PASS: plain text reload restores source focus unless the user tabs to the status bar.");
+    }
+
     private static async Task CheckReloadAsync(FeatureTestHost host, StringBuilder log)
     {
-        var editor = await DocumentFeatureAssertions.OpenAsync(host, "rtl-reload.txt", Encoding.UTF8.GetBytes("שלום saved"));
+        var editor = await DocumentFeatureAssertions.OpenAsync(host, "rtl-reload.md", Encoding.UTF8.GetBytes("שלום saved"));
         editor.TestNativeCore.RightToLeftReadingOrder = true;
-        await editor.ReloadFromEditingFileAsync();
+        var source = (EditorBaseControl)((Grid)editor.TestNativeCore.Content).Children[0];
+        var reloads = 0;
+        editor.FileReloaded += (_, _) => reloads++;
+        host.Page.TestRestoreEditorFocus();
+        await host.Page.TestReloadSelectedAsync();
+        Check(reloads == 1 && ReferenceEquals(Windows.UI.Xaml.Input.FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "A successful reload must return keyboard focus to the selected source after input is enabled.");
         Check(editor.TestNativeCore.RightToLeftReadingOrder && editor.GetText() == "שלום saved" && !editor.IsModified,
             "Reload preserves the document's reading order without adding a text modification.");
+        editor.TypeText(" unsaved");
+        Check(editor.IsModified, "The file has a real edit before reverting.");
+        await ChooseDialogAsync(host.Page.TestRevertAllChangesAsync(), "PrimaryButton");
+        Check(editor.GetText() == "שלום saved" && !editor.IsModified && editor.TestNativeCore.RightToLeftReadingOrder &&
+            ReferenceEquals(Windows.UI.Xaml.Input.FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "Confirming revert restores saved text, reading order and keyboard focus after input is enabled.");
+
+        editor.TestSetMarkdownPreviewOpen(true);
+        var preview = (await MarkdownFeatureTests.CurrentAsync(editor)).PreviewView;
+        Check(preview.Focus(FocusState.Programmatic) && preview.FocusState != FocusState.Unfocused,
+            "The live Markdown preview owns focus before reloading.");
+        await host.Page.TestReloadSelectedAsync();
+        await MarkdownFeatureTests.CurrentAsync(editor);
+        Check(reloads == 2 && preview.FocusState != FocusState.Unfocused,
+            "Reloading from the preview must leave keyboard commands in the preview.");
+        editor.Focus();
+        Check(ReferenceEquals(Windows.UI.Xaml.Input.FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "The source owns focus before reloading with the preview open.");
+        var pending = host.Page.TestReloadSelectedAsync();
+        editor.TestMarkdownPreview.TestPreviewKeyIntent(Windows.System.VirtualKey.Shift);
+        await pending;
+        await MarkdownFeatureTests.CurrentAsync(editor);
+        Check(reloads == 3 && ReferenceEquals(Windows.UI.Xaml.Input.FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "Reloading from the source with a live preview must keep keyboard commands in the source.");
+        pending = host.Page.TestReloadSelectedAsync();
+        Check(!pending.IsCompleted && !source.IsEnabled && preview.Focus(FocusState.Pointer),
+            "A pointer can focus the preview while the source is disabled for reload.");
+        await pending;
+        await MarkdownFeatureTests.CurrentAsync(editor);
+        Check(reloads == 4 && preview.FocusState != FocusState.Unfocused,
+            "Completing a reload must respect a pointer focus change during the read.");
+
+        foreach (var key in new[] { Windows.System.VirtualKey.PageDown, Windows.System.VirtualKey.Tab })
+        {
+            editor.Focus();
+            Check(source.FocusState != FocusState.Unfocused, "Reload starts in the source before preview navigation.");
+            var before = reloads;
+            pending = host.Page.TestReloadSelectedAsync();
+            Check(!pending.IsCompleted && !source.IsEnabled && preview.Focus(FocusState.Keyboard),
+                "The preview accepts keyboard input while reloading.");
+            editor.TestMarkdownPreview.TestPreviewKeyIntent(key);
+            await pending;
+            await MarkdownFeatureTests.CurrentAsync(editor);
+            Check(reloads == before + 1 && preview.FocusState != FocusState.Unfocused,
+                $"Preview navigation with {key} during reload supersedes the original source focus.");
+        }
+        // Tab leaving the preview and Shift+Tab entering it are routed to different controls.
+        var splitter = (Control)editor.FindName("GridSplitter");
+        foreach (var reverse in new[] { false, true })
+        {
+            Control from = reverse ? splitter : preview;
+            Control to = reverse ? preview : splitter;
+            Check(from.Focus(FocusState.Keyboard), "Focus the starting control before reloading.");
+            pending = host.Page.TestReloadSelectedAsync();
+            Check(!pending.IsCompleted && !source.IsEnabled, "Traverse focus while the source is disabled.");
+            if (!reverse) editor.TestMarkdownPreview.TestPreviewKeyIntent(Windows.System.VirtualKey.Tab);
+            var direction = reverse ? FocusNavigationDirection.Previous : FocusNavigationDirection.Next;
+            Check(FocusManager.TryMoveFocus(direction) && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), to),
+                $"Keyboard traversal reaches the intended control during reload: {direction}");
+            await pending;
+            await MarkdownFeatureTests.CurrentAsync(editor);
+            Check(ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), to),
+                $"Reload completion must preserve keyboard traversal between preview and splitter: {direction}");
+        }
+
+        editor.Focus();
+        Check(source.FocusState != FocusState.Unfocused, "The source owns focus before the queued reload.");
+        var beforeQueued = reloads;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = editor.TestHoldDocumentOperationAsync(() => release.Task);
+        pending = host.Page.TestReloadSelectedAsync();
+        release.SetResult();
+        await held;
+        await pending;
+        await MarkdownFeatureTests.CurrentAsync(editor);
+        Check(reloads == beforeQueued + 1 && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), source),
+            "A queued reload must restore source focus after disabling it automatically.");
+
+        var pathButton = Named<Button>(host.Page, "PathIndicatorButton");
+        foreach (var startInPreview in new[] { true, false })
+        {
+            if (startInPreview) Check(preview.Focus(FocusState.Keyboard), "Start Tab traversal in the preview.");
+            else editor.Focus();
+            pending = host.Page.TestReloadSelectedAsync();
+            Check(preview.Focus(FocusState.Keyboard), "The preview accepts Tab during reload.");
+            editor.TestMarkdownPreview.TestPreviewKeyIntent(Windows.System.VirtualKey.Tab);
+            // A transient notification can be in the tab order before the path button.
+            for (var step = 0; step < 4 && pathButton.FocusState == FocusState.Unfocused; step++)
+                Check(FocusManager.TryMoveFocus(FocusNavigationDirection.Next), "Tab past the splitter to the status bar.");
+            Check(!pending.IsCompleted && !source.IsEnabled && ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), pathButton),
+                "Tab reaches the file path button while the source is disabled.");
+            await pending;
+            await MarkdownFeatureTests.CurrentAsync(editor);
+            Check(ReferenceEquals(FocusManager.GetFocusedElement(source.XamlRoot), pathButton),
+                "Reload must preserve Tab navigation out of the preview to the status bar.");
+        }
+        editor.TestSetMarkdownPreviewOpen(false);
         await editor.TestStopFileChecksAsync();
-        log.AppendLine("PASS: reloading a file retains its per-document reading direction.");
+        log.AppendLine("PASS: reload and revert preserve reading order and source focus, and reload respects preview clicks, PageDown and Tab.");
     }
 }
