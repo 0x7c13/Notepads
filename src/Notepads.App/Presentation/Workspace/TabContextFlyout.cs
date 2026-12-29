@@ -10,7 +10,6 @@ using System.Threading.Tasks;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Storage;
 using Notepads.Presentation.Controls.TextEditor;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.ApplicationModel.Resources;
 using Windows.System;
 using Windows.UI.Xaml;
@@ -193,21 +192,7 @@ public sealed partial class TabContextFlyout : MenuFlyout
                 Text = _resourceLoader.GetString("Tab_ContextFlyout_CopyFullPathButtonDisplayText"),
                 Icon = new FontIcon { Glyph = "\uE8C8" }
             };
-            _copyFullPath.Click += (sender, args) =>
-            {
-                try
-                {
-                    DataPackage dataPackage = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-                    dataPackage.SetText(_filePath);
-                    Clipboard.SetContentWithOptions(dataPackage, new ClipboardContentOptions() { IsAllowedInHistory = true, IsRoamable = true });
-                    Clipboard.Flush(); // This method allows the content to remain available after the application shuts down.
-                    NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("Clipboard_NotificationMsg_Copied"), 1500);
-                }
-                catch (Exception ex)
-                {
-                    LoggingService.LogError($"[{nameof(TabContextFlyout)}] Failed to copy full path: {ex.Message}");
-                }
-            };
+            _copyFullPath.Click += (_, _) => ClipboardWriter.CopyFullPath(_filePath, _resourceLoader);
             return _copyFullPath;
         }
     }

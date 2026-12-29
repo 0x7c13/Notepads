@@ -28,6 +28,18 @@ internal static class ClipboardContractTests
             ApplicationPreferences.IsSmartCopyEnabled = false;
             TestClipboard.Reset();
             var editor = await OpenAsync(host, "clipboard.txt", [0x61, 0x6c, 0x70, 0x68, 0x61, 0x0d, 0x0a, 0x62, 0x65, 0x74, 0x61]);
+            var notification = (Notepads.Controls.InAppNotification)host.Page.FindName("StatusNotification");
+            var copied = Windows.ApplicationModel.Resources.ResourceLoader.GetForCurrentView().GetString("Clipboard_NotificationMsg_Copied");
+            TestClipboard.AcceptWrites = false;
+            host.Page.TestCopyFullPath();
+            Check(TestClipboard.LastOptions != null && TestClipboard.FlushCount == 0 && !Equals(notification.Content, copied),
+                "Rejected path copies must not flush unrelated content or report success.");
+            TestClipboard.Reset();
+            host.Page.TestCopyFullPath();
+            Check(TestClipboard.FlushCount == 1 && await TestClipboard.GetContent().GetTextAsync() == editor.EditingFile.Path,
+                "Copy full path must persist the selected file path.");
+            await UntilAsync(() => Equals(notification.Content, copied), "A successful path copy must report success.");
+            TestClipboard.Reset();
             editor.TryChangeLineEnding(LineEnding.Crlf);
             editor.TestNativeCore.SetTextSelectionPosition(2, 2);
             editor.CopyTextToWindowsClipboard(null);

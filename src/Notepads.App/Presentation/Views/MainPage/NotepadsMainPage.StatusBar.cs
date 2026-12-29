@@ -19,7 +19,6 @@ using Notepads.Presentation.Controls.Dialog;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Workspace;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
@@ -277,18 +276,7 @@ public sealed partial class NotepadsMainPage
         var selectedEditor = NotepadsCore.GetSelectedReadyEditor();
         if (selectedEditor?.EditingFile == null) return;
 
-        try
-        {
-            DataPackage dataPackage = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-            dataPackage.SetText(selectedEditor.EditingFile.Path);
-            Clipboard.SetContentWithOptions(dataPackage, new ClipboardContentOptions() { IsAllowedInHistory = true, IsRoamable = true });
-            Clipboard.Flush(); // This method allows the content to remain available after the application shuts down.
-            NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("Clipboard_NotificationMsg_Copied"), 1500);
-        }
-        catch (Exception ex)
-        {
-            LoggingService.LogError($"[{nameof(NotepadsMainPage)}] Failed to copy full path: {ex.Message}");
-        }
+        ClipboardWriter.CopyFullPath(selectedEditor.EditingFile.Path, _resourceLoader);
     }
 
     private async void OpenContainingFolderAsync(object sender, RoutedEventArgs e)

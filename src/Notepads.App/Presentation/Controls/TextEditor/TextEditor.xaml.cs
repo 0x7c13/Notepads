@@ -22,7 +22,6 @@ using Notepads.Presentation.Helpers;
 using Notepads.Presentation.Input;
 using Notepads.Presentation.Theming;
 using Notepads.Presentation.Workspace;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.ApplicationModel.Resources;
 using Windows.Storage;
 using Windows.System;
@@ -893,18 +892,11 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
         if (!CanExecuteSourceCommand || !TextEditorCore.CanSelect) return false;
         try
         {
-            DataPackage dataPackage = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
             var isTextSelected = TextEditorCore.HasSelection;
             var text = TextEditorCore.GetClipboardText(clearLineSelection && ApplicationPreferences.IsSmartCopyEnabled,
                 out var start, out var end, out var selectionChanges);
             text = LineEndingUtility.ApplyLineEnding(text, GetLineEnding());
-            dataPackage.SetText(text);
-
-            if (!Clipboard.SetContentWithOptions(dataPackage, new ClipboardContentOptions() { IsAllowedInHistory = true, IsRoamable = true }))
-            {
-                return false;
-            }
-            Clipboard.Flush(); // This method allows the content to remain available after the application shuts down.
+            if (!ClipboardWriter.TryCopyText(text)) return false;
             if (selectionChanges && (!clearLineSelection || isTextSelected))
                 TextEditorCore.ApplyClipboardSelection(start, end);
             return true;
