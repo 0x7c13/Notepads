@@ -79,6 +79,8 @@ internal sealed partial class MarkdownKeyboardFixture : IAsyncDisposable
         }
     }
 
+    internal void ExpectPaste(string text) => _editor.TestNativeCore.TestExpectedPaste = text;
+
     internal void SetTheme(string value)
     {
         if (value is not ("Light" or "Dark")) throw new ArgumentException("Only declared Light/Dark screenshot fixtures are supported.");

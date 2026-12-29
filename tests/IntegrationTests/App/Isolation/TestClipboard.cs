@@ -29,6 +29,7 @@ internal static class TestClipboard
     public static void SetContent(DataPackage content) => _content = content;
     public static bool SetContentWithOptions(DataPackage content, ClipboardContentOptions options)
     {
+        if (UseSystemClipboard) return Windows.ApplicationModel.DataTransfer.Clipboard.SetContentWithOptions(content, options);
         LastOptions = options;
         if (WriteFailure != null) throw WriteFailure;
         if (!AcceptWrites) return false;
@@ -37,6 +38,11 @@ internal static class TestClipboard
     }
     public static void Flush()
     {
+        if (UseSystemClipboard)
+        {
+            Windows.ApplicationModel.DataTransfer.Clipboard.Flush();
+            return;
+        }
         FlushCount++;
         DuringFlush?.Invoke();
         if (FlushFailure != null) throw FlushFailure;

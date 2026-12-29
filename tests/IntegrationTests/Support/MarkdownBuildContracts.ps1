@@ -401,6 +401,41 @@ foreach ($case in @(
 }
 & {
     $clipboardSource = [IO.File]::ReadAllText((Join-Path $repo 'scripts/MarkdownClipboardLease.cs'))
+    if ($clipboardSource -notmatch '(?s)public MarkdownClipboardLease\([^{}]*\)\s*\{[^{}]*RequireAtomHeadroom\(\);[^{}]*CreateWindowEx\(' -or
+        $clipboardSource -notmatch '(?s)private void WriteText\([^{}]*\)\s*\{[^{}]*RequireAtomHeadroom\(\);\s*Open\(\);') {
+        throw 'Check atom headroom before acquiring the clipboard lease and before writing each copy canary.'
+    }
+    # Exercise the actual guard with a simulated table. No Windows atoms or clipboard writes.
+    if (!('MarkdownAtomGuardFixture' -as [type])) {
+        $guard = [regex]::Match($clipboardSource, '(?ms)^    private static void RequireAtomHeadroom\(\).*?^    \}')
+        if (!$guard.Success) { throw 'Clipboard atom preflight is missing.' }
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MarkdownAtomGuardFixture {
+    private static int used;
+    private static int probes, releases;
+    private static int GlobalGetAtomName(ushort id, StringBuilder name, int size) { return id >= 65536 - used ? 1 : 0; }
+    private static ushort GlobalAddAtom(string name) { probes++; return 1; }
+    private static void GlobalDeleteAtom(ushort atom) { if (atom == 1) releases++; }
+    $($guard.Value)
+    public static bool Check(int count, bool shouldPass) {
+        used = count;
+        probes = releases = 0;
+        try { RequireAtomHeadroom(); }
+        catch (InvalidOperationException) { return !shouldPass && probes == 0 && releases == 0; }
+        return shouldPass && probes == 1 && releases == 1;
+    }
+}
+"@
+    }
+    if (![MarkdownAtomGuardFixture]::Check(15359, $true) -or ![MarkdownAtomGuardFixture]::Check(15360, $false) -or
+        ![MarkdownAtomGuardFixture]::Check(16320, $false)) {
+        throw 'Physical clipboard preflight must reject a nearly full table even if a single allocation would succeed.'
+    }
+    $checks.Add('Physical clipboard rejects low global atom headroom before probing or writing')
     $declaration = [regex]::Match($clipboardSource, '(?m)^\s*public void RestoreAfterTestCopy\([^\r\n]+\)')
     if (!$declaration.Success) { throw 'Clipboard recovery API declaration is missing.' }
     # Compile only the actual declaration into a C# 5 facade. PS5's Add-Type
@@ -435,6 +470,40 @@ foreach ($case in @(
         throw 'The physical Markdown failure cleanup changed its retained process arguments.'
     }
     $checks.Add('Actual physical Markdown failure cleanup binds the clipboard API without touching the clipboard')
+
+    # Run the driver's paste and timeout paths with an external clipboard change,
+    # no real target and no desktop input.
+    foreach ($name in @('Send-Key', 'Wait-State')) {
+        $functionAst = $clipboardAst.Find({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $false)
+        . ([scriptblock]::Create($functionAst.Extent.Text))
+    }
+    $clipboard | Add-Member -MemberType ScriptMethod -Name MatchesText -Value {
+        param($expected)
+        return $this.Receipt.Text -ceq $expected
+    }
+    function Invoke-EditorTestCommand($session, $command) { $session.Expected = $command }
+    function Require-Target($target) { $clipboard.Receipt.Text = 'external replacement' }
+    $session.Root = $root
+    $session.ProcessId = 0
+    foreach ($key in @(0x43, 0x58, 0x56)) {
+        $clipboard.Receipt.Text = $ownedClipboardText
+        try {
+            Send-Key $null $key $true
+            throw 'A changed clipboard reached key dispatch.'
+        }
+        catch { if ($_.Exception.Message -cne 'The clipboard changed before the test shortcut.') { throw } }
+    }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ownedClipboardText))
+    if ($session.Expected -cne "markdown-expect-paste|$encoded") { throw 'The app must check the same expected paste text.' }
+    $TimeoutSeconds = 0
+    function State { @{ markdownStatus = 'Updating'; markdownSource64 = 'source-secret'; markdownPreview64 = 'preview-secret'; text64 = 'editor-secret' } }
+    try { Wait-State { $false } 'simulated timeout' }
+    catch { if ($_.Exception.Message -cne 'simulated timeout') { throw } }
+    $failure = [IO.File]::ReadAllText((Join-Path $root 'markdown-state-failure.json'))
+    if ($failure -match 'secret' -or $failure -notmatch 'Updating') { throw 'Timeout evidence must retain status without document text.' }
+    $checks.Add('Physical Markdown copy, cut and paste recheck the clipboard and timeout evidence excludes document text')
 }
 
 # Read the exact policy helper against different PowerShell/process cwd trees.

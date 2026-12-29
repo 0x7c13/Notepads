@@ -884,6 +884,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
     public void TypeText(string text) => TryTypeText(text);
 
     partial void BeforePasteText();
+    partial void ValidateClipboardPaste(string text);
 
     private bool TryTypeText(string text, bool notifyOnFailure = true)
     {
@@ -984,6 +985,7 @@ public sealed partial class TextEditorCore : UserControl, IDisposable
             if (data.Contains(StandardDataFormats.Text))
             {
                 var text = await data.GetTextAsync();
+                ValidateClipboardPaste(text);
                 if (CanEdit &&
                     attachment == _view.DocumentAttachmentGeneration &&
                     Native.DocumentRevision == documentRevision &&

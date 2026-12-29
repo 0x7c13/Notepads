@@ -44,7 +44,14 @@ function Wait-State([scriptblock] $Predicate, [string] $Message) {
         if (& $Predicate $state) { return $state }
         Start-Sleep -Milliseconds 25
     } while ([DateTime]::UtcNow -lt $deadline)
-    $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'markdown-state-failure.json')) -Encoding utf8
+    # Keep timing and focus diagnostics without persisting any document text.
+    @{
+        Status = $state.markdownStatus
+        SourceFocused = $state.markdownSourceFocused
+        PreviewFocused = $state.markdownPreviewFocused
+        AcceptedRevision = $state.markdownAcceptedRevision
+        DisplayedRevision = $state.markdownDisplayedRevision
+    } | ConvertTo-Json | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $session.Root 'markdown-state-failure.json')) -Encoding utf8
     throw $Message
 }
 function Current($State) {
@@ -76,7 +83,14 @@ function Require-Target($Target, [switch] $AllowDescendantFocus) {
         [int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2))
 }
 function Send-Key($Target, [int] $Key, [bool] $Control = $false, [bool] $Alt = $false) {
+    if ($Control -and $Key -eq 0x56) {
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ownedClipboardText))
+        $null = Invoke-EditorTestCommand $session "markdown-expect-paste|$encoded"
+    }
     Require-Target $Target
+    if ($Control -and $Key -in 0x43, 0x58, 0x56 -and !$clipboard.MatchesText($ownedClipboardText)) {
+        throw 'The clipboard changed before the test shortcut.'
+    }
     [PackagedAppDriver]::Key([uint32]$session.ProcessId, [uint16]$Key, $Control, $false, $Alt)
 }
 function Click-Control($Target) {
@@ -137,7 +151,8 @@ try {
 
     $clipboard = [MarkdownClipboardLease]::new($window)
     $report['PreservedClipboardFormats'] = $clipboard.PreservedFormats
-    $pasted = ' pasted Ω 😀 clipboard payload'
+    $word = 'payload' + [Guid]::NewGuid().ToString('N')
+    $pasted = ' pasted Ω 😀 clipboard ' + $word
     $clipboard.SetText($pasted)
     $ownedClipboardText = $pasted
     Send-Key $source 0x56 $true # Ctrl+V reads the real OS clipboard through the declared test boundary.
@@ -150,6 +165,29 @@ try {
     $redone = Wait-State { param($state) (Current $state) -and (Decode $state.markdownSource64) -ceq ($original + $typed + $pasted) } 'Physical Redo did not restore the pasted Unicode payload.'
     Check ([long]$redone.markdownDelta -gt [long]$undone.markdownDelta -and $redone.markdownSourceFocused -eq 'True') 'Undo/Redo completion must remain incremental and keep source focus.'
     $report.Cases.Add('Physical OS paste, Undo and Redo converge to the exact latest source')
+
+    # Select the final word, then prove both managed outbound operations
+    # replace an independent canary. A successful paste alone proves only reads.
+    Require-Target $source
+    [PackagedAppDriver]::Key([uint32]$session.ProcessId, 0x25, $true, $true) # Ctrl+Shift+Left
+    foreach ($key in @(0x43, 0x58)) {
+        $canary = 'Notepads-source-' + [Guid]::NewGuid().ToString('N')
+        $clipboard.SetTextAfterVerifiedText($canary, $ownedClipboardText)
+        $ownedClipboardText = $canary
+        $copyAttempted = $true
+        Send-Key $source $key $true
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while (!$clipboard.MatchesText($word) -and [DateTime]::UtcNow -lt $deadline) {
+            Assert-EditorTestAlive $session
+            Start-Sleep -Milliseconds 25
+        }
+        Check ($clipboard.MatchesText($word)) "Source key $key must publish the selected word."
+        $ownedClipboardText = $word
+    }
+    $null = Wait-State { param($state) (Current $state) -and (Decode $state.markdownSource64) -ceq ($original + $typed + $pasted.Substring(0, $pasted.Length - $word.Length)) } 'Ctrl+X must remove exactly the copied word.'
+    Send-Key $source 0x56 $true
+    $null = Wait-State { param($state) (Current $state) -and (Decode $state.markdownSource64) -ceq ($original + $typed + $pasted) } 'Ctrl+V must restore the internally cut text.'
+    $report.Cases.Add('Physical source Copy and Cut both publish selected text and Paste restores the exact source')
 
     Send-Key $source 0x50 $false $true
     $null = Wait-State { param($state) $state.markdownPanelOpen -eq 'False' } 'Physical Alt+P did not close preview.'
@@ -174,8 +212,8 @@ try {
     $startY = [int]($first.Top + $first.Height / 2)
     $endY = [int]($last.Top + $last.Height / 2)
     $canary = 'Notepads-Markdown-clipboard-canary-' + [Guid]::NewGuid().ToString('N')
-    Check ($clipboard.MatchesText($pasted)) 'Before the copy canary, independently verify that no external content replaced the owned paste payload.'
-    $clipboard.SetTextAfterVerifiedText($canary, $pasted)
+    Check ($clipboard.MatchesText($ownedClipboardText)) 'Before the copy canary, independently verify that no external content replaced the owned paste payload.'
+    $clipboard.SetTextAfterVerifiedText($canary, $ownedClipboardText)
     $ownedClipboardText = $canary
     [EditorAutomationInput]::DragVertical([uint32]$session.ProcessId, $x, $startY, ($endY - $startY))
     $selected = Wait-State { param($state) $state.markdownPreviewFocused -eq 'True' -and [long]$state.markdownSelectionLength -gt 0 } 'The physical preview drag did not make a native selection.'

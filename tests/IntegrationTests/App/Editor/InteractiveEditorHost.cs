@@ -405,6 +405,9 @@ internal static class InteractiveEditorHost
                 if (_markdown != null) throw new InvalidOperationException("A Markdown keyboard fixture already exists.");
                 _markdown = await NotepadsIntegrationTests.MarkdownKeyboardFixture.CreateAsync();
                 return _markdown.Snapshot();
+            case "markdown-expect-paste" when command.Length == 2 && _markdown != null:
+                _markdown.ExpectPaste(Encoding.UTF8.GetString(Convert.FromBase64String(command[1])));
+                break;
             case "markdown-state" when command.Length == 1:
                 return (_markdown ?? throw new InvalidOperationException("No Markdown keyboard fixture.")).Snapshot();
             case "markdown-geometry" when command.Length == 1:

@@ -25,6 +25,14 @@ public sealed partial class TextEditorCore
     internal void TestEnter() => EnterWithAutoIndentation();
 
     internal bool TestFailNextPaste { get; set; }
+    internal string TestExpectedPaste { get; set; }
+    partial void ValidateClipboardPaste(string text)
+    {
+        // The OS clipboard can change between the driver's check and GetTextAsync.
+        if (TestExpectedPaste == null ? Clipboard.UseSystemClipboard : text != TestExpectedPaste)
+            throw new System.InvalidOperationException("The clipboard changed before the test paste.");
+        TestExpectedPaste = null;
+    }
     partial void BeforePasteText()
     {
         if (!TestFailNextPaste) return;

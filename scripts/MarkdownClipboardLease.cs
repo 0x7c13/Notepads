@@ -44,9 +44,35 @@ public sealed class MarkdownClipboardLease : IDisposable
     public int PreservedFormats { get { return saved.Count; } }
     public bool Restored { get { return restored; } }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort GlobalAddAtom(string name);
+    [DllImport("kernel32.dll")] private static extern ushort GlobalDeleteAtom(ushort atom);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint GlobalGetAtomName(ushort atom, StringBuilder name, int size);
+
+    private static void RequireAtomHeadroom()
+    {
+        // A single successful allocation on this CPU cannot guarantee that
+        // WinRT can publish after emptying the clipboard on another CPU.
+        // Refuse the physical test near exhaustion, without reserving slots.
+        const int maxUsed = 0x4000 - 1024;
+        var name = new StringBuilder(256);
+        var used = 0;
+        for (int id = 0xc000; id <= 0xffff; id++)
+        {
+            if (GlobalGetAtomName((ushort)id, name, name.Capacity) != 0 && ++used >= maxUsed)
+                throw new InvalidOperationException("Insufficient global atom headroom for a physical clipboard test.");
+        }
+        var atom = GlobalAddAtom("Notepads-Clipboard-Probe-" + Guid.NewGuid().ToString("N"));
+        if (atom == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot allocate a global atom. Clipboard write refused.");
+        GlobalDeleteAtom(atom);
+    }
+
     public MarkdownClipboardLease(IntPtr ownedWindow)
     {
         if (ownedWindow == IntPtr.Zero) throw new ArgumentException("An exact owned test HWND is required.");
+        RequireAtomHeadroom();
         testWindow = ownedWindow;
         // The isolated app can exit before the driver restores the clipboard.
         // Keep the write owner on this driver thread, independent of that app.
@@ -90,6 +116,9 @@ public sealed class MarkdownClipboardLease : IDisposable
 
     private void WriteText(string text, string expectedCurrent, bool verifyText)
     {
+        // Recheck before replacing the previous test payload with a copy canary.
+        // Never gate restoration on spare capacity.
+        if (verifyText) RequireAtomHeadroom();
         Open();
         try
         {

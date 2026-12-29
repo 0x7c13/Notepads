@@ -73,7 +73,14 @@ internal static class ClipboardContractTests
             package.SetText("Ω\r\n🙂\nlast");
             TestClipboard.SetContentWithOptions(package, new ClipboardContentOptions());
             editor.TestNativeCore.SetTextSelectionPosition(0, 5);
+            editor.TestNativeCore.TestExpectedPaste = "test-owned text";
             await editor.TestNativeCore.PastePlainTextFromWindowsClipboardAsync(null);
+            Check(editor.GetText() == "alpha\rbeta" && !editor.IsModified,
+                "A clipboard replacement after the physical key check must never enter the test document.");
+            Selection(editor, 0, 5, "A rejected test paste preserves selection");
+            editor.TestNativeCore.TestExpectedPaste = "Ω\r\n🙂\nlast";
+            await editor.TestNativeCore.PastePlainTextFromWindowsClipboardAsync(null);
+            Check(editor.TestNativeCore.TestExpectedPaste == null, "A verified paste consumes its expected value.");
             Check(editor.GetText() == "Ω\r🙂\rlast\rbeta", "Managed paste must replace selection and normalize mixed EOL without changing Unicode.");
             editor.TestNativeCore.Undo();
             Check(editor.GetText() == "alpha\rbeta", "Managed paste must be one undo unit.");
