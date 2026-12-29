@@ -55,7 +55,11 @@ public sealed partial class FindAndReplaceControl : UserControl
 
         SetSelectionHighlightColor(ThemeSettingsService.GetEffectiveAccentColor());
         ThemeSettingsService.OnAccentColorChanged += ThemeSettingsService_OnAccentColorChanged;
-        if (OptionButton.Flyout != null) OptionButton.Flyout.Opening += OptionButtonFlyout_Opening;
+        if (OptionButton.Flyout is MenuFlyout options)
+        {
+            foreach (var item in options.Items) item.Loaded += ThemeSettingsService.RefreshDisabledMenuItem;
+            options.Opening += OptionButtonFlyout_Opening;
+        }
 
         Loaded += FindAndReplaceControl_Loaded;
         IsEnabledChanged += FindAndReplaceControl_IsEnabledChanged;

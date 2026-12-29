@@ -234,6 +234,15 @@ public static partial class ThemeSettingsService
         }
     }
 
+    // A reused flyout can enter Disabled while detached, resolving its brushes
+    // against the system theme. Reapply that state in the popup's visual tree.
+    internal static void RefreshDisabledMenuItem(object sender, RoutedEventArgs args)
+    {
+        if (sender is not Control { IsEnabled: false } item) return;
+        VisualStateManager.GoToState(item, "Normal", false);
+        VisualStateManager.GoToState(item, "Disabled", false);
+    }
+
     public static void SetRequestedTheme(Panel backgroundPanel, UIElement currentContent, ApplicationViewTitleBar titleBar,
         ResourceDictionary controlResources = null)
     {

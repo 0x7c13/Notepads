@@ -1664,8 +1664,10 @@ internal static class EditingUiTests
             if (searchWork != null) await searchWork.WaitAsync(TimeSpan.FromSeconds(15));
         }
         editor.ShowFindAndReplaceControl(showReplaceBar: false);
+        var previousTheme = find.RequestedTheme;
         try
         {
+            find.RequestedTheme = Application.Current.RequestedTheme == ApplicationTheme.Dark ? ElementTheme.Light : ElementTheme.Dark;
             await UntilAsync(() => findPanel.IsOpen && find.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
                 "Find must reopen before the actual Find All transition fixture.");
             find.TestRegex.IsChecked = false;
@@ -1759,7 +1761,7 @@ internal static class EditingUiTests
                 await UntilAsync(() => !editor.TestFindAllVisible, "Changing whole-word mode clears the previous results.");
             }
             finally { options.Flyout.Hide(); }
-            await UntilAsync(() => !find.TestWholeWord.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+            await UntilAsync(() => !find.TestRegex.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
                 "Removing the focused result via a menu toggle restores the Ctrl+Enter scope.");
             find.TestClosureInvokeFindAllAccelerator();
             await UntilAsync(() => editor.TestFindAllList.Items.Count == 3 &&
@@ -1771,6 +1773,21 @@ internal static class EditingUiTests
             find.TestOptionsChanged();
             Check(!editor.TestFindAllVisible && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
                 "Toggling whole-word mode without the flyout keeps focus in Find when the results disappear.");
+            options.Flyout.ShowAt(options);
+            try
+            {
+                await UntilAsync(() => find.TestRegex.IsLoaded && !find.TestRegex.IsEnabled, "Reopen the disabled regex option.");
+                if (!new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
+                {
+                    var labels = Descendants(find.TestRegex).OfType<TextBlock>()
+                        .Where(t => t.Name is "TextBlock" or "KeyboardAcceleratorTextBlock").ToArray();
+                    Check(labels.Length == 2 && labels.All(t => t.Foreground is SolidColorBrush brush && brush.Color.A > 0 &&
+                        (brush.Color.R < 128) == (options.ActualTheme == ElementTheme.Light)),
+                        "Disabled text and shortcut use the flyout theme after changing options.");
+                }
+            }
+            finally { options.Flyout.Hide(); }
+            await UntilAsync(() => !findAll.IsLoaded, "Close options before repeating Find All.");
             find.TestClosureInvokeFindAllAccelerator();
             await UntilAsync(() => editor.TestFindAllList.Items.Count == 2 &&
                 editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem first && first.FocusState == FocusState.Pointer,
@@ -1788,6 +1805,7 @@ internal static class EditingUiTests
         }
         finally
         {
+            find.RequestedTheme = previousTheme;
             editor.HideFindAndReplaceControl();
             findPanel.Retire();
             editor.TestGoToNotification?.Retire();

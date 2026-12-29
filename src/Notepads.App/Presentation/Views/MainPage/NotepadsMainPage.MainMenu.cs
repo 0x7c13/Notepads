@@ -57,6 +57,7 @@ public sealed partial class NotepadsMainPage
             MenuPrintSeparator.Visibility = Visibility.Collapsed;
         }
 
+        foreach (var item in MainMenuButtonFlyout.Items) item.Loaded += ThemeSettingsService.RefreshDisabledMenuItem;
         MainMenuButtonFlyout.Opening += async (sender, args) => await OnMainMenuOpeningAsync();
         MainMenuButtonFlyout.Closed += (sender, args) => _recentRead?.Cancel();
     }
