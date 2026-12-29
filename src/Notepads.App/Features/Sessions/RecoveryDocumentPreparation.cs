@@ -107,7 +107,7 @@ internal static class RecoveryDocumentPreparation
                 data.Journal.PrefixSha256, data.Journal.DocumentByteLength, cancellation);
             prepared.EditingFile = editingFile;
             if (editingFile != null) prepared.FileAccessBinding = new RecoveryFileAccessBinding(editingFile, data.EditingFileFutureAccessToken);
-            prepared.FileNamePlaceholder = data.StateMetaData.FileNamePlaceholder ?? data.EditingFileName;
+            prepared.FileNamePlaceholder = data.EditingFileName ?? data.StateMetaData.FileNamePlaceholder;
             return prepared;
         }
         catch { prepared.Dispose(); throw; }

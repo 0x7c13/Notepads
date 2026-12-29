@@ -106,8 +106,7 @@ internal sealed partial class SessionService
         var token = committed?.EditingFileFutureAccessToken;
         if (token != null)
         {
-            // While the editor holds the instance this grant was made for, the grant still names
-            // its file, even if that file was since deleted or went offline. No broker call needed.
+            // The captured location still matches. Keep the grant even if the file went offline.
             if (_fileGrants.TryGetValue(file, out var granted) && granted == token) return token;
             var committedFile = await FutureAccessListUtility.GetFileFromFutureAccessListAsync(token);
             if (await DocumentSaveTarget.MatchesFileHintAsync(file, committedFile))
@@ -248,10 +247,19 @@ internal sealed partial class SessionService
     private Task<string> GetCapturedFileAccessTokenAsync(SessionDocumentCapture document,
         TextEditorSessionDataV2 committed, SessionGenerationDraft draft)
     {
+        // RenameAsync mutates the same StorageFile. A grant from before an extension change
+        // can stop resolving, so compare the frozen locations before either reuse path.
+        bool SameLocation(string name, string path) =>
+            name == document.EditingFileName && path == document.EditingFilePath;
+
+        if (committed != null && !SameLocation(committed.EditingFileName, committed.EditingFilePath))
+            committed = null;
+
         var binding = document.FileAccessBinding;
         var prefix = SessionDocumentStore.GetFutureAccessTokenPrefix(_sessionScope.OwnerId) + document.Id.ToString("N") + "-";
         if (binding?.File != null && ReferenceEquals(binding.File, document.EditingFile) &&
-            (document.Source?.IsOwned == true || committed?.EditingFileFutureAccessToken == binding.Token) &&
+            (document.Source is { IsOwned: true } source && SameLocation(source.EditingFileName, source.EditingFilePath) ||
+             committed?.EditingFileFutureAccessToken == binding.Token) &&
             binding.Token?.StartsWith(prefix, StringComparison.Ordinal) == true &&
             binding.Token.Length == prefix.Length + 32 && Guid.TryParseExact(binding.Token.AsSpan(prefix.Length), "N", out var grant) &&
             grant != Guid.Empty)

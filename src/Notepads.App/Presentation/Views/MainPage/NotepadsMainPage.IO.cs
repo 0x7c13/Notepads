@@ -612,6 +612,7 @@ public sealed partial class NotepadsMainPage
         {
             await textEditor.RenameAsync(newFileName, expectedFile);
             if (NotepadsCore.GetTab(textEditor) == null) return;
+            if (textEditor.EditingFile is { } renamedFile) MRUService.TryAdd(renamedFile);
             NotepadsCore.FocusOnSelectedTextEditor();
             NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("TextEditor_NotificationMsg_FileRenamed"), 1500);
         }

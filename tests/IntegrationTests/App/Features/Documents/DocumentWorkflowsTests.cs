@@ -17,6 +17,7 @@ using Notepads.Features.Documents.IO;
 using Notepads.Features.Documents.Text;
 using Notepads.Features.Sessions;
 using Notepads.Features.Sessions.Storage;
+using Notepads.Infrastructure.Shell;
 using Notepads.Infrastructure.Storage;
 using Notepads.Presentation.Controls.Dialog;
 using Notepads.Presentation.Controls.TextEditor;
@@ -1384,11 +1385,16 @@ internal static class DocumentWorkflowsTests
         editor.TestNativeCore.Undo();
         Check(editor.GetText() == "later edit" && editor.IsModified, "Revert must remain undoable.");
         editor.TestNativeCore.Redo();
-        var file = editor.EditingFile;
-        var oldPath = file.Path;
+        var oldPath = editor.EditingFilePath;
         var renames = 0;
         editor.FileRenamed += (_, _) => renames++;
-        await editor.RenameAsync("renamed.md", file);
+        // The MRU stub retains the mutable StorageFile. Clear it so RenameAsync alone cannot pass the check.
+        MRUService.SeedForTest();
+        var rename = host.Page.TestRenameDocumentAsync(editor);
+        await UntilAsync(() => ActiveVisibleDialog() is FileRenameDialog { IsLoaded: true }, "Rename dialog did not open.");
+        ((FileRenameDialog)ActiveVisibleDialog()).TestSetRenameDraft("renamed.md");
+        await ChooseDialogAsync(rename, "PrimaryButton");
+        Check(MRUService.MostRecent?.Path == editor.EditingFilePath, "Rename must register the new path in recent files.");
         Check(!File.Exists(oldPath) && File.Exists(editor.EditingFilePath) && editor.EditingFileName == "renamed.md" && renames == 1,
             "Rename must commit disk identity and refresh editor title/path once.");
         Check(editor.GetText() == "disk\rΩ" && !editor.IsModified, "Rename must preserve document contents and save point.");

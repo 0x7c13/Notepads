@@ -35,6 +35,7 @@ internal static class SessionServiceTests
         await CheckCheckpointOnlyCloseAsync();
         await CheckArchiveUnclaimedAsync();
         await CheckResetFileBindingAsync();
+        await CheckRenamedFileBindingAsync();
         await CheckBoundedHistoryAndFallbackAsync();
         await CheckLegacyConsumptionAsync();
         await CheckAdoptionRetryAsync();
@@ -210,6 +211,64 @@ internal static class SessionServiceTests
             SessionTestProtocol.Check(saved.Succeeded && saved.Descriptors[id].EditingFileFutureAccessToken != binding.Token &&
                 StorageApplicationPermissions.FutureAccessList.ContainsItem(saved.Descriptors[id].EditingFileFutureAccessToken),
                 "A pre-reset file binding republished an obsolete grant after its token was collected.");
+        }
+        finally
+        {
+            await service.DisposeAsync(); await SessionTestProtocol.CleanupAsync(owner);
+            await file.DeleteAsync(StorageDeleteOption.PermanentDelete);
+        }
+    }
+
+    private static async Task CheckRenamedFileBindingAsync()
+    {
+        var owner = Guid.NewGuid();
+        var id = Guid.NewGuid();
+        var service = SessionTestProtocol.CreateService(owner);
+        var file = await ApplicationData.Current.TemporaryFolder.CreateFileAsync($"{id:N}.txt");
+        try
+        {
+            await FileIO.WriteTextAsync(file, "on disk");
+            await service.InitializeAuthorityAsync();
+            await using var document = await SessionTestDocument.CreateAsync(owner, "local edits");
+            document.Metadata.HasEditingFile = true;
+            document.Metadata.RequiresSaveAs = false;
+            document.Metadata.FileNamePlaceholder = file.Name;
+
+            async Task<string> PublishAsync(RecoveryFileAccessBinding binding = null, RecoveryDocumentSource source = null)
+            {
+                using var capture = document.Capture(id, service.CurrentStamp);
+                var row = capture.Documents.Single();
+                row.EditingFile = file;
+                row.EditingFileName = file.Name;
+                row.EditingFilePath = file.Path;
+                row.FileAccessBinding = binding;
+                row.Source = source;
+                var result = await service.SaveAsync(capture, CancellationToken.None);
+                SessionTestProtocol.Check(result.Succeeded, "Could not publish the rename fixture.");
+                return result.Descriptors[id].EditingFileFutureAccessToken;
+            }
+
+            var original = await PublishAsync();
+            await file.RenameAsync($"{id:N}.md");
+            var renamed = await PublishAsync();
+            SessionTestProtocol.Check(renamed != original && renamed != null && await PublishAsync() == renamed,
+                "An in-place rename must refresh the cached grant once, then reuse it.");
+
+            using var plan = await service.DiscoverRecoveryAsync();
+            var source = plan.Sources.Single();
+            using var prepared = await RecoveryDocumentPreparation.PrepareAsync(source, owner, new DocumentLoadOptions(), default);
+            SessionTestProtocol.Check(prepared.EditingFile?.Path == file.Path, "The new grant must resolve to the renamed file.");
+            file = prepared.EditingFile;
+            await file.RenameAsync($"{id:N}.csv");
+            var resumed = await PublishAsync(prepared.FileAccessBinding, source);
+            SessionTestProtocol.Check(resumed != renamed && resumed != null && await PublishAsync(prepared.FileAccessBinding) == resumed,
+                "A restored editor must not republish its pre-rename grant.");
+
+            StorageApplicationPermissions.FutureAccessList.Remove(resumed);
+            using var detached = await service.DiscoverRecoveryAsync();
+            using var draft = await RecoveryDocumentPreparation.PrepareAsync(detached.Sources.Single(), owner, new DocumentLoadOptions(), default);
+            SessionTestProtocol.Check(draft.EditingFile == null && draft.FileNamePlaceholder == file.Name && draft.Checkpoint != null,
+                "Lost access must retain the recovery copy under the latest file name without rebinding it.");
         }
         finally
         {
