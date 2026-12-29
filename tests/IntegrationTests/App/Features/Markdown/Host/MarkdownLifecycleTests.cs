@@ -453,6 +453,23 @@ internal static partial class MarkdownFeatureTests
         }
         finally { secondPreview.ViewportChanged -= CapturePressureFrame; }
 
+        var sourceCore = second.TestNativeCore;
+        sourceCore.Focus(FocusState.Programmatic);
+        var sourceNative = sourceCore.TestFeatureNative;
+        sourceNative.SetEmptySelection(sourceNative.PositionFromLine(sourceNative.FirstVisibleLine));
+        secondExtension.TestSourceKeyIntent(Windows.System.VirtualKey.Right);
+        sourceNative.CharRight();
+        await TabDragTestHost.FrameAsync();
+        await secondExtension.TestSourceLinkCompletion;
+        Check(secondExtension.TestPreservingPreviewViewport && Math.Abs(liveScroll.VerticalOffset - followedOffset) < 1,
+            "Focus and a caret move within the source viewport preserve the independent cached reading position.");
+        var beforePage = sourceNative.FirstVisibleLine;
+        secondExtension.TestSourceKeyIntent(Windows.System.VirtualKey.PageDown);
+        sourceNative.PageDown();
+        await UntilAsync(() => sourceNative.FirstVisibleLine > beforePage && !secondExtension.TestPreservingPreviewViewport &&
+            secondPreview.GetViewportAnchor().IsAvailable && Math.Abs(liveScroll.VerticalOffset - followedOffset) > 1,
+            "Page Down after pressure reattachment resumes preview follow without a scroll-start event.");
+
         host.Core.SwitchTo(firstTab);
         await CurrentAsync(first);
         secondPreview.SuspendCachedDocument();

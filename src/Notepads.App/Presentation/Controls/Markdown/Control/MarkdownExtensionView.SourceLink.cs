@@ -40,6 +40,7 @@ public sealed partial class MarkdownExtensionView
     private ulong _linkTargetLayout;
     private ulong _linkPreservedViewportRevision;
     private (MarkdownViewportSample Source, MarkdownViewportAnchor Preview)? _linkRestoredViewport;
+    private MarkdownViewportSample? _linkKeyViewport;
     private int _linkApplying, _linkSampling;
     private bool _linkFollowEnabled;
     private long _linkSearchNavigate;
@@ -89,6 +90,7 @@ public sealed partial class MarkdownExtensionView
         _linkPreservedViewportRevision = !_restoringSessionViewport && _session.Status == MarkdownSessionStatus.Restoring
             ? _session.AcceptedRevision : 0;
         _linkRestoredViewport = null;
+        _linkKeyViewport = null;
         _linkCoordinator.Reset(!_restoringSessionViewport && _linkView.FocusState != FocusState.Unfocused
             ? MarkdownFollowPane.Preview : MarkdownFollowPane.Source);
         _linkEditor.SelectionChanged += LinkSourceSelection;
@@ -117,6 +119,7 @@ public sealed partial class MarkdownExtensionView
     {
         var editor = _linkEditor;
         CancelSourceLink();
+        _linkKeyViewport = null;
         _linkSearchNavigate = 0;
         _linkSourceNavigation = null;
         _externalPreviewSelection = null;
@@ -159,6 +162,7 @@ public sealed partial class MarkdownExtensionView
         if (!nextPane.HasValue) _linkContext = null;
         _linkTargetAvailable = false;
         _linkViewportResample = false;
+        if (nextPane.HasValue) _linkKeyViewport = null;
         CancelLinkOperation();
     }
 
@@ -249,6 +253,7 @@ public sealed partial class MarkdownExtensionView
     {
         _linkPreservedViewportRevision = 0;
         _linkRestoredViewport = null;
+        _linkKeyViewport = null;
     }
 
     private void SetLinkPane(bool preview, LinkIntent intent)
@@ -323,10 +328,34 @@ public sealed partial class MarkdownExtensionView
         PreviewInputVersion++;
         SetLinkPane(true, LinkIntent.Scroll);
     }
-    private void LinkSourceKey(object sender, KeyRoutedEventArgs args)
+    private void LinkSourceKey(object sender, KeyRoutedEventArgs args) => ApplySourceKeyIntent(args.Key);
+
+    private void ApplySourceKeyIntent(Key key)
     {
         CancelPendingFragment();
         SetLinkPane(false, LinkIntent.Focus);
+        // Cached reattachment preserves independent positions without the pair
+        // created by session restore. Sample before Scintilla handles navigation
+        // so the same movement check can resume follow, even without ScrollStarted.
+        if (key is not (Key.Left or Key.Right or Key.Up or Key.Down or Key.PageUp or Key.PageDown or Key.Home or Key.End) ||
+            !_linkRunning || !FollowSource || !PreservingPreviewViewport || _linkRestoredViewport.HasValue ||
+            LinkPreviewPane || _linkApplying != 0 || _linkSampling != 0 || _linkKeyViewport.HasValue) return;
+        // The editor may already accept input while the preview is reattaching.
+        // Keep the first sample across same-pane rebinding and coalesced keys.
+        long geometry = _linkCoordinator.Geometry;
+        ++_linkSampling;
+        try
+        {
+            if (_linkEditor.TryGetMarkdownViewport(out var sample) && _linkRunning && !LinkPreviewPane &&
+                PreservingPreviewViewport && geometry == _linkCoordinator.Geometry)
+            {
+                _linkKeyViewport = sample;
+                _linkViewportResample = true;
+                WakeSourceLink();
+            }
+        }
+        catch (Exception error) { LoggingService.LogException(error); CancelSourceLink(); }
+        finally { --_linkSampling; }
     }
     private void LinkPreviewKey(object sender, KeyRoutedEventArgs args) => ApplyPreviewKeyIntent(args.Key);
 
@@ -442,7 +471,7 @@ public sealed partial class MarkdownExtensionView
     private void LinkSourceViewport(object sender, EventArgs args)
     {
         if (!FollowSource || LinkPreviewPane || _linkApplying != 0 ||
-            (PreservingPreviewViewport && !_linkRestoredViewport.HasValue) ||
+            (PreservingPreviewViewport && !_linkRestoredViewport.HasValue && !_linkKeyViewport.HasValue) ||
             !_linkEditor.TryGetMarkdownUpdateUI(out _)) return;
         _linkViewportResample = true;
         WakeSourceLink();
@@ -453,6 +482,7 @@ public sealed partial class MarkdownExtensionView
         if (_linkApplying != 0) return;
         try
         {
+            _linkKeyViewport = null;
             _linkCoordinator.SourceGeometryChanged();
             // Reflow retires the admitted coordinates, not the current
             // explicit navigation's selection/reveal debt.
@@ -568,7 +598,7 @@ public sealed partial class MarkdownExtensionView
     private void CaptureLinkViewport(LinkContext context)
     {
         if (!FollowSource || (PreservingPreviewViewport &&
-            (LinkPreviewPane || !_linkRestoredViewport.HasValue))) return;
+            (LinkPreviewPane || (!_linkRestoredViewport.HasValue && !_linkKeyViewport.HasValue)))) return;
         if (LinkPreviewPane)
         {
             var anchor = context.View.GetViewportAnchor();
@@ -589,9 +619,12 @@ public sealed partial class MarkdownExtensionView
                 {
                     // A restored pair is already aligned. Resume follow when the source actually moves,
                     // including caret keys that can scroll without a ScrollStarted event.
-                    if (PreservingPreviewViewport && _linkRestoredViewport is { } restored)
+                    if (PreservingPreviewViewport && (_linkRestoredViewport?.Source ?? _linkKeyViewport) is { } restored)
                     {
-                        if (MarkdownFollowCoordinator.SameViewport(restored.Source, sample)) return;
+                        _linkKeyViewport = null;
+                        if (restored.NativeRevision != sample.NativeRevision || restored.Length != sample.Length ||
+                            restored.ContentVersion != sample.ContentVersion ||
+                            MarkdownFollowCoordinator.SameViewport(restored, sample)) return;
                         ReleasePreservedViewport();
                     }
                     var (progress, extent, viewportHeight) = context.Editor.MarkdownScrollMetrics;

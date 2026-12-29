@@ -1649,6 +1649,17 @@ namespace winrt::Notepads::Markdown::implementation
         }
     }
 
+    bool MarkdownView::ReflowForScaleChange()
+    {
+        // Geometry may already have sampled the new root scale before the
+        // change notification. Only the installed renderer owns the scale
+        // used for measurement and the immutable diagram key.
+        if (!_previewRenderer || _previewRenderer->PhysicalScale() == _viewportGeometry.scale)
+            return false;
+        OnDpiChanged(nullptr, nullptr);
+        return true;
+    }
+
     void MarkdownView::StartPreviewFrame()
     {
         if (!CanScheduleViewportFrame() || !_documentAccepted || !_loaded || !_previewRenderer)
@@ -1666,7 +1677,7 @@ namespace winrt::Notepads::Markdown::implementation
                 return;
             }
             auto geometryReady = CaptureViewportGeometry();
-            if (!CanScheduleViewportFrame() || !geometryReady || !_previewRenderer)
+            if (!CanScheduleViewportFrame() || !geometryReady || !_previewRenderer || ReflowForScaleChange())
                 return;
             if (_imageRestoringY && *_imageRestoringY > _previewScroll.ScrollableHeight())
                 _imageRestoringY = std::max(0.0, _previewScroll.ScrollableHeight());
@@ -1710,7 +1721,7 @@ namespace winrt::Notepads::Markdown::implementation
         try
         {
             auto geometryReady = CaptureViewportGeometry();
-            if (!CanScheduleViewportFrame() || !geometryReady || !_previewRenderer)
+            if (!CanScheduleViewportFrame() || !geometryReady || !_previewRenderer || ReflowForScaleChange())
                 return;
             if (!::Notepads::Markdown::Native::CoalesceViewportTarget(_viewportDesired, _viewportGeometry,
                                                                _previewScroll.VerticalOffset(), _viewportSerial,
@@ -2546,6 +2557,8 @@ namespace winrt::Notepads::Markdown::implementation
             SetReadingLinkCursor(false);
             return;
         }
+        if (ReflowForScaleChange())
+            return;
         // A vertical scrollbar can change ViewportWidth without changing this
         // Control's ActualWidth or its scroll offset. Observe actual viewport geometry.
         const bool retry = _previewUpdate && _previewUpdate->state.load(std::memory_order_acquire) == 3 &&

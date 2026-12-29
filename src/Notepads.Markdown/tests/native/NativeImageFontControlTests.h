@@ -110,6 +110,8 @@ namespace winrt::Notepads::Markdown::implementation
         static bool RequestRefresh(Markdown::MarkdownView const &view);
         static bool CoalescePendingResourceLayout(Markdown::MarkdownView const &view);
         static bool CheckRasterScaleTargets(Markdown::MarkdownView const &view);
+        static bool CurrentScale(Markdown::MarkdownView const &view);
+        static bool ChangeScaleBeforeLayout(Markdown::MarkdownView const &view);
         static void EnsureFontWatch(Markdown::MarkdownView const &view);
         static ::Notepads::Markdown::Native::CoreControllerLifetime Lifetime(Markdown::MarkdownView const &view);
         static std::weak_ptr<::Notepads::Markdown::Native::ReadingMemory> SourceMemory(Markdown::MarkdownView const &view);

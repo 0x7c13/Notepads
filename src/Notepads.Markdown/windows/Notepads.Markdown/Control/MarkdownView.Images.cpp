@@ -83,7 +83,10 @@ namespace winrt::Notepads::Markdown::implementation
             };
             for (auto const &object : descriptors.objects)
             {
-                if (object.kind != Native::ReadingObjectKind::Image)
+                // The semantic directory includes collapsed bodies. LineAt would
+                // otherwise assign those images to the visible summary line.
+                if (object.kind != Native::ReadingObjectKind::Image ||
+                    (frame.visibility && frame.visibility->HiddenAt(object.text.start)))
                     continue;
                 auto const &line = frame.navigation->Line(frame.navigation->LineAt(object.text.start));
                 auto objectTop = line.y;
@@ -1198,6 +1201,9 @@ namespace winrt::Notepads::Markdown::implementation
                 *slot = std::move(*resident);
                 slot->object = object.object;
                 slot->publishedRequest = request->Key().request;
+                // Reused pixels have a new publication key. The frozen SVG
+                // bytes still belong to the old epoch until the next render.
+                slot->copySvgInput = svg;
                 slot->target = target;
             }
             catch (...)
@@ -1932,6 +1938,7 @@ namespace winrt::Notepads::Markdown::implementation
                         // non-callback Start decision. Clone directly to task.
                         task->request = coordinator->policy->Start(object.object, NOTEPADS_MARKDOWN_IMAGE_SVG);
                         task->svgEncoded = published->encoded;
+                        task->copySvgInput = published->copySvgInput;
                         reuseSvgEncoded = true;
                     }
                     else
@@ -2299,6 +2306,7 @@ namespace winrt::Notepads::Markdown::implementation
                     slot->animationStart = std::chrono::steady_clock::now();
                     slot->frameIndex = 0;
                     slot->encoded = svg ? std::move(result->encoded) : Native::NativeEncodedImageHandle{};
+                    slot->copySvgInput = false;
                     if (_images->useSequence != UINT64_MAX)
                         slot->lastUse = ++_images->useSequence;
                     // Optional retention occurs after the current transaction.
@@ -2646,7 +2654,9 @@ namespace winrt::Notepads::Markdown::implementation
         {
             if (object.kind == Native::ReadingObjectKind::Math && frame.math.enabled)
             {
-                if (mathOrdinal++ >= frame.mathStates.size())
+                // Keep the original derived ordinals even for hidden objects.
+                if (mathOrdinal++ >= frame.mathStates.size() ||
+                    (frame.visibility && frame.visibility->HiddenAt(object.text.start)))
                     continue;
                 const auto state = frame.MathState(object.object);
                 if (state == Native::NativeMathState::None || state == Native::NativeMathState::Pending)
@@ -2654,7 +2664,8 @@ namespace winrt::Notepads::Markdown::implementation
             }
             else if (object.kind == Native::ReadingObjectKind::Diagram && frame.diagram.enabled)
             {
-                if (diagramOrdinal++ >= frame.diagramStates.size())
+                if (diagramOrdinal++ >= frame.diagramStates.size() ||
+                    (frame.visibility && frame.visibility->HiddenAt(object.text.start)))
                     continue;
                 const auto state = frame.DiagramState(object.object);
                 if (state == Native::NativeDiagramState::None || state == Native::NativeDiagramState::Pending)
@@ -2662,6 +2673,8 @@ namespace winrt::Notepads::Markdown::implementation
             }
             else if (object.kind == Native::ReadingObjectKind::Image)
             {
+                if (frame.visibility && frame.visibility->HiddenAt(object.text.start))
+                    continue;
                 if (imageOrdinal++ >= NOTEPADS_MARKDOWN_IMAGE_MAX_ENTRIES || !_imageProvider)
                     continue; // The existing terminal fallback cannot admit IO.
                 const auto entry = frame.images ? frame.images->Find(object.object) : nullptr;

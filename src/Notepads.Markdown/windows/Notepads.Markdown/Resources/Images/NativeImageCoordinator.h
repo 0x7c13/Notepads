@@ -65,6 +65,7 @@ namespace Notepads::Markdown::Native
         bool svgOwnerHandoffCommitted{};
         // Published/revoked only under mutex; synchronizes retained immutable source sharing.
         bool svgEncodedShareable{};
+        bool copySvgInput{};
 #if defined(NOTEPADS_MARKDOWN_DIAGNOSTICS)
         // Fixed optional test input. Production never changes this value.
         NativeSvgJobTestFault svgTestFault{NativeSvgJobTestFault::None};
@@ -130,6 +131,7 @@ namespace Notepads::Markdown::Native
             uint64_t publishedRequest{};
             std::shared_ptr<ImagePixels const> value;
             NativeEncodedImageHandle encoded;
+            bool copySvgInput{};
             uint64_t lastUse{};
             notepads_markdown_image_target target{};
             std::chrono::steady_clock::time_point animationStart{};

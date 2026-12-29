@@ -659,6 +659,8 @@ mod tests {
         for (body, kind) in [
             (" $x$", NodeKind::Math),
             (" [TOC]", NodeKind::TableOfContents),
+            (" # H {#id}", NodeKind::Heading),
+            (" # {#id}", NodeKind::Heading),
             ("\n    Term\n\n    : Definition", NodeKind::DescriptionList),
         ] {
             for reference in ["", "[^n]"] {
@@ -680,16 +682,25 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
                 assert_eq!(model.original_source().text(), source);
                 assert_eq!(
-                    model.ir().nodes().iter().any(|node| node.kind == kind),
+                    model
+                        .ir()
+                        .nodes()
+                        .iter()
+                        .filter(|node| node.kind == kind)
+                        .count()
+                        > usize::from(kind == NodeKind::Heading),
                     !reference.is_empty(),
                     "{source}"
                 );
+                let mut reader = crate::reader::MainReader::new(model, op).unwrap();
+                let mut output = [0; 128];
+                let read = reader.read_into(&mut output).unwrap();
+                assert!(read.done);
+                let text = std::str::from_utf8(&output[..read.written]).unwrap();
                 if reference.is_empty() {
-                    let mut reader = crate::reader::MainReader::new(model, op).unwrap();
-                    let mut output = [0; 128];
-                    let read = reader.read_into(&mut output).unwrap();
-                    assert!(read.done);
-                    assert_eq!(&output[..read.written], b"Visible\nProse.");
+                    assert_eq!(text, "Visible\nProse.");
+                } else if kind == NodeKind::Heading {
+                    assert!(!text.contains("{#id}"), "{text}");
                 }
             }
         }

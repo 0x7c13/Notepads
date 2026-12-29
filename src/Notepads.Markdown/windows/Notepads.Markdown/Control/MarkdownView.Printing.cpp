@@ -16,7 +16,14 @@ namespace winrt::Notepads::Markdown::implementation
 
     namespace
     {
-        double ChoosePageEnd(PreviewFrame const &frame, double top, double end)
+        constexpr float OmissionHeight = 16.0f;
+
+        bool NoteOverflows(PreviewFrame const &child, double padding, double height) noexcept
+        {
+            return child.totalHeight + 2 * padding > height + 0.01;
+        }
+
+        double ChoosePageEnd(PreviewFrame const &frame, double top, double end, bool keepBlocks)
         {
             auto const &nav = *frame.navigation;
             for (auto const &visual : frame.Blocks())
@@ -24,9 +31,11 @@ namespace winrt::Notepads::Markdown::implementation
                 const auto start = visual.block.y;
                 if (start >= end || end >= start + visual.measuredHeight)
                     continue;
-                if (start > top + 1 && visual.measuredHeight <= end - top)
+                // At a permanent truncation there is no next page for a
+                // deferred block. Keep as many complete lines as will fit.
+                if (keepBlocks && start > top + 1 && visual.measuredHeight <= end - top)
                     return start;
-                if (!visual.rowHeights.empty())
+                if (keepBlocks && !visual.rowHeights.empty())
                 {
                     float rowOffset = 0;
                     auto cut = top;
@@ -56,7 +65,9 @@ namespace winrt::Notepads::Markdown::implementation
                 if (line.y < candidate && candidate < line.y + line.height)
                     candidate = line.y;
             }
-            return candidate > top + 1 ? candidate : end;
+            // A nested truncation can have no room even for its first
+            // line. Let the parent retain its earlier content in that case.
+            return !keepBlocks || candidate > top + 1 ? candidate : end;
         }
 
         // Find the first change to the printed prefix. An asset starting at
@@ -207,11 +218,11 @@ namespace winrt::Notepads::Markdown::implementation
         return result;
     }
 
-    double MarkdownView::PrintPageEnd(double top, double end)
+    double MarkdownView::PrintPageEnd(double top, double end, bool keepBlocks)
     {
         auto const &frame = *_presented.frame;
-        auto candidate = ChoosePageEnd(frame, top, end);
-        if (candidate != end)
+        auto candidate = ChoosePageEnd(frame, top, end, keepBlocks);
+        if (keepBlocks && candidate != end)
             return candidate; // Preserve an already safe parent block, row or line boundary.
 
         const auto clip = D2D1::RectF(0, static_cast<float>(top),
@@ -221,8 +232,13 @@ namespace winrt::Notepads::Markdown::implementation
             if (note.child && (!note.child->_presented.frame || !note.child->_presented.frame->navigation ||
                 !note.child->CurrentViewportFrame(*note.child->_presented.frame, note.child->_presented.geometry)))
                 note = {}; // Resource readiness will wait for this child's current frame.
-        if (std::ranges::none_of(notes, [](auto const &note) { return !!note.child; }))
-            return end;
+        if (std::ranges::none_of(notes, [end](auto const &note)
+            { return note.child && note.bounds.Y < end && end < note.bounds.Y + note.bounds.Height; }))
+            return candidate;
+
+        // For a permanent cut inside an embed, refine the opaque parent
+        // line against the nested text even if that line starts below top.
+        candidate = end;
 
         while (true)
         {
@@ -232,13 +248,35 @@ namespace winrt::Notepads::Markdown::implementation
                 if (!note.child || candidate <= note.bounds.Y || candidate >= note.bounds.Y + note.bounds.Height)
                     continue;
                 auto const &child = *note.child->_presented.frame;
+                bool keepChildBlocks = keepBlocks;
+                if (NoteOverflows(child, note.child->_padding, note.bounds.Height))
+                {
+                    // Keep the omission mark together when the paper can fit it.
+                    const auto footer = note.bounds.Y + note.bounds.Height - OmissionHeight;
+                    if (top >= footer)
+                        continue;
+                    // Refining the cut can take several passes. The original
+                    // page limit determines whether a block can move forward.
+                    if (footer > top + 1 && end >= footer)
+                    {
+                        candidate = std::min<double>(candidate, footer);
+                        keepChildBlocks = false;
+                    }
+                }
                 const auto offset = note.bounds.Y + note.child->_padding - child.viewportY;
                 const auto childTop = std::max(0.0, top - offset);
                 const auto childEnd = PrintEndInChild(candidate, offset);
                 if (childTop < childEnd && childEnd < child.totalHeight)
                 {
-                    const auto childCut = note.child->PrintPageEnd(childTop, childEnd);
-                    if (childCut < childEnd)
+                    const auto childCut = note.child->PrintPageEnd(childTop, childEnd, keepChildBlocks);
+                    if (childCut <= childTop)
+                    {
+                        // With no earlier content on this page, retain the
+                        // footer cut and show the oversized object's prefix.
+                        if (!keepBlocks || note.bounds.Y > top + 1)
+                            candidate = std::min<double>(candidate, note.bounds.Y);
+                    }
+                    else if (childCut < childEnd)
                         candidate = std::min(candidate, offset + childCut);
                 }
             }
@@ -261,7 +299,7 @@ namespace winrt::Notepads::Markdown::implementation
                     candidate = line.y;
             }
             if (candidate <= top + 1)
-                return end; // An oversized line must still make progress.
+                return keepBlocks ? end : top; // Only pagination must make progress.
             if (candidate == previous)
                 return candidate;
         }
@@ -311,8 +349,33 @@ namespace winrt::Notepads::Markdown::implementation
             check_hresult(context->CreateSolidColorBrush(
                 D2D1::ColorF(color.R / 255.0f, color.G / 255.0f, color.B / 255.0f), paper.put()));
             context->FillRectangle(rect, paper.get());
-            note.child->DrawPrintContent(context, note.bounds.X + note.child->_padding,
-                                         note.bounds.Y + note.child->_padding, rect);
+            // A printed child cannot scroll. Distinguish a real overflow from
+            // an ordinary page break using the full slot, not this page's clip.
+            auto const &child = *note.child->_presented.frame;
+            auto content = rect;
+            if (NoteOverflows(child, note.child->_padding, note.bounds.Height))
+            {
+                const auto bottom = note.bounds.Y + note.bounds.Height;
+                const auto limit = note.bounds.Height - OmissionHeight - note.child->_padding;
+                const auto end = limit > 0 ? note.child->PrintPageEnd(0, limit, false) : 0;
+                // An oversized first object alone still gets a partial preview.
+                const auto visible = end > 0 ? static_cast<float>(end) : static_cast<float>(limit);
+                content.bottom = std::min(content.bottom, note.bounds.Y + note.child->_padding + visible);
+
+                // Draw the omission mark in slot coordinates so a small paper
+                // clips the same mark instead of repeating it on each page.
+                PrintClip markerClip{context, rect};
+                const auto ink = child.theme.foreground;
+                paper->SetColor(D2D1::ColorF(ink.R / 255.0f, ink.G / 255.0f, ink.B / 255.0f));
+                const auto center = note.bounds.X + note.bounds.Width / 2;
+                const auto step = std::min(6.0f, note.bounds.Width / 4);
+                for (int i = -1; i <= 1; ++i)
+                    context->FillEllipse(D2D1::Ellipse(D2D1::Point2F(center + i * step, bottom - OmissionHeight / 2),
+                        1.6f, 1.6f), paper.get());
+            }
+            if (Nonempty(content))
+                note.child->DrawPrintContent(context, note.bounds.X + note.child->_padding,
+                                             note.bounds.Y + note.child->_padding, content);
         }
     }
 

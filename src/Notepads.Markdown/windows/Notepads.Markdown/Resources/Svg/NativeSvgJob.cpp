@@ -1042,6 +1042,23 @@ namespace Notepads::Markdown::Native
         {
             if (result->nativeStatus != NOTEPADS_MARKDOWN_CORE_OK || FAILED(result->error))
                 throw NativeImageFailure{result->nativeStatus};
+            if (task->copySvgInput)
+            {
+                // Only re-rendering a transferred SVG pays for a new encoded
+                // owner. Never borrow across epochs or re-open the provider.
+                if (task->request->IsCancelled())
+                    throw NativeImageFailure{NOTEPADS_MARKDOWN_CORE_CANCELLED};
+                const auto bytes = task->svgEncoded->Bytes();
+                auto charge = task->request->Reserve(NOTEPADS_MARKDOWN_IMAGE_ENCODED, bytes.size());
+                auto copy = NativeEncodedImage::Create(memory, charge, bytes.size());
+                copy->Append(bytes);
+                copy->Freeze();
+                {
+                    std::lock_guard lock(task->mutex);
+                    std::swap(copy, task->svgEncoded);
+                    task->svgEncodedCharge = std::move(charge);
+                }
+            }
             auto error = CoreError();
             {
                 std::lock_guard lock(task->mutex);

@@ -630,6 +630,10 @@ namespace Notepads::Markdown::Native
         NativeDocumentRenderer &operator=(NativeDocumentRenderer const &) = delete;
         std::shared_ptr<PreviewFrame> CreateFrame(double y, double height, uint64_t token,
                                                   std::atomic<uint64_t> const &latestToken);
+        double PhysicalScale() const noexcept
+        {
+            return _theme.physicalScale;
+        }
         notepads_markdown_preview_key const &Key() const noexcept
         {
             return _key;

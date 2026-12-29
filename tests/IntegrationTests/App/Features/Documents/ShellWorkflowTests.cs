@@ -745,6 +745,84 @@ internal static class ShellWorkflowTests
         Check(pages.Count == 1 && HasPrintColor(await DecodePrintPageAsync(pages[0]), 1),
             "The rendered print must composite a heading-scoped note and its relative image.");
         log.AppendLine("PASS: printed note embed resolves its heading and draws its relative SVG.");
+
+        // The text stays at the left edge. Only a clipped child should put
+        // the three omission dots at the center of the final line.
+        static async Task<int> CountDotsAsync(MarkdownPrintRenderer.PageImage printed)
+        {
+            var pixels = await DecodePrintPageAsync(printed);
+            var width = printed.PixelWidth;
+            int dots = 0;
+            for (int y = 0; y < printed.PixelHeight; y++)
+            {
+                int runs = 0;
+                for (int x = width / 2 - 20; x <= width / 2 + 20; x++)
+                {
+                    int offset = 4 * (y * width + x);
+                    if (pixels[offset] < 100 && pixels[offset - 4] >= 100) runs++;
+                }
+                dots = Math.Max(dots, runs);
+            }
+            return dots;
+        }
+
+        var extensions = MarkdownSourceSession.ExtensionsFor(ApplicationPreferences.MarkdownFrontMatterView);
+        foreach (int lines in new[] { 4, 30 })
+        {
+            await FileIO.WriteTextAsync(note, string.Join("<br>", Enumerable.Repeat("x", lines)));
+            var printed = (await renderer.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token)).Single();
+            int dots = await CountDotsAsync(printed);
+            Check(dots == (lines == 4 ? 0 : 3) &&
+                (await DecodePrintPageAsync(printed)).Take(printed.PixelWidth * 4 * 60).Any(x => x < 100),
+                $"Printed note must include text and the expected overflow mark for {lines} lines. Dots={dots}.");
+        }
+
+        // The nominal page edge bisects the mark in the capped 224 DIP slot.
+        using var small = new MarkdownPrintRenderer(canvas, new Size(440, 256), new Rect(20, 20, 400, 216),
+            string.Empty, string.Empty, new FontFamily("Consolas"), 14);
+        var split = await small.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token);
+        Check(split.Count == 2 && await CountDotsAsync(split[0]) == 0 && await CountDotsAsync(split[1]) == 3,
+            "A small paper boundary must leave the complete omission mark on the last page.");
+
+        // A paragraph that would fit on a fresh page has no next page inside
+        // a capped note. Print its leading lines rather than moving it away.
+        await FileIO.WriteTextAsync(note, "x<br>x\n\n" + string.Join("<br>", Enumerable.Repeat("x", 9)));
+        var multi = (await renderer.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token)).Single();
+        static async Task<bool> HasMiddleTextAsync(MarkdownPrintRenderer.PageImage page)
+        {
+            var pixels = await DecodePrintPageAsync(page);
+            for (int y = page.PixelHeight / 3; y < 2 * page.PixelHeight / 3; y++)
+                for (int x = 2; x < page.PixelWidth / 3; x++)
+                    if (pixels[4 * (y * page.PixelWidth + x)] < 100) return true;
+            return false;
+        }
+        Check(await CountDotsAsync(multi) == 3 && await HasMiddleTextAsync(multi),
+            "A clipped second paragraph must still draw complete lines above the omission mark.");
+        var smallMulti = await small.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token);
+        Check(smallMulti.Count == 2 && smallMulti[0].Height > 120 && await HasMiddleTextAsync(smallMulti[0]),
+            "Refining a page cut above the omission mark must keep the second paragraph on that page.");
+
+        var inner = await folder.CreateFileAsync("print-note-inner.md");
+        await FileIO.WriteTextAsync(inner, string.Join("<br>", Enumerable.Repeat("x", 30)));
+        await FileIO.WriteTextAsync(note, "x<br>x\n\n![[print-note-inner]]");
+        var nested = (await renderer.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token)).Single();
+        Check(await CountDotsAsync(nested) == 3 && await HasMiddleTextAsync(nested),
+            "Truncation must preserve nested text even when the embed starts below a paragraph.");
+
+        await FileIO.WriteTextAsync(note, "<table><tbody><tr><td>Head</td></tr><tr><td>" +
+            string.Join("<br>", Enumerable.Repeat("x", 30)) + "</td></tr></tbody></table>");
+        var table = (await renderer.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token)).Single();
+        Check(await HasMiddleTextAsync(table),
+            "A tall final table row must retain visible lines instead of being dropped at the preceding row boundary.");
+
+        var tallImage = await folder.CreateFileAsync("print-note-tall.svg");
+        await FileIO.WriteTextAsync(tallImage, "<svg xmlns='http://www.w3.org/2000/svg' width='96' height='320'>" +
+            "<rect width='96' height='320' fill='#008000'/></svg>");
+        await FileIO.WriteTextAsync(note, "![Tall](print-note-tall.svg)");
+        var tall = await small.RenderAsync("![[print-note-child]]", document, extensions, timeout.Token);
+        Check(tall.Count == 2 && HasPrintColor(await DecodePrintPageAsync(tall[0]), 1) &&
+            await CountDotsAsync(tall[0]) == 0 && await CountDotsAsync(tall[1]) == 3,
+            "An oversized first image must keep its visible prefix and leave the complete omission mark on the last page.");
     }
 
     private static async Task CheckSmallPaperNoteLinesAsync(Canvas canvas, StorageFolder folder, StringBuilder log)

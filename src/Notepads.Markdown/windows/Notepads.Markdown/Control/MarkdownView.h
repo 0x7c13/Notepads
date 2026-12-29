@@ -651,6 +651,7 @@ namespace winrt::Notepads::Markdown::implementation
                            std::shared_ptr<PreviewUpdate> const &update);
         void StartPreviewLayout();
         bool HasActivePreviewLayout() const;
+        bool ReflowForScaleChange();
         void StartPreviewFrame();
         void InstallPreviewFrame(std::shared_ptr<PreviewRequest> const &request);
         void InstallInitialViewport(std::shared_ptr<PreviewRequest> const &request,
@@ -899,7 +900,7 @@ namespace winrt::Notepads::Markdown::implementation
             uint32_t object{};
         };
         std::array<PrintNote, 8> PrintNotes(double originX, double originY, D2D1_RECT_F const &clip);
-        double PrintPageEnd(double top, double end);
+        double PrintPageEnd(double top, double end, bool keepBlocks = true);
         bool PageAssetsPending(::Notepads::Markdown::Native::PreviewFrame const &frame, double top, double bottom);
         std::optional<std::pair<double, double>> _printImageRange;
         bool PrintResourcesPending(double originX, double originY, D2D1_RECT_F const &clip);

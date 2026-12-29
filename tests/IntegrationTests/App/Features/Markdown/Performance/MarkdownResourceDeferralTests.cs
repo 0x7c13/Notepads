@@ -45,6 +45,7 @@ namespace NotepadsIntegrationTests
         {
             var failures = new List<string>();
             await CaseAsync("native-default-and-barrier", NativeBarrierAsync);
+            await CaseAsync("native-folded-image-admission", NativeFoldedImageAdmissionAsync);
             await CaseAsync("native-queued-release-source-guard", NativeQueueRaceAsync);
             await CaseAsync("native-canceled-edit-retires-note", NativeCanceledEditRetiresNoteAsync);
             await CaseAsync("native-derived-edit-reuse", NativeDerivedEditReuseAsync);
@@ -126,6 +127,35 @@ namespace NotepadsIntegrationTests
                 }
                 finally { view.Cancel(); root.Children.Remove(view); }
             }
+        }
+
+        private static async Task NativeFoldedImageAdmissionAsync()
+        {
+            await using var host = await FeatureTestHost.CreateAsync();
+            var root = (Panel)host.Page.Content;
+            var view = CreateView(root);
+            try
+            {
+                var provider = new CountingImages();
+                view.SetImageProvider(provider, 1);
+                await LoadedAsync(view);
+                var inner = string.Concat(Enumerable.Repeat("> > ![hidden](hidden.png)\r> >\r", 256));
+                await SetAsync(view, "> [!NOTE]- Outer\r> ![first](first.png)\r>\r> > [!TIP]- Inner\r" +
+                    inner + "\r![cover](cover.png)", MarkdownExtensions.Callouts);
+                var peer = FrameworkElementAutomationPeer.FromElement(view) ??
+                    FrameworkElementAutomationPeer.CreatePeerForElement(view);
+                bool Loaded(string name) => view.GetViewportAnchor().IsAvailable && peer.GetChildren()?.Any(item =>
+                    item.GetAutomationControlType() == AutomationControlType.Image &&
+                    item.GetName().StartsWith(name + ", ", StringComparison.Ordinal) && item.GetHelpText() == "Image loaded") == true;
+                await UntilAsync(() => Loaded("cover"), "The visible cover wins admission over a full set of collapsed images.");
+                Check(provider.Total == 1 && provider.Count("cover.png") == 1, "Collapsed bodies cause no provider IO.");
+                var outer = peer.GetChildren().Single(child => child.GetName() == "Outer");
+                ((Windows.UI.Xaml.Automation.Provider.IExpandCollapseProvider)outer.GetPattern(PatternInterface.ExpandCollapse)).Expand();
+                await UntilAsync(() => Loaded("first"), "Expanding the outer disclosure admits its image.");
+                Check(provider.Count("first.png") == 1 && provider.Count("hidden.png") == 0,
+                    "The nested collapsed body still does not issue requests.");
+            }
+            finally { view.Cancel(); root.Children.Remove(view); }
         }
 
         private static async Task NativeCanceledEditRetiresNoteAsync()

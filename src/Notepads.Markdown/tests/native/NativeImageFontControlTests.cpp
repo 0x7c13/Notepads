@@ -15,6 +15,31 @@
 #include <sstream>
 #include <string_view>
 
+namespace winrt::Notepads::Markdown::implementation
+{
+    bool ImageFontControlTestAccess::CurrentScale(Markdown::MarkdownView const &view)
+    {
+        auto control = get_self<MarkdownView>(view);
+        auto const &frame = control->_presented.frame;
+        return frame && frame->theme.physicalScale == control->EffectiveRasterScale();
+    }
+
+    bool ImageFontControlTestAccess::ChangeScaleBeforeLayout(Markdown::MarkdownView const &view)
+    {
+        auto control = get_self<MarkdownView>(view);
+        auto const scale = control->EffectiveRasterScale();
+        auto const next = scale == 1.25 ? 1.5 : 1.25;
+        auto const width = control->_viewportGeometry.width;
+        control->_imageFontControlTests->rasterScaleInputs = std::array<double, 2>{next, scale};
+        // An earlier viewport sample sees the new root scale before XamlRoot.Changed.
+        if (!control->CaptureViewportGeometry() || control->_viewportGeometry.width != width ||
+            control->_viewportGeometry.scale != next)
+            return false;
+        control->OnPreviewLayoutUpdated(nullptr, nullptr);
+        return true;
+    }
+}
+
 namespace Notepads::Markdown::Native
 {
     ReadingPublicationControlGate::ReadingPublicationControlGate()
@@ -747,6 +772,79 @@ namespace Notepads::Markdown::Native::ImageFontControlTests
                         recovered.tableGeneration > stable.tableGeneration && hooks->freezeFaultHits == 1 &&
                         !hooks->wrongFontPublished && !hooks->forbiddenPublished && !hooks->publicationError,
                     L"Recovery must retain exact font/source/encoded identities and every real publication gate.");
+
+            hooks->phase = L"edit-svg";
+            constexpr std::string_view prefix = "Text.\n\n";
+            for (uint64_t revision = 2; revision <= 3; ++revision)
+            {
+                winrt::Notepads::Markdown::MarkdownSourceEdit edit{};
+                edit.ReplacementLength = static_cast<uint32_t>(prefix.size());
+                update = view.ApplyEditsAsync(document, revision - 1, revision, {&edit, 1},
+                    {reinterpret_cast<uint8_t const *>(prefix.data()), static_cast<uint32_t>(prefix.size())});
+                co_await update;
+                update = nullptr;
+                co_await WaitUntil(dispatcher, context, deadline, 5000, [&]
+                {
+                    auto value = Access::Observe(view);
+                    return Ready(value) && value.textGeneration != recovered.textGeneration;
+                }, L"cross-revision SVG reuse");
+                auto reused = note(L"reused");
+                Require(reused.encoded == recovered.encoded && reused.rasterPixels == recovered.rasterPixels &&
+                            reused.fontGeneration == recovered.fontGeneration,
+                        L"An unrelated edit must transfer the original resident images unchanged.");
+                recovered = reused;
+                noIo();
+            }
+            hooks->phase = L"font-after-edit";
+            Require(Access::RequestRefresh(view), L"Font watch must be idle after edit.");
+            co_await WaitUntil(dispatcher, context, deadline, 6000, [&]
+            {
+                auto value = Access::Observe(view);
+                return Ready(value) && value.fontGeneration > recovered.fontGeneration;
+            }, L"re-render reused SVG with fresh fonts");
+            noIo();
+
+            auto rerendered = note(L"font-after-edit-ready");
+            Require(SameEpoch(rerendered.epoch, recovered.epoch) && rerendered.encoded != recovered.encoded &&
+                        rerendered.rasterPixels == recovered.rasterPixels,
+                    L"Only transferred SVG bytes need a new owner within this epoch.");
+            hooks->phase = L"width-after-edit";
+            // Shrinking may reuse the existing larger pixels. Force the next
+            // render with a font change once the new width has been requested.
+            view.Width(260);
+            co_await WaitUntil(dispatcher, context, deadline, 6000, [&]
+            {
+                auto value = Access::Observe(view);
+                return Ready(value) && value.svg.desired_target.available_width_dip < 300;
+            }, L"smaller SVG target");
+            Require(Access::RequestRefresh(view), L"Font watch must be idle after resize.");
+            co_await WaitUntil(dispatcher, context, deadline, 6000, [&]
+            {
+                auto value = Access::Observe(view);
+                return Ready(value) && value.fontGeneration > rerendered.fontGeneration &&
+                    value.svg.published_target.available_width_dip < 300;
+            }, L"re-render at a smaller width");
+            SameSource(Access::Observe(view), rerendered);
+            noIo();
+
+            Require(!hooks->wrongFontPublished && !hooks->forbiddenPublished && !hooks->publicationError,
+                    L"Re-render after transfer must respect the publication gates.");
+            hooks->phase = L"same-width-dpi";
+            constexpr std::string_view plain = "No images or diagrams.";
+            update = view.SetDocumentWithExtensionsAsync(document, 4,
+                {reinterpret_cast<uint8_t const *>(plain.data()), static_cast<uint32_t>(plain.size())},
+                static_cast<winrt::Notepads::Markdown::MarkdownExtensions>(NOTEPADS_MARKDOWN_CORE_EXTENSIONS_MERMAID));
+            co_await update;
+            update = nullptr;
+            auto initial = note(L"before scale change");
+            Require(initial.currentAction, L"Expected a current frame before changing scale.");
+            Require(Access::ChangeScaleBeforeLayout(view), L"Expected same-width root scale change.");
+            co_await WaitUntil(dispatcher, context, deadline, 4000, [&]
+            {
+                auto value = Access::Observe(view);
+                return value.currentAction && value.error.empty() && value.layoutGeneration > initial.layoutGeneration &&
+                    Access::CurrentScale(view);
+            }, L"fresh layout at new scale without a separate display notification");
         }
         catch (...)
         {

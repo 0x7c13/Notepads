@@ -1049,6 +1049,7 @@ pub(super) fn emit<'view, 'input, 'id>(
                         && matches!(
                             kind,
                             ClaimKind::Math(_)
+                                | ClaimKind::HeadingIdentifier
                                 | ClaimKind::TableOfContentsMarker
                                 | ClaimKind::DescriptionMarker
                         )

@@ -16,6 +16,7 @@ namespace Notepads.Presentation.Controls.Markdown
         internal bool TestPreservingPreviewViewport => PreservingPreviewViewport;
         internal Task TestSourceLinkCompletion => SourceLinkCompletion;
         internal void TestApplyPreviewTheme() => ApplyPreviewTheme();
+        internal void TestSourceKeyIntent(VirtualKey key) => ApplySourceKeyIntent(key);
         internal void TestPreviewKeyIntent(VirtualKey key) => ApplyPreviewKeyIntent(key);
         internal void TestBeginSessionViewportRestore()
         {
