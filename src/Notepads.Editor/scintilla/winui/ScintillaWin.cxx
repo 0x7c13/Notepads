@@ -7642,7 +7642,8 @@ namespace Scintilla::Internal {
 			!_mainWrapper->IsDrawingVisible() || !pdoc->Length()) return;
 		const auto rect = GetTextRectangle();
 		if (rect.Empty()) return;
-		const auto line = pdoc->SciLineFromPosition(sel.CaretForDisplay().Position());
+		const auto displayCaret = sel.CaretForDisplay();
+		const auto line = pdoc->SciLineFromPosition(displayCaret.Position());
 		const auto [first, end] = VisibleDisplayRows(rect, vs.lineHeight);
 		if (first >= end || !pcs->GetVisible(line) || pcs->DisplayLastFromDoc(line) < first || pcs->DisplayFromDoc(line) >= end) return;
 		// The start of a painted LTR preview has known geometry without
@@ -7665,9 +7666,24 @@ namespace Scintilla::Internal {
 				return;
 			}
 		}
-		const auto point = PointMainCaret();
-		_revealCaretAfterReflow = point.x >= rect.left && point.x < rect.right &&
-			point.y >= rect.top && point.y + vs.lineHeight <= rect.bottom;
+		// At a bidi boundary the overtype bar follows the glyph, not the
+		// insertion point. Reuse the old layout before the font changes.
+		const bool overtype = inOverstrike && BidirectionalR2L() && !Wrapping() &&
+			sel.Count() == 1 && sel.Empty() && !displayCaret.VirtualSpace() &&
+			!posDrag.IsValid() && !HaveMouseCapture() && !pdoc->IsLineEndPosition(displayCaret.Position());
+		std::shared_ptr<IParagraphLayout> paragraph;
+		const auto point = LocationFromPosition(displayCaret, PointEnd::start, overtype ? &paragraph : nullptr);
+		if (point.y < rect.top || point.y + vs.lineHeight > rect.bottom) return;
+		if (paragraph) {
+			const auto offset = static_cast<size_t>(displayCaret.Position() - pdoc->LineStart(line));
+			const auto glyph = paragraph->RangeRectangles(offset, offset + pdoc->LenChar(displayCaret.Position()));
+			if (!glyph.empty()) {
+				const auto left = vs.TextStart(true) - xOffset + glyph.front().left;
+				_revealCaretAfterReflow = left < rect.right && left + glyph.front().width > rect.left;
+				return;
+			}
+		}
+		_revealCaretAfterReflow = point.x >= rect.left && point.x < rect.right;
 	}
 
 	void ScintillaWinUI::CancelReplacementRestore() noexcept

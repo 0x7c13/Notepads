@@ -1207,6 +1207,7 @@ internal static partial class BidiTests
         await LoadAsync(core, native, new string('x', 150), false);
         core.TypeText(new string('א', 8));
         var split = native.CurrentPos;
+        var originalSize = core.FontSize;
         var provider = (ITextProvider2)FrameworkElementAutomationPeer.CreatePeerForElement(view)
             .GetPattern(PatternInterface.Text);
         native.Overtype = true;
@@ -1226,10 +1227,29 @@ internal static partial class BidiTests
                     Rectangles(provider.GetCaretRange(out _)).Length == 4,
                     "Leaving overtype must reveal the trailing insertion caret without moving it.");
             }
+
+            Progress("direction: zoom follows only a visible RTL overtype glyph");
+            native.Overtype = true;
+            await AfterPaintAsync(native, () => core.FontSize = originalSize * 1.25);
+            Check(native.CurrentPos == split && native.SelectionEmpty && native.PointXFromPosition(split) >= native.MarginLeft &&
+                native.PointXFromPosition(split + 1) < surfaceWidth,
+                "Zoom must keep the visible overtype glyph onscreen even when the insertion point is offscreen.");
+
+            // Pan back to the insertion point without moving the logical caret.
+            native.Overtype = false;
+            var insertionOffset = native.XOffset;
+            native.Overtype = true;
+            await AfterPaintAsync(native, () => native.XOffset = insertionOffset);
+            Check(native.PointXFromPosition(split + 1) < native.MarginLeft && Rectangles(provider.GetCaretRange(out _)).Length == 4,
+                "Only the insertion point is visible after panning away from the overtype glyph.");
+            await AfterPaintAsync(native, () => core.FontSize = originalSize);
+            Check(native.CurrentPos == split && native.SelectionEmpty && native.PointXFromPosition(split + 1) < native.MarginLeft,
+                "Zoom must not pull the viewport back to an offscreen overtype glyph.");
         }
         finally
         {
             native.Overtype = false;
+            core.FontSize = originalSize;
         }
 
         await LoadAsync(core, native, new string('x', 150) + "אבג", true);
