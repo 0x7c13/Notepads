@@ -2074,6 +2074,14 @@ try {
                     $null = Wait-ToolsState { param($state) $state.toolsSelectedResult -eq '1' -and $state.toolsResultFocus -eq 'Keyboard' } 'Arrow navigation restores keyboard focus on the next result'
                     Send-ToolsKey ([Windows.Automation.AutomationElement]::FocusedElement) 0x26
                     $null = Wait-ToolsState { param($state) $state.toolsSelectedResult -eq '0' -and $state.toolsResultFocus -eq 'Keyboard' } 'Arrow navigation returns to the first result'
+                    foreach ($controlId in @('FindAllCloseButton', 'FindAllResizeGrip')) {
+                        $control = Find-ToolsControl $controlId
+                        $control.SetFocus()
+                        Send-ToolsKey $control 0x57 $false $true # Alt+W
+                        $null = Wait-ToolsState { param($state) $state.toolsResultsVisible -eq 'False' -and $query.Current.HasKeyboardFocus } "Alt+W from $controlId restores query focus"
+                        Send-ToolsKey $query 0x0d $true
+                        $null = Wait-ToolsState { param($state) $state.toolsResultCount -eq '3' -and $state.toolsResultFocus -eq 'Pointer' } "Ctrl+Enter repeats Find All after leaving $controlId"
+                    }
                 }
                 $target = Find-ToolsControl $targetId
                 $target.SetFocus()
@@ -2156,7 +2164,8 @@ try {
             $deadline = [DateTime]::UtcNow.AddSeconds(3)
             while ($scroll.Current.VerticalScrollPercent -le 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
             Assert-True (!$tip.Current.IsOffscreen -and $scroll.Current.VerticalScrollPercent -gt 0) 'The tooltip stays open and scrolls through its native UIA provider'
-            $bounds = $query.Current.BoundingRectangle
+            # The tooltip popup can cover the query. Move off the summary within the same header.
+            $bounds = (Find-ToolsControl 'FindAllCloseButton').Current.BoundingRectangle
             [EditorAutomationInput]::Move([uint32] $session.ProcessId, [int] ($bounds.Left + $bounds.Width / 2), [int] ($bounds.Top + $bounds.Height / 2))
             $query.SetFocus()
             Send-ToolsKey $query 0x1b

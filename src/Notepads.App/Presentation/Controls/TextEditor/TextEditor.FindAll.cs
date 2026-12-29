@@ -6,6 +6,7 @@
 using System;
 using System.Globalization;
 using System.Threading;
+using CommunityToolkit.WinUI;
 using Notepads.Presentation.Controls.FindAndReplace;
 using Windows.UI.Core;
 using Windows.UI.Xaml;
@@ -164,6 +165,12 @@ public sealed partial class TextEditor
         // That notification must not cancel a search using those same options.
         if (_findAllContext != null && context.SearchText == _findAllContext.SearchText && context.MatchCase == _findAllContext.MatchCase &&
             context.MatchWholeWord == _findAllContext.MatchWholeWord && context.UseRegex == _findAllContext.UseRegex) return;
+        // Alt+C/W/E can collapse the entire results panel, including its
+        // close button and resize grip. Restore focus before it disappears.
+        if (CanExecuteSourceCommand && FindAndReplacePlaceholder?.IsOpen == true &&
+            FocusManager.GetFocusedElement() is DependencyObject focused &&
+            focused.FindAscendant<Grid>(panel => ReferenceEquals(panel, FindAllPanel)) != null)
+            FindAndReplaceControl.Focus(string.Empty, FindAndReplaceMode.FindOnly);
         CancelSearch();
         ClearFindAllResults();
     }

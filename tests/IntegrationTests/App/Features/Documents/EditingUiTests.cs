@@ -16,6 +16,8 @@ using NotepadsIntegrationTests;
 using Windows.System;
 using Windows.UI.Core;
 using Windows.UI.Xaml;
+using Windows.UI.Xaml.Automation.Peers;
+using Windows.UI.Xaml.Automation.Provider;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
@@ -1746,6 +1748,34 @@ internal static class EditingUiTests
             host.Page.TestRestoreEditorFocus();
             Check(ReferenceEquals(FocusManager.GetFocusedElement(), editor.TestFindAllList.ContainerFromIndex(0)) &&
                 editor.TestFindAllList.SelectedIndex == 0, "Delayed focus restoration must preserve the active result row.");
+            options.Flyout.ShowAt(options);
+            try
+            {
+                await UntilAsync(() => find.TestWholeWord.IsLoaded, "Open search options from the selected result.");
+                Check(find.TestWholeWord.Focus(FocusState.Keyboard), "Focus the whole-word toggle.");
+                var peer = FrameworkElementAutomationPeer.CreatePeerForElement(find.TestWholeWord)
+                    ?? new ToggleMenuFlyoutItemAutomationPeer(find.TestWholeWord);
+                ((IToggleProvider)peer.GetPattern(PatternInterface.Toggle)).Toggle();
+                await UntilAsync(() => !editor.TestFindAllVisible, "Changing whole-word mode clears the previous results.");
+            }
+            finally { options.Flyout.Hide(); }
+            await UntilAsync(() => !find.TestWholeWord.IsLoaded && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "Removing the focused result via a menu toggle restores the Ctrl+Enter scope.");
+            find.TestClosureInvokeFindAllAccelerator();
+            await UntilAsync(() => editor.TestFindAllList.Items.Count == 3 &&
+                editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem row && row.FocusState == FocusState.Pointer,
+                "Repeating Find All includes the embedded cat in scatter.");
+
+            // Alt+W also invokes the toggle while its menu is closed.
+            find.TestWholeWord.IsChecked = true;
+            find.TestOptionsChanged();
+            Check(!editor.TestFindAllVisible && ReferenceEquals(FocusManager.GetFocusedElement(), find.TestFindInput),
+                "Toggling whole-word mode without the flyout keeps focus in Find when the results disappear.");
+            find.TestClosureInvokeFindAllAccelerator();
+            await UntilAsync(() => editor.TestFindAllList.Items.Count == 2 &&
+                editor.TestFindAllList.ContainerFromIndex(0) is ListViewItem first && first.FocusState == FocusState.Pointer,
+                "Find All still focuses the first result after an option change.");
+
             findPanel.AnimationDuration = TimeSpan.FromMinutes(1);
             editor.ShowGoToControl();
             Check(!findPanel.IsOpen && findPanel.Visibility == Visibility.Visible && !editor.TestFindAllVisible &&

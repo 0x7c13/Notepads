@@ -391,7 +391,17 @@ public sealed partial class FindAndReplaceControl : UserControl
         }
         var context = AcceptSearchContext();
         ReconcileOptionProjection(restoreChecked: false);
+        // A changed query removes the result row that the flyout would restore
+        // focus to. Keep Ctrl+Enter scoped to the panel, including after navigation.
+        if (IsOptionsMenuOpen) OptionButton.Flyout.Closed += RestoreSearchFocus;
         SearchQueryChanged?.Invoke(this, context);
+    }
+
+    private void RestoreSearchFocus(object sender, object e)
+    {
+        OptionButton.Flyout.Closed -= RestoreSearchFocus;
+        if (IsLoaded && CanExecuteOwnerCommand() && FocusManager.GetFocusedElement() is not TextBox)
+            FindBar.Focus(FocusState.Programmatic);
     }
 
     private void FindAndReplaceRootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
