@@ -2364,6 +2364,50 @@ internal static partial class SaveCloseRaceTests
         log.AppendLine("PASS: opening another file during an empty tab's active Save As retains both the newly saved original tab and incoming document.");
     }
 
+    private static async Task CloseDraftPickerOwnershipAsync(StringBuilder log)
+    {
+        await using var host = await FeatureTestHost.CreateAsync(isPrimaryInstance: false);
+        var first = host.Core.GetSelectedTab();
+        await UntilAsync(() => first.HasBeenPresented, "The initial draft must be visible.");
+        first.ReadyEditor.TypeText("ALPHA");
+        var second = await FeatureUI.NewTabAsync(host.Page);
+        second.ReadyEditor.TypeText("BRAVO");
+        var target = await host.Folder.CreateFileAsync("alpha.txt");
+        var firstPick = new TaskCompletionSource<StorageFile>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPick = new TaskCompletionSource<StorageFile>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TestFileSavePicker.PendingResult = firstPick.Task;
+        try
+        {
+            var closing = host.Page.TestCloseWindowAsync();
+            var saveAll = ChooseDialogAsync(closing, "PrimaryButton");
+            await UntilAsync(() => TestFileSavePicker.LastCreated != null || saveAll.IsCompleted,
+                "Save All & Exit must ask for the first destination.");
+            var picker = TestFileSavePicker.LastCreated;
+            var firstSelected = host.Core.GetSelectedTab() == first && !host.Page.IsEnabled;
+            TestFileSavePicker.PendingResult = secondPick.Task;
+            firstPick.SetResult(target);
+            await UntilAsync(() => TestFileSavePicker.LastCreated != picker || saveAll.IsCompleted,
+                "Save All & Exit must ask for the second destination.");
+            var secondSelected = host.Core.GetSelectedTab() == second && !host.Page.IsEnabled;
+            secondPick.SetResult(null);
+            await saveAll;
+
+            Check(picker != null && TestFileSavePicker.LastCreated != picker && firstSelected && secondSelected,
+                "Each exit picker must show its own draft while input remains disabled.");
+            Check(!await closing && host.Page.IsEnabled && host.Core.GetSelectedTab() == second &&
+                !first.IsModified && second.IsModified && second.ReadyEditor.GetText() == "BRAVO",
+                "Canceling the second picker must keep the unsaved second draft active and editable.");
+            await BytesAsync(target, "ALPHA"u8.ToArray(), "The first picker saves only the first draft");
+        }
+        finally
+        {
+            firstPick.TrySetResult(null);
+            secondPick.TrySetResult(null);
+            TestFileSavePicker.Reset();
+        }
+        log.AppendLine("PASS: Save All & Exit shows each draft at its own picker and preserves the canceled draft.");
+    }
+
     private static async Task RevertConfirmationDuringCloseAsync(StringBuilder log)
     {
         await using var host = await FeatureTestHost.CreateAsync();

@@ -184,7 +184,8 @@ public sealed partial class NotepadsMainPage
     private async Task<StorageFile> OpenFileUsingFileSavePickerAsync(ITextEditor textEditor)
     {
         if (textEditor == null || NotepadsCore.GetTab(textEditor) == null) return null;
-        if (!_isAppClosing) NotepadsCore.SwitchTo(textEditor);
+        // Save All & Exit must show the draft being named even while input is disabled.
+        NotepadsCore.SwitchTo(textEditor);
         StorageFile file = await FilePickerFactory.GetFileSavePicker(textEditor).PickSaveFileAsync();
         if (!_viewClosed && !_isAppClosing && NotepadsCore.GetTab(textEditor) != null)
             NotepadsCore.FocusOnTextEditor(textEditor);

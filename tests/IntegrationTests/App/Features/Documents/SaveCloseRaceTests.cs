@@ -76,6 +76,7 @@ internal static partial class SaveCloseRaceTests
         }
         if (batch == Batch.Close)
         {
+            await RunCaseAsync("Save All & Exit / draft picker ownership", () => CloseDraftPickerOwnershipAsync(log));
             await RunCaseAsync("Replacement navigation", () => ReplacementNavigationAsync(log));
             await RunCaseAsync("Pending replacement / Save and Undo", () => PendingReplacementAsync(log));
             await RunCaseAsync("Revert confirmation / window close", () => RevertConfirmationDuringCloseAsync(log));
