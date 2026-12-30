@@ -196,6 +196,16 @@ try {
     Check ((Decode $reopened.markdownSource64) -ceq ($original + $typed + $pasted)) 'Alt+P close/reopen must preserve the edited source.'
     $report.Cases.Add('Physical AltP closes and reopens without losing native edits')
 
+    $previewButton = Find-Control 'PreviewIndicatorButton'
+    $previewButton.SetFocus()
+    $null = Wait-State { param($state) $previewButton.Current.HasKeyboardFocus } 'Status Preview did not receive keyboard focus.'
+    Send-Key $previewButton 0x50 $false $true
+    $null = Wait-State { param($state) $state.markdownPanelOpen -eq 'False' } 'Alt+P on the focused status button did not close preview.'
+    Click-Control $previewButton
+    $null = Wait-State { param($state) (Current $state) -and $state.markdownImageLoaded -eq 'True' -and
+        $state.markdownSourceFocused -eq 'True' } 'Clicking status Preview did not reopen the preview with source focus.'
+    $report.Cases.Add('Focused status Preview accepts Alt+P and pointer activation preserves source focus')
+
     # Return to the beginning with a real navigation key, then use the rendered
     # text provider only to measure the mouse targets. It does not select text.
     Send-Key $source 0x24 $true # Ctrl+Home

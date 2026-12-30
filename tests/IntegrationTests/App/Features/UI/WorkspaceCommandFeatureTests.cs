@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Notepads.Controls;
 using Notepads.Features.Documents.Contracts;
+using Notepads.Features.Documents.Text;
 using Notepads.Features.Sessions.Contracts;
 using Notepads.Features.Sessions.Contracts.Legacy;
 using Notepads.Features.Sessions.Contracts.Recovery;
@@ -95,17 +96,27 @@ internal static class WorkspaceCommandFeatureTests
             !Enabled("MenuFindButton") && !Enabled("MenuReplaceButton"), "Disabled editors reject editing/search commands.");
         nativeCore.IsEnabled = true;
         menu.TestFeatureRefresh();
-        Check(menu.PreviewToggle.Visibility == Visibility.Collapsed, "Plain-text documents keep the Markdown preview command hidden.");
+        var previewButton = Named<Button>(page, "PreviewIndicatorButton");
+        Check(menu.PreviewToggle.Visibility == Visibility.Collapsed && previewButton.Visibility == Visibility.Collapsed,
+            "Plain-text documents hide both Markdown preview commands.");
         editor.ShowHideContentPreview();
         Check(!editor.TestMarkdownPanelOpen && editor.Mode == TextEditorMode.Editing,
             "Unsupported plain-text documents preserve the guarded edit surface.");
         editor.SetLanguageOverride("markdown");
         menu.TestFeatureRefresh();
         Check(menu.PreviewToggle.Visibility == Visibility.Visible, "Markdown documents expose the real preview command.");
+        await UntilAsync(() => previewButton.Visibility == Visibility.Visible && previewButton.ActualWidth > 0 &&
+            !string.IsNullOrWhiteSpace(AutomationProperties.GetName(previewButton)),
+            "Selecting Markdown exposes a labeled preview button in the status bar.");
+        Check(Grid.GetColumn(previewButton) < Grid.GetColumn(Named<Button>(page, "ModificationIndicatorButton")) &&
+            AutomationProperties.GetAcceleratorKey(previewButton) == "Alt+P",
+            "Preview precedes Modified and announces the existing shortcut.");
         nativeCore.IsEnabled = false;
+        await UntilAsync(() => !previewButton.IsEnabled, "Source input gates disable the preview button.");
         editor.ShowHideContentPreview();
         Check(!editor.TestMarkdownPanelOpen, "Disabled Markdown editors reject opening the preview surface.");
         nativeCore.IsEnabled = true;
+        await UntilAsync(() => previewButton.IsEnabled, "Releasing the input gate enables Preview.");
         Invoke(menu.PreviewToggle);
         var markdown = await MarkdownFeatureTests.CurrentAsync(editor);
         Check(editor.TestMarkdownPanelOpen && markdown != null, "The actual Markdown context command opens a current native preview.");
@@ -113,9 +124,17 @@ internal static class WorkspaceCommandFeatureTests
         await markdown.DisposalCompletion.WaitAsync(TimeSpan.FromSeconds(20));
         Check(editor.Mode == TextEditorMode.Editing && editor.GetText() == "first Ω\rsecond 😀",
             "Closing the actual Markdown preview preserves document text and edit mode.");
+        Invoke(previewButton);
+        await UntilAsync(() => editor.TestMarkdownPanelOpen, "Status Preview opens the Markdown panel.");
+        Invoke(previewButton);
+        await UntilAsync(() => !editor.TestMarkdownPanelOpen, "Status Preview closes the same panel.");
+        editor.SetLanguageOverride(null);
+        Check(previewButton.Visibility == Visibility.Collapsed, "Returning to automatic plain text hides Preview.");
+        editor.SetLanguageOverride("markdown");
         log.AppendLine("PASS: WorkspaceCommands.NativeContext — real new-tab, selection, undo/redo, wrap and disabled/Markdown guards.");
 
         core.SwitchTo(second);
+        Check(previewButton.Visibility == Visibility.Collapsed, "Switching to a plain-text tab hides Preview.");
         var context = (TabContextFlyout)page.TestContainer(second).ContextFlyout;
         context.TestFeatureRefresh();
         Check(!context.TestFeatureCommand("CopyFullPath").IsEnabled &&
@@ -189,7 +208,7 @@ internal static class WorkspaceCommandFeatureTests
                 string.IsNullOrEmpty(page.TestStatusPosition) &&
                 Named<TextBlock>(page, "FontZoomIndicator").Visibility == Visibility.Collapsed,
                 "Pending status keeps recovery metadata without loading text or ready-editor zoom.");
-            foreach (var name in new[] { "PathIndicatorButton", "ModificationIndicatorButton", "LineColumnIndicatorButton",
+            foreach (var name in new[] { "PathIndicatorButton", "PreviewIndicatorButton", "ModificationIndicatorButton", "LineColumnIndicatorButton",
                 "FontZoomIndicatorButton", "LineEndingIndicatorButton", "EncodingIndicatorButton", "LanguageIndicatorButton", "IndentationIndicatorButton" })
                 Check(!Named<Button>(page, name).IsEnabled,
                     "Pending status disables keyboard and UIA actions as well as pointer input: " + name);
@@ -224,6 +243,64 @@ internal static class WorkspaceCommandFeatureTests
             "Returning to a ready tab restores search and status interaction.");
         log.AppendLine("PASS: WorkspaceCommands.Pending — real pending row has accurate menu, status and context guards.");
         log.AppendLine("PASS: WorkspaceCommands.Pending — themed accessible skeleton, RTL alignment, failure and animation cleanup.");
+
+        Check(previewButton.Visibility == Visibility.Visible, "Returning to the Markdown tab restores Preview.");
+        editor.SetLanguageOverride(null);
+        var fileEditor = await NotepadsWorkspaceTests.DocumentFeatureAssertions.OpenAsync(host, "preview.md", "# Preview"u8.ToArray());
+        Check(fileEditor.LanguageOverride == null && previewButton.Visibility == Visibility.Visible,
+            "Opening a Markdown file exposes Preview without a manual override.");
+        fileEditor.SetLanguageOverride("plaintext");
+        Check(previewButton.Visibility == Visibility.Visible, "A Markdown file still supports Preview with a different syntax language.");
+        fileEditor.TypeText(" edit");
+        await fileEditor.ToggleDiffPreviewAsync();
+        await UntilAsync(() => fileEditor.Mode == TextEditorMode.DiffPreview && !previewButton.IsEnabled,
+            "Diff disables status Preview while the source is unavailable.");
+        page.ShowHideStatusBar(false);
+        page.ShowHideStatusBar(true);
+        previewButton = Named<Button>(page, "PreviewIndicatorButton");
+        Check(!previewButton.IsEnabled, "Recreating the status bar in Diff keeps Preview disabled.");
+        await fileEditor.ToggleDiffPreviewAsync();
+        await UntilAsync(() => fileEditor.Mode == TextEditorMode.Editing && previewButton.IsEnabled,
+            "Closing Diff restores the status preview command.");
+
+        var root = Named<Grid>(page, "RootGrid");
+        var indent = Named<Button>(page, "IndentationIndicatorButton");
+        var icon = Named<FontIcon>(page, "PreviewIndicatorIcon");
+        var position = Named<TextBlock>(page, "LineColumnIndicator");
+        fileEditor.SetLanguageOverride(null);
+        fileEditor.TryChangeLineEnding(LineEnding.Cr);
+        fileEditor.TestNativeCore.SetTextSelectionPosition(0, 10);
+        await UntilAsync(() => indent.ActualWidth > 0, "Indentation has a measured width before narrowing.");
+        var indentWidth = indent.ActualWidth;
+        root.Width = 500;
+        await UntilAsync(() => Math.Abs(root.ActualWidth - 500) <= 1 && icon.Visibility == Visibility.Visible &&
+            Math.Abs(previewButton.ActualWidth - icon.Width) <= 1 && indent.ActualWidth >= indentWidth - 1 &&
+            indent.TransformToVisual(root).TransformPoint(default).X + indent.ActualWidth <= root.ActualWidth + 1,
+            "Narrow Markdown status keeps Preview and indentation in view with a selection.");
+        var encoding = Named<TextBlock>(page, "EncodingIndicator");
+        var encodingButton = Named<Button>(page, "EncodingIndicatorButton");
+        foreach (var codePage in new[] { 1250, 54936 })
+        {
+            Check(fileEditor.TryChangeEncoding(Encoding.GetEncoding(codePage)), "The document accepts the selected code page.");
+            var fullName = EncodingCatalog.GetEncodingName(fileEditor.GetEncoding());
+            root.UpdateLayout();
+            await UntilAsync(() => encoding.Text == "CP" + codePage && position.ActualWidth >= 64 && icon.Visibility == Visibility.Visible &&
+                AutomationProperties.GetName(encodingButton) == fullName && Equals(ToolTipService.GetToolTip(encodingButton), fullName) &&
+                indent.ActualWidth >= indentWidth - 1 &&
+                indent.TransformToVisual(root).TransformPoint(default).X + indent.ActualWidth <= root.ActualWidth + 1,
+                "Narrow status abbreviates long encodings without losing their full names, position or indentation.");
+        }
+        root.Width = 960;
+        await UntilAsync(() => icon.Visibility == Visibility.Collapsed && previewButton.ActualWidth > icon.Width &&
+            !position.IsTextTrimmed && encoding.Text == EncodingCatalog.GetEncodingName(fileEditor.GetEncoding()) &&
+            ToolTipService.GetToolTip(encodingButton) == null, "Widening restores the preview caption, encoding and selection text.");
+        root.Width = 500;
+        await UntilAsync(() => encoding.Text == "CP54936", "Narrowing restores the short code page.");
+        fileEditor.TryChangeEncoding(new UTF8Encoding(true));
+        await UntilAsync(() => encoding.Text == "UTF-8-BOM" && ToolTipService.GetToolTip(encodingButton) == null &&
+            AutomationProperties.GetName(encodingButton) == encoding.Text, "Switching back to UTF retains BOM information and clears the short label.");
+        root.ClearValue(FrameworkElement.WidthProperty);
+        log.AppendLine("PASS: WorkspaceCommands.StatusPreview — Markdown files, language overrides, tab changes and toggling.");
 
         bool Enabled(string name) => ((Control)page.TestFeatureControl(name)).IsEnabled;
     }

@@ -187,6 +187,7 @@
   <data name="TextEditor_LineColumnIndicator_ShortText" xml:space="preserve"><value>第 {0} 行，第 {1} 欄</value><comment>TextEditor: LineColumnIndicator display text when no character is selected. {0} stands for line number, {1} stands for column index. You can change the order but DO NOT REMOVE them from the string.</comment></data>
   <data name="TextEditor_ModificationIndicator_MenuFlyoutItem_PreviewTextChanges.Text" xml:space="preserve"><value>預覽文字變更</value><comment>TextEditor: ModificationIndicator "PreviewTextChanges" MenuFlyoutItem display text. DiffViewer will be shown upon selection.</comment></data>
   <data name="TextEditor_ModificationIndicator_MenuFlyoutItem_RevertAllChanges.Text" xml:space="preserve"><value>還原所有變更</value><comment>TextEditor: ModificationIndicator "RevertAllChanges" MenuFlyoutItem display text. All changes including text, encoding and line ending will be reverted to original state upon selection.</comment></data>
+  <data name="TextEditor_PreviewIndicator.Text" xml:space="preserve"><value>預覽</value></data>
   <data name="TextEditor_ModificationIndicator_Text" xml:space="preserve"><value>已變更</value><comment>TextEditor: ModificationIndicator display text.</comment></data>
   <data name="Clipboard_NotificationMsg_Copied" xml:space="preserve"><value>已複製</value><comment>Notification displayed after copying text to the clipboard.</comment></data>
   <data name="TextEditor_NotificationMsg_FileSaved" xml:space="preserve"><value>已儲存</value><comment>TextEditor: Notification message when file has been saved successfully.</comment></data>

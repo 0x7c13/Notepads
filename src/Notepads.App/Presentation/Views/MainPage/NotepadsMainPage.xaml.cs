@@ -294,6 +294,7 @@ public sealed partial class NotepadsMainPage : Page
     private async Task DisposeWindowCoreAsync()
     {
         _viewClosed = true;
+        SetPreviewButtonEditor(null);
         _isAppClosing = true;
         NotificationCenter.Instance.ClearNotificationDelegate(this);
         try { StatusNotification?.Retire(); }

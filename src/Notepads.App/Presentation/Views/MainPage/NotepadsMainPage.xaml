@@ -58,7 +58,7 @@
         <KeyboardAccelerator Key="D" Modifiers="Menu" Invoked="DiffPreviewAccelerator_OnInvoked"/>
     </Page.KeyboardAccelerators>
 
-    <Grid x:Name="RootGrid" Background="Transparent">
+    <Grid x:Name="RootGrid" SizeChanged="StatusBar_SizeChanged" Background="Transparent">
         <Grid.BackgroundTransition>
             <BrushTransition />
         </Grid.BackgroundTransition>
@@ -389,8 +389,9 @@
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <Grid Column="0">
+            <Grid Column="0" SizeChanged="StatusBar_SizeChanged">
                 <Button x:Name="FileModificationStateIndicator"
                       Padding="8,5,6,5"
                       Style="{StaticResource StatusBarButtonStyle}"
@@ -478,7 +479,23 @@
                     </MenuFlyout>
                 </Button.ContextFlyout>
             </Button>
-            <Button Grid.Column="2" x:Name="ModificationIndicatorButton"
+            <Button Grid.Column="2" x:Name="PreviewIndicatorButton"
+                    Style="{StaticResource StatusBarButtonStyle}"
+                    Visibility="Collapsed" AllowFocusOnInteraction="False" PreviewKeyDown="PreviewIndicator_PreviewKeyDown"
+                    AutomationProperties.Name="{Binding Text, ElementName=PreviewIndicator}"
+                    AutomationProperties.AcceleratorKey="Alt+P"
+                    SizeChanged="StatusBar_SizeChanged"
+                    ui:FrameworkElementExtensions.Cursor="Hand"
+                    Click="StatusBarComponent_OnClick">
+                <Grid>
+                    <TextBlock x:Name="PreviewIndicator" x:Uid="TextEditor_PreviewIndicator"
+                               Style="{StaticResource StatusBarTextBlockStyle}"
+                               AutomationProperties.AccessibilityView="Raw"/>
+                    <FontIcon x:Name="PreviewIndicatorIcon" Glyph="&#xE89F;" FontFamily="Segoe MDL2 Assets"
+                              Width="26" FontSize="13" Visibility="Collapsed" AutomationProperties.AccessibilityView="Raw"/>
+                </Grid>
+            </Button>
+            <Button Grid.Column="3" x:Name="ModificationIndicatorButton" SizeChanged="StatusBar_SizeChanged"
                     Style="{StaticResource StatusBarButtonStyle}"
                     AutomationProperties.Name="{Binding Text, ElementName=ModificationIndicator}"
                     Visibility="{Binding Visibility, ElementName=ModificationIndicator}"
@@ -516,7 +533,7 @@
                     </MenuFlyout>
                 </Button.ContextFlyout>
             </Button>
-            <Button Grid.Column="3" x:Name="LineColumnIndicatorButton"
+            <Button Grid.Column="4" x:Name="LineColumnIndicatorButton"
                     Style="{StaticResource StatusBarButtonStyle}"
                     AutomationProperties.Name="{Binding Text, ElementName=LineColumnIndicator}"
                     Visibility="{Binding Visibility, ElementName=LineColumnIndicator}"
@@ -524,9 +541,13 @@
                     Click="StatusBarComponent_OnClick">
 
                 <TextBlock x:Name="LineColumnIndicator" Style="{StaticResource StatusBarTextBlockStyle}"
+                           TextTrimming="CharacterEllipsis" IsTextTrimmedChanged="PositionTrimmingChanged"
                            AutomationProperties.AccessibilityView="Raw"/>
             </Button>
-            <Button Grid.Column="4" x:Name="FontZoomIndicatorButton"
+            <!-- Track the combined width of the trailing Auto columns, including translated labels. -->
+            <Border x:Name="StatusBarTrailingWidth" Grid.Column="5" Grid.ColumnSpan="6"
+                    IsHitTestVisible="False" SizeChanged="StatusBar_SizeChanged"/>
+            <Button Grid.Column="5" x:Name="FontZoomIndicatorButton"
                     Style="{StaticResource StatusBarButtonStyle}"
                     AutomationProperties.Name="{Binding Text, ElementName=FontZoomIndicator}"
                     Visibility="{Binding Visibility, ElementName=FontZoomIndicator}"
@@ -626,7 +647,7 @@
                     </Flyout>
                 </Button.ContextFlyout>
             </Button>
-            <Button Grid.Column="5" x:Name="LineEndingIndicatorButton"
+            <Button Grid.Column="6" x:Name="LineEndingIndicatorButton"
                     Style="{StaticResource StatusBarButtonStyle}"
                     AutomationProperties.Name="{Binding Text, ElementName=LineEndingIndicator}"
                     Visibility="{Binding Visibility, ElementName=LineEndingIndicator}"
@@ -648,9 +669,8 @@
                     </MenuFlyout>
                 </Button.ContextFlyout>
             </Button>
-            <Button Grid.Column="6" x:Name="EncodingIndicatorButton"
+            <Button Grid.Column="7" x:Name="EncodingIndicatorButton"
                     Style="{StaticResource StatusBarButtonStyle}"
-                    AutomationProperties.Name="{Binding Text, ElementName=EncodingIndicator}"
                     Visibility="{Binding Visibility, ElementName=EncodingIndicator}"
                     ui:FrameworkElementExtensions.Cursor="Hand"
                     Click="StatusBarComponent_OnClick">
@@ -668,7 +688,7 @@
                     </MenuFlyout>
                 </Button.ContextFlyout>
             </Button>
-            <Button Grid.Column="7" x:Name="LanguageIndicatorButton"
+            <Button Grid.Column="8" x:Name="LanguageIndicatorButton"
                     Style="{StaticResource StatusBarButtonStyle}"
                     AutomationProperties.Name="{Binding (AutomationProperties.Name), ElementName=LanguageIndicator}"
                     Visibility="{Binding Visibility, ElementName=LanguageIndicator}"
@@ -687,7 +707,7 @@
                     </MenuFlyout>
                 </FlyoutBase.AttachedFlyout>
             </Button>
-            <Button Grid.Column="8" x:Name="IndentationIndicatorButton"
+            <Button Grid.Column="9" x:Name="IndentationIndicatorButton"
                     Style="{StaticResource StatusBarButtonStyle}"
                     AutomationProperties.Name="{Binding (AutomationProperties.Name), ElementName=IndentationIndicator}"
                     Visibility="{Binding Visibility, ElementName=IndentationIndicator}"
@@ -701,7 +721,7 @@
                                 Closed="IndentationSelectionFlyout_OnClosed"/>
                 </FlyoutBase.AttachedFlyout>
             </Button>
-            <Grid Column="9"
+            <Grid Column="10"
                   ui:FrameworkElementExtensions.Cursor="Hand">
 
                 <Button x:Name="ShadowWindowIndicator"

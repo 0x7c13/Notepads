@@ -39,6 +39,8 @@ public sealed partial class NotepadsMainPage
     {
         if (StatusBar == null) return;
         UpdateIndentationIndicator(editor);
+        SetPreviewButtonEditor(FileTypeUtility.IsPreviewSupported(editor.FileType, editor.DocumentLanguage.Id)
+            ? editor as TextEditor : null);
         var label = GetLanguageLabel(editor.DocumentLanguage);
         LanguageIndicator.Text = label;
         var description = _resourceLoader.GetString("TextEditor_Language_Select") + ": " + label;

@@ -18,6 +18,7 @@ using Notepads.Infrastructure.Storage;
 using Notepads.Presentation.Controls.Dialog;
 using Notepads.Presentation.Controls.TextEditor;
 using Notepads.Presentation.Helpers;
+using Notepads.Presentation.Input;
 using Notepads.Presentation.Workspace;
 using Windows.System;
 using Windows.UI.ViewManagement;
@@ -39,6 +40,93 @@ public sealed partial class NotepadsMainPage
             FontZoomIndicatorButton.IsEnabled = LineEndingIndicatorButton.IsEnabled =
             EncodingIndicatorButton.IsEnabled = LanguageIndicatorButton.IsEnabled = IndentationIndicatorButton.IsEnabled =
             ShadowWindowIndicator.IsEnabled = enabled;
+    }
+
+    private TextEditor _previewButtonEditor;
+    private string _compactEncodingName;
+    private double _fullEncodingWidth;
+
+    private void SetPreviewButtonEditor(TextEditor editor)
+    {
+        if (_viewClosed) editor = null;
+        if (_previewButtonEditor != editor)
+        {
+            if (_previewButtonEditor != null) _previewButtonEditor.InputReadinessChanged -= PreviewInputReadinessChanged;
+            _previewButtonEditor = editor;
+            if (editor != null) editor.InputReadinessChanged += PreviewInputReadinessChanged;
+        }
+        if (StatusBar == null) return;
+        PreviewIndicatorButton.Visibility = editor != null ? Visibility.Visible : Visibility.Collapsed;
+        UpdatePreviewButtonEnabled();
+        if (editor != null && ToolTipService.GetToolTip(PreviewIndicatorButton) == null)
+            ToolTipService.SetToolTip(PreviewIndicatorButton, PreviewIndicator.Text + " (Alt+P)");
+        UpdateStatusBarLayout();
+    }
+
+    private void StatusBar_SizeChanged(object sender, SizeChangedEventArgs args) => UpdateStatusBarLayout();
+
+    private void UpdateStatusBarLayout()
+    {
+        if (StatusBar == null) return;
+        if (_previewButtonEditor == null && _compactEncodingName == null)
+        {
+            LineColumnIndicator.MaxWidth = double.PositiveInfinity;
+            return;
+        }
+
+        // The Auto columns can make StatusBar wider than its slot. Use the page's width, even while clipped.
+        var available = RootGrid.ActualWidth - StatusBar.ColumnDefinitions[0].ActualWidth - StatusBarTrailingWidth.ActualWidth;
+        if (ModificationIndicator.Visibility == Visibility.Visible) available -= ModificationIndicatorButton.ActualWidth;
+        // Use the full label for both thresholds so widening restores the encoding, then the Preview caption.
+        var fullAvailable = available;
+        if (_compactEncodingName != null)
+        {
+            fullAvailable += EncodingIndicatorButton.ActualWidth - _fullEncodingWidth;
+            const double minimumPositionWidth = 72;
+            var shorten = fullAvailable < minimumPositionWidth + (_previewButtonEditor == null ? 0 : PreviewIndicatorIcon.Width);
+            var fullName = AutomationProperties.GetName(EncodingIndicatorButton);
+            var label = shorten ? _compactEncodingName : fullName;
+            if (EncodingIndicator.Text != label)
+            {
+                EncodingIndicator.Text = label;
+                ToolTipService.SetToolTip(EncodingIndicatorButton, shorten ? fullName : null);
+            }
+        }
+
+        if (_previewButtonEditor != null)
+        {
+            // Reserve room for the position and a localized preview caption before switching to the icon.
+            var compact = fullAvailable < 200;
+            PreviewIndicator.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            PreviewIndicatorIcon.Visibility = compact ? Visibility.Visible : Visibility.Collapsed;
+            available -= compact ? PreviewIndicatorIcon.Width : PreviewIndicatorButton.ActualWidth;
+        }
+        LineColumnIndicator.MaxWidth = Math.Max(0, Math.Floor(available));
+    }
+
+    private void PositionTrimmingChanged(TextBlock sender, IsTextTrimmedChangedEventArgs args)
+    {
+        ToolTipService.SetToolTip(sender, sender.IsTextTrimmed ? sender.Text : null);
+    }
+
+    private void PreviewInputReadinessChanged(object sender, EventArgs e)
+    {
+        if (ReferenceEquals(sender, _previewButtonEditor) && StatusBar != null)
+            UpdatePreviewButtonEnabled();
+    }
+
+    private void UpdatePreviewButtonEnabled()
+    {
+        var enabled = _previewButtonEditor?.CanExecuteSourceCommand == true;
+        PreviewIndicatorButton.IsEnabled = enabled;
+        PreviewIndicatorButton.Opacity = enabled ? 1 : 0.5;
+    }
+
+    private void PreviewIndicator_PreviewKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        if (args.Key != VirtualKey.P || KeyboardCommandHandler.GetCurrentModifiers() != VirtualKeyModifiers.Menu) return;
+        args.Handled = true;
+        if (!args.KeyStatus.WasKeyDown) NotepadsCore.GetSelectedReadyEditor()?.ShowHideContentPreview();
     }
 
     private void InitializeStatusBar()
@@ -78,6 +166,8 @@ public sealed partial class NotepadsMainPage
         SetStatusBarInteractive(false);
         PathIndicator.Text = tab?.EditingFilePath ?? tab?.Title ?? string.Empty;
         ToolTipService.SetToolTip(PathIndicator, PathIndicator.Text);
+        _compactEncodingName = null;
+        SetPreviewButtonEditor(null);
         FileModificationStateIndicator.Visibility = Visibility.Collapsed;
         ModificationIndicator.Text = tab?.IsModified == true ? _resourceLoader.GetString("TextEditor_ModificationIndicator_Text") : string.Empty;
         ModificationIndicator.Visibility = tab?.IsModified == true ? Visibility.Visible : Visibility.Collapsed;
@@ -104,6 +194,8 @@ public sealed partial class NotepadsMainPage
         {
             if (StatusBar != null)
             {
+                _compactEncodingName = null;
+                SetPreviewButtonEditor(null);
                 // If VS cannot find UnloadObject, ignore it. Reference: https://github.com/MicrosoftDocs/windows-uwp/issues/734
                 UnloadObject(StatusBar);
             }
@@ -166,7 +258,23 @@ public sealed partial class NotepadsMainPage
     private void UpdateEncodingIndicator(Encoding encoding)
     {
         if (StatusBar == null) return;
-        EncodingIndicator.Text = EncodingCatalog.GetEncodingName(encoding);
+        var name = EncodingCatalog.GetEncodingName(encoding);
+        AutomationProperties.SetName(EncodingIndicatorButton, name);
+        ToolTipService.SetToolTip(EncodingIndicatorButton, null);
+        EncodingIndicator.Text = name;
+        // A code page alone cannot distinguish UTF variants with and without a BOM.
+        _compactEncodingName = null;
+        if (encoding.CodePage > 0 && !name.StartsWith("UTF-", StringComparison.OrdinalIgnoreCase))
+        {
+            var shortName = "CP" + encoding.CodePage.ToString(CultureInfo.InvariantCulture);
+            if (shortName.Length < name.Length)
+            {
+                EncodingIndicator.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+                _fullEncodingWidth = EncodingIndicator.DesiredSize.Width;
+                _compactEncodingName = shortName;
+            }
+        }
+        UpdateStatusBarLayout();
     }
 
     private void UpdateLineEndingIndicator(LineEnding lineEnding)
@@ -188,6 +296,7 @@ public sealed partial class NotepadsMainPage
             ? string.Format(_resourceLoader.GetString("TextEditor_LineColumnIndicator_ShortText"), startLineIndex, startColumn)
             : string.Format(_resourceLoader.GetString("TextEditor_LineColumnIndicator_FullText"), startLineIndex, startColumn,
                 selectedCount, wordSelected);
+        if (LineColumnIndicator.IsTextTrimmed) ToolTipService.SetToolTip(LineColumnIndicator, LineColumnIndicator.Text);
     }
 
     private void UpdateFontZoomIndicator(ITextEditor textEditor)
@@ -375,6 +484,10 @@ public sealed partial class NotepadsMainPage
         else if (ReferenceEquals(sender, PathIndicatorButton) && !string.IsNullOrEmpty(PathIndicator.Text))
         {
             PathIndicatorClicked(selectedEditor);
+        }
+        else if (ReferenceEquals(sender, PreviewIndicatorButton))
+        {
+            selectedEditor.ShowHideContentPreview();
         }
         else if (ReferenceEquals(sender, ModificationIndicatorButton))
         {
