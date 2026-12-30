@@ -435,7 +435,7 @@ public sealed partial class TextEditor
         var previous = LastSavedSnapshot;
         if (previous.FileVersion.TargetPath == targetPath) return;
         LastSavedSnapshot = new DocumentSnapshot(previous.Baseline, previous.Encoding, previous.LineEnding,
-            previous.DateModifiedFileTime, previous.FileVersion.Sha256, targetPath);
+            previous.DateModifiedFileTime, previous.FileVersion.Sha256, targetPath, previous.HadUtf16Bom);
         previous.Dispose();
     }
 
@@ -468,7 +468,9 @@ public sealed partial class TextEditor
         var currentLineEnding = GetLineEnding();
         var previous = LastSavedSnapshot;
         // The saved snapshot exists only once its file has committed.
-        LastSavedSnapshot = new DocumentSnapshot(revision.Baseline, revision.Encoding, revision.LineEnding, result.Version.ModifiedTime, result.Version.Sha256, result.Version.TargetPath);
+        LastSavedSnapshot = new DocumentSnapshot(revision.Baseline, revision.Encoding, revision.LineEnding,
+            result.Version.ModifiedTime, result.Version.Sha256, result.Version.TargetPath,
+            hadUtf16Bom: revision.Encoding is UnicodeEncoding && !revision.Encoding.Preamble.IsEmpty);
         previous.Dispose();
         ClearPendingFileSave();
         EditingFile = result.File;

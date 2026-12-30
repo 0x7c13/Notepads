@@ -21,7 +21,7 @@ public sealed partial class DocumentSnapshot : IDisposable
     private readonly Encoding _encoding;
 
     public DocumentSnapshot(DocumentBaseline baseline, Encoding encoding, LineEnding lineEnding,
-        long dateModifiedFileTime = -1, string sourceSha256 = null, string targetPath = null)
+        long dateModifiedFileTime = -1, string sourceSha256 = null, string targetPath = null, bool hadUtf16Bom = false)
     {
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentNullException.ThrowIfNull(encoding);
@@ -29,6 +29,7 @@ public sealed partial class DocumentSnapshot : IDisposable
         _encoding = (Encoding)encoding.Clone();
         _baseline = baseline.Retain();
         LineEnding = lineEnding;
+        HadUtf16Bom = hadUtf16Bom;
         FileVersion = new DocumentFileVersion(dateModifiedFileTime, sourceSha256, targetPath);
     }
 
@@ -39,6 +40,7 @@ public sealed partial class DocumentSnapshot : IDisposable
     public Encoding Encoding => (Encoding)_encoding.Clone();
 
     public LineEnding LineEnding { get; }
+    public bool HadUtf16Bom { get; }
 
     /// <summary>The saved file's modification time; -1 means it could not be queried.</summary>
     public long DateModifiedFileTime => FileVersion.ModifiedTime;
@@ -46,7 +48,7 @@ public sealed partial class DocumentSnapshot : IDisposable
 
     public DocumentSnapshot Retain()
     {
-        return new DocumentSnapshot(_baseline, _encoding, LineEnding, DateModifiedFileTime, FileVersion.Sha256, FileVersion.TargetPath);
+        return new DocumentSnapshot(_baseline, _encoding, LineEnding, DateModifiedFileTime, FileVersion.Sha256, FileVersion.TargetPath, HadUtf16Bom);
     }
 
     /// <summary>

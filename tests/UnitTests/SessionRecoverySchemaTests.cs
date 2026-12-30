@@ -38,6 +38,7 @@ public sealed class SessionRecoverySchemaTests
         Assert.Null(legacy.TextEditors[0].StateMetaData.UseContentBasedTitle);
         Assert.Null(legacy.TextEditors[0].StateMetaData.ContentTitle);
         Assert.Null(legacy.TextEditors[0].StateMetaData.SavedFileSha256);
+        Assert.False(legacy.TextEditors[0].StateMetaData.SavedFileHadUtf16Bom);
         Assert.Null(legacy.TextEditors[0].StateMetaData.SavedFileTargetPath);
     }
 
@@ -46,6 +47,8 @@ public sealed class SessionRecoverySchemaTests
     {
         var session = ValidSession();
         var metadata = session.TextEditors[0].StateMetaData;
+        Assert.DoesNotContain("SavedFileHadUtf16Bom", JsonSerializer.Serialize(session, SessionJsonContext.Default.NotepadsSessionDataV2));
+        metadata.SavedFileHadUtf16Bom = true;
         metadata.HasUnconfirmedFileSave = true;
         metadata.SavedFileTargetPath = @"\\?\Volume{00000000-0000-0000-0000-000000000001}\docs\draft.txt";
         metadata.SavedFileSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("disk"u8));
@@ -54,6 +57,7 @@ public sealed class SessionRecoverySchemaTests
         var restored = JsonSerializer.Deserialize(encoded, SessionJsonContext.Default.NotepadsSessionDataV2);
         Assert.Equal(metadata.SavedFileSha256, restored.TextEditors[0].StateMetaData.SavedFileSha256);
         Assert.Equal(metadata.SavedFileTargetPath, restored.TextEditors[0].StateMetaData.SavedFileTargetPath);
+        Assert.True(restored.TextEditors[0].StateMetaData.SavedFileHadUtf16Bom);
         Assert.True(restored.TextEditors[0].StateMetaData.HasUnconfirmedFileSave);
     }
 

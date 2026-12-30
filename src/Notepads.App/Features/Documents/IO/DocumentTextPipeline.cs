@@ -5,6 +5,7 @@
 
 using System;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Unicode;
 using System.Threading;
@@ -26,7 +27,8 @@ internal static class DocumentTextPipeline
         Guid ownerId,
         IProgress<DocumentTextProgress> progress = null,
         CancellationToken cancellationToken = default,
-        long maximumInputBytes = long.MaxValue)
+        long maximumInputBytes = long.MaxValue,
+        string encodingVersion = null)
     {
         ArgumentNullException.ThrowIfNull(file);
         ArgumentNullException.ThrowIfNull(options);
@@ -67,7 +69,7 @@ internal static class DocumentTextPipeline
 
         return await DecodeSourceAsync(source, sample, selected, ownerId, inputLength,
             ValidateSourceAsync, () => properties.DateModified.ToFileTime(), target.FinalPath, progress,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, encodingVersion).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -120,7 +122,8 @@ internal static class DocumentTextPipeline
         Func<long> getDateModifiedFileTime,
         string targetPath,
         IProgress<DocumentTextProgress> progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string encodingVersion = null)
     {
         var sampleCount = 0;
         while (sampleCount < sample.Length)
@@ -136,7 +139,9 @@ internal static class DocumentTextPipeline
         // detector does not recognize UTF-7 and starts with default UTF-8.
         var legacyUtf7Signature = sampleCount >= 3 && sample[0] == 0x2b && sample[1] == 0x2f && sample[2] == 0x76;
         var bomEncoding = DocumentTextCodec.DetectPreamble(sample.AsSpan(0, sampleCount), new UTF8Encoding(false), out var knownPreamble);
-        bool tryUtf8 = false;
+        // A conversion may have removed only the BOM. Don't treat interleaved NULs as UTF-8.
+        bool tryUtf8 = knownPreamble == 0 && sampleCount > 0 && selected is UnicodeEncoding && encodingVersion != null &&
+            !sample.AsSpan(0, sampleCount).Contains((byte)0);
         if (knownPreamble > 0)
         {
             selected = bomEncoding;
@@ -159,16 +164,30 @@ internal static class DocumentTextPipeline
                 suffix > 0 && Utf8.IsValid(sample.AsSpan(0, sampleCount - suffix));
         }
 
+        bool ambiguousUtf8 = false;
         if (tryUtf8)
         {
             try
             {
-                return await DecodeCandidateAsync(new UTF8Encoding(false, true)).ConfigureAwait(false);
+                // If only the UTF-16 BOM disappeared, even the unchanged payload may
+                // be valid UTF-8. Compare the old bytes in the same pass as decoding.
+                using var withBom = encodingVersion == null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                withBom?.AppendData(selected.Preamble);
+                using var utf8 = await DecodeCandidateAsync(new UTF8Encoding(false, true), withBom).ConfigureAwait(false);
+                if (withBom == null ||
+                    !string.Equals(encodingVersion, Convert.ToHexString(withBom.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!ambiguousUtf8) return utf8.Retain();
+                    // Prefer the old byte order only if it decodes the same bytes without replacement.
+                    using var utf16 = await DecodeCandidateAsync(selected, expectedHash: utf8.FileVersion.Sha256).ConfigureAwait(false);
+                    return (utf16.FileVersion.Sha256 == null ? utf8 : utf16).Retain();
+                }
             }
             catch (DecoderFallbackException) { /* Retry the original encoding on the same source lease. */ }
         }
 
-        async Task<DocumentSnapshot> DecodeCandidateAsync(Encoding candidateEncoding)
+        async Task<DocumentSnapshot> DecodeCandidateAsync(Encoding candidateEncoding, IncrementalHash withBom = null,
+            string expectedHash = null)
         {
             // A fallback owns a fresh output and rewinds the same source
             // lease; it cannot accidentally observe a newly opened file.
@@ -179,21 +198,23 @@ internal static class DocumentTextPipeline
             var baseline = await DocumentBaseline.CreateAsync(async canonical =>
             {
                 decoded = await DocumentTextCodec.DecodeToCanonicalUtf8Async(source, canonical,
-                    encoding, preambleLength, progress, cancellationToken).ConfigureAwait(false);
+                    encoding, preambleLength, progress, cancellationToken, utf16BomHash: withBom).ConfigureAwait(false);
             }, ownerId, cancellationToken).ConfigureAwait(false);
             try
             {
                 await validateSourceAsync().ConfigureAwait(false);
-                if ((ulong)decoded.InputBytes != expectedInputBytes)
+                if ((ulong)decoded.InputBytes != expectedInputBytes || (expectedHash != null && decoded.SourceSha256 != expectedHash))
                     throw new IOException("The file changed while its document was being loaded.");
+                if (withBom != null) ambiguousUtf8 = decoded.AmbiguousUtf8ForRecovery;
                 var savedEncoding = encoding is UTF8Encoding ? new UTF8Encoding(preambleLength == 3) : encoding;
                 return new DocumentSnapshot(baseline, savedEncoding, decoded.LineEnding, getDateModifiedFileTime(),
-                    decoded.UsedFallback ? null : decoded.SourceSha256, targetPath);
+                    decoded.UsedFallback ? null : decoded.SourceSha256, targetPath,
+                    hadUtf16Bom: encoding is UnicodeEncoding && preambleLength == 2);
             }
             finally { await baseline.DisposeAsync().ConfigureAwait(false); }
         }
 
-        return await DocumentTextCodec.RetryDecodeAsync(DecodeCandidateAsync, selected,
+        return await DocumentTextCodec.RetryDecodeAsync(candidate => DecodeCandidateAsync(candidate), selected,
             EncodingCatalog.GetFallbackEncoding()).ConfigureAwait(false);
     }
 }

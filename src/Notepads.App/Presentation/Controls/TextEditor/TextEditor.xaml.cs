@@ -387,6 +387,7 @@ public sealed partial class TextEditor : ITextEditor, IDisposable
             LastSavedLineEnding = LineEndingUtility.GetLineEndingName(LastSavedSnapshot.LineEnding),
             DateModifiedFileTime = LastSavedSnapshot.DateModifiedFileTime,
             SavedFileSha256 = LastSavedSnapshot.FileVersion.Sha256,
+            SavedFileHadUtf16Bom = LastSavedSnapshot.HadUtf16Bom,
             SavedFileTargetPath = LastSavedSnapshot.FileVersion.TargetPath,
             HasEditingFile = EditingFile != null,
             RequiresSaveAs = _requiresSaveAs,

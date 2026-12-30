@@ -100,6 +100,7 @@ internal static class RecoveryRecordValidator
             string.Equals(left.LastSavedEncoding, right.LastSavedEncoding, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(left.LastSavedLineEnding, right.LastSavedLineEnding, StringComparison.OrdinalIgnoreCase) &&
             left.DateModifiedFileTime == right.DateModifiedFileTime && left.SavedFileSha256 == right.SavedFileSha256 &&
+            left.SavedFileHadUtf16Bom == right.SavedFileHadUtf16Bom &&
             left.SavedFileTargetPath == right.SavedFileTargetPath &&
             string.Equals(left.RequestedEncoding, right.RequestedEncoding, StringComparison.OrdinalIgnoreCase) &&
             string.Equals(left.RequestedLineEnding, right.RequestedLineEnding, StringComparison.OrdinalIgnoreCase) &&

@@ -302,6 +302,7 @@ internal static partial class SessionRecoveryCatalog
         editor.StateMetaData.HasEditingFile = false;
         editor.StateMetaData.HasUnconfirmedFileSave = false;
         editor.StateMetaData.SavedFileSha256 = null;
+        editor.StateMetaData.SavedFileHadUtf16Bom = false;
         editor.StateMetaData.SavedFileTargetPath = null;
         editor.StateMetaData.DateModifiedFileTime = -1;
         editor.StateMetaData.RequiresSaveAs = true;

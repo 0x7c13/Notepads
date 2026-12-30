@@ -26,6 +26,11 @@ public sealed class DocumentMetadata
 
     public string LastSavedEncoding { get; set; }
 
+    // A manual UTF-16 choice can request a BOM even when the source had none.
+    // Omit false to preserve the hashes of existing recovery descriptors.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SavedFileHadUtf16Bom { get; set; }
+
     public string LastSavedLineEnding { get; set; }
 
     public long DateModifiedFileTime { get; set; }

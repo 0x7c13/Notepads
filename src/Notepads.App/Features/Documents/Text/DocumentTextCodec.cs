@@ -44,6 +44,7 @@ internal sealed class DocumentDecodeResult
     public long CanonicalBytes { get; }
     public string SourceSha256 { get; }
     public bool UsedFallback { get; init; }
+    public bool AmbiguousUtf8ForRecovery { get; init; }
 }
 
 /// <summary>
@@ -84,7 +85,8 @@ internal static class DocumentTextCodec
         int preambleLength = 0,
         IProgress<DocumentTextProgress> progress = null,
         CancellationToken cancellationToken = default,
-        long maximumCanonicalBytes = DocumentLimits.MaximumCanonicalByteLength)
+        long maximumCanonicalBytes = DocumentLimits.MaximumCanonicalByteLength,
+        IncrementalHash utf16BomHash = null)
     {
         ValidateStreams(input, canonicalOutput);
         ArgumentNullException.ThrowIfNull(sourceEncoding);
@@ -123,10 +125,12 @@ internal static class DocumentTextCodec
             cancellationToken.ThrowIfCancellationRequested();
             if (count == 0) throw new EndOfStreamException("The file changed before its encoding preamble could be read.");
             hash.AppendData(bytes.Span[..count]);
+            utf16BomHash?.AppendData(bytes.Span[..count]);
             inputBytes += count;
             preambleLength -= count;
         }
 
+        var hasNul = false;
         var carry = 0;
         while (true)
         {
@@ -136,6 +140,11 @@ internal static class DocumentTextCodec
             var count = await input.ReadAsync(bytes.Slice(carry, BufferSize), CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             hash.AppendData(bytes.Span.Slice(carry, count));
+            if (utf16BomHash != null)
+            {
+                utf16BomHash.AppendData(bytes.Span.Slice(carry, count));
+                hasNul |= bytes.Span.Slice(carry, count).Contains((byte)0);
+            }
             inputBytes = checked(inputBytes + count);
             var final = count == 0;
             var available = carry + count;
@@ -185,7 +194,14 @@ internal static class DocumentTextCodec
         cancellationToken.ThrowIfCancellationRequested();
         if (fallback != null) sourceEncoding.DecoderFallback = originalFallback;
         return new DocumentDecodeResult(sourceEncoding, endings.DetectedEnding, inputBytes, writer.BytesWritten,
-            Convert.ToHexString(hash.GetHashAndReset())) { UsedFallback = invalidUtf8 || fallback?.Used == true };
+            Convert.ToHexString(hash.GetHashAndReset()))
+        {
+            UsedFallback = invalidUtf8 || fallback?.Used == true,
+            // UTF-16 code units can look like separate CR and LF bytes in valid UTF-8.
+            // Normalizing them would change the original text on the next save.
+            AmbiguousUtf8ForRecovery = utf16BomHash != null && inputBytes % 2 == 0 &&
+                (hasNul || endings.HasBareCrAndLf)
+        };
     }
 
     internal static int IncompleteUtf8Suffix(ReadOnlySpan<byte> bytes)
@@ -431,6 +447,7 @@ internal static class DocumentTextCodec
         private bool _hasLf;
         private bool _hasCrlf;
 
+        public bool HasBareCrAndLf => _hasCr && _hasLf;
         public LineEnding DetectedEnding => _hasCrlf ? LineEnding.Crlf : _hasCr ? LineEnding.Cr : _hasLf ? LineEnding.Lf : LineEnding.Crlf;
 
         public int Normalize<T>(Span<T> input, T cr, T lf) where T : unmanaged, IEquatable<T>

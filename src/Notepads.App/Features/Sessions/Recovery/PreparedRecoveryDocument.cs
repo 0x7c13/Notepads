@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents;
@@ -38,15 +39,20 @@ internal sealed partial class PreparedRecoveryDocument : IDisposable
     public static async Task<PreparedRecoveryDocument> FromFileAsync(Guid id, DocumentMetadata metadata,
         StorageFile file, Guid ownerId, DocumentLoadOptions defaults, CancellationToken cancellation)
     {
-        var options = new DocumentLoadOptions(EncodingCatalog.GetEncodingByName(metadata.LastSavedEncoding),
-            defaults.GetInitialEncoding());
+        var savedEncoding = EncodingCatalog.GetEncodingByName(metadata.LastSavedEncoding);
+        var options = new DocumentLoadOptions(savedEncoding, defaults.GetInitialEncoding());
+        // Only an observed BOM distinguishes an external conversion from a manual
+        // UTF-16 choice on a BOM-less file. Older records have no such evidence.
+        var encodingVersion = metadata.SavedFileHadUtf16Bom && savedEncoding is UnicodeEncoding && !savedEncoding.Preamble.IsEmpty &&
+            Sha256Hex.IsValid(metadata.SavedFileSha256) ? metadata.SavedFileSha256 : null;
         return new PreparedRecoveryDocument
         {
             Id = id,
             Metadata = metadata,
             EditingFile = file,
             FileNamePlaceholder = file.Name,
-            SavedSnapshot = await DocumentTextPipeline.DecodeFileAsync(file, options, ownerId, cancellationToken: cancellation),
+            SavedSnapshot = await DocumentTextPipeline.DecodeFileAsync(file, options, ownerId, cancellationToken: cancellation,
+                encodingVersion: encodingVersion),
             InitializeFromFile = true
         };
     }

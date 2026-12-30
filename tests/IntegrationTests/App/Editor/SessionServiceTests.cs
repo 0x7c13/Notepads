@@ -7,13 +7,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents;
 using Notepads.Features.Documents.Contracts;
+using Notepads.Features.Documents.IO;
 using Notepads.Features.Documents.Storage;
+using Notepads.Features.Documents.Text;
 using Notepads.Features.Sessions;
 using Notepads.Features.Sessions.Contracts;
 using Notepads.Features.Sessions.Contracts.Legacy;
@@ -45,6 +48,7 @@ internal static class SessionServiceTests
         await CheckNewerRescueRetentionAsync();
         await CheckDeletedEditingFileAsync();
         await CheckCleanFileRowAsync();
+        await CheckCleanFileEncodingAsync();
         await CheckEmptyLegacyRowAsync();
         await CheckInterruptedResetAsync();
         await CheckIndeterminateResetIntentAsync();
@@ -633,6 +637,164 @@ internal static class SessionServiceTests
             if (Enabled && address.Area.Kind == RecoveryAreaKind.Decisions && copy != "intent" && step == RecoveryStorageStep.BeforeRename)
                 throw new IOException("Injected reset decision failure after its intent committed.");
         }
+    }
+
+    private static async Task CheckCleanFileEncodingAsync()
+    {
+        var owner = Guid.NewGuid();
+        var file = await ApplicationData.Current.TemporaryFolder.CreateFileAsync("encoding.ini", CreationCollisionOption.GenerateUniqueName);
+        try
+        {
+            foreach (var bigEndian in new[] { false, true })
+            {
+                var encoding = new UnicodeEncoding(bigEndian, true);
+                byte[] original = [.. encoding.Preamble, .. encoding.GetBytes("state=idle\r\n1")];
+                await FileIO.WriteBytesAsync(file, original);
+                using var opened = await DocumentTextPipeline.DecodeFileAsync(file, new DocumentLoadOptions(), owner);
+                using var retainedOriginal = opened.Retain();
+                SessionTestProtocol.Check(retainedOriginal.HadUtf16Bom, "Lost the observed UTF-16 BOM.");
+                var metadata = new DocumentMetadata
+                {
+                    SavedFileHadUtf16Bom = retainedOriginal.HadUtf16Bom,
+                    LastSavedEncoding = bigEndian ? "UTF-16 BE BOM" : "UTF-16 LE BOM",
+                    SavedFileSha256 = Convert.ToHexString(SHA256.HashData(original))
+                };
+                Task<PreparedRecoveryDocument> RestoreAsync() => PreparedRecoveryDocument.FromFileAsync(
+                    Guid.NewGuid(), metadata, file, owner, new DocumentLoadOptions(), CancellationToken.None);
+
+                var changed = "status=running\r\nversion=42\r\n"u8.ToArray();
+                await FileIO.WriteBytesAsync(file, changed);
+                using (var restored = await RestoreAsync())
+                {
+                    var snapshot = restored.SavedSnapshot;
+                    SessionTestProtocol.Check(original.Length == changed.Length && !snapshot.HadUtf16Bom && snapshot.Encoding is UTF8Encoding &&
+                        snapshot.Encoding.Preamble.IsEmpty && await snapshot.ReadTextAsync() == "status=running\rversion=42\r" &&
+                        snapshot.FileVersion.Sha256 == Convert.ToHexString(SHA256.HashData(changed)),
+                        "A converted clean tab reused stale UTF-16 or lost the replacement's version.");
+                }
+                await FileIO.WriteBytesAsync(file, [.. Encoding.UTF8.Preamble, .. changed]);
+                using (var bom = await RestoreAsync())
+                    SessionTestProtocol.Check(bom.SavedSnapshot.Encoding.Preamble.SequenceEqual(Encoding.UTF8.Preamble),
+                        "A replacement BOM must override the saved encoding.");
+
+                var large = new string('a', 65536) + "中文";
+                await FileIO.WriteBytesAsync(file, Encoding.UTF8.GetBytes(large));
+                using (var converted = await RestoreAsync())
+                    SessionTestProtocol.Check(converted.SavedSnapshot.Encoding is UTF8Encoding &&
+                        await converted.SavedSnapshot.ReadTextAsync() == large, "A converted file larger than the sample lost its tail.");
+
+                // These UTF-16 bytes are also legal UTF-8. Treating the embedded 0D
+                // and 0A as mixed line endings would change 上 to 不 on save.
+                await FileIO.WriteBytesAsync(file, encoding.GetBytes("上山"));
+                using var selected = await DocumentTextPipeline.DecodeFileAsync(file, new DocumentLoadOptions(encoding), owner);
+                metadata.SavedFileHadUtf16Bom = selected.HadUtf16Bom;
+                metadata.SavedFileSha256 = selected.FileVersion.Sha256;
+                SessionTestProtocol.Check(!selected.HadUtf16Bom && !selected.Encoding.Preamble.IsEmpty,
+                    "A manual save encoding is not evidence of a source BOM.");
+                async Task CheckUtf16AppendAsync(string text)
+                {
+                    var payload = encoding.GetBytes(text);
+                    await FileIO.WriteBytesAsync(file, payload);
+                    using var restored = await RestoreAsync();
+                    var snapshot = restored.SavedSnapshot;
+                    SessionTestProtocol.Check(await snapshot.ReadTextAsync() == text && !snapshot.HadUtf16Bom &&
+                        snapshot.Encoding.CodePage == encoding.CodePage &&
+                        snapshot.FileVersion.Sha256 == Convert.ToHexString(SHA256.HashData(payload)),
+                        "Lost externally edited UTF-16 text or its disk version.");
+                    using var canonical = new MemoryStream();
+                    using var input = await snapshot.Baseline.OpenReadStreamAsync(CancellationToken.None);
+                    await input.CopyToAsync(canonical);
+                    canonical.Write("!!"u8);
+                    canonical.Position = 0;
+                    using var saved = new MemoryStream();
+                    await DocumentTextCodec.EncodeAsync(canonical, saved, snapshot.Encoding, snapshot.LineEnding, CancellationToken.None);
+                    byte[] expected = [.. encoding.Preamble, .. payload, .. encoding.GetBytes("!!")];
+                    SessionTestProtocol.Check(saved.ToArray().SequenceEqual(expected), "Appending changed existing UTF-16 text.");
+                }
+
+                await CheckUtf16AppendAsync("不上山");
+
+                // The editor removed the BOM and changed the text in the same external save.
+                byte[] markedOriginal = [.. encoding.Preamble, .. encoding.GetBytes("上山")];
+                metadata.SavedFileHadUtf16Bom = true;
+                metadata.SavedFileSha256 = Convert.ToHexString(SHA256.HashData(markedOriginal));
+                await CheckUtf16AppendAsync("不上山");
+                await CheckUtf16AppendAsync(new string('山', DocumentTextCodec.BufferSize / 2 - 1) + "不上山");
+                // Only the final ASCII character introduces a NUL, beyond the entire sample.
+                await CheckUtf16AppendAsync(new string('山', DocumentTextCodec.BufferSize / 2) + "A");
+
+                // CRLF isn't a bare CR. An odd byte count can't be complete UTF-16.
+                foreach (var text in new[] { "a\r\nb\nc", "a\rb\nc" })
+                {
+                    await FileIO.WriteBytesAsync(file, Encoding.UTF8.GetBytes(text));
+                    using var converted = await RestoreAsync();
+                    SessionTestProtocol.Check(converted.SavedSnapshot.Encoding is UTF8Encoding &&
+                        await converted.SavedSnapshot.ReadTextAsync() == "a\rb\rc", "Rejected a valid UTF-8 conversion.");
+                }
+
+                // These even-length UTF-8 conversions contain a lone surrogate in the old byte order.
+                var validUtf8 = bigEndian ? "\u0627\rb\nc" : "a\u0627\rb\n";
+                await FileIO.WriteBytesAsync(file, Encoding.UTF8.GetBytes(validUtf8));
+                using (var converted = await RestoreAsync())
+                    SessionTestProtocol.Check(converted.SavedSnapshot.Encoding is UTF8Encoding &&
+                        await converted.SavedSnapshot.ReadTextAsync() == validUtf8.Replace('\n', '\r') &&
+                        converted.SavedSnapshot.FileVersion.Sha256 != null, "Lossy UTF-16 displaced valid UTF-8.");
+
+                metadata.SavedFileHadUtf16Bom = false;
+                var manual = encoding.GetBytes("manually selected");
+                await FileIO.WriteBytesAsync(file, manual);
+                metadata.SavedFileSha256 = Convert.ToHexString(SHA256.HashData(manual));
+                using var unchanged = await RestoreAsync();
+                SessionTestProtocol.Check(await unchanged.SavedSnapshot.ReadTextAsync() == "manually selected" &&
+                    unchanged.SavedSnapshot.Encoding.CodePage == encoding.CodePage, "Lost an unchanged manual encoding.");
+                await FileIO.WriteBytesAsync(file, encoding.GetBytes("updated externally"));
+                using var updated = await RestoreAsync();
+                SessionTestProtocol.Check(await updated.SavedSnapshot.ReadTextAsync() == "updated externally" &&
+                    updated.SavedSnapshot.Encoding.CodePage == encoding.CodePage, "Reinterpreted BOM-less UTF-16 as UTF-8.");
+
+                // A NUL-free, valid UTF-8 byte sequence is still the user's choice if unchanged.
+                var ambiguous = "ABCD"u8.ToArray();
+                metadata.SavedFileSha256 = Convert.ToHexString(SHA256.HashData(ambiguous));
+                await FileIO.WriteBytesAsync(file, ambiguous);
+                using var retained = await RestoreAsync();
+                SessionTestProtocol.Check(await retained.SavedSnapshot.ReadTextAsync() == encoding.GetString(ambiguous),
+                    "The UTF-8 candidate displaced an unchanged manual encoding.");
+                // A previous real BOM also needs protection if only the marker was removed.
+                metadata.SavedFileHadUtf16Bom = true;
+                // The last fixture splits a UTF-8 scalar, so the digest must not count carry bytes twice.
+                var split = encoding.GetString(Encoding.UTF8.GetBytes(new string('x', DocumentTextCodec.BufferSize - 1) + "中"));
+                foreach (var text in new[] { "不上山", new string('山', 32767) + "不上山", split })
+                {
+                    var payload = encoding.GetBytes(text);
+                    byte[] marked = [.. encoding.Preamble, .. payload];
+                    metadata.SavedFileSha256 = Convert.ToHexString(SHA256.HashData(marked));
+                    await FileIO.WriteBytesAsync(file, payload);
+                    using var stripped = await RestoreAsync();
+                    SessionTestProtocol.Check(await stripped.SavedSnapshot.ReadTextAsync() == text &&
+                        !stripped.SavedSnapshot.HadUtf16Bom && stripped.SavedSnapshot.Encoding.CodePage == encoding.CodePage &&
+                        stripped.SavedSnapshot.FileVersion.Sha256 == Convert.ToHexString(SHA256.HashData(payload)),
+                        "Removing only a BOM must preserve UTF-16 text and bind the actual disk version.");
+                }
+                foreach (var text in new[] { "", "updated externally" })
+                {
+                    await FileIO.WriteBytesAsync(file, encoding.GetBytes(text));
+                    using var unmarked = await RestoreAsync();
+                    SessionTestProtocol.Check(unmarked.SavedSnapshot.Encoding.CodePage == encoding.CodePage &&
+                        await unmarked.SavedSnapshot.ReadTextAsync() == text, "Lost UTF-16 on an empty or NUL-interleaved sample.");
+                }
+                var unicode = encoding.GetBytes("漢語");
+                await FileIO.WriteBytesAsync(file, unicode);
+                using var nonUtf8 = await RestoreAsync();
+                SessionTestProtocol.Check(await nonUtf8.SavedSnapshot.ReadTextAsync() == "漢語",
+                    "An invalid UTF-8 candidate displaced the previous UTF-16 encoding.");
+                metadata.SavedFileSha256 = null;
+                await FileIO.WriteBytesAsync(file, ambiguous);
+                using var unknown = await RestoreAsync();
+                SessionTestProtocol.Check(await unknown.SavedSnapshot.ReadTextAsync() == encoding.GetString(ambiguous),
+                    "Recovery discarded an encoding without a known file version.");
+            }
+        }
+        finally { await file.DeleteAsync(StorageDeleteOption.PermanentDelete); }
     }
 
     private static async Task CheckCleanFileRowAsync()

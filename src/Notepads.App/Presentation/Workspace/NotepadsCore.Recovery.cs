@@ -32,7 +32,8 @@ public sealed partial class NotepadsCore
         using var snapshot = new DocumentSnapshot(saved,
             EncodingCatalog.GetEncodingByName(data.StateMetaData.LastSavedEncoding),
             LineEndingUtility.GetLineEndingByName(data.StateMetaData.LastSavedLineEnding), data.StateMetaData.DateModifiedFileTime,
-            data.StateMetaData.SavedFileSha256, data.StateMetaData.SavedFileTargetPath);
+            data.StateMetaData.SavedFileSha256, data.StateMetaData.SavedFileTargetPath,
+            data.StateMetaData.SavedFileHadUtf16Bom);
         var candidate = CreateTextEditor(Guid.NewGuid(), editingFile, data.StateMetaData.FileNamePlaceholder);
         try
         {

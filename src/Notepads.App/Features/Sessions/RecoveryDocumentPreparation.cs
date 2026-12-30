@@ -96,7 +96,8 @@ internal static class RecoveryDocumentPreparation
                 prepared.SavedSnapshot = new DocumentSnapshot(saved,
                     EncodingCatalog.GetEncodingByName(data.StateMetaData.LastSavedEncoding),
                     LineEndingUtility.GetLineEndingByName(data.StateMetaData.LastSavedLineEnding),
-                    data.StateMetaData.DateModifiedFileTime, data.StateMetaData.SavedFileSha256, data.StateMetaData.SavedFileTargetPath);
+                    data.StateMetaData.DateModifiedFileTime, data.StateMetaData.SavedFileSha256, data.StateMetaData.SavedFileTargetPath,
+                    data.StateMetaData.SavedFileHadUtf16Bom);
                 prepared.RecoveryBaseline = data.SavedBaseline.Matches(data.RecoveryBaseline) ? saved.Retain() :
                     data.RecoveryBaseline.OwnerId != targetOwnerId ?
                         await SessionDocumentStore.ForkBaselineAsync(recoverySource, targetOwnerId, cancellation) : recoverySource.Retain();
