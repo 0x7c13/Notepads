@@ -109,6 +109,48 @@ internal static partial class DocumentFileWriterTests
         log.AppendLine("PASS: ordinary saves protect the local parent, release it after use and roll back a lost target location.");
     }
 
+    private static async Task VerifyReplacementDuringSaveAsync(StorageFolder folder, StringBuilder log)
+    {
+        foreach (var grantOnly in new[] { false, true })
+        {
+            var file = await folder.CreateFileAsync($"replace-{grantOnly}.txt");
+            await FileIO.WriteBytesAsync(file, "original"u8.ToArray());
+            var incoming = await folder.CreateFileAsync($"incoming-{grantOnly}.txt");
+            await FileIO.WriteBytesAsync(incoming, "external"u8.ToArray());
+            var version = await DocumentSaveTarget.ReadVersionAsync(file, default);
+            var attempts = 0;
+            var updates = new TestFileUpdates();
+            if (grantOnly) DocumentSaveTarget.TestNamedMetadataUnavailable = path => path.EndsWith(file.Name, StringComparison.Ordinal);
+            try
+            {
+                // Replace after the previous path check has already resolved the original.
+                DocumentFileWriter.TestTransactionLocation = observed =>
+                {
+                    attempts++;
+                    File.Replace(incoming.Path, file.Path, null);
+                    return observed;
+                };
+                var failure = await ExpectAsync<DocumentSaveException>(() => DocumentFileWriter.WriteAsync(file,
+                    stream => WriteAsync(stream, "local"u8.ToArray()), updates, expectedVersion: version));
+                DocumentFileWriter.TestTransactionLocation = null;
+                Assert(failure.Stage == DocumentSaveStage.Conflict && attempts == 1 &&
+                    updates.Deferred == 1 && updates.Completed == 1, "Replacement during a transaction must stop before commit.");
+                await AssertBytesAsync(file, "external"u8.ToArray(), "same-path external replacement");
+
+                var current = await DocumentSaveTarget.ReadVersionAsync(file, default);
+                await DocumentFileWriter.WriteAsync(file, stream => WriteAsync(stream, "next"u8.ToArray()),
+                    new TestFileUpdates(), expectedVersion: current);
+                await AssertBytesAsync(file, "next"u8.ToArray(), "fresh transaction after replacement");
+            }
+            finally
+            {
+                DocumentFileWriter.TestTransactionLocation = null;
+                DocumentSaveTarget.TestNamedMetadataUnavailable = null;
+            }
+        }
+        log.AppendLine("PASS: a same-path replacement during a save preserves the external version for named and granted files.");
+    }
+
     public static async Task RunAsync(StringBuilder log)
     {
         var folder = await ApplicationData.Current.LocalFolder.CreateFolderAsync(
@@ -119,6 +161,7 @@ internal static partial class DocumentFileWriterTests
             await FileLogSinkTests.RunAsync(folder, log);
             await VerifyChunkedFileVersionsAsync(folder);
             await VerifyOrdinaryTargetLocationAsync(folder, log);
+            await VerifyReplacementDuringSaveAsync(folder, log);
             await VerifyTargetCasingAsync(folder, log);
             var file = await folder.CreateFileAsync("document", CreationCollisionOption.FailIfExists);
             var original = new UTF8Encoding(false, true).GetBytes("previous complete file\0中文😀\r");

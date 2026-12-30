@@ -350,7 +350,7 @@ internal static partial class DocumentSaveTarget
         try
         {
             // A sync client may touch the timestamp without changing any bytes.
-            // The transaction pins the original, so its fingerprint decides conflicts.
+            // This fingerprint checks the transaction's original, not a later replacement at the same path.
             Task observation = null;
             OnOriginalVersionRead(file, cancellationToken, ref observation);
             if (observation != null) await observation;

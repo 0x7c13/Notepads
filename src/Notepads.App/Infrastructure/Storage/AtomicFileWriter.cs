@@ -33,7 +33,8 @@ internal static class AtomicFileWriter
     }
 
     internal static async Task WriteAsync(StorageFile file, Func<Stream, Task> writeAsync,
-        AtomicFileWriteState state, CancellationToken cancellationToken = default, Func<IInputStream, Task> verifyOriginal = null)
+        AtomicFileWriteState state, CancellationToken cancellationToken = default, Func<IInputStream, Task> verifyOriginal = null,
+        Action verifyBeforeCommit = null)
     {
         ArgumentNullException.ThrowIfNull(file);
         ArgumentNullException.ThrowIfNull(writeAsync);
@@ -64,7 +65,7 @@ internal static class AtomicFileWriter
             // Once commit starts, finish it and publish the written revision.
             // Cancellation cannot report a successfully replaced file as failed.
             state.Committing = true;
-            await FileStorage.CommitAsync(file, transaction);
+            await FileStorage.CommitAsync(file, transaction, verifyBeforeCommit);
             state.Committed = true;
         }
         catch (Exception ex)

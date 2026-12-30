@@ -69,9 +69,12 @@ public static class FileStorage
             return true;
         }, cancellation);
 
-    internal static Task CommitAsync(StorageFile file, StorageStreamTransaction transaction) =>
+    internal static Task CommitAsync(StorageFile file, StorageStreamTransaction transaction, Action verifyBeforeCommit) =>
         RunItemOperationAsync(file, async () =>
         {
+            // Check after waiting for the item gate. This narrows the race with external
+            // replacements, but the platform commit is not an atomic compare-and-swap.
+            if (verifyBeforeCommit != null) await Task.Run(verifyBeforeCommit).ConfigureAwait(false);
             await transaction.CommitAsync().AsCompletionTask(CancellationToken.None).ConfigureAwait(false);
             return true;
         }, CancellationToken.None);

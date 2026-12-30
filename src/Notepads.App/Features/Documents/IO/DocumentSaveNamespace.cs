@@ -20,11 +20,13 @@ internal static partial class DocumentSaveTarget
     // Keep the picker/provider grant for I/O. A local name that passed through
     // a junction or symbolic link must continue to reach the leased directory entry.
     internal static IDisposable Pin(StorageFile file, string expectedFinalPath, bool renamingEntry = false) =>
-        Pin(file, expectedFinalPath, out _, renamingEntry);
+        Pin(file, expectedFinalPath, out _, out _, renamingEntry);
 
-    internal static IDisposable Pin(StorageFile file, string expectedFinalPath, out string admittedSpelling, bool renamingEntry = false)
+    internal static IDisposable Pin(StorageFile file, string expectedFinalPath, out string admittedSpelling,
+        out Action verifyEntry, bool renamingEntry = false)
     {
         admittedSpelling = null;
+        verifyEntry = null;
         if (expectedFinalPath == null) return null;
         IDisposable protection = null;
         try
@@ -49,6 +51,26 @@ internal static partial class DocumentSaveTarget
             OnCheckingNormalizedDosPath(path, ref dosPath);
             bool ordinarySpelling = string.Equals(nativePath, dosPath, StringComparison.OrdinalIgnoreCase);
             bool isLocal = IsLocalPath(nativePath);
+            // A pinned parent does not prevent another writer replacing the leaf.
+            // Compare only within this attempt: our own commit can change the file ID.
+            if (!renamingEntry && isLocal && LocalVolumeSeparator(current) >= 0 &&
+                ReadFileId(handle) is { } original)
+            {
+                bool grantOnly = granted != null;
+                verifyEntry = () =>
+                {
+                    try
+                    {
+                        using var latest = grantOnly ? OpenGrantedMetadata(file) : OpenMetadataByName(nativePath);
+                        if (ReadFileId(latest) == original) return;
+                    }
+                    catch (Exception ex) when (IsNamespaceError(ex) || ex is InvalidCastException or ArgumentException)
+                    {
+                        // The original local entry could not be confirmed through its grant.
+                    }
+                    throw new DocumentSaveException(DocumentSaveStage.Conflict);
+                };
+            }
             if (isLocal && nativePath == dosPath && granted == null)
                 protection = NamespacePins.TryPinOrdinaryParent(nativePath);
             else if (isLocal && (!ordinarySpelling || granted == null))
@@ -468,6 +490,17 @@ internal static partial class DocumentSaveTarget
             _handles.Clear();
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct FileId(ulong Volume, ulong Low, ulong High);
+
+    private static FileId? ReadFileId(SafeFileHandle handle) =>
+        handle is { IsInvalid: false } && GetFileId(handle, 18 /* FileIdInfo */, out var id, 24) &&
+        (id.Low != 0 || id.High != 0) ? id : null;
+
+    [LibraryImport("api-ms-win-core-file-l1-2-0.dll", EntryPoint = "GetFileInformationByHandleEx")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetFileId(SafeFileHandle file, int infoClass, out FileId info, uint size);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileAttributeTagInfo

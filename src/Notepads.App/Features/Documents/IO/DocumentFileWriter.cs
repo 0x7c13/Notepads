@@ -184,7 +184,9 @@ internal static partial class DocumentFileWriter
                 {
                     // Keep the original provider grant for the transaction. Pin mutable local links only for
                     // this attempt, and release them before provider completion (which can rename the file).
-                    using var route = await Task.Run(() => DocumentSaveTarget.Pin(currentFile, target.FinalPath, out admittedSpelling), cancellationToken);
+                    Action verifyEntry = null;
+                    using var route = await Task.Run(() => DocumentSaveTarget.Pin(currentFile, target.FinalPath,
+                        out admittedSpelling, out verifyEntry), cancellationToken);
                     await AtomicFileWriter.WriteAsync(currentFile, async destination =>
                     {
                         using var output = new DocumentSaveOutputStream(destination);
@@ -199,7 +201,8 @@ internal static partial class DocumentFileWriter
                         writtenHash = output.FinishHash();
                         writtenLength = output.Length;
                     }, state, cancellationToken, verifyOriginal: expectedVersion is { } version
-                        ? original => DocumentSaveTarget.VerifyAsync(currentFile, version, original, cancellationToken) : null);
+                        ? original => DocumentSaveTarget.VerifyAsync(currentFile, version, original, cancellationToken) : null,
+                        verifyBeforeCommit: expectedVersion.HasValue ? verifyEntry : null);
                 }
                 catch (Exception ex)
                 {
