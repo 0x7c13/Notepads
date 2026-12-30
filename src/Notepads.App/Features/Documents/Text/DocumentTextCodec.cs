@@ -188,7 +188,7 @@ internal static class DocumentTextCodec
             Convert.ToHexString(hash.GetHashAndReset())) { UsedFallback = invalidUtf8 || fallback?.Used == true };
     }
 
-    private static int IncompleteUtf8Suffix(ReadOnlySpan<byte> bytes)
+    internal static int IncompleteUtf8Suffix(ReadOnlySpan<byte> bytes)
     {
         if (bytes.IsEmpty || bytes[^1] < 0x80) return 0;
         var start = bytes.Length - 1;

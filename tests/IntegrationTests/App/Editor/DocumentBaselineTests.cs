@@ -126,6 +126,7 @@ internal static class DocumentBaselineTests
             var disk = await FileIO.ReadBufferAsync(input);
             Assert(disk.ToArray().SequenceEqual(raw), "Encoding retries modified the source file.");
             await CheckAutoDetectedEncodingsAsync(input, owner);
+            await CheckSplitSampleAsync(input, owner, automatic);
             await FileIO.WriteBytesAsync(input, []);
             using var empty = await DocumentTextPipeline.DecodeFileAsync(input, automatic, owner);
             Assert(empty.Baseline.ByteLength == 0, "Auto detection rejected a valid empty file.");
@@ -134,6 +135,50 @@ internal static class DocumentBaselineTests
         {
             await folder.DeleteAsync(StorageDeleteOption.PermanentDelete);
         }
+    }
+
+    private static async Task CheckSplitSampleAsync(StorageFile input, Guid owner, DocumentLoadOptions automatic)
+    {
+        foreach (var (suffix, split) in new[] { ("é中", 1), ("中文", 1), ("中文", 2), ("😀✅", 1), ("😀✅", 2), ("😀✅", 3) })
+        {
+            var text = new string('a', DocumentTextCodec.BufferSize - split) + suffix;
+            var bytes = Encoding.UTF8.GetBytes(text);
+            await FileIO.WriteBytesAsync(input, bytes);
+            using var snapshot = await DocumentTextPipeline.DecodeFileAsync(input, automatic, owner);
+            Assert(snapshot.Encoding is UTF8Encoding && snapshot.Encoding.Preamble.IsEmpty &&
+                await snapshot.ReadTextAsync() == text && snapshot.FileVersion.Sha256 == Convert.ToHexString(SHA256.HashData(bytes)) &&
+                snapshot.Encoding.GetBytes("café").SequenceEqual("café"u8.ToArray()),
+                $"Split UTF-8 sample lost text, hash or save encoding at {suffix}/{split}.");
+        }
+
+        // Some detectors return Latin-1 when a later Chinese character straddles the limit.
+        var start = new string('x', 4999) + "中文测试";
+        var mixed = start + new string('x', DocumentTextCodec.BufferSize - Encoding.UTF8.GetByteCount(start) - 2);
+        var mixedBytes = Encoding.UTF8.GetBytes(mixed + "中文");
+        await FileIO.WriteBytesAsync(input, mixedBytes);
+        using (var snapshot = await DocumentTextPipeline.DecodeFileAsync(input, automatic, owner))
+            Assert(snapshot.Encoding is UTF8Encoding && snapshot.Encoding.Preamble.IsEmpty &&
+                await snapshot.ReadTextAsync() == mixed + "中文" &&
+                snapshot.FileVersion.Sha256 == Convert.ToHexString(SHA256.HashData(mixedBytes)),
+                "A split UTF-8 sample with earlier multibyte text was misidentified.");
+
+        foreach (var prefix in new[] { Encoding.ASCII.GetBytes(new string('x', DocumentTextCodec.BufferSize - 2)), Encoding.UTF8.GetBytes(mixed) })
+        foreach (byte[] tail in new byte[][] { [0xe8, 0xae], [0xe8, 0xae, 0x21], [0xe8, 0xae, 0xa1, 0x21, 0xff] })
+        {
+            byte[] legacy = [.. prefix, .. tail];
+            using var source = new MemoryStream(legacy);
+            using var detected = await DocumentTextPipeline.DecodeSnapshotAsync(source, automatic, owner);
+            using var sample = new MemoryStream(legacy, 0, DocumentTextCodec.BufferSize, writable: false);
+            var expected = DocumentEncodingPolicy.TryGuessEncoding(sample, out var guess) && guess is not UTF8Encoding ?
+                guess : EncodingCatalog.GetFallbackEncoding();
+            Assert(detected.Encoding.CodePage == expected.CodePage && await detected.ReadTextAsync() == expected.GetString(legacy),
+                "Invalid UTF-8 must preserve the original legacy guess or fallback.");
+        }
+
+        using var explicitSource = new MemoryStream(mixedBytes);
+        var western = Encoding.GetEncoding(1252);
+        using var explicitResult = await DocumentTextPipeline.DecodeSnapshotAsync(explicitSource, new DocumentLoadOptions(western), owner);
+        Assert(explicitResult.Encoding.CodePage == 1252, "The sample boundary must not override an explicit encoding.");
     }
 
     private static async Task CheckAutoDetectedEncodingsAsync(StorageFile input, Guid owner)

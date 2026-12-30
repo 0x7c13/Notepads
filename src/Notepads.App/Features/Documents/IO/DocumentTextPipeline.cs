@@ -6,6 +6,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 using Notepads.Features.Documents;
@@ -135,6 +136,7 @@ internal static class DocumentTextPipeline
         // detector does not recognize UTF-7 and starts with default UTF-8.
         var legacyUtf7Signature = sampleCount >= 3 && sample[0] == 0x2b && sample[1] == 0x2f && sample[2] == 0x76;
         var bomEncoding = DocumentTextCodec.DetectPreamble(sample.AsSpan(0, sampleCount), new UTF8Encoding(false), out var knownPreamble);
+        bool tryUtf8 = false;
         if (knownPreamble > 0)
         {
             selected = bomEncoding;
@@ -148,6 +150,22 @@ internal static class DocumentTextPipeline
             using var boundedSample = new MemoryStream(sample, 0, sampleCount, writable: false);
             selected = DocumentEncodingPolicy.TryGuessEncoding(boundedSample, out var guessed) ?
                 guessed : new UTF8Encoding(false, true);
+
+            // A split scalar can distort the guess even after complete UTF-8 characters.
+            // Let the strict streaming decoder finish it and validate the entire file.
+            // Keep the original guess for real legacy data, even on a late failure.
+            var suffix = DocumentTextCodec.IncompleteUtf8Suffix(sample.AsSpan(0, sampleCount));
+            tryUtf8 = selected is not UTF8Encoding && (ulong)sampleCount < expectedInputBytes &&
+                suffix > 0 && Utf8.IsValid(sample.AsSpan(0, sampleCount - suffix));
+        }
+
+        if (tryUtf8)
+        {
+            try
+            {
+                return await DecodeCandidateAsync(new UTF8Encoding(false, true)).ConfigureAwait(false);
+            }
+            catch (DecoderFallbackException) { /* Retry the original encoding on the same source lease. */ }
         }
 
         async Task<DocumentSnapshot> DecodeCandidateAsync(Encoding candidateEncoding)
