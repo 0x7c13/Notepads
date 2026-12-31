@@ -1,0 +1,47 @@
+name: Store release plan
+
+# v2 is not the default branch. A reviewed request file can launch the plan
+# without changing master, granting deployment rights or creating a release.
+on:
+  push:
+    branches: [v2]
+    paths: ['.github/store-plan.json']
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: Successful v2 push CI run ID (first attempt)
+        type: string
+        required: true
+      ci_sha:
+        description: Full CI source commit SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/v2'
+    name: Plan and verify x86, x64 and ARM64
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test Store plan contracts
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s .github/tests -p "test_store_*.py" -v
+      - name: Verify CI evidence and build a temporary Store bundle
+        # Removing the request file retires this plan. Manual runs use explicit inputs.
+        if: github.event_name == 'workflow_dispatch' || hashFiles('.github/store-plan.json') != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN: ${{ inputs.ci_run_id }}
+          PLAN_SHA: ${{ inputs.ci_sha }}
+        run: python -B scripts/store_plan.py

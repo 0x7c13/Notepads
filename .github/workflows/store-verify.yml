@@ -1,0 +1,119 @@
+name: Verify Microsoft Store access
+
+# Dispatch becomes available when this workflow is on the default branch.
+on:
+  workflow_dispatch:
+  push:
+    branches: [v2]
+    paths: ['.github/workflows/store-verify.yml']
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Check OIDC and Store reads
+    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/v2'
+    environment: store-production
+    permissions:
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # No checkout or third-party actions. Only the Entra token exchange uses POST.
+      - name: Verify the app and last published submission
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          tenant = "8c18b705-91f8-464a-a688-c923eb6f370f"
+          client = "29a1aae1-c11c-4cd7-bd4c-32dc44682c09"
+          product = "9NHL4NSC67WM"
+          store = "https://manage.devcenter.microsoft.com"
+          app_url = f"{store}/v1.0/my/applications/{product}"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          http = build_opener(NoRedirect)
+
+          def report(message):
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print("- " + message, file=summary)
+
+          def request(stage, url, *, bearer=None, form=None):
+              headers = {"Authorization": "Bearer " + bearer} if bearer else {}
+              data = urlencode(form).encode() if form else None
+              try:
+                  with http.open(Request(url, data=data, headers=headers), timeout=30) as response:
+                      result = json.load(response)
+                      report(f"{stage} HTTP {response.status}")
+                      return result
+              except HTTPError as error:
+                  report(f"{stage} HTTP {error.code}")
+                  # Never print raw error bodies, tokens, SAS URLs or private listing data.
+                  detail = error.read(16384).decode("utf-8", errors="replace")
+                  code = re.search(r"\bAADSTS[0-9]{4,10}\b", detail)
+                  if code:
+                      report(code.group())
+                  if error.code == 409 and stage.startswith("Store"):
+                      report("Store conflict. Check mandatory updates and Store-managed consumables.")
+                      if re.search(r"mandatory[ _-]*(app[ _-]*)?update", detail, re.I):
+                          report("The Store error explicitly mentions mandatory updates.")
+                  raise SystemExit(1) from None
+              except Exception as error:
+                  raise SystemExit(f"{stage} failed ({type(error).__name__})") from None
+
+          def token(payload, key):
+              value = payload.get(key)
+              if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
+                  raise SystemExit("Missing or invalid token in response")
+              print("::add-mask::" + value, flush=True)
+              return value
+
+          oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          query = urlencode({"audience": "api://AzureADTokenExchange"})
+          assertion = token(request("GitHub OIDC", oidc_url + ("&" if "?" in oidc_url else "?") + query,
+                                    bearer=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]), "value")
+          access = token(request("Entra exchange", f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+                                 form={"client_id": client, "scope": store + "/.default",
+                                       "grant_type": "client_credentials", "client_assertion": assertion,
+                                       "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}),
+                         "access_token")
+
+          app = request("Store app", app_url, bearer=access)
+          if (app.get("id") != product or app.get("packageIdentityName") != "19282JackieLiu.Notepads-Beta"
+                  or app.get("publisherName", "").upper() != "CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804"):
+              raise SystemExit("Unexpected Store identity or publisher")
+          report("Notepads product, package identity and publisher verified.")
+          report("Pending submission present = " + str(bool(app.get("pendingApplicationSubmission"))))
+          published = str((app.get("lastPublishedApplicationSubmission") or {}).get("id", ""))
+          if not re.fullmatch(r"[0-9]{1,24}", published):
+              raise SystemExit("No valid published submission ID")
+
+          submission = request("Store published submission", f"{app_url}/submissions/{published}", bearer=access)
+          if str(submission.get("id")) != published:
+              raise SystemExit("Unexpected submission ID")
+          delivery = submission.get("packageDeliveryOptions") or {}
+          mandatory = delivery.get("isMandatoryUpdate")
+          date = str(delivery.get("mandatoryUpdateEffectiveDate", ""))
+          if type(mandatory) is bool:
+              report(f"Mandatory update = {mandatory}")
+              if mandatory and re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T", date):
+                  report("Mandatory from " + date[:10])
+          else:
+              report("Mandatory update flag not returned.")
+          rollout = (delivery.get("packageRollout") or {}).get("isPackageRollout")
+          if type(rollout) is bool:
+              report(f"Gradual rollout = {rollout}")
+          for package in submission.get("applicationPackages") or []:
+              version = str(package.get("version", ""))
+              if re.fullmatch(r"[0-9]{1,5}(\.[0-9]{1,5}){3}", version):
+                  report("Published package version " + version)
+          report("Read checks passed. Write access was not tested.")
