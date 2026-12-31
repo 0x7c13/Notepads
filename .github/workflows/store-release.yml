@@ -37,6 +37,8 @@ jobs:
         run: |
           python -B -m unittest discover -s .github/tests -p "test_store_*.py" -v
       - name: Verify CI evidence and build a temporary Store bundle
+        # Removing the request file retires this plan. Manual runs use explicit inputs.
+        if: github.event_name == 'workflow_dispatch' || hashFiles('.github/store-plan.json') != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

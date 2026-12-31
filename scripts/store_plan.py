@@ -22,7 +22,7 @@ PLAN_FILES = {
     ".github/store-plan.json", ".github/workflows/store-release.yml", "scripts/store_plan.py",
     ".github/tests/test_store_plan.py", ".github/tests/test_store_packages.py",
     ".github/workflows/store-screenshots.yml", ".github/workflows/store-draft-check.yml",
-    ".github/workflows/store-verify.yml",
+    ".github/workflows/store-verify.yml", "scripts/store_packages.py",
 }
 
 
@@ -42,22 +42,22 @@ def file_hash(path):
 
 def request():
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        run, commit = os.environ["PLAN_RUN"], os.environ["PLAN_SHA"]
+        run, commit = os.environ.get("PLAN_RUN"), os.environ.get("PLAN_SHA")
     else:
         spec = json.loads((ROOT / ".github/store-plan.json").read_text(encoding="utf-8"))
-        run, commit = spec["ci_run_id"], spec["ci_sha"]
-    require(re.fullmatch(r"[1-9][0-9]{0,18}", run) and re.fullmatch("[a-f0-9]{40}", commit),
+        require(isinstance(spec, dict), "Expected a Store plan request object")
+        run, commit = spec.get("ci_run_id"), spec.get("ci_sha")
+    require(isinstance(run, str) and re.fullmatch(r"[1-9][0-9]{0,18}", run)
+            and isinstance(commit, str) and re.fullmatch("[a-f0-9]{40}", commit),
             "Expected numeric CI run ID and full lowercase source SHA")
     return run, commit
 
 
 def api(path, output=None):
     cmd = ["gh", "api", "--method", "GET", f"repos/{REPO}/actions/{path}"]
-    if output:
-        with output.open("xb") as handle:
-            subprocess.run(cmd, check=True, stdout=handle)
-    else:
+    if output is None:
         return json.loads(subprocess.check_output(cmd))
+    subprocess.run(cmd, check=True, stdout=output)
 
 
 def verify_run(info, run, commit):
@@ -73,8 +73,43 @@ def verify_source(commit):
     subprocess.run(git + ["merge-base", "--is-ancestor", commit, "HEAD"], check=True)
     diff = subprocess.check_output(git + ["diff", "--no-renames", "--name-only", "-z", commit, "HEAD"])
     changed = set(diff.decode().split("\0")) - {""}
-    require(not (changed - PLAN_FILES), "CI source differs outside the plan and Store checks")
-    return subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    # Check both the index and the working tree, including new source files.
+    local = set()
+    for command in (["diff", "--no-renames", "--name-only", "-z", "HEAD"],
+                    ["ls-files", "--others", "--exclude-standard", "-z"]):
+        dirty = subprocess.check_output(git + command)
+        local.update(filter(None, dirty.decode().split("\0")))
+    require((changed | local) <= PLAN_FILES, "CI source differs outside the plan and Store checks")
+    head = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+    return head, bool(local)
+
+
+def cached_zip(cache, run, name, item):
+    def valid(path):
+        return (path.is_file() and path.stat().st_size == item["size_in_bytes"]
+                and "sha256:" + file_hash(path) == item["digest"])
+
+    artifact_id = item["id"]
+    require(type(artifact_id) is int and artifact_id > 0, "Invalid artifact ID")
+    digest = item.get("digest")
+    require(isinstance(digest, str) and re.fullmatch("sha256:[0-9a-f]{64}", digest),
+            f"Missing or invalid artifact SHA-256: {name}")
+    path = cache / run / f"{name}-{artifact_id}.zip"
+    if valid(path):
+        return path
+    # Older caches stored unqualified names. Only reuse an exact digest match.
+    legacy = cache / (name + ".zip")
+    if valid(legacy):
+        return legacy
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Download beside the destination. A failed GET never leaves a partial cache hit.
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        pending = Path(temp) / "download.zip"
+        with pending.open("xb") as output:
+            api(f"artifacts/{artifact_id}/zip", output)
+        require(valid(pending), f"Artifact digest mismatch: {name}")
+        pending.replace(path)
+    return path
 
 
 def artifacts(run, commit, cache):
@@ -83,16 +118,13 @@ def artifacts(run, commit, cache):
     require(items["total_count"] == len(items["artifacts"]), "Artifact catalog incomplete")
     result = {}
     for name in ["release-evidence"] + [f"native-aot-{a}" for a in ARCHES]:
-        item, = [it for it in items["artifacts"] if it["name"] == name]
+        matches = [it for it in items["artifacts"] if it["name"] == name]
+        require(len(matches) == 1, f"Expected exactly one artifact: {name}")
+        item = matches[0]
         require(not item["expired"] and item["workflow_run"]["head_sha"] == commit
                 and str(item["workflow_run"]["id"]) == run, f"Expired or unbound artifact: {name}")
-        path = cache / (name + ".zip")
-        if not path.exists():
-            api(f"artifacts/{item['id']}/zip", path)
-        require(path.stat().st_size == item["size_in_bytes"] and "sha256:" + file_hash(path) == item["digest"],
-                f"Artifact digest mismatch: {name}")
+        result[name] = cached_zip(cache, run, name, item)
         print(f"Verified {name} artifact {item['id']}", flush=True)
-        result[name] = path
     return result
 
 
@@ -158,7 +190,9 @@ def unpack(artifact, record, arch, version, folder):
     symbols = f"{prefix}{arch.lower()}_Production.appxsym"
     require(record["Name"] == upload and record["Artifact"] == "native-aot-" + arch, "Wrong CI package")
     with ZipFile(artifact) as z:
-        path, = [n for n in z.namelist() if n.lower().endswith((".msixupload", ".appxupload"))]
+        uploads = [n for n in z.namelist() if n.lower().endswith((".msixupload", ".appxupload"))]
+        require(len(uploads) == 1, f"Expected exactly one {arch} upload package")
+        path = uploads[0]
         require(re.fullmatch(fr"ci/{arch}/[a-f0-9]{{32}}/packages/{re.escape(upload)}", path), "Wrong upload path")
         data = z.read(path)
     require(sha(data) == record["Sha256"].lower(), "Upload digest mismatch")
@@ -172,7 +206,9 @@ def unpack(artifact, record, arch, version, folder):
             inspect_bundle(b, version, {app: arch})
             payload = b.read(app)
     with ZipFile(io.BytesIO(payload)) as z:
-        require(z.namelist().count("AppxManifest.xml") == 1 and "AppxSignature.p7x" not in z.namelist(),
+        members = [n.casefold() for n in z.namelist()]
+        require("AppxManifest.xml" in z.namelist() and members.count("appxmanifest.xml") == 1
+                and "appxsignature.p7x" not in members,
                 "Invalid inner MSIX")
         root = ET.fromstring(z.read("AppxManifest.xml"))
         identity(root, version, arch)
@@ -196,8 +232,10 @@ def build(paths, records, work, version):
 
     sdk = Path(os.environ["ProgramFiles(x86)"]) / "Windows Kits/10/bin/10.0.26100.0"
     machine = "arm64" if platform.machine().lower() == "arm64" else "x64"
+    makeappx = sdk / machine / "makeappx.exe"
+    require(makeappx.is_file(), f"Install Windows SDK 10.0.26100.0. Missing {makeappx}")
     bundle = work / f"Notepads.App_{version}_x86_x64_arm64_Production.msixbundle"
-    subprocess.run([sdk / machine / "makeappx.exe", "bundle", "/d", inner, "/p", bundle, "/bv", version], check=True)
+    subprocess.run([makeappx, "bundle", "/d", inner, "/p", bundle, "/bv", version], check=True)
     candidate = bundle.with_suffix(".msixupload")
     with ZipFile(candidate, "x") as result:
         for name, data in [(bundle.name, bundle.read_bytes()), *symbols.items()]:
@@ -222,17 +260,24 @@ def build(paths, records, work, version):
     return candidate, {arch: hashes[name] for name, arch in names.items()}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, help="Local CI ZIP cache. Digests are always verified against GitHub.")
-    args = parser.parse_args()
-    run, commit = request()
-    head = verify_source(commit)
-    source = ET.parse(ROOT / "src/Notepads.App/Package.appxmanifest").getroot()
-    version = source.find("{*}Identity").get("Version")
-    require(re.fullmatch(r"2\.\d+\.\d+\.0", version) and max(map(int, version.split("."))) <= 65535,
+def source_version(source):
+    node = source.find("{*}Identity")
+    version = node.get("Version", "") if node is not None else ""
+    require(re.fullmatch(r"2\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.0", version)
+            and max(map(int, version.split("."))) <= 65535,
             "Expected a four-part Store V2 version ending in .0")
     identity(source, version)
+    return version
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache", type=Path, help="CI ZIP cache outside the source tree. Digests are always verified.")
+    args = parser.parse_args()
+    run, commit = request()
+    head, dirty = verify_source(commit)
+    source = ET.parse(ROOT / "src/Notepads.App/Package.appxmanifest").getroot()
+    version = source_version(source)
     with tempfile.TemporaryDirectory(prefix="notepads-plan-") as temp:
         work = Path(temp)
         paths = artifacts(run, commit, args.cache or work)
@@ -242,7 +287,7 @@ def main():
         summary = [
             f"## Notepads {version} | Store plan only",
             f"- [CI run {run}](https://github.com/{REPO}/actions/runs/{run}), attempt 1, source {commit}",
-            f"- Plan commit {head}",
+            f"- Plan commit {head}" + (" with local Store plan changes" if dirty else ""),
             "- Three unchanged MSIX packages, three symbol archives and nine verified PDBs.",
             "- Windows.Desktop minimum 10.0.22000.0. No Store connection or publication.",
             f"- Temporary .msixupload ({candidate.stat().st_size} bytes), this run only. SHA-256 {file_hash(candidate)}",
