@@ -1,0 +1,217 @@
+name: Stage README screenshots in the existing Store draft
+
+# One environment-approved staging run only. No submission or release.
+on:
+  push:
+    branches: [v2]
+    paths: ['.github/workflows/store-screenshots.yml']
+
+permissions: {}
+concurrency:
+  group: store-9NHL4NSC67WM
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    name: Stage four screenshots only (no package or certification)
+    if: >-
+      github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/v2' &&
+      github.actor == '0x7c13' &&
+      github.run_attempt == '1' &&
+      github.event.before == 'facda08494b767b70630343306cc13d280e226ca'
+    environment: store-production
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ScreenShots/v2
+      - name: Stage the four pinned README images in draft 60
+        shell: python
+        run: |
+          import base64
+          import copy
+          import hashlib
+          import io
+          import json
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import urlsplit, parse_qs
+          import os
+          import re
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          tenant = "8c18b705-91f8-464a-a688-c923eb6f370f"
+          client = "29a1aae1-c11c-4cd7-bd4c-32dc44682c09"
+          product = "9NHL4NSC67WM"
+          store = "https://manage.devcenter.microsoft.com"
+          app_url = f"{store}/v1.0/my/applications/{product}"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          http = build_opener(NoRedirect)
+
+          def report(message):
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print("- " + message, file=summary)
+
+          def request(stage, url, *, bearer=None, form=None, update=None):
+              headers = {"Authorization": "Bearer " + bearer} if bearer else {}
+              data = urlencode(form).encode() if form else None
+              if update is not None:
+                  if url != draft_url or form is not None or not bearer:
+                      raise SystemExit("Unexpected update target")
+                  headers["Content-Type"] = "application/json"
+                  data = json.dumps(update, allow_nan=False).encode()
+              req = Request(url, data=data, headers=headers, method="PUT" if update is not None else None)
+              try:
+                  with http.open(req, timeout=45) as response:
+                      result = json.load(response)
+                      report(f"{stage} HTTP {response.status}")
+                      return result
+              except HTTPError as error:
+                  report(f"{stage} HTTP {error.code}")
+                  raise SystemExit(1) from None
+              except Exception as error:
+                  raise SystemExit(f"{stage} failed ({type(error).__name__})") from None
+
+          def token(payload, key):
+              value = payload.get(key)
+              if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
+                  raise SystemExit("Missing or invalid token in response")
+              print("::add-mask::" + value, flush=True)
+              return value
+
+          oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          query = urlencode({"audience": "api://AzureADTokenExchange"})
+          assertion = token(request("GitHub OIDC", oidc_url + ("&" if "?" in oidc_url else "?") + query,
+                                    bearer=os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]), "value")
+          access = token(request("Entra exchange", f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+                                 form={"client_id": client, "scope": store + "/.default",
+                                       "grant_type": "client_credentials", "client_assertion": assertion,
+                                       "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}),
+                         "access_token")
+
+          app = request("Store app", app_url, bearer=access)
+          if (app.get("id") != product or app.get("packageIdentityName") != "19282JackieLiu.Notepads-Beta"
+                  or app.get("publisherName", "").upper() != "CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804"):
+              raise SystemExit("Unexpected Store identity or publisher")
+          report("Notepads product, package identity and publisher verified.")
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def check_ids(item):
+              pending = str((item.get("pendingApplicationSubmission") or {}).get("id", ""))
+              live = str((item.get("lastPublishedApplicationSubmission") or {}).get("id", ""))
+              require(item.get("id") == product and pending.isdecimal() and live.isdecimal()
+                      and digest(pending.encode()) == "864d460c2fe7c48bc4fb60e2f2fa7502f0b32292102c4bf56b55bff86818a675"
+                      and digest(live.encode()) == "366d7f0a002a5b4e9756e905ca0a58727d290e21a5e9a7786fd84eb6c772bc90",
+                      "Unexpected draft or published submission.")
+              return pending
+
+          draft_id = check_ids(app)
+          draft_url = f"{app_url}/submissions/{draft_id}"
+          images = {
+              "editor.png": "31c81ea843cd29a61f7a81a6b580c50ebca7ce5d532615011b1cd34e5fa58b73",
+              "diff.png": "61ced40441a61686d58f6030d49979ca601e4ac7714df0dedbd3dae85c1f3e71",
+              "markdown.png": "16de6978b04eb62954cfd6a3a398b18777331c14f23cd019e432286c10866d1d",
+              "personalization.png": "d551a39e828f8226876cdc463ee25eec44383488e741564df50ba9bd2a51eb29",
+          }
+          archive = io.BytesIO()
+          with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+              for name, expected in images.items():
+                  data = (Path("ScreenShots/v2") / name).read_bytes()
+                  require(digest(data) == expected, "README screenshot content changed.")
+                  z.writestr(name, data)
+          payload = archive.getvalue()
+          checksum = base64.b64encode(hashlib.md5(payload, usedforsecurity=False).digest()).decode()
+          report("Verified four pinned PNGs in README order. ZIP contains no other files.")
+
+          locales = set("en-us es-es fr-fr zh-cn de-ch de-de fi-fi hu-hu ja-jp ru-ru tr-tr it-it uk-ua cs-cz pt-br hi-in ko-kr or-in pl-pl bg-bg ka-ge hr-hr zh-tw ar-ye pt-pt sr-cyrl sr-latn vi-vn nl-nl".split())
+          def validate(item):
+              require(str(item.get("id")) == draft_id and item.get("status") == "PendingCommit", "Draft not editable.")
+              packages = item.get("applicationPackages") or []
+              require([(p.get("version"), p.get("fileStatus")) for p in packages] == [("1.5.6.0", "Uploaded")],
+                      "Unexpected package baseline.")
+              delivery = item.get("packageDeliveryOptions") or {}
+              require(delivery.get("isMandatoryUpdate") is False and not (delivery.get("packageRollout") or {}).get("isPackageRollout"),
+                      "Unexpected delivery settings.")
+              listings = item.get("listings") or {}
+              require(len(listings) == 29 and {k.lower() for k in listings} == locales, "Unexpected listing languages.")
+
+          def storage_url(item):
+              url = item.get("fileUploadUrl") or ""
+              parts = urlsplit(url)
+              require(parts.scheme == "https" and re.fullmatch(r"[a-z0-9]+\.blob\.core\.windows\.net", parts.netloc)
+                      and len(parts.path.strip("/").split("/")) >= 2 and "sig" in parse_qs(parts.query),
+                      "Missing valid Store upload destination.")
+              return url
+
+          def blob(method, url, body=None):
+              # The signed URL stays in memory. Never forward Entra credentials to storage.
+              headers = {"x-ms-version": "2021-12-02"}
+              if method == "PUT":
+                  headers.update({"If-None-Match": "*", "x-ms-blob-type": "BlockBlob",
+                                  "Content-Type": "application/zip", "Content-MD5": checksum})
+              try:
+                  with http.open(Request(url, method=method, data=body, headers=headers), timeout=90) as r:
+                      return r.status, r.headers.get("Content-MD5"), r.headers.get("Content-Length")
+              except HTTPError as e:
+                  return e.code, None, None
+              except Exception as e:
+                  raise SystemExit(f"Blob {method} failed ({type(e).__name__})") from None
+
+          draft = request("Read draft", draft_url, bearer=access)
+          validate(draft)
+          require(not re.search(r'"fileStatus"\s*:\s*"Pending', json.dumps(draft)), "Other asset changes pending.")
+          updated = copy.deepcopy(draft)
+          for listing in updated["listings"].values():
+              assets = listing["baseListing"]["images"]
+              old = [im for im in assets if im.get("imageType") == "Screenshot"]
+              require(len(old) == 4 and all(im.get("fileStatus") == "Uploaded" and im.get("id") for im in old),
+                      "Expected four existing desktop screenshots per listing.")
+              for im in old:
+                  im["fileStatus"] = "PendingDelete"  # Draft replacements only. Never submit this job.
+              assets.extend({"imageType": "Screenshot", "fileName": name, "fileStatus": "PendingUpload"}
+                            for name in images)
+
+          # Only use an empty staging slot. No package, listing copy, logo or publishing option is changed.
+          url = storage_url(draft)
+          status, _, _ = blob("HEAD", url)
+          require(status == 404, f"Storage preflight HTTP {status}. Refusing to overwrite existing data.")
+          check_ids(request("Recheck target", app_url, bearer=access))
+          response = request("Stage screenshot references", draft_url, bearer=access, update=updated)
+          require(str(response.get("id")) == draft_id, "Unconfirmed update. Check draft before proceeding.")
+          if response.get("fileUploadUrl"):
+              url = storage_url(response)
+          status, _, _ = blob("PUT", url, payload)
+          require(status == 201, f"Screenshot ZIP HTTP {status}. Check pending draft. Do not submit.")
+          status, md5, length = blob("HEAD", url)
+          require(status == 200 and md5 == checksum and length == str(len(payload)), "ZIP verification failed.")
+          report("Screenshot ZIP uploaded and verified against the four local PNGs.")
+          after = request("Read back draft", draft_url, bearer=access)
+          validate(after)
+          check_ids(request("Verify Store state", app_url, bearer=access))
+          for lang, listing in after["listings"].items():
+              base = listing["baseListing"]
+              prior = draft["listings"][lang]["baseListing"]
+              for key in ("title", "description", "releaseNotes", "features", "keywords", "shortDescription"):
+                  require(base.get(key) == prior.get(key), "Unexpected listing text change.")
+              active = [im for im in base["images"] if im.get("imageType") == "Screenshot" and im.get("fileStatus") != "PendingDelete"]
+              require([im.get("fileName") for im in active] == list(images), "Inspect pending screenshot references.")
+          report("Verified 29 draft listings. Live version unchanged. No package upload, certification or publication.")
