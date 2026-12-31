@@ -45,12 +45,14 @@ configuration, platform and binary identity rather than accepting stale outputs.
 Results/durations live in `artifacts/test-runs`; App phase, exit and preservation
 receipts live in `artifacts/isolated-uwp`. Free-form PASS counts are not coverage.
 Use `-List` for defaults: desktop, package and performance groups are explicit.
-Hosted E2E CI additionally runs the explicit `Search`, `Diff`, `NativeStorage`
-and `SessionResilience` App groups.
+Hosted E2E CI also runs the explicit `MarkdownCoreInterop`, `MarkdownCoreImages`,
+`Search`, `Diff`, `NativeStorage` and `SessionResilience` App groups.
 The list also shows supported platforms. App/isolated phases support x86, x64
 and ARM64. Lifecycle and physical desktop drivers currently support x64/ARM64;
 the hosted installed-app driver requires x64. Unsupported group/platform pairs
 are rejected before any build, identity check or test starts.
+`NativeDiff`, `NativeBidi` and `RegexText` always run x64 executables regardless
+of the selected app platform.
 App/desktop runs serialize behind a shared mutex; run physical input and A/B
 measurements on an idle desktop, with no concurrent builds during A/B.
 
@@ -74,7 +76,8 @@ measurements on an idle desktop, with no concurrent builds during A/B.
 | Long physical-line retention, exact geometry, cold selected rows, background completion/failure/cancellation and width repair | `LongLines` (default, generated); `LongLinePerformance` (explicit samples, generated or explicit external input) |
 | RTL/LTR shaping, geometry, navigation, selection, undo and direction persistence | `NativeBidi`, `Bidi`, `ReadingOrder`, `AutomationNavigation` |
 | Real keys/clicks, TSF typing, UIA ranges, raster and cross-process dragging | `UIAutomation`, `DragDrop`; `TabDragging` for rail, modifier clicks, keyboard focus, release continuity/stacking, drag-back, cancellation, RTL/Equal overflow and actual workspace moves |
-| Native Markdown preview, incremental UTF-8 source updates, wrapped viewport mapping, images/math/flowcharts and disposal | `Markdown`, `MarkdownViewportRefresh`, `WorkspaceCommands`; Unit dirty-span differential tests; explicit `scripts/Test-Markdown.ps1 -Platform x64`, `x86` or `ARM64` for real input/clipboard and Light/Dark captures |
+| Native Markdown preview, incremental UTF-8 source updates, wrapped viewport mapping, images, math, selected Mermaid diagrams and disposal | `Markdown`, `MarkdownViewportRefresh`, `WorkspaceCommands`, opt-in `MarkdownRendering` for Mermaid, math and YAML, and Unit dirty-span differential tests. Run `scripts/Test-Markdown.ps1 -Platform x64`, `x86` or `ARM64` for real input/clipboard and Light/Dark captures |
+| Status bar preview toggle, Diff availability, compact encoding labels and accessible names | `WorkspaceCommands` |
 | International keyboard shortcuts (Polish AltGr and left Ctrl+Alt emulation) | Explicit `scripts/Test-InternationalKeyboard.ps1`; requires an idle desktop, isolated Release AOT host and physical input ownership |
 | DPI geometry / actual Windows scale transitions | `DpiLayout` / opt-in `DisplayDpi` |
 | Installed Production launch, file association, windows, suspension and V1 data import | Hosted-only `PackagedApp` |
@@ -173,9 +176,13 @@ for projected HTML. Other opt-in groups include `MarkdownSelectionStability`,
 `MarkdownCoreHighlight` and `MarkdownCoreInterop`. The latter runs the native
 controller, preview ticket and managed image provider diagnostics.
 `MarkdownViewportGeometry` requires an actual Windows display scale of 100%.
-The startup timing phase requires a separately staged private Lab fixture.
-Performance observations and the three unwired native SVG sources retain their
-qualification limits described in the module README.
+`MarkdownJsonStartup` generates its own input files. The `--markdown-startup-perf`,
+`--markdown-lab-edit-replay` and `--markdown-lab-viewport-highlight` phases
+require a staged private Lab fixture.
+`MarkdownCoreImages` covers SVG worker execution, cancellation before startup,
+shutdown and retained owner release and recovery. Standalone SVG font sessions
+and permanent isolation faults still require separate validation. See the
+[Markdown test guide](../src/Notepads.Markdown/README.md).
 
 `TabDragging` also checks the last tab's viewport-edge shadows during preview,
 Escape cancellation and reorder settlement, with and without overflow in both

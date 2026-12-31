@@ -8,7 +8,8 @@ resurrect consumed tabs or implicitly overwrite an external file.
 ## Cross-version binary test
 
 `scripts/Test-V1Upgrade.ps1` consumes an unchanged checkout of tag `v1.5.6.0`,
-commit `39a2159ca24d2c04889b651c41889c72a7a9db43`. Fetch it into a separate checkout:
+commit `39a2159ca24d2c04889b651c41889c72a7a9db43`. In an interactive Windows
+session, use PowerShell 7.4 or later to create a separate checkout and run the test.
 
 ```powershell
 git fetch origin tag v1.5.6.0
@@ -16,6 +17,12 @@ $v1Checkout = Join-Path (Split-Path $PWD.Path -Parent) 'Notepads-v1-upgrade'
 git worktree add --detach $v1Checkout v1.5.6.0
 ./scripts/Test-V1Upgrade.ps1 -V1SourceRoot $v1Checkout -Platform ARM64
 ```
+
+After the test finishes, remove the temporary checkout with
+`git worktree remove $v1Checkout` if you no longer need it. Removing the
+checkout leaves the run evidence in `artifacts/v1-upgrade/`. The `V2BuildRoot`
+field in `run.json` identifies the separate V2 build directory under
+`%USERPROFILE%\.notepads-build\upgrade`.
 
 The driver exports that commit into a fresh evidence directory, then adds a
 test-only V1 entry point. Real V1 RichEdit controls, `SessionManager`, session
@@ -50,9 +57,9 @@ Checks include:
 - SHA-256 equality of every original V1 index, backup and external file after
   each V2 phase, with preserved evidence before removal of the unique test package.
 
-Evidence is under `artifacts/v1-upgrade/<run>/`: source hashes, build logs,
-V1-generated expectations, original data hashes, phase results and post-run data.
-`run.json` records the exact versions, architectures, mode and outcome. A failed
+Each run writes source hashes, build logs, V1-generated expectations, original
+data hashes, phase results and post-run data to `artifacts/v1-upgrade/<run>/`.
+`run.json` records the source commits, architectures, mode and outcome. A failed
 run remains failed; `-ResumeRoot` reuses its build directory for a new attempt.
 Prior attempt receipts and data snapshots are retained in `attempt-history`.
 The V1 UWP producer uses a completed-data marker and natural process exit (normal
@@ -77,7 +84,6 @@ failure preservation and a retained 2.0.0 fixture; the previous allowance to
 discard intermediate development formats does not apply to released data.
 
 Keep the first release's generated V2 recovery data and hashes together with its
-exact source, native binaries and package identity. Current candidate evidence is
-useful migration evidence; it becomes the 2.0.0 golden fixture only when it is
-bound to the actual release build. Preserve historical fixtures rather than
-regenerating them with a newer writer.
+exact source, native binaries and package identity. Use only evidence bound to
+the actual release build for the 2.0.0 golden fixture. Preserve historical
+fixtures without regenerating them with a newer writer.

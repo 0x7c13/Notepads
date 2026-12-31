@@ -24,8 +24,8 @@ using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
 namespace NotepadsIntegrationTests;
 
-// Opt-in timing diagnostics. The driver stages exact private input bytes beneath
-// its owned test run before activation. Rendering callbacks are not GPU presents.
+// JSON startup generates its own inputs. Only the Lab run needs a staged fixture.
+// Rendering callbacks do not measure GPU presentation.
 internal static partial class MarkdownStartupPerformanceTests
 {
     private const string MiddleHeading = "06 Math";

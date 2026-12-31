@@ -1,8 +1,8 @@
 # Long physical-line layout
 
-This work retains the visible physical-line working set and moves eligible
-long-line geometry off the UI thread. Changes are local on `v2`; build/test
-results are separate from hosted CI and from compositor presentation timing.
+The editor retains layout data for visible physical lines and computes eligible
+long-line geometry off the UI thread. Local tests are separate from hosted CI
+and do not measure compositor presentation timing.
 
 ## Ownership and budgets
 
@@ -326,7 +326,7 @@ repair even if the virtual surface has reused old pixels.
 
 ## Reproduction
 
-Use the unified preserving runner in a clean checkout:
+Run these tests from a clean checkout in PowerShell 7.4 or later.
 
 ```powershell
 ./scripts/Test.ps1 -Suite Integration -Group LongLines -Platform ARM64
