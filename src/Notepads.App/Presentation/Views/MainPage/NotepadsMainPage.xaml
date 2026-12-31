@@ -490,8 +490,10 @@
                 <Grid>
                     <TextBlock x:Name="PreviewIndicator" x:Uid="TextEditor_PreviewIndicator"
                                Style="{StaticResource StatusBarTextBlockStyle}"
+                               Foreground="{ThemeResource SystemControlForegroundAccentBrush}"
                                AutomationProperties.AccessibilityView="Raw"/>
                     <FontIcon x:Name="PreviewIndicatorIcon" Glyph="&#xE89F;" FontFamily="Segoe MDL2 Assets"
+                              Foreground="{ThemeResource SystemControlForegroundAccentBrush}"
                               Width="26" FontSize="13" Visibility="Collapsed" AutomationProperties.AccessibilityView="Raw"/>
                 </Grid>
             </Button>

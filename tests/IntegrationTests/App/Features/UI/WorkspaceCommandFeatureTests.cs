@@ -27,6 +27,7 @@ using Windows.UI.Xaml.Automation;
 using Windows.UI.Xaml.Automation.Peers;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Hosting;
+using Windows.UI.Xaml.Media;
 using static NotepadsIntegrationTests.FeatureUI;
 using static NotepadsWorkspaceTests.WorkspaceTestUI;
 
@@ -277,6 +278,10 @@ internal static class WorkspaceCommandFeatureTests
             Math.Abs(previewButton.ActualWidth - icon.Width) <= 1 && indent.ActualWidth >= indentWidth - 1 &&
             indent.TransformToVisual(root).TransformPoint(default).X + indent.ActualWidth <= root.ActualWidth + 1,
             "Narrow Markdown status keeps Preview and indentation in view with a selection.");
+        var modified = Named<TextBlock>(page, "ModificationIndicator");
+        bool MatchesModified(Brush foreground) => modified.Foreground is SolidColorBrush accent &&
+            foreground is SolidColorBrush actual && actual.Color == accent.Color;
+        Check(MatchesModified(icon.Foreground), "The compact Preview icon uses the Modified accent color.");
         var encoding = Named<TextBlock>(page, "EncodingIndicator");
         var encodingButton = Named<Button>(page, "EncodingIndicatorButton");
         foreach (var codePage in new[] { 1250, 54936 })
@@ -294,6 +299,8 @@ internal static class WorkspaceCommandFeatureTests
         await UntilAsync(() => icon.Visibility == Visibility.Collapsed && previewButton.ActualWidth > icon.Width &&
             !position.IsTextTrimmed && encoding.Text == EncodingCatalog.GetEncodingName(fileEditor.GetEncoding()) &&
             ToolTipService.GetToolTip(encodingButton) == null, "Widening restores the preview caption, encoding and selection text.");
+        Check(MatchesModified(Named<TextBlock>(page, "PreviewIndicator").Foreground),
+            "The Preview caption uses the Modified accent color.");
         root.Width = 500;
         await UntilAsync(() => encoding.Text == "CP54936", "Narrowing restores the short code page.");
         fileEditor.TryChangeEncoding(new UTF8Encoding(true));
