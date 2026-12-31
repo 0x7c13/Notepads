@@ -126,7 +126,7 @@ jobs:
           $packages = @(Get-ChildItem artifacts/ci/x64 -Recurse -File -Filter *.msixupload)
           if ($packages.Count -ne 1) { throw 'Expected exactly one fresh Production upload package.' }
           ./scripts/Test.ps1 -Suite Integration -Group PackagedApp -Platform x64 -PackagePath $packages[0].FullName
-      - name: Upload installable offline preview
+      - name: Upload offline test build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notepads-offline-${{ matrix.platform }}

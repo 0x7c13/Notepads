@@ -1,9 +1,9 @@
 # V2 continuous integration
 
-V2 is unreleased. GitHub Actions validates changes and produces unsigned
-Production Native AOT packages. Release signing, tags, GitHub Releases and
-Microsoft Store submission are deferred. Installed-app tests sign a copy with a
-temporary certificate on their disposable VM; no publishing credentials are used.
+GitHub Actions validates changes and produces unsigned Production Native AOT
+packages. Release signing, tagging, publication on GitHub and Microsoft Store
+submission happen outside this workflow. Installed-app tests sign a copy with
+a temporary certificate on a disposable VM. CI uses no publishing credentials.
 
 ## Automatic checks
 
@@ -15,7 +15,7 @@ PR/ref. There are no path filters that could leave a required check pending.
 | Job | What must pass |
 | --- | --- |
 | Managed Tests | actionlint; source/project/package version consistency; release-evidence contracts; all pure unit tests; runner/header/localization checks; real-storage recovery tests; isolated metrics-failure processes; architecture guard negative fixtures |
-| Native Tests | NativeDiff, NativeBidi and RegexText C++ executables plus all Markdown Rust layers, Release x64 |
+| Native Tests | Release x64 NativeDiff, NativeBidi and RegexText C++ executables, all x64 Markdown Rust layers and x86 Markdown ABI tests |
 | Native AOT / x86, x64, ARM64 | Production AOT publish; architecture/package guards; self-contained offline artifact and installer validation; x64 also installs and exercises the Production package |
 | E2E Tests | x64 Release AOT App tests, external UI Automation and cross-process drag tests on a hosted interactive desktop |
 | Resilience Tests | Dedicated Debug host: optional style/lexer allocation failures, editing/undo recovery and journal integrity |
@@ -26,8 +26,8 @@ publishes a 90-day `release-evidence` artifact. Its JSON records the workflow
 commit SHA, run URL, test job results and evidence artifact names, each
 architecture's `.msixupload` SHA-256, and hashes of the included symbol archives
 and PDBs. The upload package keeps the matching symbols together with each
-architecture's package. A release candidate must use artifacts from the exact
-successful run for its final commit.
+architecture's package. Use artifacts from the successful CI run for the
+exact commit being released.
 
 Configure **`CI Gate`** as the required branch/ruleset check. Managed Tests and
 Native Tests run in parallel first. Only after both succeed do the three Native
@@ -39,7 +39,8 @@ groups share one build.
 The desktop job matrix gives E2E and fault injection separate VMs and builds.
 E2E runs all default Release App groups from `Test.ps1 -Suite Integration -List`,
 plus `UIAutomation`, `DragDrop`, `TabDragging`, `AppLifecycle`, `WindowMoveBroker`,
-`Search`, `Diff`, `NativeStorage` and `SessionResilience`. The lifecycle groups share a separate
+`MarkdownCoreInterop`, `MarkdownCoreImages`, `Search`, `Diff`, `NativeStorage`
+and `SessionResilience`. The lifecycle groups share a separate
 Release AOT host with the actual App/bootstrap/router for OS activation tests.
 The Debug lane runs only the default fault
 group, without repeating ordinary syntax or storage tests; those already run in
@@ -64,7 +65,8 @@ Jobs that build or test Markdown run `Initialize-RustToolchain.ps1 -InstallMissi
 to provision and verify the exact channel, components and three MSVC targets in
 `src/Notepads.Markdown/rust-toolchain.toml`. The dedicated desktop verifies the
 same preinstalled policy without installing tools. The Native Tests job also
-runs `Test-Rust.ps1 -Layer All`; no Cargo build outputs are reused between jobs.
+runs `Test-Rust.ps1 -Layer All` on x64 and `-Layer Interop` on x86. Jobs do
+not reuse Cargo build outputs.
 
 `scripts/NativeAot.targets` keeps implicit AOT compiler packs on the selected SDK's
 version during restore and rejects stale imported compiler targets before build.
@@ -85,7 +87,7 @@ Artifacts are retained for 14 days, including available diagnostics after failur
 - `native-aot-<architecture>`: logs, publish binlog, source fingerprints,
   `results.json`, unsigned bundle/upload package and publishing symbols under
   `artifacts/ci/<architecture>/<run-id>`.
-- `notepads-offline-<architecture>`: ready-to-install Production AOT preview from
+- `notepads-offline-<architecture>`: Production AOT test build from
   that job's exact build, including framework dependencies. Download from the run's
   Artifacts, extract the whole ZIP to a permanent folder, then run `Start.cmd`.
   No Visual Studio, .NET installation, certificate import or network download is
@@ -254,10 +256,12 @@ Run from the repository root in PowerShell 7.4+:
 ```powershell
 ./scripts/Initialize-RustToolchain.ps1
 ./scripts/Test-Workflows.ps1
+./scripts/Test-AppVersion.ps1
 ./scripts/Test-CIReleaseEvidence.ps1
 ./scripts/Test.ps1 -Suite All -Configuration Release -Group Runner,Headers,Localization,Storage,MetricsInitialization,MetricsCounter,MetricsDuration,ArchitectureSelfTest
 ./scripts/Test.ps1 -Suite Integration -Configuration Release -Group NativeDiff,NativeBidi,RegexText -Platform x64
 ./src/Notepads.Markdown/scripts/Test-Rust.ps1 -Layer All -Target x86_64-pc-windows-msvc
+./src/Notepads.Markdown/scripts/Test-Rust.ps1 -Layer Interop -Target i686-pc-windows-msvc
 
 # Production AOT, unsigned upload bundle and symbol/package checks. No deployment.
 ./scripts/Build-CI.ps1 -Platform ARM64

@@ -132,15 +132,15 @@ exit /b %result%
 '@
 [IO.File]::WriteAllText((Join-Path $bundle 'Start.cmd'), $launcher.Replace("`r`n", "`n").Replace("`n", "`r`n"), [Text.Encoding]::ASCII)
 $instructions = @"
-Notepads V2 offline preview - work in progress
+Notepads V2 offline build for testing
 Version: $($manifest.Package.Identity.Version) | Source: $commit
 Architectures: $($builds.Platform -join ', ')
 
 1. Extract the ENTIRE ZIP to a permanent local folder. Do not run from inside the ZIP.
-2. Close any running Notepads instance of this preview, then double-click Start.cmd.
+2. Save your work and close Notepads, then double-click Start.cmd.
 3. If Windows Developer Mode is disabled, Windows asks for administrator approval.
    An organization policy may block this setting; the installer then stops.
-4. Keep the extracted folder while this development version is registered.
+4. Keep the extracted folder while this build is registered.
    Later launches are also available through Notepads in the Start menu.
 
 No internet, Visual Studio, Build Tools, .NET installation or signing certificate
@@ -152,8 +152,8 @@ still prevent deployment on a particular offline or managed machine.
 This is the Production Native AOT build, displayed as Notepads (no -Dev label).
 Package identity: 19282JackieLiu.Notepads-Beta. It can replace an existing package
 with that identity and uses its data. Other Notepads identities are separate.
-Back up valuable documents before trying an unreleased version. If Windows refuses
-an identity/version conflict, stop; this script does not remove the existing app.
+Back up important documents before installing. If Windows reports a package identity
+or version conflict, stop. This script leaves the existing app in place.
 It does not uninstall apps, reset data or forcibly close running applications.
 
 Validation only (no changes):
@@ -161,7 +161,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -CheckOnly
 Install without launching: add -NoLaunch instead.
 
 Normal removal: Windows Settings > Apps > Installed apps > Notepads > Uninstall.
-Standard uninstallation can remove this development app's data; export/save work first.
+Uninstalling can remove the app's data. Save your work to files first.
 Send the source ID, Windows version, architecture and exact error when reporting bugs.
 "@
 [IO.File]::WriteAllText((Join-Path $bundle 'README.txt'), $instructions, [Text.UTF8Encoding]::new($true))
