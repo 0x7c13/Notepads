@@ -1,4 +1,4 @@
-name: Stage README screenshots in the existing Store draft
+name: Stage final listings and four screenshots in the Store draft
 
 # One environment-approved staging run only. No submission or release.
 on:
@@ -13,13 +13,13 @@ concurrency:
 
 jobs:
   draft:
-    name: Stage four screenshots only (no package or certification)
+    name: Stage draft 60 listings and four screenshots (no package or certification)
     if: >-
       github.repository == '0x7c13/Notepads' &&
       github.ref == 'refs/heads/v2' &&
       github.actor == '0x7c13' &&
       github.run_attempt == '1' &&
-      github.event.before == 'facda08494b767b70630343306cc13d280e226ca'
+      github.event.before == '258274664fcf76451c3338c17c5c133fda1aa901'
     environment: store-production
     permissions:
       contents: read
@@ -31,11 +31,15 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: ScreenShots/v2
-      - name: Stage the four pinned README images in draft 60
+      - name: Stage and verify 29 localized listings and four pinned README images
+        env:
+          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
         shell: python
         run: |
           import base64
           import copy
+          import csv
+          import gzip
           import hashlib
           import io
           import json
@@ -143,6 +147,35 @@ jobs:
           report("Verified four pinned PNGs in README order. ZIP contains no other files.")
 
           locales = set("en-us es-es fr-fr zh-cn de-ch de-de fi-fi hu-hu ja-jp ru-ru tr-tr it-it uk-ua cs-cz pt-br hi-in ko-kr or-in pl-pl bg-bg ka-ge hr-hr zh-tw ar-ye pt-pt sr-cyrl sr-latn vi-vn nl-nl".split())
+          # The private export contains only changed rows from the reviewed CSV.
+          # Exclude dashboard IDs, existing assets and all unchanged fields.
+          try:
+              delta = gzip.decompress(base64.b64decode(os.environ.pop("LISTING_DELTA").strip(), validate=True))
+          except Exception:
+              raise SystemExit("Cannot decode private listing input.") from None
+          require(digest(delta) == "83f940169a07aa36525c5f2496d66c123b1686d37606538eae7a9e369b470adc",
+                  "Listing input differs from the approved CSV.")
+          rows = list(csv.reader(io.StringIO(delta.decode("utf-8"), newline=""), strict=True))
+          require(len(rows) == 29 and all(len(r) == 30 and all(r) for r in rows)
+                  and set(rows[0][1:]) == locales and rows[0][0] == "Field", "Invalid listing table.")
+          fields = {"Description": "description", "ShortDescription": "shortDescription",
+                    "ReleaseNotes": "releaseNotes", "DevStudio": "devStudio",
+                    "CopyrightTrademarkInformation": "copyrightAndTrademarkInfo",
+                    "AdditionalLicenseTerms": "licenseTerms"}
+          changes = {}
+          for col, lang in enumerate(rows[0][1:], 1):
+              values = {r[0]: r[col] for r in rows[1:]}
+              text = {key: values[field] for field, key in fields.items()}
+              text["features"] = [values[f"Feature{i}"] for i in range(1, 8)]
+              text["keywords"] = [values[f"SearchTerm{i}"] for i in range(1, 8)]
+              shots = []
+              for i, name in enumerate(images, 1):
+                  require(values[f"DesktopScreenshot{i}"] == "Notepads-V2-60/" + name, "Unexpected image path.")
+                  shots.append({"imageType": "Screenshot", "fileName": name, "fileStatus": "PendingUpload",
+                                "description": values[f"DesktopScreenshotCaption{i}"]})
+              changes[lang] = text, shots
+          report("Verified the reviewed CSV delta for all 29 languages and 116 captioned references.")
+
           def validate(item):
               require(str(item.get("id")) == draft_id and item.get("status") == "PendingCommit", "Draft not editable.")
               packages = item.get("applicationPackages") or []
@@ -180,22 +213,27 @@ jobs:
           validate(draft)
           require(not re.search(r'"fileStatus"\s*:\s*"Pending', json.dumps(draft)), "Other asset changes pending.")
           updated = copy.deepcopy(draft)
-          for listing in updated["listings"].values():
+          for lang, listing in updated["listings"].items():
+              text, shots = changes[lang.lower()]
+              listing["baseListing"].update(text)
               assets = listing["baseListing"]["images"]
               old = [im for im in assets if im.get("imageType") == "Screenshot"]
               require(len(old) == 4 and all(im.get("fileStatus") == "Uploaded" and im.get("id") for im in old),
                       "Expected four existing desktop screenshots per listing.")
               for im in old:
                   im["fileStatus"] = "PendingDelete"  # Draft replacements only. Never submit this job.
-              assets.extend({"imageType": "Screenshot", "fileName": name, "fileStatus": "PendingUpload"}
-                            for name in images)
+              assets.extend(shots)
 
-          # Only use an empty staging slot. No package, listing copy, logo or publishing option is changed.
+          # Only use an empty staging slot. Leave existing packages and other assets intact.
           url = storage_url(draft)
           status, _, _ = blob("HEAD", url)
           require(status == 404, f"Storage preflight HTTP {status}. Refusing to overwrite existing data.")
           check_ids(request("Recheck target", app_url, bearer=access))
-          response = request("Stage screenshot references", draft_url, bearer=access, update=updated)
+          fresh = request("Recheck draft", draft_url, bearer=access)
+          validate(fresh)
+          require(all(fresh.get(k) == v for k, v in draft.items() if k != "fileUploadUrl"),
+                  "Draft changed during preflight. No update attempted.")
+          response = request("Stage listings and screenshots", draft_url, bearer=access, update=updated)
           require(str(response.get("id")) == draft_id, "Unconfirmed update. Check draft before proceeding.")
           if response.get("fileUploadUrl"):
               url = storage_url(response)
@@ -207,11 +245,37 @@ jobs:
           after = request("Read back draft", draft_url, bearer=access)
           validate(after)
           check_ids(request("Verify Store state", app_url, bearer=access))
+          for key in ("applicationPackages", "packageDeliveryOptions", "targetPublishMode", "visibility", "pricing"):
+              require(after.get(key) == draft.get(key), f"Review unchanged setting: {key}.")
+
+          def normal(value):
+              if isinstance(value, list):
+                  return [normal(v) for v in value]
+              return value.replace("\r\n", "\n") if isinstance(value, str) else value
+
+          def non_screenshots(base):
+              return [im for im in base["images"] if im.get("imageType") != "Screenshot"]
+
+          mismatches = []
           for lang, listing in after["listings"].items():
               base = listing["baseListing"]
               prior = draft["listings"][lang]["baseListing"]
-              for key in ("title", "description", "releaseNotes", "features", "keywords", "shortDescription"):
-                  require(base.get(key) == prior.get(key), "Unexpected listing text change.")
-              active = [im for im in base["images"] if im.get("imageType") == "Screenshot" and im.get("fileStatus") != "PendingDelete"]
-              require([im.get("fileName") for im in active] == list(images), "Inspect pending screenshot references.")
-          report("Verified 29 draft listings. Live version unchanged. No package upload, certification or publication.")
+              text, shots = changes[lang.lower()]
+              for key, expected in text.items():
+                  if normal(base.get(key)) != normal(expected):
+                      mismatches.append(f"{lang} {key}")
+              if (base.get("title") != prior.get("title") or non_screenshots(base) != non_screenshots(prior)
+                      or listing.get("platformOverrides") != draft["listings"][lang].get("platformOverrides")):
+                  mismatches.append(f"{lang} retained assets or title/overrides")
+              active = [im for im in base["images"] if im.get("imageType") == "Screenshot"
+                        and im.get("fileStatus") != "PendingDelete"]
+              if len(active) != 4 or any(im.get("fileName") != ref["fileName"]
+                                          or normal(im.get("description")) != normal(ref["description"])
+                                          or im.get("fileStatus") not in ("PendingUpload", "Uploaded")
+                                          for im, ref in zip(active, shots)):
+                  mismatches.append(f"{lang} screenshots or captions")
+          if mismatches:
+              report(f"{len(mismatches)} read-back mismatches. First fields: " + ", ".join(mismatches[:12]))
+              raise SystemExit("Inspect draft before any further action.")
+          report("Verified 812 fields across 29 draft listings including screenshot order and captions.")
+          report("Live version unchanged. No package upload, certification or publication.")
