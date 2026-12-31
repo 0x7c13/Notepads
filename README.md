@@ -24,8 +24,8 @@
 
 ## Notepads 2.0
 
-**2.0.0 is in RC1 testing.** See the [2.0 release notes and current status](docs/release-2.0.md),
-including [how to upgrade from V1](docs/release-2.0.md#upgrade-from-v1) and
+See [what’s new in 2.0.0](docs/release-2.0.md#whats-new),
+[how to upgrade from V1](docs/release-2.0.md#upgrade-from-v1), and
 [known limits](docs/release-2.0.md#known-limits).
 
 ## Features
@@ -56,27 +56,32 @@ Light mode, custom colors, and English, Chinese, and Arabic text.
 
 ![Light editor with a multilingual introduction to Notepads next to personalization settings](ScreenShots/v2/personalization.png)
 
-## Shortcuts:
+## Shortcuts
 
-* Ctrl+N/T to create new tab.
-* Ctrl+(Shift)+Tab to switch between tabs.
-* Ctrl+Num(1-9) to quickly switch to specified tab.
-* Ctrl+"+"/"-" for zooming. Ctrl+"0" to reset zooming to default.
-* Ctrl+L / Ctrl+R to choose left-to-right / right-to-left reading order for the document.
-* Alt+P to toggle preview split view for Markdown file.
-* Alt+D to toggle side-by-side diff viewer.
+| Action | Shortcut |
+| --- | --- |
+| Open a new tab | Ctrl+N or Ctrl+T |
+| Open a new window | Ctrl+Shift+N |
+| Switch to the next or previous tab | Ctrl+Tab or Ctrl+Shift+Tab |
+| Switch to one of the first nine tabs | Ctrl+1 through Ctrl+9 |
+| Find, replace or go to a line | Ctrl+F, Ctrl+H or Ctrl+G |
+| Zoom in, zoom out or reset zoom | Ctrl+Plus, Ctrl+Minus or Ctrl+0 |
+| Toggle word wrap | Alt+Z |
+| Set left-to-right or right-to-left reading order | Ctrl+L or Ctrl+R |
+| Toggle Markdown split view | Alt+P or **Preview** on the status bar |
+| Toggle side-by-side diff | Alt+D |
 
 ## System requirements for V2
 
 Notepads V2 requires **Windows 11 version 21H2 (build 22000) or later**.
 V2 package targets are x86, x64 and ARM64.
 
-## Platform limitations (UWP):
+## Platform limitations (UWP)
 
-* You won't be able to save files to system folders due to UWP restriction (windows, system32, etc.).
-* You cannot associate potentially harmful file types (.cmd, .bat etc.) with Notepads.
+* Windows restricts saving to protected folders such as `Windows\System32`.
+* Windows restricts file associations for certain extensions, including `.cmd` and `.bat`.
 
-## File sizes in V2:
+## File sizes in V2
 
 V2 removes the old 1 MB file-opening limit. Its internal UTF-8 text, after line-ending
 normalization, is limited to 2,147,483,647 bytes (2 GiB minus one byte); this may differ
@@ -87,23 +92,22 @@ Syntax highlighting, selected-line operations and printing have separate, lower
 limits. The [document size boundary](src/Notepads.App/Features/Documents/Contracts/DocumentLimits.cs)
 is defined independently of those features.
 
-## Downloads:
+## Downloads
 
-The [Microsoft Store listing](https://www.microsoft.com/store/apps/9nhl4nsc67wm)
-and [GitHub Releases](https://github.com/0x7c13/Notepads/releases) offer published
-versions. See the [2.0 release status](docs/release-2.0.md#release-status) for
-availability of this branch's version.
+Check the [Microsoft Store](https://www.microsoft.com/store/apps/9nhl4nsc67wm)
+or [GitHub Releases](https://github.com/0x7c13/Notepads/releases) for available
+versions. The version available through each channel may differ from this
+branch. You can also install Notepads with Windows Package Manager.
 
-You can also use the Windows Package Manager to install notepads:
 ```cmd
 winget install "Notepads App"
 ```
 
-## Changelog:
+## Changelog
 
 * [Notepads Releases](https://github.com/0x7c13/Notepads/releases)
 
-## Disclaimer and Privacy statement:
+## Disclaimer and Privacy statement
 
 V2 uses the Microsoft Store Services SDK for best-effort diagnostic events.
 The app sends fixed usage-event names and error identifiers containing only the
@@ -121,11 +125,9 @@ is a historical discussion.
 
 Feel free to review the source code or build your own version of Notepads since it is 100% open sourced.
 
-#### More to read here: [[Privacy Policy](PRIVACY.md)]
-
 TL;DR: You might notice that I work for Microsoft but Notepads is my personal project that I accomplish during free time (to empower every person and every organization on the planet to achieve more😃). I do not work for the Windows team, nor do I work for a Microsoft UX/App team. I am not expert on creating Windows apps either. I learned how to code UWP as soon as I started this project, so don’t put too much hope on me or treat it as a project sponsored by Microsoft.
 
-## Contributing:
+## Contributing
 
 * [How to contribute?](CONTRIBUTING.md)
 * V2 development: [build and CI](CI.md), [dependencies and platform scope](DEPENDENCIES.md), [tests and coverage boundaries](tests/README.md).
@@ -134,7 +136,7 @@ TL;DR: You might notice that I work for Microsoft but Notepads is my personal pr
    * Leave me a review [here](https://www.microsoft.com/store/apps/9nhl4nsc67wm)
    * [![ko-fi](https://www.ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/D1D6Y3C6)
 
-## Dependencies and References:
+## Dependencies and References
 
 V2 builds its editor and Markdown components from this checkout. The editor
 contains the maintained WinUIEdit, Scintilla and Lexilla sources; the Markdown
@@ -146,7 +148,7 @@ and Markdown preview do not create a browser.
 See the [dependency inventory](DEPENDENCIES.md) for package versions, operating-system
 components, build tools and retained-source details.
 
-## Special Thanks:
+## Special Thanks
 
 * [Yi Zhou](http://zhouyiwork.com/) - App icon designer, Notepads App Icon (old) is greatly inspired by the new icon for Windows Terminal.
 * [Mahmoud Qurashy](https://github.com/mah-qurashy) - App icon and file icon(s) designer, creator of the new Notepads App Icon.
@@ -181,5 +183,5 @@ components, build tools and retained-source details.
 
 [![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/0)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/0)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/1)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/1)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/2)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/2)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/3)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/3)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/4)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/4)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/5)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/5)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/6)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/6)[![](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/images/7)](https://sourcerer.io/fame/0x7c13/0x7c13/Notepads/links/7)
 
-## Stay tuned 📢:
+## Stay tuned 📢
 * [Notepads Discord Server](https://discord.gg/VqetCub)

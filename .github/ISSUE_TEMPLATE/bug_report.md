@@ -21,7 +21,7 @@ If applicable, add screenshots to help explain your problem.
 
 **Desktop (please complete the following information):**
  - OS: [e.g. Windows 11 21H2 22000.318]
- - Version [e.g. v0.9.3.0]
+ - Notepads version [e.g. 2.0.0.0]
 
 **Additional context**
 Add any other context about the problem here.
