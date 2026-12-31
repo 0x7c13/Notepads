@@ -1,23 +1,11 @@
 """Offline contracts for the pinned Store package comparison. No credentials or network."""
-import ast
 import copy
-import json
-import re
-import textwrap
-import unittest
-from collections import Counter
 from pathlib import Path
+import sys
+import unittest
 
-
-def comparator():
-    workflow = Path(__file__).resolve().parents[1] / "workflows/store-screenshots.yml"
-    script = textwrap.dedent(workflow.read_text(encoding="utf-8").split("        run: |\n", 1)[1])
-    tree = ast.parse(script)
-    function, = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compare_packages"]
-    return compile(ast.Module(body=[function], type_ignores=[]), str(workflow), "exec")
-
-
-COMPARE = comparator()
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from store_packages import compare_packages
 
 
 class StorePackageComparison(unittest.TestCase):
@@ -35,12 +23,14 @@ class StorePackageComparison(unittest.TestCase):
 
     def compare(self, left, right, published=True):
         reports, errors = [], []
-        bindings = dict(Counter=Counter, json=json, re=re, report=reports.append,
-                        check=lambda ok, key: None if ok else errors.append(key))
-        exec(COMPARE, bindings)
         before = copy.deepcopy((left, right))
-        bindings["compare_packages"]("test", {"applicationPackages": [left]},
-                                     {"applicationPackages": [right]}, published_to_draft=published)
+
+        def check(ok, key):
+            if not ok:
+                errors.append(key)
+
+        compare_packages("test", {"applicationPackages": [left]}, {"applicationPackages": [right]},
+                         check=check, report=reports.append, published_to_draft=published)
         self.assertEqual(before, (left, right))
         self.assertNotIn("sample-id", str(reports + errors))
         return errors, reports
@@ -59,16 +49,23 @@ class StorePackageComparison(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(self.compare(self.live, dict(self.draft, targetPlatform=value))[0])
 
+    def test_missing_or_blank_live_platform_cannot_explain_an_omission(self):
+        for value in (None, "", "   ", False, []):
+            with self.subTest(value=value):
+                errors, _ = self.compare(dict(self.live, targetPlatform=value), self.draft)
+                self.assertEqual(errors, ["test targetPlatform missing on one side"])
+
     def test_other_drift_cannot_use_exception(self):
         for key in self.draft:
             with self.subTest(key=key):
-                self.assertTrue(self.compare(self.live, dict(self.draft, **{key: "different"}))[0])
+                self.assertIn(f"test {key} value differs", self.compare(self.live, dict(self.draft, **{key: "different"}))[0])
                 self.assertTrue(self.compare(self.live, {k: v for k, v in self.draft.items() if k != key})[0])
         self.assertTrue(self.compare(self.live, dict(self.draft, languages=["zh-cn", "en-us"]))[0])
 
     def test_wrong_baseline_or_unverified_identity(self):
-        for change in ({"version": "2.0.0.0"}, {"fileStatus": "PendingUpload"}, {"id": ""},
-                       {"targetDeviceFamilies": []}, {"fileName": ""}, {"architecture": ""}, {"extra": 1}):
+        for change in ({"version": "2.0.0.0"}, {"fileStatus": "PendingUpload"}, {"id": "   "},
+                       {"targetDeviceFamilies": []}, {"targetDeviceFamilies": [" "]}, {"targetDeviceFamilies": "x"},
+                       {"fileName": "\t"}, {"architecture": ""}, {"extra": 1}):
             with self.subTest(change=change):
                 self.assertTrue(self.compare(dict(self.live, **change), dict(self.draft, **change))[0])
 

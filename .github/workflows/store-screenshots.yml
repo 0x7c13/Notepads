@@ -22,12 +22,19 @@ jobs:
       github.event.before == 'e60680768067ee034e79b05c48de5b4ba0800c9e'
     environment: store-production
     permissions:
+      contents: read
       id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/store_packages.py
       - name: Compare package metadata, delivery, localized listings and staged PNGs
         env:
+          PYTHONPATH: ${{ github.workspace }}/scripts
           LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
         shell: python
         run: |
@@ -45,6 +52,8 @@ jobs:
           from urllib.error import HTTPError
           from urllib.parse import urlencode
           from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          from store_packages import compare_packages
 
           tenant = "8c18b705-91f8-464a-a688-c923eb6f370f"
           client = "29a1aae1-c11c-4cd7-bd4c-32dc44682c09"
@@ -187,48 +196,9 @@ jobs:
               check(mandatory is expected, label + " mandatory setting")
               check(rollout is False, label + " rollout setting")
 
-          def compare_packages(label, a, b, *, published_to_draft=False):
-              left, right = (p.get("applicationPackages") or [] for p in (a, b))
-              report(f"{label}: package count {len(left)} vs {len(right)}.")
-              if len(left) != 1 or len(right) != 1:
-                  check(False, label + " package count")
-                  return
-              x, y = left[0], right[0]
-              baseline = all(p.get("version") == "1.5.6.0" and p.get("fileStatus") == "Uploaded" for p in (x, y))
-              check(baseline, label + " expected 1.5.6.0 Uploaded")
-              if baseline:
-                  report(f"{label}: both 1.5.6.0 Uploaded.")
-              # Only the pinned 59 -> 60 inherited package has this observed shape.
-              # Never add a platform to the Store record or ignore a changed value.
-              inherited_fields = {"id", "fileName", "version", "fileStatus", "architecture", "languages",
-                                  "capabilities", "minimumDirectXVersion", "minimumSystemRam", "targetDeviceFamilies"}
-              if (published_to_draft and baseline and "targetPlatform" in x and y.keys() == inherited_fields
-                      and all(y.get(k) for k in ("id", "fileName", "architecture", "targetDeviceFamilies"))
-                      and {k: v for k, v in x.items() if k != "targetPlatform"} == y):
-                  report(f"{label}: draft omits targetPlatform. All 10 inherited package fields match exactly.")
-                  return
-              # Compare every returned property, including fields outside the documented subset.
-              # Print names and classifications only. IDs and values never go in public logs.
-              def bag(items):
-                  return Counter(json.dumps(v, sort_keys=True) for v in items)
-              same = 0
-              for key in sorted(x.keys() | y.keys()):
-                  name = key if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,63}", key) else "other"
-                  if key not in x or key not in y:
-                      check(False, f"{label} {name} missing on one side")
-                  elif x[key] == y[key]:
-                      same += 1
-                  elif isinstance(x[key], list) and isinstance(y[key], list) and bag(x[key]) == bag(y[key]):
-                      report(f"{label}: {name} differs only in order ({len(x[key])} entries).")
-                      if key not in ("languages", "capabilities", "targetDeviceFamilies"):
-                          check(False, f"{label} {name} order")
-                  else:
-                      check(False, f"{label} {name} value differs")
-              report(f"{label}: {same}/{len(x.keys() | y.keys())} package fields exactly equal.")
-
           flags("Published 59", live, True)
           flags("Draft 60", draft, False)
-          compare_packages("Published vs draft", live, draft, published_to_draft=True)
+          compare_packages("Published vs draft", live, draft, check=check, report=report, published_to_draft=True)
 
           def normal(v):
               return v.replace("\r\n", "\n") if isinstance(v, str) else v
@@ -326,7 +296,7 @@ jobs:
               check(False, "Staged ZIP check failed: " + type(error).__name__)
 
           again = read_draft()
-          compare_packages("Draft repeat GET", draft, again)
+          compare_packages("Draft repeat GET", draft, again, check=check, report=report)
           check(draft.get("packageDeliveryOptions") == again.get("packageDeliveryOptions"), "delivery changed between reads")
           check(draft.get("listings") == again.get("listings"), "listings changed between reads")
           check_ids(request("Verify submission identities", app_url, bearer=access))
