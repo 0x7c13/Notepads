@@ -108,11 +108,6 @@ public sealed class WorkspaceTab
         StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    internal void CancelLoading()
-    {
-        if (State != WorkspaceTabState.Closed) _lifetime.Cancel();
-    }
-
     internal void FailLoading(Exception error)
     {
         if (State is WorkspaceTabState.Closed or WorkspaceTabState.Ready) return;

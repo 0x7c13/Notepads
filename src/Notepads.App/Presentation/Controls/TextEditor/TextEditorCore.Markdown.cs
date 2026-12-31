@@ -106,8 +106,6 @@ public sealed partial class TextEditorCore
         return Native.PositionFromLine(line) == position && Native.GetLineEndPosition(line) == position;
     }
 
-    internal long MarkdownViewportByte => _view.ViewportSourceByte;
-
     internal (double Progress, double Extent, double ViewportHeight) MarkdownScrollMetrics =>
         MarkdownCanRead && IsInputEnabled ? (_view.VerticalScrollProgress, _view.VerticalScrollExtent, _view.ActualHeight) : (-1, 0, 0);
 

@@ -15,7 +15,6 @@ public sealed partial class TextEditor
     internal readonly List<int> TestComparisonBufferSizes = new();
     internal Func<long, Task> TestComparisonPause;
     internal Task TestCompareContentAsync() => RefreshModificationStateAsync();
-    internal Task TestComparisonCompletion => _contentComparisonCompletion;
 
     partial void OnContentComparisonChunk(long offset, int count, ref Task pause)
     {

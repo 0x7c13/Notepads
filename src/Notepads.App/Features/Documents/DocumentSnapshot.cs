@@ -52,8 +52,8 @@ public sealed partial class DocumentSnapshot : IDisposable
     }
 
     /// <summary>
-    /// Explicit full-text materialization for preview, diff, and legacy callers.
-    /// Persistent document I/O should use the retained baseline stream instead.
+    /// Reads the entire UTF-8 baseline into a string.
+    /// Use the retained baseline stream for bounded-memory reads.
     /// </summary>
     public async Task<string> ReadTextAsync(CancellationToken cancellationToken = default)
     {

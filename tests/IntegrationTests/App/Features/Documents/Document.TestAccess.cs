@@ -169,8 +169,6 @@ namespace Notepads.Presentation.Controls.TextEditor
         internal bool TestFindVisible => FindAndReplacePlaceholder?.Visibility == Visibility.Visible;
         internal bool TestGoToVisible => GoToPlaceholder?.Visibility == Visibility.Visible;
         internal void TestEscape() => OnEscapeKeyDown();
-        internal string TestDocumentDisposalState => $"disposed={_disposed}, operations={_documentOperations.Completion.Status}, " +
-            $"fileStatus={_fileStatusCheckerCompletion.Status}, journal={_journalShutdown.Status}, completion={_disposalCompletion.Task.Status}";
     }
 }
 
