@@ -1290,7 +1290,7 @@ if(@($rows|Where-Object Error).Count){throw 'Contract entry boundary failed; ins
         $expectedOutDir = [IO.Path]::GetFullPath([IO.Path]::Combine($initRepo, 'src\packages'))
         $expectedArgs = @('install', 'Owned.Physical.Pkg', '-Version', '1.2.3', '-OutputDirectory', $expectedOutDir, '-NonInteractive', '-Source', 'https://api.nuget.org/v3/index.json')
         $okPhysical = $nugetCalls.Count -eq 1 -and (($nugetCalls[0] -join '|') -ceq ($expectedArgs -join '|')) -and
-            $output -ceq 'Internal UWP editor dependencies are ready. Restore/build src/Notepads.sln next.'
+            $output -ceq 'Internal UWP editor dependencies are ready. Before building src/Notepads.sln, verify the pinned Rust toolchain as described in CONTRIBUTING.md.'
         $rows.Add([ordered]@{ Case = 'PopulatedShadowAndSibling'; Passed = $okPhysical; CallCount = $nugetCalls.Count; Args = $(if ($nugetCalls.Count) { @($nugetCalls[0]) } else { @() }) })
         [IO.File]::WriteAllText([IO.Path]::Combine($EvidenceRoot, 'initialize-editor-physical.json'), ([ordered]@{ Engine = $PSVersionTable.PSVersion.ToString(); Rows = @($rows) } | ConvertTo-Json -Depth 6))
         if (!$okPhysical) { throw 'Initialize-Editor selected shadow/sibling packages.config or changed native NuGet arguments.' }

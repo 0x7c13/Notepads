@@ -14,4 +14,4 @@ foreach ($dependency in $packages.packages.package) {
     & $NuGetExe install $dependency.id -Version $dependency.version -OutputDirectory (Join-Path $repo 'src\packages') -NonInteractive -Source 'https://api.nuget.org/v3/index.json'
     if ($LASTEXITCODE) { throw "Could not restore $($dependency.id)." }
 }
-Write-Output 'Internal UWP editor dependencies are ready. Restore/build src/Notepads.sln next.'
+Write-Output 'Internal UWP editor dependencies are ready. Before building src/Notepads.sln, verify the pinned Rust toolchain as described in CONTRIBUTING.md.'

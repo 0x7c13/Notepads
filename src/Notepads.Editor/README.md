@@ -24,6 +24,8 @@ syntax highlighting; its interface file also feeds the generator. See the
 [retained lexer inventory and local change](lexilla/README.md).
 
 In PowerShell at the repository root, restore editor packages with
-`./scripts/Initialize-Editor.ps1` and build `src/Notepads.sln`.
+`./scripts/Initialize-Editor.ps1`. Before building the full `src/Notepads.sln`
+solution, [install the pinned Rust toolchain](../../CONTRIBUTING.md#how-to-build-and-run-notepads-from-source)
+for Markdown preview.
 To regenerate the WinRT interface, run `./src/Notepads.Editor/Tools/Interface.bat`.
 The generator preserves handwritten extension fragments.
