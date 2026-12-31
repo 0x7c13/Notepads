@@ -82,7 +82,7 @@ namespace WinUIEditor
 
 	std::shared_ptr<Wrapper> CallTipWrapper::Create(winrt::com_ptr<Scintilla::Internal::ScintillaWinUI> const &scintilla, winrt::DUX::XamlRoot const &xamlRoot, float logicalDpi, winrt::DUX::ElementTheme theme)
 	{
-		static bool hasUac8{ winrt::Windows::Foundation::Metadata::ApiInformation::IsApiContractPresent(L"Windows.Foundation.UniversalApiContract", 8) }; // Todo: Make static
+		static bool hasUac8{ winrt::Windows::Foundation::Metadata::ApiInformation::IsApiContractPresent(L"Windows.Foundation.UniversalApiContract", 8) };
 
 		const auto tooltip{ winrt::make_self<winrt::WinUIEditor::implementation::CallTipControl>(scintilla) };
 		tooltip->MaxWidth(std::numeric_limits<double>::infinity());

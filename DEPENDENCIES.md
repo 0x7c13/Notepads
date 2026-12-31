@@ -1,12 +1,14 @@
 # V2 dependencies and platform scope
 
-Dependency inventory checked on 2026-11-04. The original audit baseline is
-`c93d3268`, 2026-10-28. Build inputs are `Directory.Packages.props`, native
-`packages.config`, and the selected .NET SDK. V2 is unreleased.
+The version tables reflect the repository pins. Check [managed packages](Directory.Packages.props),
+the native [editor](src/Notepads.Editor/WinUIEditor/packages.config) and
+[Markdown](src/Notepads.Markdown/windows/Notepads.Markdown/packages.config) packages,
+[.NET SDK](global.json), [Rust toolchain](src/Notepads.Markdown/rust-toolchain.toml)
+and [Cargo lockfile](src/Notepads.Markdown/Cargo.lock) when updating them.
 
-On 2026-11-09, Markdown development moved to the source module
-`src/Notepads.Markdown`. Its fixed Rust dependencies and private ABI are retained;
-this source integration is not a dependency upgrade or acceptance of pending UI checks.
+The original audit began at `c93d3268` on 2026-10-28. Dated results describe
+the builds tested at the time. See [CI](CI.md) and the [test guide](tests/README.md)
+for current validation commands.
 
 ## Runtime dependencies
 
@@ -22,19 +24,17 @@ this source integration is not a dependency upgrade or acceptance of pending UI 
 | UTF.Unknown | 2.8.0 | Stream-based encoding detection in DocumentEncodingPolicy; upgraded from 2.7.0 with matched stream-detector samples and production decoding regression coverage. |
 | Microsoft.Services.Store.Engagement | 10.2307.3001 | Best-effort custom diagnostic events in AnalyticsService. Retained as a package framework; this is not the Microsoft Store client application. |
 | Microsoft.Windows.CsWinRT | 2.3.1 | Native editor/Engagement projections, WinRT interop and AOT code generation. |
-| Notepads.Markdown | same-checkout source module | Native Markdown preview, syntax highlighting, images, basic math and flowcharts. ProjectReference to its CsWinRT projection; no local NuGet feed. |
+| Notepads.Markdown | same-checkout source module | Native Markdown preview, syntax highlighting, images, math and selected Mermaid diagrams. ProjectReference to its CsWinRT projection; no local NuGet feed. |
 
 The first-party project references are Notepads.Editor.Projection and
 Notepads.Markdown.Projection. App controls are compiled by Notepads.App. Multiple
 references to the same NuGet package across these projects resolve to one version.
-The active Presentation Markdown view consumes the same-checkout Notepads.Markdown
-module. Rust parsing,
-semantic/layout policy and the private ABI remain independent of Notepads; the
-C++ UWP layer owns Windows rendering and the projection exposes its WinRT types.
-No browser is created for this preview.
-
-WinUI, Win2D, Toolkit, CsWinRT and Engagement matched the latest stable versions
-checked on NuGet. Preview Toolkit/CsWinRT packages were not selected.
+The app builds [Notepads.Markdown](src/Notepads.Markdown/README.md) from this
+checkout. Rust handles parsing, semantics and layout policy behind a private ABI.
+The C++ UWP layer renders the preview, and the projection exposes its WinRT types.
+The preview runs without a browser. Validate the source-built component's UI,
+accessibility and device performance separately. Results from earlier binary
+packages apply only to those builds.
 
 ### ARM64 packaging repair
 
@@ -65,7 +65,7 @@ packaging design and corresponding validation.
 | Dependency | Retained version | Decision |
 | --- | --- | --- |
 | WinUIEdit | imported commit `d9f60dbca65c2af54ced590d873d9438de32ce77` | Maintained source fork; preserve local scrolling, input, rendering and document-state extensions. |
-| Scintilla | 5.6.7 | Recently upgraded and validated; keep the vendored version. |
+| Scintilla | 5.6.7 | The [native editor](src/Notepads.Editor/README.md) includes local rendering, scrolling and document-state extensions. |
 | Lexilla | 5.5.4 | Only 13 lexer source files / 14 modules and shared lexlib are compiled, with the documented CR-newline fix. |
 | Windows ICU | OS component | Regex uses `icuuc.dll` and `icuin.dll`, not the newer combined `icu.dll`; servicing follows Windows. |
 | DirectWrite / Direct2D / D3D11 | OS components | Text layout, painting and compositing. No separately bundled rendering engine. |
@@ -77,7 +77,7 @@ packaging design and corresponding validation.
 | Microsoft.Windows.SDK.NET.Ref | 10.0.26100.87 | Product and packaged App host explicitly select this compatible metadata revision for the Markdown projection; build-tool versions remain independent. |
 | MSVC / UWP libraries | VS or Build Tools 2026 18.0+, v145 | Required to build; not an end-user installation requirement. |
 | Rust | 1.99.1, stable MSVC targets | Module rust-toolchain.toml; x86/i686, x64/x86_64 and ARM64/aarch64. Cargo locks and vendored patches remain under Notepads.Markdown. |
-| Comrak and Markdown vendors | module Cargo.lock and path dependencies | Comrak 0.56.0 plus the existing bounded math/flowchart/SVG implementations. Their source licenses and notices remain in the module. |
+| Comrak and Markdown vendors | module Cargo.lock and path dependencies | Comrak 0.56.0 plus the bounded math, Mermaid and SVG implementations. Their source licenses and notices remain in the module. |
 
 The managed SDK also injects its own Windows SDK BuildTools/MSIX tasks and
 ILLink/ILCompiler packs. These are build inputs, not a second runtime UI stack.
@@ -95,8 +95,8 @@ checked on 2026-11-04. These include Microsoft.Testing.Platform and extensions
 Microsoft.Identity.Client 4.92.0, and the .NET support packages at 10.0.14.
 Central transitive pinning applies only to `UnitTests`. The UWP product and
 packaged integration hosts retain their independent runtime dependency graph.
-An isolated compatibility check constructs MTP's existing telemetry client with
-ApplicationInsights 3.2.0, and the full 611-test suite passes with the updated graph.
+The 2026-11-04 validation exercised MTP's telemetry client with
+ApplicationInsights 3.2.0 and passed the unit suite available at that time.
 
 ### MSIX BuildTools validation (2026-10-31)
 
@@ -112,23 +112,13 @@ also passed isolated loose registration, Unicode input, normal close/cold restar
 and a version update preserving an unsaved draft. x64/x86 used Windows emulation;
 the private package identities avoided replacing installed user applications.
 This does not establish signed-bundle installation under the original identity,
-physical x64/x86 execution or Windows 10 17763 runtime compatibility. Hosted CI
-must still validate the pushed revision.
+physical x64/x86 execution or execution on the minimum supported Windows build.
 
 Installation testing also exposed an existing offline installer defect: supplying
 unrelated framework packages through `DependencyPath` causes AppX deployment to
 fail when multiple frameworks are missing. `Register-DevLayout` now supplies only
 declared framework dependencies. Regression fixtures cover both independent and
 dependent frameworks and pass in PowerShell 5.1 and 7.
-
-Local evidence (ignored artifacts, before the bottom-shadow follow-up): CI builds
-`ARM64/529d511b68714ca4a39d0fd613f7d6f2`,
-`x64/a793ab2b11b74500897f48323d21a840`, and
-`x86/2ba82392d7f64d459dc92b84a9fb0d51` under `artifacts/ci/`;
-installation reports under `artifacts/package-install-smoke/`:
-`ARM64-69e11c1a9cfe4efa82e96049ad5ce0a9`,
-`x64-a6d436a6b8de4432a0dad456675ad350`, and
-`x86-f1df7e5378494b4da9f9630940761ea5`.
 
 ## Platform decision
 
@@ -139,35 +129,17 @@ component and projection retain their lower build 17763 declarations; the App
 package enforces build 22000. The source and generated manifests target the
 Windows Desktop device family.
 
-The direct and resolved NuGet dependencies were checked against stable releases on 2026-11-04.
-Updates are Windows SDK BuildTools 10.0.28000.2957 for native and managed builds,
-MSIX BuildTools 1.7.261102100, CommunityToolkit.Common 8.4.2,
-and the test-host dependencies described above. All 68 unique packages in the
-restored product, controls, unit-test and App-host graphs match the stable versions
-checked on 2026-11-04. The native C++/WinRT pin also matches its latest stable release.
-That validation used runtime and ILCompiler packs 10.0.14. The current .NET 10 LTS
-SDK 10.0.404 baseline retains net10 targets and resolves their runtime and ILCompiler
-packs at 10.0.15; it requires MSBuild 18.0 or later. Unit and Headless tests use the
-same net10 runtime supplied by this SDK.
-The Markdown source module retains fixed Rust dependencies and its own lock
-files. Its architecture, layer-specific test commands and third-party ownership
-are documented in `src/Notepads.Markdown/README.md`. The original 68-package
-count describes the earlier dependency audit, not the current native source graph.
+The 2026-11-04 audit compared 68 resolved NuGet packages against stable releases.
+It used runtime and ILCompiler packs 10.0.14 and preceded the move to the
+source-built Markdown module. SDK 10.0.404 resolves the net10 runtime and
+ILCompiler packs at 10.0.15. A later SDK patch can change that resolution.
 
-The final Production matrix passes Native AOT, architecture/package validation
-and offline integrity checks for ARM64, x64 and x86. The bundled WinUI, VCLibs
-and Engagement framework manifests all accept build 22000. Isolated loose
-registration of each Production payload passes native-editor rendering, normal
-close and cold restart on the ARM64 Windows 11 build 26300 host, using Windows
-emulation for x64/x86 and private test identities.
-
-Managed contracts, all 611 unit tests, native Diff/Bidi/regex tests and Release
-ARM64 Appearance, Preferences, Editor, Documents, Search, Diff, WorkspaceCommands
-and WindowMove pass. Desktop UIAutomation passes 39 cases and 2,768 assertions.
-NuGet reports no known vulnerable packages in the restored product or unit-test
-graphs. Local validation records are under `artifacts/windows11-20261104`.
-Original-identity signed-bundle installation and build 22000 runtime execution
-remain separate checks.
+That audit covered Production Native AOT and offline package checks for all
+three architectures. The bundled WinUI, VCLibs and Engagement manifests
+accepted build 22000. Isolated installs ran on Windows 11 build 26300 on ARM64
+with x64/x86 emulation. The results cover rendering, close and cold restart.
+Testing a signed bundle under the original identity and running on build 22000
+are separate checks.
 
 | Boundary | Current evidence / requirement |
 | --- | --- |
@@ -175,7 +147,7 @@ remain separate checks.
 | Runtime execution | Hosted E2E and installed-Production checks run x64. Local AOT tests run ARM64; isolated Production installation smoke also covers x64/x86 emulation on ARM64. This does not replace physical-machine or memory-heavy x86 validation. |
 | Oldest OS | Windows 11 21H2 build 22000 execution remains a separate runtime validation requirement. |
 | OS servicing | Microsoft .NET support follows the supported Windows edition/lifecycle. A package's minimum build is not a promise of Microsoft support for every old Windows installation. |
-| Installation | Offline artifacts include the required WinUI, VCLibs and Engagement framework packages. The Store client and a separate .NET runtime are not installation prerequisites. AppX deployment/UWP platform components, permitted sideloading and Developer Mode for the loose preview remain prerequisites. |
+| Installation | Offline artifacts include the required WinUI, VCLibs and Engagement framework packages. The Store client and a separate .NET runtime are not installation prerequisites. AppX deployment/UWP platform components, permitted sideloading and Developer Mode for loose registration remain prerequisites. |
 | Windows Server / stripped images | No support claim from the .NET compatibility table alone; the required UWP/AppX desktop components and actual installation must be validated. |
 | x86 limits | Preserve x86, but include memory-heavy open/save/undo/recovery scenarios in its runtime validation; a successful linker does not establish headroom. |
 
@@ -184,8 +156,7 @@ remain separate checks.
 1. Evaluate **C++/WinRT C++20 modules** only as a separate build-time experiment.
    The 3.0 package upgrade below retains projection headers/PCH. Modules require
    changes to PCH/import ordering and generated-XAML integration; benefits from
-   sharing modules across native projects do not establish a benefit for this
-   single native component. Measure before adopting them.
+   sharing modules across native projects depend on how those projects build. Measure before adopting them.
 2. **UTF.Unknown 2.8.0** changes byte/span detection batching to match stream
    detection. The maintenance upgrade is now applied. Notepads still calls
    DetectFromStream; no file-opening speed or detection-accuracy gain is claimed.
@@ -217,37 +188,19 @@ Untouched native files still emit unused-parameter and numeric-conversion
 warnings during full rebuilds; the new App host build had no warnings. This
 change is not a performance experiment or proof of oldest-OS/x86 runtime support.
 
-### Maintenance updates after the audit
+### Encoding detection
 
-UTF.Unknown 2.7.0 -> 2.8.0, native Windows SDK BuildTools
-10.0.28000.1839 -> 10.0.28000.2705 and Microsoft.NET.Test.Sdk
-18.10.1 -> 18.11.0 are now applied. The separate C++/WinRT upgrade follows below.
+The UTF.Unknown 2.7.0 to 2.8.0 comparison produced identical stream results
+for 91 samples, including truncated input, malformed UTF-8, random bytes and
+chunk boundaries. The comparison covered ordered candidate encodings,
+confidence, BOM status and consumed length. All ten complete multilingual
+samples decoded exactly. The corpus cannot establish accuracy for arbitrary
+files.
 
-- New and old UTF.Unknown assemblies give identical stream results for 91
-  samples, including truncated input, malformed UTF-8, random bytes and chunk
-  boundaries. Compared fields include the ordered candidate encodings,
-  confidence, BOM status and consumed length. All ten complete multilingual
-  samples decode exactly; this is a fixed corpus, not universal encoding accuracy.
-- `Persistence` now checks ten known texts through the actual AOT file-loading
-  pipeline: ASCII/UTF-8, GBK, GB18030 with supplementary characters, Big5,
-  Shift-JIS, EUC-JP, Korean, Windows-1251 and Windows-1252. It checks canonical
-  content, retained encoding/EOL and unchanged source bytes, alongside the
-  existing BOM, explicit/default encoding, empty-file and late-error fallback cases.
-- The resolved product graph changes only UTF.Unknown; the upgrade adds no new
-  transitive packages. The native project's evaluated tool paths use the new
-  BuildTools package; SDK headers remain 26100 and the OS floor remains 17763.
-- All 608 Unit tests pass using Test SDK/TestHost 18.11.0 and the existing xUnit
-  VSTest adapter. Runner, Headers, Localization, storage/metrics and architecture
-  self-tests pass. All three Production AOT publications and offline checks pass.
-- Release ARM64 AOT Persistence, Editor, Documents, FileOpening,
-  ScrollRestoration, WindowMove, Appearance, Preferences and ViewModes pass,
-  including all nine isolated data-preservation checks. NativeDiff, NativeBidi
-  (1,248,315 checks) and RegexText pass on the local x64 test executables.
-
-The maintenance-update Production and App build logs have no compiler warnings
-or errors. Unit compilation retains five xUnit1051 cancellation-token warnings
-already present in the 2026-10-27 baseline; no analyzer suppressions were added.
-No performance A/B, oldest-Windows run or x86/x64 product execution was performed.
+The `Persistence` tests exercise the AOT file-loading pipeline with ASCII/UTF-8,
+GBK, GB18030 with supplementary characters, Big5, Shift-JIS, EUC-JP, Korean,
+Windows-1251 and Windows-1252. They check canonical content, retained encoding
+and line endings, and unchanged source bytes.
 
 ### C++/WinRT 3.0 upgrade
 
@@ -257,18 +210,17 @@ Notepads already uses standard C++20 coroutines, so removal of pre-standard
 `/await` support needs no product adaptation. CsWinRT, UWP/WinUI 2, SDK headers,
 the OS minimum and supported architectures remain unchanged.
 
-The SDK fixes races in cancellation registration/revocation and overlapping
-Cancel calls. Ordinary WinRT `co_await` can use this machinery as well as
-`resume_after` / `resume_on_signal`, but registration requires cancellation
-propagation, which is disabled by default. The retained native source has six
-explicit `enable_propagation(false)` calls and no enabling call or direct use of
-those two awaiters. No current Notepads failure attributable to this SDK race
-has been reproduced.
+C++/WinRT 3.0 fixes races in cancellation registration, revocation and
+overlapping `Cancel` calls. Cancellation policy depends on the operation.
+The editor's journal and state operations explicitly disable propagation.
+Markdown [image decoding](src/Notepads.Markdown/windows/Notepads.Markdown/Resources/Images/NativeImageResources.cpp)
+enables it. [MarkdownView](src/Notepads.Markdown/windows/Notepads.Markdown/Control/MarkdownView.cpp)
+uses `resume_on_signal` to await completion. The editor also uses that
+awaiter for diagnostic waits.
 
-Keep the existing cancellation flags, owner-apartment cleanup and read-lease
-draining. The SDK fix does not replace application ownership: a canceled load,
-restore, journal or Diff/regex job must still stop using its resources before
-its completion permits reuse or disposal.
+Keep cancellation flags, owner-apartment cleanup and read-lease draining.
+A canceled load, restore, journal or Diff/regex job must stop using its
+resources before completion permits reuse or disposal.
 
 Validation on 2026-10-28, using the isolated upgrade candidate:
 
@@ -287,24 +239,18 @@ Validation on 2026-10-28, using the isolated upgrade candidate:
   repetitions with 2.0 and passes all 1,000 with 3.0. This confirms the SDK fix;
   it is not an application reproduction or exhaustive race coverage.
 
-Separate SDK review found that `Cancel()` and the canceled `await_transform()`
-path call the `originate_on_cancel()` setter as a getter. This resets the optional
-false policy and may introduce concurrent flag writes if those paths overlap.
-Notepads does not use the opt-out. Its externally canceled SDK coroutines have
-no ordinary await after their caller-visible suspension; multi-await workers
-receive neither direct nor propagated cancellation. No current product path to
-the overlap was identified. Reassess this upstream issue before adding later
-awaits to those public operations or adopting the opt-out; disabling propagation
-alone would not address this separate flag-access issue.
+The 2026-10-28 SDK review found that `Cancel()` and the canceled
+`await_transform()` path called the `originate_on_cancel()` setter as a
+getter. This could reset the optional false policy and introduce concurrent
+flag writes if the two paths overlapped. The review found no such overlap
+in the editor operations examined then. That review did not cover the current
+Markdown image decoder or preview waits. Check for overlap when reviewing
+those paths or changing cancellation and awaits in public operations.
+Disabling propagation alone does not address this flag access.
 
-The adopted configuration files are identical to that candidate. After adoption,
-the main worktree also passes ARM64 Production AOT/offline checks, Release AOT
-Editor and NativeStorage, and Headers. Retaining the old build directories
-correctly regenerates 3.0 headers in both Production and Release without a clean.
-
-The generator's file-reading improvements concern build time; no startup,
-scrolling, memory or build-speed improvement is claimed without performance A/B.
-Windows 10 17763 and x86/x64 product execution remain separate validation gaps.
+After adoption, the main worktree passed ARM64 Production AOT and offline
+checks, Release AOT Editor and NativeStorage, and Headers. The upgrade tests
+did not exercise the product on physical x86 or x64 machines.
 
 ## WinUIEdit adapter maintenance audit
 
@@ -353,34 +299,22 @@ time in the worst case, where n is the range length and m is the encoded query
 length. Temporary search storage scales with the query, not the entire document;
 this is not an asynchronous or time-bounded large-document search service.
 
-Validation before the literal-search boundary follow-up passes ARM64 Release AOT AutomationNavigation,
-Editor, Bidi and ScrollRestoration, plus the Headers suite. The added UIA tests
-cover bounded/reverse search, Unicode case folding, CJK/emoji, embedded NUL,
-stale ranges, multiple selections and preservation of editor state. Running the
-interface generator twice leaves all three checked-in generated files unchanged.
-These checks do not substitute for physical IME/Narrator testing, x86/x64 product
-execution or performance measurements. Local receipts are under
-`artifacts/winuiedit-audit`, with runtime results in
-`artifacts/test-runs/f1ed73cbe5a74bf783ffa9955f9903cb/results.json` and Headers in
-`artifacts/test-runs/1656309557c54314bd2a7c646a3c2436/results.json`.
+The 2026-10-29 audit exercised ARM64 Release AOT AutomationNavigation, Editor,
+Bidi and ScrollRestoration, plus Headers. The UIA cases covered bounded and
+reverse search, Unicode case folding, CJK/emoji, embedded NUL, stale ranges,
+multiple selections and preservation of editor state. Two generator runs left
+all three checked-in generated files unchanged. Physical IME and Narrator
+testing require separate runs.
 
-The literal-search boundary follow-up first reproduced the old defect in the
-native suite (`range=0:2`, forward/case-sensitive, expected no match but returned
-position 1). After the fix, all 48,420 new native checks pass, along with the
-complete x64 NativeBidi suite, ARM64 Release AOT AutomationNavigation and Search,
-and Headers. Results are recorded in
-`artifacts/test-runs/9e5738597dea45d2b6b5a0f1282ea8c1/results.json`; the negative
-and corrected run logs are `artifacts/winuiedit-audit/search-boundary-before.log`
-and `search-boundary-after.log`. Independent review found no remaining issue in
-the boundary fix or its regression tests.
+The literal-search follow-up reproduced an out-of-range match at position 1
+for a forward case-sensitive search in `range=0:2`. The corrected native code
+passed all 48,420 new checks and the full x64 NativeBidi suite. ARM64 Release
+AOT AutomationNavigation, Search and Headers passed as well.
 
-The query-encoding follow-up passes ARM64 Release AOT AutomationNavigation and
-Search, plus Headers, recorded in
-`artifacts/test-runs/5e3194099b494c3a8b3f6a976f7766b1/results.json`. The generic
-control fixture uses raw CP1252 bytes to test rejected substitutions/best-fit
-queries, valid accented letters, case modes, reverse search and embedded NULs.
-UTF-8 coverage distinguishes malformed UTF-16 queries from an actual replacement
-character. Independent review also confirmed the fix without new findings.
+The query-encoding tests use raw CP1252 bytes to check rejected substitutions
+and best-fit queries, valid accented letters, case modes, reverse search and
+embedded NULs. UTF-8 coverage distinguishes malformed UTF-16 queries from an
+actual replacement character.
 
 Contract references: [UIA text range requirements](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementingtextandtextrange),
 [standard control-type localization](https://learn.microsoft.com/en-us/uwp/api/windows.ui.xaml.automation.peers.automationpeer.getlocalizedcontroltypecore).
@@ -400,9 +334,10 @@ dotnet list tests/Tests.slnx package --vulnerable --include-transitive --no-rest
 The baseline queries on 2026-10-28 reported no known vulnerable packages in the
 resolved product/test graphs and no deprecated packages in the product graph.
 This is a NuGet advisory result, not a scan of vendored native source, Windows
-components, unused package versions or all possible vulnerabilities. Repeat it
-for release candidates. Retained upstream source licenses remain under
-Notepads.Editor; resolved NuGet metadata supplies package license/provenance data.
+components, unused package versions or all possible vulnerabilities. Repeat the
+queries before each release. For vendored code, see the [editor licenses](src/Notepads.Editor/README.md)
+and [Markdown third-party notices](src/Notepads.Markdown/third-party-notices/README.md).
+For NuGet packages, check the resolved package metadata for licenses and provenance.
 
 Primary references: [WinUI](https://www.nuget.org/packages/Microsoft.UI.Xaml),
 [Win2D](https://www.nuget.org/packages/Win2D.uwp),
@@ -419,16 +354,3 @@ Primary references: [WinUI](https://www.nuget.org/packages/Microsoft.UI.Xaml),
 [Test SDK 18.11 release](https://github.com/microsoft/vstest/releases/tag/v18.11.0),
 [.NET Windows support](https://learn.microsoft.com/en-us/dotnet/core/install/windows),
 [Windows ICU](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-).
-
-Historical component reference (2026-11-06; no longer a development input): `0.1.0-preview.42`, 71,678,191 bytes,
-SHA-256 `785CEC76A9B3299864B30495530D248DCF13FC75E283903AC21EED991223ED86`.
-It adds generic viewport interpolation and matching WinRT metadata/projection.
-The final three-architecture Release AOT/MSIX build bindings were independently
-checked. Native x86 deployment uses the canonical Win32 output directory; the
-old x86 bridge packages were rejected and preserved. Core reading and native
-source-viewport/pending-wrap checks passed on x64/x86. The preview.42 record
-left physical source-follow, ordinary/interpolation window waits and final UI
-acceptance open. Preview.41 UI results apply to that build. The current
-source-built component requires its own UI acceptance results.
-
-Historical 2026-11-13 build-host validation used Visual Studio 18.12 and SDK 11.0.100. The current baseline is .NET 10 LTS SDK 10.0.404 from global.json, with net10 targets, C# 14 and Runtime/ILCompiler 10.0.15. The earlier validation and the 2026-11-04 dependency audit remain historical evidence rather than the current SDK policy.

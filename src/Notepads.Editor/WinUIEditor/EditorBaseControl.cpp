@@ -98,8 +98,6 @@ namespace winrt::WinUIEditor::implementation
         return ::WinUIEditor::WheelScrollUnits(false);
     }
 
-	// Todo: Something about this control is keeping the WinUI 3 versions from closing.
-	// Note that making this into a blank control fixes the issue, so it is definitely something here.
 	EditorBaseControl::EditorBaseControl()
 	{
 		DefaultStyleKey(winrt::box_value(L"WinUIEditor.EditorBaseControl"));

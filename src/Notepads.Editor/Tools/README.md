@@ -2,21 +2,24 @@
 
 This Windows tool generates `WinUIEditor/EditorWrapper.cpp`, `.h`, and `.idl`
 from `WinUIEditor/WinUIEditor.iface`, `scintilla/include/Scintilla.iface`, and
-`lexilla/include/LexicalStyles.iface`. The Lexilla input supplies the existing
-style enums; the native component does not compile the Lexilla runtime.
+`lexilla/include/LexicalStyles.iface`. The generator reads style enums from
+Lexilla. The native editor statically compiles a [subset of Lexilla](../lexilla/README.md)
+for syntax highlighting.
 The tool targets .NET 10 / C# 14 and generates CRLF source files.
 
-Run from any working directory:
+Run this command from the repository root.
 
 ```powershell
-dotnet run --project <native-directory>/Tools/Tool/Tool.csproj -c Release -- Interface
+dotnet run --project src/Notepads.Editor/Tools/Tool/Tool.csproj -c Release -- Interface
 ```
 
 The executable finds its native source directory by walking upward from its
-own location. If it is copied elsewhere, pass that directory explicitly:
+own location. If the tool runs outside the source tree, pass the native
+source directory as the second argument. This example assumes the repository
+root is the working directory.
 
 ```powershell
-dotnet Tool.dll Interface <native-directory>
+dotnet C:\path\to\Tool.dll Interface .\src\Notepads.Editor
 ```
 
 Hand-written APIs live in `WinUIEditor/EditorExtensions.cpp` and
