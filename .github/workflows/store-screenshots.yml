@@ -187,7 +187,7 @@ jobs:
               check(mandatory is expected, label + " mandatory setting")
               check(rollout is False, label + " rollout setting")
 
-          def compare_packages(label, a, b):
+          def compare_packages(label, a, b, *, published_to_draft=False):
               left, right = (p.get("applicationPackages") or [] for p in (a, b))
               report(f"{label}: package count {len(left)} vs {len(right)}.")
               if len(left) != 1 or len(right) != 1:
@@ -198,6 +198,15 @@ jobs:
               check(baseline, label + " expected 1.5.6.0 Uploaded")
               if baseline:
                   report(f"{label}: both 1.5.6.0 Uploaded.")
+              # Only the pinned 59 -> 60 inherited package has this observed shape.
+              # Never add a platform to the Store record or ignore a changed value.
+              inherited_fields = {"id", "fileName", "version", "fileStatus", "architecture", "languages",
+                                  "capabilities", "minimumDirectXVersion", "minimumSystemRam", "targetDeviceFamilies"}
+              if (published_to_draft and baseline and "targetPlatform" in x and y.keys() == inherited_fields
+                      and all(y.get(k) for k in ("id", "fileName", "architecture", "targetDeviceFamilies"))
+                      and {k: v for k, v in x.items() if k != "targetPlatform"} == y):
+                  report(f"{label}: draft omits targetPlatform. All 10 inherited package fields match exactly.")
+                  return
               # Compare every returned property, including fields outside the documented subset.
               # Print names and classifications only. IDs and values never go in public logs.
               def bag(items):
@@ -219,7 +228,7 @@ jobs:
 
           flags("Published 59", live, True)
           flags("Draft 60", draft, False)
-          compare_packages("Published vs draft", live, draft)
+          compare_packages("Published vs draft", live, draft, published_to_draft=True)
 
           def normal(v):
               return v.replace("\r\n", "\n") if isinstance(v, str) else v
