@@ -19,7 +19,7 @@ jobs:
       github.ref == 'refs/heads/v2' &&
       github.actor == '0x7c13' &&
       github.run_attempt == '1' &&
-      github.event.before == 'ee4c34105869a4a13e113312730aece4f7e3831c'
+      github.event.before == '0a2d899b9b4ba0407a47388d00a35dfbd530823c'
     environment: store-production
     permissions:
       id-token: write
@@ -53,15 +53,37 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                   print("- " + message, file=summary)
 
+          def diagnose_store_error(detail):
+              # Match fixed categories only. Even error messages can contain private data.
+              patterns = {
+                  "mandatory update": r"mandatory[ _-]*(?:app[ _-]*)?update|mandatoryUpdateEffectiveDate",
+                  "Store-managed consumable": r"consumable",
+                  "request body or media type": r"content[- ]?type|media type|request body|payload|deserializ|content-length",
+                  "pending or active submission": r"pending|in progress|already exists|active submission|uncommitted",
+                  "access or role": r"unauthori[sz]ed|forbidden|permission|access denied|insufficient privileges|owner role",
+                  "unsupported feature": r"not supported|unsupported|not allowed|not enabled",
+                  "Partner Center action": r"partner center|dev center|dashboard|manually",
+                  "agreement or policy": r"agreement|terms of use|policy|contract",
+                  "package or rollout": r"package|rollout|flight",
+                  "listing or metadata": r"listing|metadata|language|description|age rating|categor(?:y|ies)",
+                  "pricing or availability": r"pricing|availability|market|price tier",
+                  "invalid parameter": r"invalid parameter|invalid argument|badargument|invalidparameter",
+                  "product or submission not found": r"not[ _-]?found|does not exist",
+              }
+              matches = [label for label, pattern in patterns.items() if re.search(pattern, detail, re.I)]
+              report("Store error mentions: " + (", ".join(matches) or "no recognized category"))
+
           def request(stage, url, *, bearer=None, form=None, create=False):
               headers = {"Authorization": "Bearer " + bearer} if bearer else {}
               data = urlencode(form).encode() if form else None
               if create:
-                  if url != app_url + "/submissions" or data is not None:
+                  if url != app_url + "/submissions" or form is not None or not bearer:
                       raise SystemExit("Unexpected create request")
-                  data = b""  # POST with no body. Never retry this request.
+                  headers["Content-Length"] = "0"
+              # Explicit POST with data=None avoids urllib adding a form Content-Type.
+              req = Request(url, data=data, headers=headers, method="POST" if create else None)
               try:
-                  with http.open(Request(url, data=data, headers=headers), timeout=45) as response:
+                  with http.open(req, timeout=45) as response:
                       result = json.load(response)
                       report(f"{stage} HTTP {response.status}")
                       return result
@@ -72,10 +94,8 @@ jobs:
                   code = re.search(r"\bAADSTS[0-9]{4,10}\b", detail)
                   if code:
                       report(code.group())
-                  if error.code == 409 and stage.startswith("Store"):
-                      report("Store conflict. Check mandatory updates and Store-managed consumables.")
-                      if re.search(r"mandatory[ _-]*(app[ _-]*)?update", detail, re.I):
-                          report("The Store error explicitly mentions mandatory updates.")
+                  if stage.startswith("Store"):
+                      diagnose_store_error(detail)
                   raise SystemExit(1) from None
               except Exception as error:
                   raise SystemExit(f"{stage} failed ({type(error).__name__})") from None
