@@ -75,7 +75,6 @@
                         </Hyperlink>
                     </Paragraph>
                 </RichTextBlock>
-                <Button  Content="Feedback" Margin="0,8,0,0" Visibility="Collapsed" />
 
                 <TextBlock
                     x:Uid="/Settings/AboutPage_ChangelogUrl_Title"
@@ -127,7 +126,7 @@
                         <LineBreak /> Copyright (c) 2019-2026 Jiaqi (0x7c13) Liu.
                     </Paragraph>
                     <Paragraph Margin="0,10,0,10">
-                        <Hyperlink Foreground="{ThemeResource SystemControlHyperlinkTextBrush}" NavigateUri="https://github.com/0x7c13/Notepads/blob/master/PRIVACY.md" >
+                        <Hyperlink Foreground="{ThemeResource SystemControlHyperlinkTextBrush}" NavigateUri="https://github.com/0x7c13/Notepads/blob/v2/PRIVACY.md">
                             <Run x:Uid="/Settings/AboutPage_PrivacyStatementTitle"/>
                         </Hyperlink>
                     </Paragraph>

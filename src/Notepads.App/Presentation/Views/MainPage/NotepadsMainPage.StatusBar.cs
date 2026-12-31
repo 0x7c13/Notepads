@@ -185,20 +185,18 @@ public sealed partial class NotepadsMainPage
         {
             if (StatusBar == null)
             {
+                // FindName loads the status bar declared with x:Load="false".
                 FindName("StatusBar");
-            } // Lazy loading
+            }
 
             SetupSelectedTabStatus();
         }
-        else
+        else if (StatusBar != null)
         {
-            if (StatusBar != null)
-            {
-                _compactEncodingName = null;
-                SetPreviewButtonEditor(null);
-                // If VS cannot find UnloadObject, ignore it. Reference: https://github.com/MicrosoftDocs/windows-uwp/issues/734
-                UnloadObject(StatusBar);
-            }
+            _compactEncodingName = null;
+            // Detach the preview button's editor subscription before unloading the controls.
+            SetPreviewButtonEditor(null);
+            UnloadObject(StatusBar);
         }
     }
 
