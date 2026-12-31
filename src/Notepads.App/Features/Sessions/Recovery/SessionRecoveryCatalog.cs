@@ -288,9 +288,6 @@ internal static partial class SessionRecoveryCatalog
         }
     }
 
-    internal static NotepadsSessionDataV2 CloneSession(NotepadsSessionDataV2 session) => JsonSerializer.Deserialize(
-        JsonSerializer.SerializeToUtf8Bytes(session, SessionJsonContext.Default.NotepadsSessionDataV2),
-        SessionJsonContext.Default.NotepadsSessionDataV2);
     internal static TextEditorSessionDataV2 CloneEditor(TextEditorSessionDataV2 editor) => JsonSerializer.Deserialize(
         JsonSerializer.SerializeToUtf8Bytes(editor, SessionJsonContext.Default.TextEditorSessionDataV2),
         SessionJsonContext.Default.TextEditorSessionDataV2);

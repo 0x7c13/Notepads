@@ -23,6 +23,14 @@ public sealed class SessionRecoverySchemaTests
     }
 
     [Fact]
+    public void SecondaryOwnerRetainsThePersistedManifestName()
+    {
+        var owner = new Guid("00112233-4455-6677-8899-aabbccddeeff");
+        Assert.Equal("Secondary-00112233445566778899aabbccddeeff-NotepadsSessionData.json",
+            SessionScopeData.GetManifestFileName(owner));
+    }
+
+    [Fact]
     public void LegacyV1MissingFieldsRetainTheirOriginalDefaults()
     {
         const string json = """

@@ -21,8 +21,8 @@ internal static class WindowContextFactory
             InstanceId = bootstrap.InstanceId,
             Kind = bootstrap.IsPrimaryInstance ? SessionScopeData.Primary : SessionScopeData.Secondary
         };
-        var prefix = bootstrap.IsPrimaryInstance ? "" : SessionScopeData.GetSecondaryPrefix(scope.OwnerId);
-        var service = new SessionService(scope, prefix + "NotepadsSessionData.json", InstanceCatalog.GetLiveInstanceIds);
+        var manifestFileName = SessionScopeData.GetManifestFileName(scope.OwnerId);
+        var service = new SessionService(scope, manifestFileName, InstanceCatalog.GetLiveInstanceIds);
         return new WindowContext(BootstrapContext.ApplicationName, bootstrap.InstanceId, bootstrap.IsPrimaryInstance,
             scope.OwnerId, dispatcher, service, registry.Register, bootstrap.ReleaseInstanceOwnership,
             bootstrap.WindowMove, bootstrap.ProtocolScheme, bootstrap.CompleteWindowMove);
