@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>Các thành phần có sử dụng</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>PHẦN MỀM ĐƯỢC CUNG CẤP "NGUYÊN SI", KHÔNG CÓ BẤT KỲ BẢO HÀNH NÀO, DÙ RÕ RÀNG HAY NGỤ Ý, BAO GỒM NHƯNG KHÔNG GIỚI HẠN Ở CÁC BẢO HÀNH VỀ KHẢ NĂNG THƯƠNG MẠI, SỰ PHÙ HỢP CHO MỘT MỤC ĐÍCH CỤ THỂ VÀ KHÔNG VI PHẠM. TRONG MỌI TRƯỜNG HỢP, TÁC GIẢ HOẶC NGƯỜI GIỮ BẢN QUYỀN SẼ KHÔNG CHỊU TRÁCH NHIỆM ĐỐI VỚI BẤT KỲ KHIẾU NẠI, THIỆT HẠI HOẶC TRÁCH NHIỆM NÀO KHÁC, CHO DÙ TRONG HÀNH ĐỘNG HỢP ĐỒNG, HÀNH VI PHẠM PHÁP LÝ HOẶC CÁCH KHÁC, PHÁT SINH TỪ, DO HOẶC LIÊN QUAN ĐẾN PHẦN MỀM HOẶC VIỆC SỬ DỤNG HOẶC CÁC GIAO DỊCH KHÁC TRONG PHẦN MỀM.</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>Miễn trách nhiệm</value><comment>AboutPage Disclaimer Title display text.</comment></data>

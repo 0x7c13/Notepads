@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>Dépendances et références</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>Le logiciel est fourni "tel quel", sans garantie d'aucune sorte, explicite ou implicite, incluant mais sans s'y limiter, les garanties de qualité marchande, d'adéquation à un usage particulier et de non-contrefaçon. En aucun cas, les auteurs ou les détenteurs de droits d'auteur ne peuvent être tenus responsables d'une quelconque réclamation, d'un quelconque dommage ou de toute autre responsabilité, que ce soit dans le cadre d'une action contractuelle, délictuelle ou autre, découlant du logiciel, de son utilisation ou d'autres transactions dans le logiciel, ou en relation avec ceux-ci.</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>Avis de non-responsabilité</value><comment>AboutPage Disclaimer Title display text.</comment></data>

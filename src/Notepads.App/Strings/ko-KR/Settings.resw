@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>의존성 및 참조</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>이 소프트웨어는 상품성, 특정 목적에 대한 적합성 및 권리 비침해에 대한 보증을 포함하되 이에 국한되지 않는 어떠한 명시적 또는 묵시적 보증도 없이 ‘있는 그대로’ 제공됩니다. 저작자 또는 저작권자는 계약, 불법 행위 또는 그 밖의 원인 여부와 관계없이 소프트웨어, 그 사용 또는 그 밖의 거래로 인해 발생하거나 이와 관련된 어떠한 청구, 손해 또는 기타 책임에 대해서도 책임을 지지 않습니다.</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>면책</value><comment>AboutPage Disclaimer Title display text.</comment></data>

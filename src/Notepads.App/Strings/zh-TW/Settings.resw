@@ -117,10 +117,11 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>柒才</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>依賴元件及參考資料</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>本軟體依「原樣」提供，不附帶任何明示或默示的擔保，包括但不限於適售性、特定用途適用性及不侵權的擔保。在任何情況下，作者或著作權人均不對因本軟體、使用本軟體或本軟體的其他交易而產生或與之相關的任何請求、損害或其他責任負責，無論該責任源於契約、侵權或其他行為。</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>免責聲明</value><comment>AboutPage Disclaimer Title display text.</comment></data>
-  <data name="AboutPage_NotepadsShortDescription.Text" xml:space="preserve"><value>一款由 Jiaqi (0x7c13) Liu 所設計的免費開源文字編輯器</value><comment>AboutPage NotepadsShortDescription display text.</comment></data>
+  <data name="AboutPage_NotepadsShortDescription.Text" xml:space="preserve"><value>一款由柒才設計與開發的免費開源文字編輯器</value><comment>AboutPage NotepadsShortDescription display text.</comment></data>
   <data name="AboutPage_Notepads_AuthorContactsTitle.Text" xml:space="preserve"><value>作者聯繫方式：</value><comment>AboutPage Notepads AuthorContacts Title display text.</comment></data>
   <data name="AboutPage_Notepads_IssueAndFeatureRequestsTitle.Text" xml:space="preserve"><value>如果您遇到問題或者有任何建議，請造訪：</value><comment>AboutPage Notepads IssueAndFeatureRequests Title display text.</comment></data>
   <data name="AboutPage_Notepads_SourceCodeTitle.Text" xml:space="preserve"><value>原始程式碼已在 GitHub 上開放：</value><comment>AboutPage Notepads SourceCode Title display text.</comment></data>

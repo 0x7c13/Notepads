@@ -91,6 +91,13 @@ foreach ($fileName in $resourceFiles) {
 foreach ($locale in $locales) {
     $settings = $catalogue[$locale.Name]['Settings.resw']
     $resources = $catalogue[$locale.Name]['Resources.resw']
+    $author = if ($locale.Name -like 'zh-*') { '柒才' } else { 'Jiaqi (0x7c13) Liu' }
+    if (!$settings.ContainsKey('AboutPage_AuthorName.Text') -or
+        !$settings.ContainsKey('AboutPage_NotepadsShortDescription.Text') -or
+        $settings['AboutPage_AuthorName.Text'] -cne $author -or
+        !$settings['AboutPage_NotepadsShortDescription.Text'].Contains($author, [StringComparison]::Ordinal)) {
+        throw "Inconsistent About page author: $($locale.Name)"
+    }
     # These switches show a fixed action label, not a changing on/off caption.
     foreach ($toggle in $fixedToggleLabels) {
         $name = "$toggle.OffContent"

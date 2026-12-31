@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>使用・参照しているモジュール</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>本ソフトウェアは「現状のまま」提供され、商品性、特定の目的への適合性、権利の非侵害を含むがこれらに限定されない、明示または黙示のいかなる保証もありません。作者または著作権者は、契約、不法行為、その他の行為のいずれによるかを問わず、本ソフトウェア、その使用またはその他の取引に起因または関連して生じる請求、損害、その他の責任について、いかなる場合も責任を負いません。</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>免責事項</value><comment>AboutPage Disclaimer Title display text.</comment></data>

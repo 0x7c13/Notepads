@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>დამოკიდებულებები და მითითებები</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>პროგრამული უზრუნველყოფა მოწოდებულია „როგორც არის“, ყოველგვარი პირდაპირი ან ნაგულისხმევი გარანტიის გარეშე, მათ შორის, მაგრამ არა მხოლოდ, კომერციული ვარგისიანობის, კონკრეტული მიზნისთვის შესაბამისობისა და უფლებების დაურღვევლობის გარანტიების გარეშე. ავტორები ან საავტორო უფლებების მფლობელები არავითარ შემთხვევაში არ არიან პასუხისმგებელი რაიმე მოთხოვნაზე, ზიანზე ან სხვა ვალდებულებაზე, იქნება ეს სახელშეკრულებო, დელიქტური თუ სხვა საფუძვლით, რომელიც წარმოიშობა პროგრამული უზრუნველყოფიდან, მისი გამოყენებიდან ან მასთან დაკავშირებული სხვა გარიგებებიდან, ან მათ უკავშირდება.</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>პასუხისმგებლობის შეზღუდვა</value><comment>AboutPage Disclaimer Title display text.</comment></data>

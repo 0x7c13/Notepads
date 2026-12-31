@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>Зависности и референце</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>СОФТВЕР СЕ ПРУЖА ‘ТАКАВ КАКАВ ЈЕСТЕ’, БЕЗ БИЛО КАКВЕ ИЗРИЧИТЕ ИЛИ ПОДРАЗУМЕВАНЕ ГАРАНЦИЈЕ, УКЉУЧУЈУЋИ, АЛИ НЕ ОГРАНИЧАВАЈУЋИ СЕ НА ГАРАНЦИЈЕ ПОГОДНОСТИ ЗА ПРОДАЈУ, ПРИКЛАДНОСТИ ЗА ОДРЕЂЕНУ СВРХУ И НЕКРШЕЊА ПРАВА. АУТОРИ ИЛИ НОСИОЦИ АУТОРСКИХ ПРАВА НИ У КОМ СЛУЧАЈУ НЕ ОДГОВАРАЈУ ЗА БИЛО КАКАВ ЗАХТЕВ, ШТЕТУ ИЛИ ДРУГУ ОДГОВОРНОСТ, БИЛО ПО ОСНОВУ УГОВОРА, ДЕЛИКТА ИЛИ ДРУГОМ ОСНОВУ, КОЈИ ПРОИЗЛАЗЕ ИЗ СОФТВЕРА, ЊЕГОВОГ КОРИШЋЕЊА ИЛИ ДРУГИХ ПОСЛОВА У ВЕЗИ СА СОФТВЕРОМ ИЛИ СУ СА ЊИМА ПОВЕЗАНИ.</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>Одрицање од одговорности</value><comment>AboutPage Disclaimer Title display text.</comment></data>

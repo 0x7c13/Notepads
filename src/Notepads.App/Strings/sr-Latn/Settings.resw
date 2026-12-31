@@ -117,6 +117,7 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
+  <data name="AboutPage_AuthorName.Text" xml:space="preserve"><value>Jiaqi (0x7c13) Liu</value><comment>Author name in the About page copyright notice.</comment></data>
   <data name="AboutPage_DependenciesAndReferences_Title.Text" xml:space="preserve"><value>Zavisnosti i reference</value><comment>AboutPage DependenciesAndReferences Title display text.</comment></data>
   <data name="AboutPage_Disclaimer_Content.Text" xml:space="preserve"><value>SOFTVER SE PRUŽA ‘TAKAV KAKAV JESTE’, BEZ BILO KAKVE IZRIČITE ILI PODRAZUMEVANE GARANCIJE, UKLJUČUJUĆI, ALI NE OGRANIČAVAJUĆI SE NA GARANCIJE POGODNOSTI ZA PRODAJU, PRIKLADNOSTI ZA ODREĐENU SVRHU I NEKRŠENJA PRAVA. AUTORI ILI NOSIOCI AUTORSKIH PRAVA NI U KOM SLUČAJU NE ODGOVARAJU ZA BILO KAKAV ZAHTEV, ŠTETU ILI DRUGU ODGOVORNOST, BILO PO OSNOVU UGOVORA, DELIKTA ILI DRUGOM OSNOVU, KOJI PROIZLAZE IZ SOFTVERA, NJEGOVOG KORIŠĆENJA ILI DRUGIH POSLOVA U VEZI SA SOFTVEROM ILI SU SA NJIMA POVEZANI.</value><comment>AboutPage Disclaimer Content display text. (The MIT License Disclaimer)</comment></data>
   <data name="AboutPage_Disclaimer_Title.Text" xml:space="preserve"><value>Odricanje od odgovornosti</value><comment>AboutPage Disclaimer Title display text.</comment></data>
