@@ -3,7 +3,7 @@ Privacy Policy
 
 ### Introduction  
 Our privacy policy will help you understand what information we collect by *[Notepads](https://github.com/0x7c13/Notepads)* app, how *[Notepads](https://github.com/0x7c13/Notepads)* app uses it, and what choices you have.
-*[0x7c13](https://github.com/0x7c13)* with the help of the Github Notepads App community built the *[Notepads](https://github.com/0x7c13/Notepads)* app as a free app. This APP is provided by *[0x7c13](https://github.com/0x7c13)* at no cost and is intended for use as is.
+[Jiaqi (0x7c13) Liu](https://github.com/0x7c13) built [Notepads](https://github.com/0x7c13/Notepads) with help from the GitHub community. [Jiaqi (0x7c13) Liu](https://github.com/0x7c13) provides the app free of charge for use as is.
 If you choose to use this app, then you agree to the collection and use of information in relation with this policy. The data that we collect are used for providing and improving the app service. We will not use or share your information or usage data with anyone except as described in this Privacy Policy.  
 
 ### Information Collection and Use  
