@@ -1,6 +1,6 @@
-name: Stage final listings and four screenshots in the Store draft
+name: Read-only Store draft verification
 
-# One environment-approved staging run only. No submission or release.
+# One approved run. Only Entra token exchange uses POST. Store and Azure Storage use GET.
 on:
   push:
     branches: [v2]
@@ -13,38 +13,32 @@ concurrency:
 
 jobs:
   draft:
-    name: Stage draft 60 listings and four screenshots (no package or certification)
+    name: Read-only checks for draft 60 and published 59
     if: >-
       github.repository == '0x7c13/Notepads' &&
       github.ref == 'refs/heads/v2' &&
       github.actor == '0x7c13' &&
       github.run_attempt == '1' &&
-      github.event.before == '258274664fcf76451c3338c17c5c133fda1aa901'
+      github.event.before == 'e60680768067ee034e79b05c48de5b4ba0800c9e'
     environment: store-production
     permissions:
-      contents: read
       id-token: write
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: ScreenShots/v2
-      - name: Stage and verify 29 localized listings and four pinned README images
+      - name: Compare package metadata, delivery, localized listings and staged PNGs
         env:
           LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
         shell: python
         run: |
           import base64
-          import copy
           import csv
           import gzip
           import hashlib
           import io
           import json
           import zipfile
-          from pathlib import Path
+          from collections import Counter
           from urllib.parse import urlsplit, parse_qs
           import os
           import re
@@ -69,15 +63,13 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
                   print("- " + message, file=summary)
 
-          def request(stage, url, *, bearer=None, form=None, update=None):
-              headers = {"Authorization": "Bearer " + bearer} if bearer else {}
-              data = urlencode(form).encode() if form else None
-              if update is not None:
-                  if url != draft_url or form is not None or not bearer:
-                      raise SystemExit("Unexpected update target")
-                  headers["Content-Type"] = "application/json"
-                  data = json.dumps(update, allow_nan=False).encode()
-              req = Request(url, data=data, headers=headers, method="PUT" if update is not None else None)
+          def request(stage, url, *, bearer=None, form=None):
+              if form is None:
+                  req = Request(url, headers={"Authorization": "Bearer " + bearer}, method="GET")
+              else:
+                  if url != f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token" or bearer:
+                      raise SystemExit("Unexpected token endpoint")
+                  req = Request(url, data=urlencode(form).encode(), method="POST")
               try:
                   with http.open(req, timeout=45) as response:
                       result = json.load(response)
@@ -136,16 +128,6 @@ jobs:
               "markdown.png": "16de6978b04eb62954cfd6a3a398b18777331c14f23cd019e432286c10866d1d",
               "personalization.png": "d551a39e828f8226876cdc463ee25eec44383488e741564df50ba9bd2a51eb29",
           }
-          archive = io.BytesIO()
-          with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
-              for name, expected in images.items():
-                  data = (Path("ScreenShots/v2") / name).read_bytes()
-                  require(digest(data) == expected, "README screenshot content changed.")
-                  z.writestr(name, data)
-          payload = archive.getvalue()
-          checksum = base64.b64encode(hashlib.md5(payload, usedforsecurity=False).digest()).decode()
-          report("Verified four pinned PNGs in README order. ZIP contains no other files.")
-
           locales = set("en-us es-es fr-fr zh-cn de-ch de-de fi-fi hu-hu ja-jp ru-ru tr-tr it-it uk-ua cs-cz pt-br hi-in ko-kr or-in pl-pl bg-bg ka-ge hr-hr zh-tw ar-ye pt-pt sr-cyrl sr-latn vi-vn nl-nl".split())
           # The private export contains only changed rows from the reviewed CSV.
           # Exclude dashboard IDs, existing assets and all unchanged fields.
@@ -171,111 +153,174 @@ jobs:
               shots = []
               for i, name in enumerate(images, 1):
                   require(values[f"DesktopScreenshot{i}"] == "Notepads-V2-60/" + name, "Unexpected image path.")
-                  shots.append({"imageType": "Screenshot", "fileName": name, "fileStatus": "PendingUpload",
-                                "description": values[f"DesktopScreenshotCaption{i}"]})
+                  shots.append((name, values[f"DesktopScreenshotCaption{i}"]))
               changes[lang] = text, shots
           report("Verified the reviewed CSV delta for all 29 languages and 116 captioned references.")
 
-          def validate(item):
-              require(str(item.get("id")) == draft_id and item.get("status") == "PendingCommit", "Draft not editable.")
-              packages = item.get("applicationPackages") or []
-              require([(p.get("version"), p.get("fileStatus")) for p in packages] == [("1.5.6.0", "Uploaded")],
-                      "Unexpected package baseline.")
+          live_id = str(app["lastPublishedApplicationSubmission"]["id"])
+          live_url = f"{app_url}/submissions/{live_id}"
+          live = request("Published baseline", live_url, bearer=access)
+          require(str(live.get("id")) == live_id, "Unexpected published record.")
+
+          def read_draft():
+              item = request("Read draft", draft_url, bearer=access)
+              require(str(item.get("id")) == draft_id and item.get("status") == "PendingCommit",
+                      "Draft identity or status changed.")
+              return item
+
+          draft = read_draft()
+          report("Confirmed published 59 and draft 60 (PendingCommit). No Store writes.")
+          issues = []
+
+          def check(ok, label):
+              if not ok:
+                  issues.append(label)
+                  report("Review: " + label)
+
+          def flags(label, item, expected):
               delivery = item.get("packageDeliveryOptions") or {}
-              require(delivery.get("isMandatoryUpdate") is False and not (delivery.get("packageRollout") or {}).get("isPackageRollout"),
-                      "Unexpected delivery settings.")
-              listings = item.get("listings") or {}
-              require(len(listings) == 29 and {k.lower() for k in listings} == locales, "Unexpected listing languages.")
+              mandatory = delivery.get("isMandatoryUpdate")
+              rollout = (delivery.get("packageRollout") or {}).get("isPackageRollout")
+              def state(value):
+                  return str(value) if type(value) is bool else "unknown"
+              report(f"{label}: mandatory={state(mandatory)}, rollout={state(rollout)}.")
+              check(mandatory is expected, label + " mandatory setting")
+              check(rollout is False, label + " rollout setting")
 
-          def storage_url(item):
-              url = item.get("fileUploadUrl") or ""
+          def compare_packages(label, a, b):
+              left, right = (p.get("applicationPackages") or [] for p in (a, b))
+              report(f"{label}: package count {len(left)} vs {len(right)}.")
+              if len(left) != 1 or len(right) != 1:
+                  check(False, label + " package count")
+                  return
+              x, y = left[0], right[0]
+              baseline = all(p.get("version") == "1.5.6.0" and p.get("fileStatus") == "Uploaded" for p in (x, y))
+              check(baseline, label + " expected 1.5.6.0 Uploaded")
+              if baseline:
+                  report(f"{label}: both 1.5.6.0 Uploaded.")
+              # Compare every returned property, including fields outside the documented subset.
+              # Print names and classifications only. IDs and values never go in public logs.
+              def bag(items):
+                  return Counter(json.dumps(v, sort_keys=True) for v in items)
+              same = 0
+              for key in sorted(x.keys() | y.keys()):
+                  name = key if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,63}", key) else "other"
+                  if key not in x or key not in y:
+                      check(False, f"{label} {name} missing on one side")
+                  elif x[key] == y[key]:
+                      same += 1
+                  elif isinstance(x[key], list) and isinstance(y[key], list) and bag(x[key]) == bag(y[key]):
+                      report(f"{label}: {name} differs only in order ({len(x[key])} entries).")
+                      if key not in ("languages", "capabilities", "targetDeviceFamilies"):
+                          check(False, f"{label} {name} order")
+                  else:
+                      check(False, f"{label} {name} value differs")
+              report(f"{label}: {same}/{len(x.keys() | y.keys())} package fields exactly equal.")
+
+          flags("Published 59", live, True)
+          flags("Draft 60", draft, False)
+          compare_packages("Published vs draft", live, draft)
+
+          def normal(v):
+              return v.replace("\r\n", "\n") if isinstance(v, str) else v
+
+          def listings(record):
+              raw = record.get("listings") or {}
+              check(len(raw) == len(locales) and {k.lower() for k in raw} == locales, "listing language set")
+              return {k.lower(): v.get("baseListing") or {} for k, v in raw.items()}
+
+          actual, published = listings(draft), listings(live)
+          totals = Counter()
+          statuses = Counter()
+          unchanged = Counter()
+          for lang, (expected, shots) in changes.items():
+              base = actual.get(lang, {})
+              previous = published.get(lang, {})
+              mismatches = []
+
+              def match(group, field, got, wanted, old):
+                  if normal(got) == normal(wanted):
+                      totals[group] += 1
+                  else:
+                      mismatches.append(field)
+                      if got is not None and normal(got) == normal(old):
+                          unchanged[group] += 1
+
+              for field, key in fields.items():
+                  match("text", field, base.get(key), expected[key], previous.get(key))
+              for key in ("features", "keywords"):
+                  arr = base.get(key) or []
+                  old = previous.get(key) or []
+                  if len(arr) != 7:
+                      mismatches.append(key + " count")
+                  for i, value in enumerate(expected[key]):
+                      match("text", key + str(i + 1), arr[i] if i < len(arr) else None,
+                            value, old[i] if i < len(old) else None)
+
+              def desktop(record):
+                  return [im for im in record.get("images") or [] if im.get("imageType") == "Screenshot"
+                          and im.get("fileStatus") != "PendingDelete"]
+
+              current, prior = desktop(base), desktop(previous)
+              if len(current) != 4:
+                  mismatches.append("active screenshot count")
+              for i, (name, caption) in enumerate(shots):
+                  im = current[i] if i < len(current) else {}
+                  old = prior[i] if i < len(prior) else {}
+                  match("images", f"image{i+1}", im.get("fileName"), name, old.get("fileName"))
+                  match("captions", f"caption{i+1}", im.get("description"), caption, old.get("description"))
+                  status = im.get("fileStatus")
+                  if status in ("PendingUpload", "Uploaded"):
+                      statuses[status] += 1
+                  else:
+                      mismatches.append(f"status{i+1}")
+              if base.get("title") != previous.get("title"):
+                  mismatches.append("title")
+              if mismatches:
+                  check(False, lang + " " + ", ".join(mismatches))
+              else:
+                  totals["locales"] += 1
+
+          for key, count in (("locales", 29), ("text", 580), ("images", 116), ("captions", 116)):
+              report(f"CSV {key}: {totals[key]}/{count} matched. Mismatches matching live: {unchanged[key]}.")
+          report(f"Screenshot references: {statuses['PendingUpload']} PendingUpload, {statuses['Uploaded']} Uploaded.")
+
+          def verify_archive():
+              # Read the already staged blob in memory with no Entra header or redirects.
+              url = draft.get("fileUploadUrl") or ""
               parts = urlsplit(url)
-              require(parts.scheme == "https" and re.fullmatch(r"[a-z0-9]+\.blob\.core\.windows\.net", parts.netloc)
-                      and len(parts.path.strip("/").split("/")) >= 2 and "sig" in parse_qs(parts.query),
-                      "Missing valid Store upload destination.")
-              return url
+              if not (parts.scheme == "https" and re.fullmatch(r"[a-z0-9]+\.blob\.core\.windows\.net", parts.netloc)
+                      and len(parts.path.strip("/").split("/")) >= 2 and "sig" in parse_qs(parts.query)):
+                  check(False, "No validated Store blob URL")
+                  return
+              limit = 8 * 1024 * 1024
+              with http.open(Request(url, method="GET", headers={"x-ms-version": "2021-12-02"}), timeout=75) as response:
+                  data = response.read(limit + 1)
+                  if response.status != 200 or len(data) > limit:
+                      check(False, "Unable to read bounded image ZIP")
+                      return
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  if sorted(z.namelist()) != sorted(images) or sum(f.file_size for f in z.infolist()) > limit:
+                      check(False, "ZIP entries or size differ from four expected PNGs")
+                      return
+                  for name, expected in images.items():
+                      if digest(z.read(name)) == expected:
+                          report(f"Staged PNG SHA-256 matched: {name}.")
+                      else:
+                          check(False, f"Staged PNG differs: {name}")
 
-          def blob(method, url, body=None):
-              # The signed URL stays in memory. Never forward Entra credentials to storage.
-              headers = {"x-ms-version": "2021-12-02"}
-              if method == "PUT":
-                  headers.update({"If-None-Match": "*", "x-ms-blob-type": "BlockBlob",
-                                  "Content-Type": "application/zip", "Content-MD5": checksum})
-              try:
-                  with http.open(Request(url, method=method, data=body, headers=headers), timeout=90) as r:
-                      return r.status, r.headers.get("Content-MD5"), r.headers.get("Content-Length")
-              except HTTPError as e:
-                  return e.code, None, None
-              except Exception as e:
-                  raise SystemExit(f"Blob {method} failed ({type(e).__name__})") from None
+          try:
+              verify_archive()
+          except HTTPError as error:
+              check(False, f"Staged ZIP GET HTTP {error.code}")
+          except Exception as error:
+              check(False, "Staged ZIP check failed: " + type(error).__name__)
 
-          draft = request("Read draft", draft_url, bearer=access)
-          validate(draft)
-          require(not re.search(r'"fileStatus"\s*:\s*"Pending', json.dumps(draft)), "Other asset changes pending.")
-          updated = copy.deepcopy(draft)
-          for lang, listing in updated["listings"].items():
-              text, shots = changes[lang.lower()]
-              listing["baseListing"].update(text)
-              assets = listing["baseListing"]["images"]
-              old = [im for im in assets if im.get("imageType") == "Screenshot"]
-              require(len(old) == 4 and all(im.get("fileStatus") == "Uploaded" and im.get("id") for im in old),
-                      "Expected four existing desktop screenshots per listing.")
-              for im in old:
-                  im["fileStatus"] = "PendingDelete"  # Draft replacements only. Never submit this job.
-              assets.extend(shots)
-
-          # Only use an empty staging slot. Leave existing packages and other assets intact.
-          url = storage_url(draft)
-          status, _, _ = blob("HEAD", url)
-          require(status == 404, f"Storage preflight HTTP {status}. Refusing to overwrite existing data.")
-          check_ids(request("Recheck target", app_url, bearer=access))
-          fresh = request("Recheck draft", draft_url, bearer=access)
-          validate(fresh)
-          require(all(fresh.get(k) == v for k, v in draft.items() if k != "fileUploadUrl"),
-                  "Draft changed during preflight. No update attempted.")
-          response = request("Stage listings and screenshots", draft_url, bearer=access, update=updated)
-          require(str(response.get("id")) == draft_id, "Unconfirmed update. Check draft before proceeding.")
-          if response.get("fileUploadUrl"):
-              url = storage_url(response)
-          status, _, _ = blob("PUT", url, payload)
-          require(status == 201, f"Screenshot ZIP HTTP {status}. Check pending draft. Do not submit.")
-          status, md5, length = blob("HEAD", url)
-          require(status == 200 and md5 == checksum and length == str(len(payload)), "ZIP verification failed.")
-          report("Screenshot ZIP uploaded and verified against the four local PNGs.")
-          after = request("Read back draft", draft_url, bearer=access)
-          validate(after)
-          check_ids(request("Verify Store state", app_url, bearer=access))
-          for key in ("applicationPackages", "packageDeliveryOptions", "targetPublishMode", "visibility", "pricing"):
-              require(after.get(key) == draft.get(key), f"Review unchanged setting: {key}.")
-
-          def normal(value):
-              if isinstance(value, list):
-                  return [normal(v) for v in value]
-              return value.replace("\r\n", "\n") if isinstance(value, str) else value
-
-          def non_screenshots(base):
-              return [im for im in base["images"] if im.get("imageType") != "Screenshot"]
-
-          mismatches = []
-          for lang, listing in after["listings"].items():
-              base = listing["baseListing"]
-              prior = draft["listings"][lang]["baseListing"]
-              text, shots = changes[lang.lower()]
-              for key, expected in text.items():
-                  if normal(base.get(key)) != normal(expected):
-                      mismatches.append(f"{lang} {key}")
-              if (base.get("title") != prior.get("title") or non_screenshots(base) != non_screenshots(prior)
-                      or listing.get("platformOverrides") != draft["listings"][lang].get("platformOverrides")):
-                  mismatches.append(f"{lang} retained assets or title/overrides")
-              active = [im for im in base["images"] if im.get("imageType") == "Screenshot"
-                        and im.get("fileStatus") != "PendingDelete"]
-              if len(active) != 4 or any(im.get("fileName") != ref["fileName"]
-                                          or normal(im.get("description")) != normal(ref["description"])
-                                          or im.get("fileStatus") not in ("PendingUpload", "Uploaded")
-                                          for im, ref in zip(active, shots)):
-                  mismatches.append(f"{lang} screenshots or captions")
-          if mismatches:
-              report(f"{len(mismatches)} read-back mismatches. First fields: " + ", ".join(mismatches[:12]))
-              raise SystemExit("Inspect draft before any further action.")
-          report("Verified 812 fields across 29 draft listings including screenshot order and captions.")
-          report("Live version unchanged. No package upload, certification or publication.")
+          again = read_draft()
+          compare_packages("Draft repeat GET", draft, again)
+          check(draft.get("packageDeliveryOptions") == again.get("packageDeliveryOptions"), "delivery changed between reads")
+          check(draft.get("listings") == again.get("listings"), "listings changed between reads")
+          check_ids(request("Verify submission identities", app_url, bearer=access))
+          report("Read-only verification finished. Published and draft IDs unchanged.")
+          if issues:
+              raise SystemExit(f"{len(issues)} checks need review. See the summary.")
