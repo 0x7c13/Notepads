@@ -397,7 +397,9 @@
     },
     {
       "path": "font-test-data/test_data/requirements.txt",
-      "sha256": "9B10A91E7D415ABEDDD6F687B9721BB99A2382184B1613B8CCEEACC0342BF7F5"
+      "sha256": "9B10A91E7D415ABEDDD6F687B9721BB99A2382184B1613B8CCEEACC0342BF7F5",
+      "localSha256": "3F43B0302B36D85B9203EE11FB6BE99EB06F93C4CF6823384DDDC41F4A2E76F6",
+      "modification": "The shared upstream pin is preserved in the import history. The local test utility uses fonttools 4.60.2 for CVE-2025-66034. No font data was regenerated."
     },
     {
       "path": "font-test-data/test_data/ttc/README.md",

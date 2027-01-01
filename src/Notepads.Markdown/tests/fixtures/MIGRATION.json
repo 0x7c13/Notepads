@@ -27212,10 +27212,14 @@
     {
       "path": "tests/baselines/fontations-b373cdbc6043a791fb23b3e0f413649458f5e63a/font-test-data/test_data/requirements.txt",
       "bytes": 46,
-      "sha256": "9B10A91E7D415ABEDDD6F687B9721BB99A2382184B1613B8CCEEACC0342BF7F5",
+      "sha256": "3F43B0302B36D85B9203EE11FB6BE99EB06F93C4CF6823384DDDC41F4A2E76F6",
       "source_path": "tests/baselines/fontations-b373cdbc6043a791fb23b3e0f413649458f5e63a/font-test-data/test_data/requirements.txt",
-      "operation": "ByteExactCopy",
-      "license": "Original notices and fixture provenance retained alongside inputs"
+      "operation": "TestToolDependencyUpdate",
+      "license": "Original notices and fixture provenance retained alongside inputs",
+      "original_import": {
+        "bytes": 46,
+        "sha256": "9B10A91E7D415ABEDDD6F687B9721BB99A2382184B1613B8CCEEACC0342BF7F5"
+      }
     },
     {
       "path": "tests/baselines/fontations-b373cdbc6043a791fb23b3e0f413649458f5e63a/font-test-data/test_data/ttc/README.md",
