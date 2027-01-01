@@ -1,4 +1,4 @@
-"""Offline contracts for the pinned Store package comparison. No credentials or network."""
+"""Offline contracts for the Store package comparison. No credentials or network."""
 import copy
 from pathlib import Path
 import sys
@@ -62,8 +62,8 @@ class StorePackageComparison(unittest.TestCase):
                 self.assertTrue(self.compare(self.live, {k: v for k, v in self.draft.items() if k != key})[0])
         self.assertTrue(self.compare(self.live, dict(self.draft, languages=["zh-cn", "en-us"]))[0])
 
-    def test_wrong_baseline_or_unverified_identity(self):
-        for change in ({"version": "2.0.0.0"}, {"fileStatus": "PendingUpload"}, {"id": "   "},
+    def test_invalid_version_or_unverified_identity(self):
+        for change in ({"version": "invalid"}, {"fileStatus": "PendingUpload"}, {"id": "   "},
                        {"targetDeviceFamilies": []}, {"targetDeviceFamilies": [" "]}, {"targetDeviceFamilies": "x"},
                        {"fileName": "\t"}, {"architecture": ""}, {"extra": 1}):
             with self.subTest(change=change):

@@ -23,41 +23,31 @@ def archive(entries):
 
 
 class StorePlan(unittest.TestCase):
-    def test_source_rejects_changes_beyond_plan_files(self):
-        with patch.object(plan.subprocess, "run"), patch.object(plan.subprocess, "check_output") as git:
-            for changed in range(3):
-                replies = [b""] * 3
-                replies[changed] = b"src/Notepads.App/Package.appxmanifest\0"
-                git.side_effect = replies
-                with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "CI source differs"):
-                    plan.verify_source("a" * 40)
-            git.side_effect = [b".github/store-plan.json\0", b"scripts/store_plan.py\0",
-                               b"scripts/store_packages.py\0", "b" * 40]
-            self.assertEqual(plan.verify_source("a" * 40), ("b" * 40, True))
-            git.side_effect = [b".github/store-plan.json\0", b"", b"", "b" * 40]
-            self.assertEqual(plan.verify_source("a" * 40), ("b" * 40, False))
+    def test_only_clean_exact_ci_source(self):
+        with patch.object(plan.subprocess, "check_output") as git:
+            git.side_effect = ["b" * 40]
+            with self.assertRaises(ValueError):
+                plan.verify_source("a" * 40)
+            git.side_effect = ["a" * 40, b"?? unexpected"]
+            with self.assertRaises(ValueError):
+                plan.verify_source("a" * 40)
+            git.side_effect = ["a" * 40, b""]
+            self.assertEqual(plan.verify_source("a" * 40), "a" * 40)
 
-    def test_push_and_manual_inputs_do_not_mix(self):
-        source = "a" * 40
-        with tempfile.TemporaryDirectory() as root, patch.object(plan, "ROOT", Path(root)):
-            spec = Path(root) / ".github/store-plan.json"
-            spec.parent.mkdir()
-            spec.write_text(json.dumps(dict(ci_run_id="42", ci_sha=source)), encoding="utf-8")
-            with patch.dict(os.environ, GITHUB_EVENT_NAME="push", PLAN_RUN="43", PLAN_SHA="b" * 40):
-                self.assertEqual(plan.request(), ("42", source))
-            with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", PLAN_RUN="43", PLAN_SHA="b" * 40):
-                self.assertEqual(plan.request(), ("43", "b" * 40))
-                for key in ("PLAN_RUN", "PLAN_SHA"):
-                    with patch.dict(os.environ, {key: ""}), self.assertRaises(ValueError):
-                        plan.request()
+    def test_explicit_plan_inputs(self):
+        with patch.dict(os.environ, PLAN_RUN="43", PLAN_SHA="b" * 40):
+            self.assertEqual(plan.request(), ("43", "b" * 40))
+            for key in ("PLAN_RUN", "PLAN_SHA"):
+                with patch.dict(os.environ, {key: ""}), self.assertRaises(ValueError):
+                    plan.request()
 
     def test_production_version(self):
-        for value in ("2.0.0.0", "2.65535.20.0", "2.01.0.0", "2.0.65536.0", "2.0.0.1", "1.0.0.0"):
+        for value in ("2.0.0.0", "2.65535.20.0", "2.01.0.0", "2.0.65536.0", "2.0.0.1", "1.0.0.0", "0.1.1.0", "12.34.56.0"):
             with self.subTest(value=value):
                 root = plan.ET.Element("Package")
                 plan.ET.SubElement(root, "Identity", **plan.IDENTITY, Version=value)
                 plan.ET.SubElement(plan.ET.SubElement(root, "Properties"), "PublisherDisplayName").text = "Jackie Liu"
-                if value in ("2.0.0.0", "2.65535.20.0"):
+                if value in ("2.0.0.0", "2.65535.20.0", "1.0.0.0", "12.34.56.0"):
                     self.assertEqual(plan.source_version(root), value)
                 else:
                     with self.assertRaises(ValueError):

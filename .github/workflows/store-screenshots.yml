@@ -1,4 +1,4 @@
-name: Read-only Store draft verification
+name: Store inspection (read only)
 
 # This workflow checks out only the read-only audit and value comparison modules.
 on:
@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   draft:
-    name: Read-only checks for draft 60 and published 59
+    name: Inspect the current Store submission and generate a review fingerprint
     if: >-
       github.repository == '0x7c13/Notepads' &&
       github.ref == 'refs/heads/master' &&
@@ -30,9 +30,9 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.github/store-listings.json
+            /scripts/store_listings.py
             /scripts/store_packages.py
             /scripts/store_audit.py
-      - name: Verify published 59 and draft 60 with GET only
-        env:
-          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
+      - name: Verify Store metadata and staged content with GET only
         run: python3 -B scripts/store_audit.py

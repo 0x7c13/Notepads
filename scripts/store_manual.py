@@ -1,41 +1,53 @@
-"""Change only targetPublishMode on the pinned pre-upload draft. No ingestion or file writes."""
+"""Create an empty update or configure a manual hold. Never commit or publish."""
 import json
+import os
 from urllib.error import HTTPError
 from urllib.request import Request
 
 import store_audit as store
+import store_guard as guard
 
 
-def set_manual(access):
+def configure(access, mode, review):
     before = store.audit(access)
+    before.review(review)
     draft = before.draft
-    store.require(not before.has_v2 and before.pending_images == 116 and draft.get("status") == "PendingCommit",
-                  "Expected the reviewed image-only draft 60.")
-    if draft.get("targetPublishMode") == "Manual":
-        store.report("Draft 60 already uses Manual. No change needed.")
-        return
-    store.require(draft.get("targetPublishMode") == "Immediate", "Unexpected publication schedule.")
-    draft_id = store.check_ids(store.request("Recheck submission IDs", store.app_url, bearer=access))
-    url = f"{store.app_url}/submissions/{draft_id}"
-    fresh = store.request("Recheck draft", url, bearer=access)
-    store.require(store.metadata(fresh) == store.metadata(draft) and str(fresh.get("id")) == draft_id,
-                  "Draft changed. No update attempted.")
-    updated = dict(fresh, targetPublishMode="Manual")
-    req = Request(url, method="PUT", data=json.dumps(updated, allow_nan=False).encode(),
-                  headers={"Authorization": "Bearer " + access, "Content-Type": "application/json"})
+    create = mode == "create"
+    store.require(mode in ("create", "manual") and create == (draft is None),
+                  "Cannot create over an existing submission or configure a missing one.")
+    if not create:
+        if draft["targetPublishMode"] == "Manual":
+            store.report("Already using Manual. No change needed.")
+            return
+        store.require(draft["targetPublishMode"] == "Immediate", "Unexpected schedule.")
+    guard.verify_head()
+    fresh = store.recheck(access, before)
+    url = store.app_url + "/submissions"
+    headers = {"Authorization": "Bearer " + access}
+    if create:
+        req = Request(url, method="POST", headers=headers)
+    else:
+        updated = dict(fresh, targetPublishMode="Manual")
+        req = Request(url + "/" + before.ids[1], method="PUT", data=json.dumps(updated, allow_nan=False).encode(),
+                      headers={**headers, "Content-Type": "application/json"})
     try:
         with store.http.open(req, timeout=60) as response:
-            store.require(response.status == 200, "Unconfirmed update. Verify draft 60 before retrying.")
+            store.require(response.status in (200, 201), "Unconfirmed Store change. Inspect before retrying.")
+            result = json.load(response)
     except HTTPError as error:
-        raise SystemExit(f"Draft update HTTP {error.code}. Verify draft 60 before retrying.") from None
-    except Exception as error:
-        raise SystemExit(f"Unconfirmed update ({type(error).__name__}). Verify draft 60 before retrying.") from None
-
+        raise SystemExit(f"Store HTTP {error.code}. Inspect before retrying.") from None
+    except Exception:
+        raise SystemExit("Unconfirmed Store change. Inspect before retrying.") from None
     after = store.audit(access)
-    store.require(store.metadata(after.draft) == store.metadata(updated) and after.archive == before.archive,
-                  "Unexpected readback. Inspect draft 60 before making any other change.")
-    store.report("Verified Immediate to Manual only. Packages, listings and staged ZIP unchanged. No submission.")
+    store.require(after.ids == (before.ids[0], str(result.get("id"))) and after.archive == before.archive,
+                  "Unexpected Store readback. Inspect before further changes.")
+    if create:
+        store.require(after.draft and not after.version and not after.images, "Unexpected new submission.")
+    else:
+        store.require(store.metadata(after.draft) == store.metadata(updated), "Unexpected metadata change.")
+    store.report("Verified submission setup. No package upload, certification or publication.")
 
 
 if __name__ == "__main__":
-    set_manual(store.authenticate())
+    operation = guard.authorize("create", "manual")
+    configure(store.authenticate(), operation, os.environ["STORE_REVIEW"])

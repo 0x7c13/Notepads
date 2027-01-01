@@ -1,4 +1,4 @@
-"""Compare the packages on the pinned Notepads Store draft without changing either record."""
+"""Compare the packages in a Notepads Store update without changing either record."""
 from collections import Counter
 import json
 import re
@@ -12,23 +12,60 @@ def _has_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def version_parts(value, *, candidate=False):
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,4}(?:\.(?:0|[1-9][0-9]{0,4})){3}", value):
+        raise ValueError("Expected a canonical four-part package version")
+    parts = tuple(map(int, value.split(".")))
+    if max(parts) > 65535 or (candidate and parts[-1]):
+        raise ValueError("Store uploads require 16-bit components and revision zero")
+    return parts
+
+
+def filename(version):
+    version_parts(version, candidate=True)
+    return f"Notepads.App_{version}_x86_x64_arm64_Production.msixupload"
+
+
+def pending_version(item):
+    match = re.fullmatch(r"Notepads\.App_([0-9.]+)_x86_x64_arm64_Production\.msixupload", item.get("fileName", ""))
+    if not match or item.get("version") not in (None, "", match[1]):
+        raise ValueError("Unexpected pending package or conflicting version")
+    version_parts(match[1], candidate=True)
+    return match[1]
+
+
 def compare_packages(label, a, b, *, check, report, published_to_draft=False):
     left, right = (p.get("applicationPackages") or [] for p in (a, b))
     report(f"{label}: package count {len(left)} vs {len(right)}.")
-    if len(left) != 1 or len(right) != 1:
+    if not left or len(left) != len(right):
         check(False, label + " package count")
         return
-    x, y = left[0], right[0]
-    baseline = all(p.get("version") == "1.5.6.0" and p.get("fileStatus") == "Uploaded" for p in (x, y))
-    check(baseline, label + " expected 1.5.6.0 Uploaded")
-    if baseline:
-        report(f"{label}: both 1.5.6.0 Uploaded.")
-    # Only the pinned 59 -> 60 inherited package has this observed shape.
-    # Never add a platform to the Store record or ignore a changed value.
+    def index(items):
+        return {p.get("fileName"): p for p in items}
+    source, inherited = index(left), index(right)
+    if len(source) != len(left) or source.keys() != inherited.keys():
+        check(False, label + " fileName value differs")
+        return
+    for name, x in source.items():
+        y = inherited[name]
+        for package in (x, y):
+            try:
+                version_parts(package.get("version"))
+            except ValueError:
+                check(False, label + " version value differs")
+                return
+        check(x.get("fileStatus") == y.get("fileStatus") == "Uploaded" and _has_text(name),
+              label + " expected retained upload")
+        compare_fields(label, x, y, check, report, published_to_draft)
+        report(f"Retained published version {x['version']}.")
+
+
+def compare_fields(label, x, y, check, report, published_to_draft):
+    # The API can omit targetPlatform only on an otherwise identical inherited record.
     inherited_fields = {"id", "fileName", "version", "fileStatus", "architecture", "languages",
                         "capabilities", "minimumDirectXVersion", "minimumSystemRam", "targetDeviceFamilies"}
     families = y.get("targetDeviceFamilies")
-    if (published_to_draft and baseline and _has_text(x.get("targetPlatform"))
+    if (published_to_draft and _has_text(x.get("targetPlatform"))
             and y.keys() == inherited_fields
             and all(_has_text(y[k]) for k in ("id", "fileName", "architecture"))
             and isinstance(families, list) and families and all(map(_has_text, families))

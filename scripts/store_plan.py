@@ -12,20 +12,13 @@ import tempfile
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile, ZipInfo
 
+from store_packages import version_parts
+
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "0x7c13/Notepads"
 ARCHES = ("x86", "x64", "ARM64")
 PDBS = {"Notepads.pdb", "WinUIEditor.pdb", "Notepads.Markdown.pdb"}
 IDENTITY = {"Name": "19282JackieLiu.Notepads-Beta", "Publisher": "CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804"}
-# Only plan plumbing can differ from the successful CI source for this rehearsal.
-PLAN_FILES = {
-    "scripts/Test-StoreWack.ps1", "scripts/store_audit.py", "scripts/store_upload.py",
-    ".github/tests/test_store_upload.py", "scripts/store_manual.py", ".github/tests/test_store_manual.py",
-    ".github/store-plan.json", ".github/workflows/store-release.yml", "scripts/store_plan.py",
-    ".github/tests/test_store_plan.py", ".github/tests/test_store_packages.py",
-    ".github/workflows/store-screenshots.yml",
-    ".github/workflows/store-verify.yml", "scripts/store_packages.py",
-}
 
 
 def require(ok, message):
@@ -43,12 +36,7 @@ def file_hash(path):
 
 
 def request():
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        run, commit = os.environ.get("PLAN_RUN"), os.environ.get("PLAN_SHA")
-    else:
-        spec = json.loads((ROOT / ".github/store-plan.json").read_text(encoding="utf-8"))
-        require(isinstance(spec, dict), "Expected a Store plan request object")
-        run, commit = spec.get("ci_run_id"), spec.get("ci_sha")
+    run, commit = os.environ.get("PLAN_RUN"), os.environ.get("PLAN_SHA")
     require(isinstance(run, str) and re.fullmatch(r"[1-9][0-9]{0,18}", run)
             and isinstance(commit, str) and re.fullmatch("[a-f0-9]{40}", commit),
             "Expected numeric CI run ID and full lowercase source SHA")
@@ -72,18 +60,10 @@ def verify_run(info, run, commit):
 
 def verify_source(commit):
     git = ["git", "-C", str(ROOT)]
-    subprocess.run(git + ["merge-base", "--is-ancestor", commit, "HEAD"], check=True)
-    diff = subprocess.check_output(git + ["diff", "--no-renames", "--name-only", "-z", commit, "HEAD"])
-    changed = set(diff.decode().split("\0")) - {""}
-    # Check both the index and the working tree, including new source files.
-    local = set()
-    for command in (["diff", "--no-renames", "--name-only", "-z", "HEAD"],
-                    ["ls-files", "--others", "--exclude-standard", "-z"]):
-        dirty = subprocess.check_output(git + command)
-        local.update(filter(None, dirty.decode().split("\0")))
-    require((changed | local) <= PLAN_FILES, "CI source differs outside the plan and Store checks")
     head = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
-    return head, bool(local)
+    require(head == commit and not subprocess.check_output(git + ["status", "--porcelain"]),
+            "CI source differs from the clean checkout.")
+    return head
 
 
 def cached_zip(cache, run, name, item):
@@ -272,9 +252,7 @@ def build(paths, records, work, version):
 def source_version(source):
     node = source.find("{*}Identity")
     version = node.get("Version", "") if node is not None else ""
-    require(re.fullmatch(r"2\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.0", version)
-            and max(map(int, version.split("."))) <= 65535,
-            "Expected a four-part Store V2 version ending in .0")
+    version_parts(version, candidate=True)
     package_identity(source, version)
     return version
 
@@ -305,9 +283,12 @@ def main():
     parser.add_argument("--wack", action="store_true", help="Test a signed copy on a hosted Windows runner")
     args = parser.parse_args()
     run, commit = request()
-    head, dirty = verify_source(commit)
+    head = verify_source(commit)
     source = ET.parse(ROOT / "src/Notepads.App/Package.appxmanifest").getroot()
     version = source_version(source)
+    if os.environ.get("PLAN_MODE") in ("upload", "replace"):
+        require(os.environ.get("STORE_CONFIRM") == os.environ["PLAN_MODE"].upper() + "-" + version,
+                "Version confirmation differs from the manifest.")
     with tempfile.TemporaryDirectory(prefix="notepads-plan-") as temp:
         work = Path(temp)
         paths = artifacts(run, commit, args.cache or work)
@@ -317,22 +298,16 @@ def main():
         summary = [
             f"## Notepads {version} | Store plan only",
             f"- [CI run {run}](https://github.com/{REPO}/actions/runs/{run}), attempt 1, source {commit}",
-            f"- Plan commit {head}" + (" with local Store plan changes" if dirty else ""),
+            f"- Plan commit {head}",
             "- Three unchanged MSIX packages, three symbol archives and nine verified PDBs.",
             "- Windows.Desktop minimum 10.0.22000.0. No Store connection or publication.",
             f"- Temporary .msixupload ({candidate.stat().st_size} bytes), this run only. SHA-256 {file_hash(candidate)}",
             "", "| Architecture | Source .msixupload SHA-256 | Preserved MSIX SHA-256 |", "| --- | --- | --- |",
             *[f"| {a} | {records[a]['Sha256']} | {msix_hashes[a]} |" for a in ARCHES],
         ]
-        if os.environ.get("PLAN_MODE") in ("upload-draft-60", "replace-draft-60"):
-            require(candidate.name == "Notepads.App_2.0.0.0_x86_x64_arm64_Production.msixupload",
-                    "Draft 60 only accepts 2.0.0.0")
-            action = "Replace pending" if os.environ["PLAN_MODE"] == "replace-draft-60" else "Add"
-            summary += ["", f"**Approval requested for draft 60 only.** {action} V2, keep 1.5.6.0 and four screenshots.",
-                        "The upload job verifies these inputs again. No submission or publication."]
-        if os.environ.get("PLAN_MODE") == "manual-draft-60":
-            summary += ["", "**Approval requested for draft 60 publication mode only.** Immediate to Manual.",
-                        "No package upload, certification request or publication."]
+        if os.environ.get("PLAN_MODE") in ("upload", "replace"):
+            summary += ["", f"**{os.environ['PLAN_MODE']} {version}** after store-production approval.",
+                        "Existing published packages must remain unchanged. No certification or publication."]
         if args.wack:
             wack(candidate, paths["native-aot-x64"])
     if os.environ.get("GITHUB_OUTPUT"):

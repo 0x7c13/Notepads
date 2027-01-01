@@ -10,10 +10,24 @@ on:
         options: [status, submit]
         default: status
         required: true
-      confirmation:
-        description: Leave empty for status. For submit use SUBMIT-<submission>-<version> from .github/store-candidate.json
+      ci_run_id:
+        description: For submit only, successful master CI run used for the staged package
         type: string
         required: false
+      review:
+        description: For submit only, verified Store fingerprint from the upload or inspection
+        type: string
+        required: false
+      confirmation:
+        description: For submit only, type SUBMIT-<version>
+        type: string
+        required: false
+
+env:
+  STORE_MODE: ${{ inputs.mode }}
+  PLAN_RUN: ${{ inputs.ci_run_id }}
+  STORE_REVIEW: ${{ inputs.review }}
+  STORE_CONFIRM: ${{ inputs.confirmation }}
 
 permissions: {}
 
@@ -34,12 +48,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Run offline submission tests and describe approval scope
-        env:
-          STORE_MODE: ${{ inputs.mode }}
-          STORE_CONFIRM: ${{ inputs.confirmation }}
         run: |
           python3 -B -m unittest discover -s .github/tests -p 'test_store_submit.py' -v
-          python3 -B scripts/store_submit.py --summary
+          python3 -B scripts/store_guard.py
 
   certification:
     name: ${{ inputs.mode == 'submit' && 'Submit for certification only' || 'Read submission status only' }}
@@ -60,14 +71,14 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /.github/store-candidate.json
+            /.github/store-listings.json
+            /scripts/store_listings.py
+            /scripts/store_guard.py
+            /scripts/store_plan.py
             /scripts/store_audit.py
             /scripts/store_packages.py
             /scripts/store_submit.py
       - name: Verify environment approval and execute the selected operation
         env:
           GH_TOKEN: ${{ github.token }}
-          STORE_MODE: ${{ inputs.mode }}
-          STORE_CONFIRM: ${{ inputs.confirmation }}
-          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
         run: python3 -B scripts/store_submit.py

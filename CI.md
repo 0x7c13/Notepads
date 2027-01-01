@@ -274,33 +274,53 @@ checkouts. Do not substitute an earlier package or `-NoBuild` output for a faile
 build. Use the workflow logs and structured reports to distinguish failed checks
 from checks that never ran.
 
-## Store certification
+## Microsoft Store updates
 
-[Store certification](.github/workflows/store-submit.yml) is a manual workflow.
-It never runs on a push, PR, tag or successful build. The repository owner
-dispatches it on the current `master` and reviews the summary before approving
-the `store-production` environment. Each run checks its own approval history.
+Use a successful first-attempt push CI on `master`. The package version comes
+from the manifest and must match every architecture, use four canonical
+components, end in a zero revision and exceed every published package.
+No release number, Store submission ID or previous package hash needs editing.
 
-- `status` is the default. Leave confirmation empty to read the submission state.
-- `submit` sends a real certification request. Only after deciding to submit,
-  enter `SUBMIT-<submission>-<version>` using the reviewed values in
-  [store-candidate.json](.github/store-candidate.json). Review the linked upload
-  and hashes before approval. Leave Partner Center unchanged during the run.
+| Manual workflow | Operation | Inputs |
+| --- | --- | --- |
+| [Store inspection](.github/workflows/store-screenshots.yml) | Read the current Store state | No inputs. Copy the review fingerprint from the successful summary. |
+| [Store release](.github/workflows/store-release.yml) | `plan` or `wack` | CI run ID for the current master commit. No Store access. |
+| Store release | `create` | Only if no submission is pending. Supply the review fingerprint and `CREATE`. |
+| Store release | `manual` | For an Immediate submission, supply its fingerprint and `MANUAL`. |
+| Store release | `upload` | Supply the CI run ID, current fingerprint and `UPLOAD-<version>`. |
+| Store release | `replace` | Same inputs with `REPLACE-<version>` to replace a pending build at the same version. |
+| [Store certification](.github/workflows/store-submit.yml) | `status` | Default. Leave all other inputs empty. Reads the pending submission or last published status. |
+| Store certification | `submit` | Only when ready to request certification. Enter the original package CI run ID, verified fingerprint and `SUBMIT-<version>`. |
 
-The candidate records the Store readback after upload. Use the exact staging
-ZIP and package digests from that run, as a rebuilt bundle can differ. The
-display number is for human confirmation. The existing Store audit separately
-pins the product and actual pending and published submission IDs, the reviewed
-listing export, screenshot hashes and package requirements. Review those pins
-as well as the candidate record before selecting a different release.
+Replace `<version>` with the full manifest version. Review each operation on
+`master` before approving the `store-production` environment. Each write checks
+the approval for this run and repeats the Store inspection. The fingerprint
+binds the product, published and pending IDs, pending metadata, staging location
+and exact ZIP contents. It excludes temporary SAS credentials. Use the new
+fingerprint reported after each successful change. If the state changes, inspect
+again. Do not edit Partner Center concurrently.
 
-The job only accepts a pending submission with manual publication, no mandatory
-update and no staged rollout. It rechecks the candidate and sends one commit
-request. It cannot upload, change metadata or publish. A successful commit
-means ingestion started. It does not mean certification passed. If the request
-times out, is interrupted or returns an error, use `status` and inspect Partner
-Center before taking further action. Do not rerun the submission to check it.
-Publication requires a separate decision in Partner Center.
+All updates retain the published packages, including older Windows releases.
+No staging file is required for an inherited listing. The initial upload uses a
+conditional create. Replacements require a matching ETag. Manual publication,
+disabled mandatory updates and disabled gradual rollout are required for
+package staging and certification. Certification also compares the staged
+packages and symbols with the original trusted CI artifacts. Keep these
+artifacts available until submission. If they expire, stage a newly verified
+build before requesting certification.
+
+For unchanged listings the workflow compares the text and screenshots with
+the published record. To authorize changed listings, run
+`python -B scripts/store_listings.py <reviewed-export.csv>` locally with the
+approved PNG files beside the CSV. Review and commit only the generated
+digests in [.github/store-listings.json](.github/store-listings.json).
+The package workflow preserves staged screenshots and does not edit text.
+Keep the private export and signed URLs out of the repository.
+
+Submission sends one commit request and polls ingestion. If interrupted or
+unconfirmed, inspect the status before taking any further action. A successful
+request does not mean certification passed. Publishing is a separate manual
+decision. No workflow publishes the app.
 
 ## Maintenance and rollout
 
@@ -312,10 +332,8 @@ NuGet updates remain separate for focused AOT compatibility review. There is
 no automatic merge. Update actionlint's version and both checksum constants
 together after verifying the upstream release.
 
-Run Store plans manually on `master` with the run ID and full SHA of a
-successful first-attempt push CI. Keep the `store-production` environment
-restricted to `master` with required reviewers. Replacing the pending V2
-package in draft 60 requires separate approval and does not submit for review.
+Keep the `store-production` environment restricted to `master` with required reviewers.
+Store writes must use a new owner dispatch. Never rerun a previous approval.
 
 After changes to runner images or dependencies, verify all three package jobs and
 the UI job's actual test reports. Set the required check after it appears.
