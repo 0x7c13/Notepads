@@ -90,7 +90,7 @@ internal sealed class TextEditorTransfer
                 var descriptor = SessionDocumentStore.CaptureEditor(Editor.Id, _recovery, _fileName, _filePath);
                 _recovery.PreserveForRecovery();
                 _token = await TransferRecoveryStore.CreateSourceTransferAsync(Id, _context.InstanceId,
-                    _nonce, descriptor, _editingFile, _expectedStamp, linked.Token, _context.Sessions);
+                    _nonce, descriptor, _editingFile, _expectedStamp, linked.Token, _context.Sessions.GetTransferFileGrant);
                 _serializedData = JsonSerializer.Serialize(_token, SessionJsonContext.Default.TransferToken);
             }
             return _token.Clone();

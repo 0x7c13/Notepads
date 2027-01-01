@@ -67,7 +67,8 @@ public sealed partial class NotepadsCore
         var descriptor = SessionDocumentStore.CaptureEditor(editor.Id, recovery,
             file?.Name, file?.Path);
         await TransferRecoveryStore.CreateReceiptAsync(token, rootId, _context.InstanceId,
-            descriptor, recovery, file, expectedStamp, windowMove: windowMove, sessions: _context.Sessions);
+            descriptor, recovery, file, expectedStamp, windowMove: windowMove,
+            getFileGrant: _context.Sessions.GetTransferFileGrant);
         if (windowMove != null && WindowMoveReceiptPublished != null)
         {
             // Receipt publication is final. A diagnostic observer cannot veto

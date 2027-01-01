@@ -22,9 +22,12 @@ namespace Notepads.Features.Sessions.Transfer;
 
 internal static class TransferRecoveryStore
 {
+    internal delegate string TransferFileGrant(TextEditorSessionDataV2 editor, StorageFile file, Guid ownerId,
+        SessionGenerationDraft draft);
+
     public static async Task<TransferToken> CreateSourceTransferAsync(Guid transferId, Guid sourceInstanceId,
         Guid nonce, TextEditorSessionDataV2 editor, StorageFile editingFile, RecoveryStamp expectedSourceStamp,
-        CancellationToken cancellationToken = default, SessionService sessions = null)
+        CancellationToken cancellationToken = default, TransferFileGrant getFileGrant = null)
     {
         var expected = SessionRecoveryAuthority.CopyStamp(expectedSourceStamp);
         editor = SessionRecoveryCatalog.CloneEditor(editor);
@@ -38,7 +41,7 @@ internal static class TransferRecoveryStore
                 if (editor.Journal.OwnerId != expected.ScopeId) throw new InvalidDataException("The transfer capture has a different source owner.");
                 // An unacknowledged offer can become the newest recovery record.
                 // Never supersede a file-backed checkpoint with a detached draft.
-                editor.EditingFileFutureAccessToken = RegisterTransferFile(editor, editingFile, expected.ScopeId, draft, sessions);
+                editor.EditingFileFutureAccessToken = RegisterTransferFile(editor, editingFile, expected.ScopeId, draft, getFileGrant);
                 var token = new TransferToken
                 {
                     TransferId = transferId,
@@ -74,7 +77,7 @@ internal static class TransferRecoveryStore
     public static async Task CreateReceiptAsync(TransferToken token, Guid targetRootId, Guid targetInstanceId,
         TextEditorSessionDataV2 target, DocumentRecoveryState capture, StorageFile editingFile,
         RecoveryStamp expectedTargetStamp, CancellationToken cancellationToken = default, WindowMoveRequest windowMove = null,
-        SessionService sessions = null)
+        TransferFileGrant getFileGrant = null)
     {
         ArgumentNullException.ThrowIfNull(capture);
         token = token?.Clone() ?? throw new ArgumentNullException(nameof(token)); token.Validate();
@@ -104,7 +107,7 @@ internal static class TransferRecoveryStore
                 RecoveryRecordValidator.ValidateIndependentTarget(source, target);
                 if (target.Journal.OwnerId != expected.ScopeId) throw new InvalidDataException("The target capture has a different recovery owner.");
                 await RequireAbsentAsync(token.TransferId, RecoveryRecordKind.TransferReceipt, cancellationToken);
-                target.EditingFileFutureAccessToken = RegisterTransferFile(target, editingFile, expected.ScopeId, draft, sessions);
+                target.EditingFileFutureAccessToken = RegisterTransferFile(target, editingFile, expected.ScopeId, draft, getFileGrant);
                 var session = RecoveryRecordValidator.CreateEditorRoot(target);
                 session.Scope = RecoveryRecordValidator.GetProvenScope(expected.ScopeId, targetInstanceId);
                 session.TransferReceipt = new TransferReceiptData
@@ -226,12 +229,12 @@ internal static class TransferRecoveryStore
     }
 
     private static string RegisterTransferFile(TextEditorSessionDataV2 editor, StorageFile file, Guid ownerId,
-        SessionGenerationDraft draft, SessionService sessions)
+        SessionGenerationDraft draft, TransferFileGrant getFileGrant)
     {
         if (file == null) return null;
-        var token = sessions == null
+        var token = getFileGrant == null
             ? SessionDocumentStore.TryRegisterFileAccess(editor.Id, file, ownerId, draft)
-            : sessions.GetTransferFileGrant(editor, file, ownerId, draft);
+            : getFileGrant(editor, file, ownerId, draft);
         return token ?? throw new IOException("The transfer could not retain permission to the file.");
     }
 
