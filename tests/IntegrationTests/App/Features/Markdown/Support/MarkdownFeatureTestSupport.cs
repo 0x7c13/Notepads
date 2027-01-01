@@ -111,10 +111,35 @@ internal static partial class MarkdownFeatureTests
     private static async Task<MarkdownMappedSpan> MapSettledPreviewSpanAsync(MarkdownView view,
         MarkdownSelection identity, ulong start, ulong end, StringBuilder log)
     {
+        var mapped = await MapSettledAsync(view, identity, log, () =>
+            view.MapPreviewSpanAsync(identity.DocumentId, identity.Revision, identity.TextGeneration,
+                start, end, MarkdownPositionAffinity.After).AsTask());
+        Check(mapped.Start.DocumentId == identity.DocumentId && mapped.End.DocumentId == identity.DocumentId &&
+            mapped.Start.Revision == identity.Revision && mapped.End.Revision == identity.Revision &&
+            mapped.Start.TextGeneration == identity.TextGeneration && mapped.End.TextGeneration == identity.TextGeneration,
+            "Both mapped endpoints retain the original document, revision and text generation.");
+        return mapped;
+    }
+
+    private static async Task<MarkdownMappedPosition> MapSettledSourcePositionAsync(MarkdownView view,
+        MarkdownSelection identity, ulong offset, MarkdownPositionAffinity affinity, StringBuilder log)
+    {
+        var mapped = await MapSettledAsync(view, identity, log, () =>
+            view.MapSourcePositionAsync(identity.DocumentId, identity.Revision, identity.TextGeneration,
+                offset, affinity).AsTask());
+        Check(mapped.DocumentId == identity.DocumentId && mapped.Revision == identity.Revision &&
+            mapped.TextGeneration == identity.TextGeneration,
+            "The mapped position retains the original document, revision and text generation.");
+        return mapped;
+    }
+
+    private static async Task<T> MapSettledAsync<T>(MarkdownView view, MarkdownSelection identity,
+        StringBuilder log, Func<Task<T>> map)
+    {
         Check(identity.IsAvailable, "A selection mapping starts with an available reading identity.");
         for (var attempt = 0; ; attempt++)
         {
-            // Selection painting can overlap a queued layout. Drain rendering before
+            // Mapping can overlap a queued layout. Drain rendering before
             // mapping, then retain the original text identity across the worker await.
             await TabDragTestHost.FrameAsync();
             await UntilAsync(() =>
@@ -136,13 +161,8 @@ internal static partial class MarkdownFeatureTests
             }, "Selection mapping waits for the original document, revision and text generation to be readable.", 5000);
             try
             {
-                var mapped = await view.MapPreviewSpanAsync(identity.DocumentId, identity.Revision,
-                    identity.TextGeneration, start, end, MarkdownPositionAffinity.After);
-                Check(mapped.Start.DocumentId == identity.DocumentId && mapped.End.DocumentId == identity.DocumentId &&
-                    mapped.Start.Revision == identity.Revision && mapped.End.Revision == identity.Revision &&
-                    mapped.Start.TextGeneration == identity.TextGeneration && mapped.End.TextGeneration == identity.TextGeneration,
-                    "Both mapped endpoints retain the original document, revision and text generation.");
-                log.AppendLine($"OBS: Markdown.SelectionMapping attempts={attempt + 1}; document={identity.DocumentId}; revision={identity.Revision}; textGeneration={identity.TextGeneration}; span={start}..{end}.");
+                var mapped = await map();
+                log.AppendLine($"OBS: Markdown.SelectionMapping attempts={attempt + 1}; document={identity.DocumentId}; revision={identity.Revision}; textGeneration={identity.TextGeneration}.");
                 return mapped;
             }
             catch (Exception error) when (attempt == 0 && unchecked((uint)error.HResult) == 0x80040201)

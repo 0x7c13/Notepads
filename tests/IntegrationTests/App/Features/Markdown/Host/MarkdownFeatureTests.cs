@@ -454,8 +454,7 @@ internal static partial class MarkdownFeatureTests
         var title = canonical.IndexOf("部署", StringComparison.Ordinal);
         var position = checked((ulong)Encoding.UTF8.GetByteCount(canonical.AsSpan(0, title)));
         var frame = preview.GetSelection();
-        var mapped = await preview.MapSourcePositionAsync(frame.DocumentId, frame.Revision, frame.TextGeneration,
-            position, MarkdownPositionAffinity.After);
+        var mapped = await MapSettledSourcePositionAsync(preview, frame, position, MarkdownPositionAffinity.After, log);
         Check(mapped.PreviewUtf16Offset == checked((ulong)main.IndexOf("部署", StringComparison.Ordinal)),
             "Authored title text maps to its actual preview location.");
         log.AppendLine("PASS: Markdown.Callouts verifies default and authored titles, nested aliases, literal fallback, source positions and UIA text.");
@@ -635,8 +634,8 @@ internal static partial class MarkdownFeatureTests
         var canonical = editor.GetText();
         var offset = canonical.IndexOf("Second definition", StringComparison.Ordinal);
         var identity = preview.GetSelection();
-        var mapped = await preview.MapSourcePositionAsync(identity.DocumentId, identity.Revision, identity.TextGeneration,
-            (ulong)Encoding.UTF8.GetByteCount(canonical.AsSpan(0, offset)), MarkdownPositionAffinity.After);
+        var mapped = await MapSettledSourcePositionAsync(preview, identity,
+            (ulong)Encoding.UTF8.GetByteCount(canonical.AsSpan(0, offset)), MarkdownPositionAffinity.After, log);
         Check(mapped.PreviewUtf16Offset == (ulong)result.IndexOf("Second definition", StringComparison.Ordinal),
             "The second definition maps to the exact accepted UTF-16 position.");
         log.AppendLine("PASS: Markdown.DefinitionLists verifies multiple definitions, tilde syntax, native indentation, source coordinates and UIA text.");
@@ -665,10 +664,8 @@ internal static partial class MarkdownFeatureTests
         Check(bounds.Length >= 4 && bounds[2] > 0 && bounds[3] > 0,
             "The shortcode has visible native glyph geometry.");
         var identity = preview.GetSelection();
-        var before = await preview.MapSourcePositionAsync(identity.DocumentId, identity.Revision,
-            identity.TextGeneration, 10, MarkdownPositionAffinity.Before);
-        var after = await preview.MapSourcePositionAsync(identity.DocumentId, identity.Revision,
-            identity.TextGeneration, 10, MarkdownPositionAffinity.After);
+        var before = await MapSettledSourcePositionAsync(preview, identity, 10, MarkdownPositionAffinity.Before, log);
+        var after = await MapSettledSourcePositionAsync(preview, identity, 10, MarkdownPositionAffinity.After, log);
         Check(before.PreviewUtf16Offset == 1 && after.PreviewUtf16Offset == 12 &&
             before.Correspondence == MarkdownCorrespondence.Atomic &&
             after.Correspondence == MarkdownCorrespondence.Atomic,
@@ -701,8 +698,7 @@ internal static partial class MarkdownFeatureTests
         var outline = preview.GetOutline();
         Check(outline.Count == 4, "The generated entries do not become outline headings.");
         var identity = preview.GetSelection();
-        var mapped = await preview.MapPreviewSpanAsync(identity.DocumentId, identity.Revision,
-            identity.TextGeneration, 1, 4, MarkdownPositionAffinity.After);
+        var mapped = await MapSettledPreviewSpanAsync(preview, identity, 1, 4, log);
         Check(mapped.Start.SourceByteOffset == 5 && mapped.End.SourceByteOffset == 5,
             "A generated label maps to its authored marker boundary.");
 
