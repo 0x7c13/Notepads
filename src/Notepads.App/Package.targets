@@ -28,6 +28,7 @@
           manifest["Package"]["Identity"].SetAttribute("Name", appName);
           manifest["Package"]["Applications"]["Application"]["uap:VisualElements"].SetAttribute("DisplayName", appName);
           var package = manifest["Package"];
+          package["Properties"]["PublisherDisplayName"].InnerText = "Jiaqi (0x7c13) Liu";
           var extensions = package["Applications"]["Application"]["Extensions"];
           extensions["uap5:Extension"]["uap5:AppExecutionAlias"]["uap5:ExecutionAlias"].SetAttribute("Alias", appName + ".exe");
 

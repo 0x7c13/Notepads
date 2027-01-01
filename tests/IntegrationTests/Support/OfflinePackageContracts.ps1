@@ -91,6 +91,7 @@ function Assert-OfflineCopy {
 $minimumWindows = '10.0.22000.0'
 $manifest = @"
 <Package><Identity Name="19282JackieLiu.Notepads-Beta" Publisher="CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804" Version="2.0.0.0" ProcessorArchitecture="$architecture" />
+<Properties><PublisherDisplayName>Jackie Liu</PublisherDisplayName></Properties>
 <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="$minimumWindows" /><PackageDependency Name="Framework.Test" Publisher="CN=Microsoft" MinVersion="1.0.0.0" /></Dependencies>
 <Applications><Application Id="App" Executable="Notepads.exe" EntryPoint="Notepads.App"><VisualElements DisplayName="Notepads" /><Extensions><Extension Category="windows.protocol" /></Extensions></Application></Applications><Capabilities><Capability Name="internetClient" /></Capabilities></Package>
 "@
@@ -1480,6 +1481,7 @@ foreach ($case in @('complete', 'complete-relative', 'complete-registry', 'compl
                 "App/$architecture/$($item.Key)" -cin $listed) "CI export and receipt agree on the physical path $($item.Key)"
         }
         [xml]$offlineManifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $offlineApp 'AppxManifest.xml')) -Raw
+        Check ($offlineManifest.Package.Properties.PublisherDisplayName -ceq 'Jiaqi (0x7c13) Liu') 'Offline layout retains the author credit outside the Store'
         Check ((Test-Path -LiteralPath ('FileSystem::' + (Join-Path $offlineApp 'Notepads.DocumentAssets.exe'))) -and
             @($offlineManifest.Package.Capabilities.ChildNodes | Where-Object Name -eq 'runFullTrust').Count -eq 1 -and
             @($offlineManifest.Package.Applications.Application.Extensions.ChildNodes |

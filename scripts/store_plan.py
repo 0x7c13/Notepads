@@ -169,6 +169,13 @@ def identity(root, version, arch=None):
     require(node is not None and all(node.get(k) == v for k, v in attrs.items()), "Wrong package identity")
 
 
+def package_identity(root, version, arch=None):
+    identity(root, version, arch)
+    # Partner Center Product identity is independent of localized author credits.
+    require(root.findtext("{*}Properties/{*}PublisherDisplayName") == "Jackie Liu",
+            "PublisherDisplayName must match the Store product identity")
+
+
 def inspect_bundle(z, version, names):
     exact(z, [*names, "AppxMetadata/AppxBundleManifest.xml", "AppxBlockMap.xml", "[Content_Types].xml"])
     manifest = ET.fromstring(z.read("AppxMetadata/AppxBundleManifest.xml"))
@@ -211,7 +218,7 @@ def unpack(artifact, record, arch, version, folder):
                 and "appxsignature.p7x" not in members,
                 "Invalid inner MSIX")
         root = ET.fromstring(z.read("AppxManifest.xml"))
-        identity(root, version, arch)
+        package_identity(root, version, arch)
         application, = root.findall("{*}Applications/{*}Application")
         require(application.get("Executable") == "Notepads.exe", "Unexpected app")
         family, = root.findall("{*}Dependencies/{*}TargetDeviceFamily")
@@ -266,7 +273,7 @@ def source_version(source):
     require(re.fullmatch(r"2\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.0", version)
             and max(map(int, version.split("."))) <= 65535,
             "Expected a four-part Store V2 version ending in .0")
-    identity(source, version)
+    package_identity(source, version)
     return version
 
 

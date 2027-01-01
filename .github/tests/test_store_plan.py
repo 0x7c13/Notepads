@@ -56,11 +56,22 @@ class StorePlan(unittest.TestCase):
             with self.subTest(value=value):
                 root = plan.ET.Element("Package")
                 plan.ET.SubElement(root, "Identity", **plan.IDENTITY, Version=value)
+                plan.ET.SubElement(plan.ET.SubElement(root, "Properties"), "PublisherDisplayName").text = "Jackie Liu"
                 if value in ("2.0.0.0", "2.65535.20.0"):
                     self.assertEqual(plan.source_version(root), value)
                 else:
                     with self.assertRaises(ValueError):
                         plan.source_version(root)
+
+    def test_store_publisher_is_not_the_author_credit(self):
+        app = plan.ROOT / "src/Notepads.App"
+        source = plan.ET.parse(app / "Package.appxmanifest").getroot()
+        association = plan.ET.parse(app / "Package.StoreAssociation.xml").getroot()
+        self.assertEqual(association.findtext("{*}PublisherDisplayName"), "Jackie Liu")
+        plan.source_version(source)
+        source.find("{*}Properties/{*}PublisherDisplayName").text = "Jiaqi (0x7c13) Liu"
+        with self.assertRaisesRegex(ValueError, "PublisherDisplayName"):
+            plan.source_version(source)
 
     def test_verified_cache_is_atomic_and_per_run(self):
         item = dict(id=12, size_in_bytes=4, digest="sha256:" + plan.sha(b"good"))
@@ -109,6 +120,7 @@ class StorePlan(unittest.TestCase):
         app = stem + ".msix"
         identity = f'Name="{plan.IDENTITY["Name"]}" Publisher="{plan.IDENTITY["Publisher"]}" Version="{version}"'
         manifest = (f'<Package><Identity {identity} ProcessorArchitecture="arm64"/>'
+                    '<Properties><PublisherDisplayName>Jackie Liu</PublisherDisplayName></Properties>'
                     '<Applications><Application Executable="Notepads.exe"/></Applications>'
                     '<Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0"/>'
                     '</Dependencies></Package>')

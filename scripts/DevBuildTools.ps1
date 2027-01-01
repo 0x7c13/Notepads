@@ -670,6 +670,8 @@ function Add-DevDocumentAssetBroker([string] $Layout, [string] $Executable) {
     [xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + $manifestPath) -Raw
     $package = $manifest.DocumentElement
     Assert-DevNativeImage ([IO.File]::OpenRead($Executable)) $name $package.Identity.ProcessorArchitecture
+    # The loose layout is outside the Store and uses the author credit.
+    $package.Properties.PublisherDisplayName = 'Jiaqi (0x7c13) Liu'
     $application = $package.Applications.Application
     $extensions = $application.Extensions
     $capabilities = $package.Capabilities
