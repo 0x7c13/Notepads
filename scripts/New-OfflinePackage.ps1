@@ -87,7 +87,7 @@ foreach ($architecture in $Platform | Select-Object -Unique) {
         Assert-OfflinePackageSources $packages
         $payload = Get-ProductionPayload $packages $architecture
         $layout = Join-Path $run "app-$architecture"
-        Expand-DevArchive $payload $layout
+        Expand-DevPackageLayout $payload $layout
         $build = [pscustomobject]@{ Platform = $architecture; Configuration = 'Production'; Layout = $layout; Package = $payload; PackageRoot = $packages }
     }
     else {
@@ -102,13 +102,13 @@ foreach ($architecture in $Platform | Select-Object -Unique) {
     if ($PackageRoot) {
         Add-DevDocumentAssetBroker $app (Join-Path $packages 'DocumentAssets/Notepads.DocumentAssets.exe')
     }
-    [xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $app 'AppxManifest.xml')) -Raw
+    [xml]$manifest = [IO.File]::ReadAllText((Join-Path $app 'AppxManifest.xml'))
     Assert-DevManifest $manifest $architecture '19282JackieLiu.Notepads-Beta'
     if ($builds.Count -and $manifest.Package.Identity.Version -ne $version) { throw 'Offline architectures must have the same version.' }
     $version = $manifest.Package.Identity.Version
     $number = 0
-    foreach ($dependency in $manifest.Package.Dependencies.PackageDependency) {
-        $path = Find-DevFrameworkPackage $dependency $build.PackageRoot $architecture
+    foreach ($framework in Get-OfflineFrameworks $manifest $build.PackageRoot $architecture) {
+        $path = $framework.Path
         Copy-Item -LiteralPath ('FileSystem::' + $path) -Destination ('FileSystem::' + (Join-Path $frameworks ("$number-" + [IO.Path]::GetFileName($path))))
         $number++
     }
@@ -120,10 +120,14 @@ if ($sourceHashes.Count -ne $after.Count -or @($sourceHashes.Keys | Where-Object
 }
 Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'DevBuildTools.ps1')) -Destination ('FileSystem::' + $bundle)
 Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'Install-Offline.ps1')) -Destination ('FileSystem::' + (Join-Path $bundle 'Install.ps1'))
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'OfflineDeployment.ps1')) -Destination ('FileSystem::' + $bundle)
 Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'LICENSE.txt')) -Destination ('FileSystem::' + $bundle)
 $launcher = @'
 @echo off
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1"
+setlocal DisableDelayedExpansion
+set "shell=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "shell=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+"%shell%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install.ps1" -Interactive
 set "result=%errorlevel%"
 echo.
 if not "%result%"=="0" echo Installation failed. See the error above.
@@ -136,12 +140,20 @@ Notepads V2 offline build for testing
 Version: $($manifest.Package.Identity.Version) | Source: $commit
 Architectures: $($builds.Platform -join ', ')
 
-1. Extract the ENTIRE ZIP to a permanent local folder. Do not run from inside the ZIP.
+1. Extract the ENTIRE ZIP to a new short local path to avoid Windows PowerShell
+   path length limits. Avoid linked and cloud-synced folders.
+   Do not overwrite an old extraction. Keep the exact ZIP until cleanup is done.
 2. Save your work and close Notepads, then double-click Start.cmd.
 3. If Windows Developer Mode is disabled, Windows asks for administrator approval.
    An organization policy may block this setting; the installer then stops.
-4. Keep the extracted folder while this build is registered.
-   Later launches are also available through Notepads in the Start menu.
+4. If Notepads does not open automatically, open it from the Start menu.
+   Windows uses a copy in %LOCALAPPDATA%\Programs\Notepads\versions.
+   You can now delete this new extraction. Keep older folders until you verify your work.
+5. To update, close Notepads and use a higher four-part version of the same
+   architecture. A newer CI run may still have the same version. Do not uninstall.
+   After an interrupted install, retry with the exact ZIP or a higher version.
+   For DependencyIssue, close Notepads and rerun this same ZIP to repair missing frameworks.
+   For a legacy extraction, confirm the migration only after saving and backing up your work.
 
 No internet, Visual Studio, Build Tools, .NET installation or signing certificate
 is needed on the test machine. All framework dependencies are included.
@@ -150,8 +162,8 @@ The script makes no download requests. Windows certificate/security policy can
 still prevent deployment on a particular offline or managed machine.
 
 This is the Production Native AOT build, displayed as Notepads (no -Dev label).
-Package identity: 19282JackieLiu.Notepads-Beta. It can replace an existing package
-with that identity and uses its data. Other Notepads identities are separate.
+Package identity: 19282JackieLiu.Notepads-Beta. This test installer refuses to
+replace Store installations. Other Notepads identities have separate data.
 Back up important documents before installing. If Windows reports a package identity
 or version conflict, stop. This script leaves the existing app in place.
 It does not uninstall apps, reset data or forcibly close running applications.
@@ -159,9 +171,16 @@ It does not uninstall apps, reset data or forcibly close running applications.
 Validation only (no changes):
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -CheckOnly
 Install without launching: add -NoLaunch instead.
+Optional cleanup after you have verified your drafts:
+Keep or re-extract the CURRENT ZIP and run this from its folder:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoLaunch -CleanPrevious
+Your original legacy extraction and app data remain untouched.
 
 Normal removal: Windows Settings > Apps > Installed apps > Notepads > Uninstall.
-Uninstalling can remove the app's data. Save your work to files first.
+Back up your work first. Uninstalling can remove app data but leave managed files.
+Use -CleanPrevious before uninstalling if desired. After uninstalling, confirm
+the app is no longer registered or running before removing any remaining managed
+version folders. Never delete the whole Programs or Notepads tree.
 Send the source ID, Windows version, architecture and exact error when reporting bugs.
 "@
 [IO.File]::WriteAllText((Join-Path $bundle 'README.txt'), $instructions, [Text.UTF8Encoding]::new($true))
@@ -175,9 +194,12 @@ $sourceHashes | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath ('FileSystem:
 $builds | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $run 'builds.json')) -Encoding utf8
 
 # CI validates all three architectures on its x64 runner without deploying them.
-foreach ($architecture in $Platform | Select-Object -Unique) {
-    & (Join-Path $bundle 'Install.ps1') -CheckOnly -Platform $architecture | Write-Host
-}
+Push-Location -LiteralPath ('FileSystem::' + $bundle)
+try {
+    foreach ($architecture in $Platform | Select-Object -Unique) {
+        & .\Install.ps1 -CheckOnly -Platform $architecture | Write-Host
+    }
+} finally { Pop-Location }
 if ($AsDirectory) { Write-Output $bundle; return }
 
 $null = New-Item -ItemType Directory -Path ('FileSystem::' + $OutputDirectory) -Force

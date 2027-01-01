@@ -422,7 +422,7 @@ if($EvidenceRoot.EndsWith('failure')){exit 17}
     $shadow = [IO.Path]::Combine($runtimeRoot, 'deployment-shadow')
     foreach ($directory in @($root, $shadow)) { [void][IO.Directory]::CreateDirectory($directory) }
     $deploymentAsts = @{}
-    foreach ($relative in @('scripts/DevBuildTools.ps1', 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1',
+    foreach ($relative in @('scripts/DevBuildTools.ps1', 'scripts/OfflineDeployment.ps1', 'src/Notepads.Markdown/scripts/FileSystemPaths.ps1',
         'scripts/Initialize-CIDesktop.ps1', 'scripts/IsolatedTestPackage.ps1', 'scripts/Test-PackagedApp.ps1')) {
         $file = [IO.Path]::Combine($Repository, $relative)
         $deploymentAsts[$relative] = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($file), [ref]$null, [ref]$null)
@@ -468,8 +468,8 @@ if($EvidenceRoot.EndsWith('failure')){exit 17}
             }
         } finally { Remove-PSDrive -Name C -Scope Local -Force }
     } }
-    if ($captured.Count -ne 48 -or [IO.Directory]::GetFileSystemEntries($shadow).Length) { throw 'Deployment caller inventory or shadow isolation changed.' }
-    $checks.Add('All eight actual deployment arguments, including dependency arrays and registration restore, retain literal bytes under shadow C and distinguish extended-dot identity from its ordinary alias')
+    if ($captured.Count -ne 54 -or [IO.Directory]::GetFileSystemEntries($shadow).Length) { throw 'Deployment caller inventory or shadow isolation changed.' }
+    $checks.Add('All nine actual deployment arguments, including dependency repair, dependency arrays and registration restore, retain literal bytes under shadow C and distinguish extended-dot identity from its ordinary alias')
 }
 
 # Hidden membership is part of both data preservation and artifact provenance.
@@ -733,8 +733,14 @@ if(@($rows|Where-Object Error).Count){throw 'Contract entry boundary failed; ins
                         $receipt=[IO.File]::ReadAllText([IO.Path]::Combine($root,'bundle.json'))|ConvertFrom-Json
                         $inputVerified=[IO.Directory]::Exists([IO.Path]::Combine($entry.Root,'Dependencies'))-and
                             [IO.File]::ReadAllText([IO.Path]::Combine($entry.Root,'Install.ps1'))-ceq[IO.File]::ReadAllText([IO.Path]::Combine($Repository,'scripts/Install-Offline.ps1'))-and
-                            $receipt.Files.Count-eq1-and$receipt.Files[0].Path-ceq'Install.ps1'-and
-                            $receipt.Files[0].Sha256-ceq(Get-FileHash -LiteralPath ('FileSystem::'+[IO.Path]::Combine($Repository,'scripts/Install-Offline.ps1'))).Hash
+                            $receipt.Files.Count-eq2
+                        foreach ($pair in @(@('Install.ps1','Install-Offline.ps1'),@('OfflineDeployment.ps1','OfflineDeployment.ps1'))) {
+                            $sourcePath=[IO.Path]::Combine($Repository,'scripts',$pair[1])
+                            $record=@($receipt.Files | Where-Object Path -CEQ $pair[0])
+                            $inputVerified=$inputVerified-and$record.Count-eq1-and
+                                [IO.File]::ReadAllText([IO.Path]::Combine($entry.Root,$pair[0]))-ceq[IO.File]::ReadAllText($sourcePath)-and
+                                $record[0].Sha256-ceq(Get-FileHash -LiteralPath ('FileSystem::'+$sourcePath)).Hash
+                        }
                     } else {
                         $EvidenceRoot=$entry.Evidence;$oldEngineOutput='OWNED NATIVE OLD ENGINE LOG'
                         $logSink=One-Node $ast Command Set-Content 'test-entry-old-engine.log'

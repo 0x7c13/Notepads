@@ -7,7 +7,7 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [switch] $CheckOnly, [switch] $NoLaunch,
+    [switch] $CheckOnly, [switch] $NoLaunch, [switch] $Interactive, [switch] $MigrateLegacy, [switch] $CleanPrevious,
     [ValidateSet('Auto', 'x86', 'x64', 'ARM64')][string] $Platform = 'Auto'
 )
 $ErrorActionPreference = 'Stop'
@@ -19,38 +19,78 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 }
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'This package requires Windows.' }
 $root = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
+function Assert-OfflinePath([string] $Path) {
+    for ($part = [IO.Path]::GetFullPath($Path); $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        try { $attributes = [IO.File]::GetAttributes($part) }
+        catch [IO.FileNotFoundException] { continue }
+        catch [IO.DirectoryNotFoundException] { continue }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Offline path contains a reparse point: $part. Extract to a local folder outside synced or linked directories." }
+    }
+}
+function Get-OfflineFiles([string] $Directory) {
+    foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Directory)) {
+        $attr = [IO.File]::GetAttributes($entry)
+        if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw "Offline path contains a reparse point: $entry" }
+        if ($attr -band [IO.FileAttributes]::Directory) { Get-OfflineFiles $entry }
+        else { $entry }
+    }
+}
+function Test-OfflinePlatforms($Platforms) {
+    if ($Platforms -isnot [array] -or !$Platforms.Count) { return $false }
+    $seen = @{}
+    foreach ($name in $Platforms) {
+        if ($name -isnot [string] -or $name -notin @('x86', 'x64', 'ARM64') -or $seen[$name]) { return $false }
+        $seen[$name] = $true
+    }
+    return $true
+}
+Assert-OfflinePath ([IO.Path]::Combine($root, 'bundle.json'))
 Push-Location -LiteralPath ('FileSystem::' + $root)
 try {
-$info = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'bundle.json')) -Raw | ConvertFrom-Json
-if ($info.Format -ne 1 -or !$info.Files -or !$info.Platforms) { throw 'Invalid offline bundle metadata.' }
+# CI writes UTF-8 without a BOM. Windows PowerShell otherwise uses the system code page.
+$info = [IO.File]::ReadAllText((Join-Path $root 'bundle.json')) | ConvertFrom-Json
+if (($info.Format -isnot [int] -and $info.Format -isnot [long]) -or $info.Format -ne 1 -or
+    $info.Version -isnot [string] -or !$info.Files -or !(Test-OfflinePlatforms $info.Platforms)) {
+    throw 'Invalid offline bundle metadata.'
+}
 $listed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 # These hashes detect damaged/incomplete extraction; they are not a signature.
 # Validate every bundled file before loading helpers or changing system settings.
 foreach ($file in $info.Files) {
-    if (!$file.Path -or [IO.Path]::IsPathRooted($file.Path) -or $file.Path.Contains(':') -or $file.Sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+    if ($file.Path -isnot [string] -or $file.Sha256 -isnot [string] -or
+        !$file.Path -or [IO.Path]::IsPathRooted($file.Path) -or $file.Path.Contains(':') -or $file.Sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
         throw 'Invalid offline bundle file entry.'
     }
     $path = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $file.Path))
+    Assert-OfflinePath $path
     if (!$path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or !$listed.Add($path) -or
         !(Test-Path -LiteralPath ('FileSystem::' + $path) -PathType Leaf) -or (Get-FileHash -LiteralPath ('FileSystem::' + $path) -Algorithm SHA256).Hash -ine $file.Sha256) {
         throw "Offline bundle is incomplete or damaged: $($file.Path). Extract the entire ZIP again."
     }
 }
-foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + $root) -Recurse -File -Force) {
-    if ($file.FullName -ine (Join-Path $root 'bundle.json') -and !$listed.Contains($file.FullName)) {
-        throw "Offline bundle contains an unlisted file: $($file.Name). Extract to a new folder."
+foreach ($file in Get-OfflineFiles $root) {
+    if ($file -ine (Join-Path $root 'bundle.json') -and !$listed.Contains($file)) {
+        throw "Offline bundle contains an unlisted file: $file. Extract to a new folder."
     }
 }
 $helper = Join-Path $root 'DevBuildTools.ps1'
 if (!$listed.Contains($helper)) { throw 'Offline bundle does not list its required verified helper.' }
-. (Join-Path $root 'DevBuildTools.ps1')
+# The current directory was entered literally. Keep user-supplied directory
+# names out of Windows PowerShell 5.1's wildcard command resolution.
+. .\DevBuildTools.ps1
+$deployment = Join-Path $root 'OfflineDeployment.ps1'
+if (!$listed.Contains($deployment)) { throw 'Offline bundle does not list its deployment helper.' }
+. .\OfflineDeployment.ps1
 $hostPlatform = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($Platform -eq 'Auto') {
-    $Platform = $hostPlatform
-    if ($Platform -eq 'Arm64' -and $Platform -notin $info.Platforms -and
-        [Environment]::OSVersion.Version.Build -ge 22000 -and 'x64' -in $info.Platforms) { $Platform = 'x64' }
-    elseif ($Platform -notin $info.Platforms -and 'x86' -in $info.Platforms) { $Platform = 'x86' }
+    # CheckOnly is deliberately independent of installed applications.
+    $registered = $null
+    if (!$CheckOnly) {
+        $existing = Get-OfflineRegistration '' 'CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804'
+        if ($existing) { $registered = [string]$existing.Architecture }
+    }
+    $Platform = Select-OfflinePlatform $hostPlatform ([Environment]::OSVersion.Version.Build) $info.Platforms $registered
 }
 if ($Platform -notin $info.Platforms) { throw "This ZIP does not include $Platform. Included: $($info.Platforms -join ', ')." }
 if (!$CheckOnly -and $Platform -ine $hostPlatform -and $Platform -ne 'x86' -and
@@ -59,8 +99,9 @@ if (!$CheckOnly -and $Platform -ine $hostPlatform -and $Platform -ne 'x86' -and
 }
 $layout = Join-Path $root "App/$platform"
 $dependencies = Join-Path $root "Dependencies/$platform"
-[xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $layout 'AppxManifest.xml')) -Raw
+[xml]$manifest = [IO.File]::ReadAllText((Join-Path $layout 'AppxManifest.xml'))
 Assert-DevManifest $manifest $platform '19282JackieLiu.Notepads-Beta'
+if (!$listed.Contains((Join-Path $layout 'Notepads.exe'))) { throw 'Missing required offline application file: Notepads.exe' }
 $bridge = $manifest.Package.Applications.Application.Extensions.ChildNodes |
     Where-Object Category -eq 'windows.fullTrustProcess'
 if ($bridge) {
@@ -75,17 +116,14 @@ if ($manifest.Package.Identity.Version -ne $info.Version -or
     $manifest.Package.Applications.Application.VisualElements.DisplayName -ne 'Notepads') { throw 'Offline version or display name does not match Production.' }
 $minimum = [version]$manifest.Package.Dependencies.TargetDeviceFamily.MinVersion
 if ([Environment]::OSVersion.Version -lt $minimum) { throw "This package requires Windows 11 (minimum OS version $minimum) or later." }
-foreach ($dependency in $manifest.Package.Dependencies.PackageDependency) {
-    # Require the ZIP to be self-contained even when this machine already has it.
-    $null = Find-DevFrameworkPackage $dependency $dependencies $platform
-}
+$null = Get-OfflineFrameworks $manifest $dependencies $platform
 Write-Host "Verified offline Notepads $($info.Version) / $platform / source $($info.Commit)."
 if (Test-DevRegistrationEnabled) { Write-Host 'Windows Developer Mode: enabled.' }
 else { Write-Host 'Windows Developer Mode: disabled; installation will request administrator approval to enable it.' }
 if ($CheckOnly) { Write-Output 'PASS: Offline files, architecture and dependencies verified; no installation or launch performed.'; return }
 
-$package = Register-DevLayout $layout $dependencies $platform '19282JackieLiu.Notepads-Beta'
-Write-Host "Registered Notepads. Keep this folder: $root"
+$package = Install-OfflineLayout -Layout $layout -Dependencies $dependencies -Platform $Platform -Info $info -Manifest $manifest -Interactive:$Interactive -MigrateLegacy:$MigrateLegacy -CleanPrevious:$CleanPrevious
+Write-Host "Installed Notepads $($package.Version) in $($package.InstallLocation). Keep the ZIP for maintenance. After closing the installer you may delete this extraction: $root"
 if (!$NoLaunch) {
     $appId = $package.PackageFamilyName + '!App'
     Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList (ConvertTo-DevProcessArgument "shell:AppsFolder\$appId") -WindowStyle Hidden

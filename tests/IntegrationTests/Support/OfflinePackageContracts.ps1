@@ -12,21 +12,44 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 if (!$EvidenceRoot) { $EvidenceRoot = 'FileSystem::' + (Join-Path $repo ('artifacts/offline-contracts/' + [Guid]::NewGuid().ToString('N'))) }
 # Anchor explicit caller syntax before any fixture changes either working directory.
 $EvidenceRoot = Resolve-DevFileSystemPath $EvidenceRoot
+if ([IO.Directory]::Exists($EvidenceRoot) -and [IO.Directory]::GetFileSystemEntries($EvidenceRoot).Length) {
+    throw 'Use an empty evidence directory for offline package contracts.'
+}
 $root = Join-Path $EvidenceRoot 'bundle'
 $architecture = Get-DevHostPlatform
 $layout = Join-Path $root "App/$architecture"
 $frameworks = Join-Path $root "Dependencies/$architecture"
 $null = New-Item -ItemType Directory -Path ('FileSystem::' + $layout), ('FileSystem::' + $frameworks) -Force
 Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/Install-Offline.ps1')) -Destination ('FileSystem::' + (Join-Path $root 'Install.ps1'))
+Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/OfflineDeployment.ps1')) -Destination ('FileSystem::' + $root)
 $helper = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $repo 'scripts/DevBuildTools.ps1')) -Raw
 $boundary = @'
-function Enable-DevRegistration { [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'enable-called.txt'), 'inert') }
+function Get-OfflineInstallRoot {
+    if ($fixtureInstallRoot) { return $fixtureInstallRoot }
+    [IO.Path]::Combine($EvidenceRoot, 'managed')
+}
+function Enable-DevRegistration {
+    if ($fixtureRace) { $fixtureRace.Armed = $true }
+    [IO.File]::WriteAllText((Join-Path $EvidenceRoot 'enable-called.txt'), 'inert')
+}
 function Test-DevRegistrationEnabled { $false }
+function Get-Process { param($Name, $ErrorAction) if ($fixtureBusy -or ($fixtureRace -and $fixtureRace.Reopened)) { [pscustomobject]@{ Path = $null } } }
 function Get-AppxPackage {
     param($Name)
-    if ($Name -eq '19282JackieLiu.Notepads-Beta' -and (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'register-called.txt')))) {
-        [pscustomobject]@{ Publisher = 'CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804'; Architecture = (Get-DevHostPlatform);
-            InstallLocation = (Join-Path $PSScriptRoot ('App/' + (Get-DevHostPlatform))); PackageFamilyName = 'inert' }
+    if ($Name -eq 'Framework.Test' -and $fixtureFrameworkInstalled) {
+        return [pscustomobject]@{ Publisher = 'CN=Microsoft'; Architecture = 'Neutral'; Version = '1.0.0.0'; Status = 'Ok' }
+    }
+    if ($Name -ne '19282JackieLiu.Notepads-Beta') { return }
+    if ($fixtureRace -and $fixtureRace.Changed) { return }
+    if ($fixtureStore) { return [pscustomobject]@{ SignatureKind = 'Store'; IsDevelopmentMode = $false } }
+    $record = Join-Path $EvidenceRoot 'register-called.txt'
+    if ([IO.File]::Exists($record)) {
+        $active = [IO.File]::ReadAllText($record)
+        $id = ([xml][IO.File]::ReadAllText($active)).Package.Identity
+        [pscustomobject]@{ Publisher = $id.Publisher; Architecture = $id.ProcessorArchitecture;
+            Status = $(if ($fixtureRepair -and $fixtureRepair.Deployed) { 'Ok' } elseif ($fixtureStatus) { $fixtureStatus } else { 'Ok' })
+            Version = $id.Version; IsDevelopmentMode = $true; SignatureKind = 'None'
+            InstallLocation = [IO.Path]::GetDirectoryName($active); PackageFamilyName = 'inert' }
     }
 }
 function Add-AppxPackage {
@@ -38,16 +61,33 @@ function Add-AppxPackage {
     if ($Register) { $Register = $ExecutionContext.SessionState.Path.GetResolvedProviderPathFromPSPath($Register, [ref]([Management.Automation.ProviderInfo]$null))[0] }
     if ($Path) { $Path = $ExecutionContext.SessionState.Path.GetResolvedProviderPathFromPSPath($Path, [ref]([Management.Automation.ProviderInfo]$null))[0] }
     $DependencyPath = @($DependencyPath | Where-Object { $_ } | ForEach-Object { $ExecutionContext.SessionState.Path.GetResolvedProviderPathFromPSPath($_, [ref]([Management.Automation.ProviderInfo]$null))[0] })
-    if ($Path) { [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'framework-called.txt'), $Path); return }
-    if ($DependencyPath -or !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $PSScriptRoot 'framework-called.txt')))) {
+    if ($Path) {
+        if ($fixtureFailFramework) { throw 'Simulated framework failure' }
+        [IO.File]::AppendAllText((Join-Path $EvidenceRoot 'framework-called.txt'), $Path + [Environment]::NewLine)
+        if ($fixtureRepair) { $fixtureRepair.Deployed = $true }
+        return
+    }
+    if ($DependencyPath -or !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'framework-called.txt')))) {
         throw 'Frameworks must be deployed before loose registration, without Register+DependencyPath.'
     }
-    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'register-called.txt'), $Register)
+    [IO.File]::AppendAllText((Join-Path $EvidenceRoot 'registrations.txt'), $Register + [Environment]::NewLine)
+    if ($fixtureFailRegistration) { throw 'Simulated registration failure' }
+    [IO.File]::WriteAllText((Join-Path $EvidenceRoot 'register-called.txt'), $Register)
 }
 function Start-Process { throw 'UNEXPECTED process launch' }
 function Save-DevDownload { throw 'UNEXPECTED network access' }
 '@
 [IO.File]::WriteAllText((Join-Path $root 'DevBuildTools.ps1'), ($helper + "`r`n" + $boundary))
+# Simulate a change as the real hash pass completes.
+$afterVerify = @'
+$verifyCopy = (Get-Command Assert-OfflineCopy -CommandType Function).ScriptBlock
+function Assert-OfflineCopy {
+    param($Directory, $Expected, [switch] $ResumingCleanup)
+    & $verifyCopy $Directory $Expected -ResumingCleanup:$ResumingCleanup
+    if ($fixtureRace -and $fixtureRace.Armed) { $fixtureRace[$fixtureRace.Event] = $true }
+}
+'@
+[IO.File]::AppendAllText((Join-Path $root 'OfflineDeployment.ps1'), [Environment]::NewLine + $afterVerify)
 $minimumWindows = '10.0.22000.0'
 $manifest = @"
 <Package><Identity Name="19282JackieLiu.Notepads-Beta" Publisher="CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804" Version="2.0.0.0" ProcessorArchitecture="$architecture" />
@@ -58,12 +98,30 @@ $manifest = @"
 $exe = Join-Path $layout 'Notepads.exe'
 [IO.File]::WriteAllText($exe, 'inert executable')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [IO.Compression.ZipFile]::Open((Join-Path $frameworks 'framework.appx'), 'Create')
-try {
-    $writer = [IO.StreamWriter]::new($zip.CreateEntry('AppxManifest.xml').Open())
-    try { $writer.Write("<Package><Identity Name=`"Framework.Test`" Publisher=`"CN=Microsoft`" Version=`"1.0.0.0`" ProcessorArchitecture=`"$architecture`" /></Package>") }
-    finally { $writer.Dispose() }
-} finally { $zip.Dispose() }
+function New-OfflineTestFramework {
+    param($Path, $Platform, $Name = 'Framework.Test', $Version = '1.0.0.0', $Child = '',
+        [switch] $Unsigned, [switch] $NotFramework, [string] $ResourceId = '', [string] $FrameworkValue = 'true')
+    $zip = [IO.Compression.ZipFile]::Open($Path, 'Create')
+    try {
+        if (!$Unsigned) {
+            $signature = $zip.CreateEntry('AppxSignature.p7x').Open()
+            try { $signature.WriteByte(1) } finally { $signature.Dispose() }
+        }
+        $edge = if ($Child) { '<PackageDependency Publisher="CN=Microsoft" MinVersion="1.0.0.0" Name="' + $Child + '"/>' }
+        $writer = [IO.StreamWriter]::new($zip.CreateEntry('AppxManifest.xml').Open())
+        try {
+            $archAttribute = if ($Platform) { ' ProcessorArchitecture="' + $Platform + '"' } else { '' }
+            if ($NotFramework) { $FrameworkValue = 'false' }
+            $resource = if ($ResourceId) { ' ResourceId="' + $ResourceId + '"' }
+            $dependencies = if ($edge) { '<Dependencies>' + $edge + '</Dependencies>' }
+            $writer.Write((('<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">' +
+                '<Identity Name="{0}" Publisher="CN=Microsoft" Version="{1}"{2}{3}/>' +
+                '<Properties><Framework>{4}</Framework></Properties>{5}</Package>') -f
+                $Name, $Version, $archAttribute, $resource, $FrameworkValue, $dependencies))
+        } finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+}
+New-OfflineTestFramework (Join-Path $frameworks 'framework.appx') $architecture
 $info = [ordered]@{ Format = 1; Version = '2.0.0.0'; Commit = 'fixture'; Platforms = @($architecture); Files = @() }
 function Write-Receipt {
     $info.Files = @(Get-ChildItem -LiteralPath ('FileSystem::' + $root) -Recurse -File -Force | Where-Object Name -ne 'bundle.json' | ForEach-Object {
@@ -75,6 +133,40 @@ $checks = [Collections.Generic.List[string]]::new()
 function Check([bool] $Condition, [string] $Name) {
     if (!$Condition) { throw $Name }
     $checks.Add($Name)
+}
+# Reject stray files before signing tools or a compiler are needed.
+& {
+    $builder = Join-Path $repo 'scripts/Build-OfflineInstaller.ps1'
+    $feed = Join-Path $EvidenceRoot 'installer-feed'
+    $failure = $null
+    try { & $builder -Payload ([IO.Path]::GetPathRoot($EvidenceRoot)) -OutputDirectory (Join-Path $feed 'build') }
+    catch { $failure = $_ }
+    Check ($failure -like '*payload subdirectory*') 'Installer cannot interpret a drive root as the current directory'
+    $payload = Join-Path $feed '2.0.0.0'
+    [void][IO.Directory]::CreateDirectory($payload)
+    $name = 'Notepads.GitHub_2.0.0.0.msixbundle'
+    $path = Join-Path $payload $name
+    [IO.File]::WriteAllText($path, 'inert bundle')
+    $files = @{}
+    $files[$name] = (Get-FileHash -LiteralPath ('FileSystem::' + $path)).Hash
+    $receipt = @{ name = 'Notepads.GitHub'; bundle = $name; files = $files }
+    [IO.File]::WriteAllText((Join-Path $feed 'installer-input.json'), ($receipt | ConvertTo-Json))
+    [IO.File]::WriteAllText((Join-Path $payload 'plan.json'), 'not for distribution')
+    $failure = $null
+    try { & $builder -Payload $payload -OutputDirectory (Join-Path $feed 'build') } catch { $failure = $_ }
+    Check ($failure -like '*files differ from the installer receipt*') 'Release payloads reject even preview metadata outside the receipt'
+    $failure = $null
+    try { & $builder -Payload $payload -OutputDirectory (Join-Path $payload 'build') } catch { $failure = $_ }
+    Check ($failure -like '*outside the payload directory*') 'Installer output cannot pollute the hosted payload'
+    $aliasPath = Join-Path $feed 'payload-alias'
+    $aliasTarget = if ($PSVersionTable.PSVersion.Major -lt 6) { 'FileSystem::' + [Management.Automation.WildcardPattern]::Escape($payload) } else { $payload }
+    $null = New-Item -ItemType Junction -Path ('FileSystem::' + $aliasPath) -Target $aliasTarget
+    try {
+        $failure = $null
+        try { & $builder -Payload $payload -OutputDirectory (Join-Path $aliasPath 'nested/build') } catch { $failure = $_ }
+        Check ($failure -like '*outside the payload directory*' -and
+            ![IO.Directory]::Exists((Join-Path $payload 'nested'))) 'Installer output cannot enter the hosted payload via a junction'
+    } finally { [IO.Directory]::Delete($aliasPath, $false) }
 }
 # Exercise the same native logging boundary as all SDK restore/MSBuild calls.
 # Console.Error writes real stderr: PS5.1 would terminate a direct 2>&1 capture
@@ -104,9 +196,23 @@ function Reject([string] $Name, [string] $Pattern) {
     try { & (Join-Path $root 'Install.ps1') -CheckOnly | Out-Null } catch { $failure = $_ }
     Check ($failure -and $failure.Exception.Message -like $Pattern) $Name
 }
+# Simulate the BOM-less UTF-8 receipt written by the PowerShell 7 CI exporter,
+# including a non-ASCII leaf on a Windows PowerShell host.
+$unicodeFile = Join-Path $layout ([string][char]0x6587 + [char]0x4ef6 + ' + %20.txt')
+[IO.File]::WriteAllText($unicodeFile, 'fixture')
+Write-Receipt
+[IO.File]::WriteAllText((Join-Path $root 'bundle.json'), ($info | ConvertTo-Json -Depth 5))
+$unicodeResult = & (Join-Path $root 'Install.ps1') -CheckOnly
+Check ($unicodeResult -like 'PASS:*') 'UTF-8 receipt preserves Unicode and literal percent filenames without a BOM'
+[IO.File]::Delete($unicodeFile)
 Write-Receipt
 $result = & (Join-Path $root 'Install.ps1') -CheckOnly
 Check ($result -like 'PASS:*') 'Distributed CheckOnly validates the complete offline payload'
+& {
+    Set-StrictMode -Version Latest
+    $strictResult = & (Join-Path $root 'Install.ps1') -CheckOnly
+    Check ($strictResult -like 'PASS:*') 'Strict CheckOnly accepts a signed framework without ResourceId or Dependencies'
+}
 & {
     # CheckOnly reaches real receipt/enumeration/hash/framework consumers. The
     # preexisting deployment stubs remain inert and no registration is requested.
@@ -116,18 +222,19 @@ Check ($result -like 'PASS:*') 'Distributed CheckOnly validates the complete off
     $created = $false
     try {
         Set-Location -LiteralPath ('FileSystem::' + $EvidenceRoot)
-        New-PSDrive -Name C -PSProvider FileSystem -Root $consumerShadow -Scope Local | Out-Null
+        $driveName = [IO.Path]::GetPathRoot($root).TrimEnd(':','\')
+        New-PSDrive -Name $driveName -PSProvider FileSystem -Root $consumerShadow -Scope Local | Out-Null
         $created = $true
         $physicalCheck = & (Join-Path $root 'Install.ps1') -CheckOnly
         Check ($physicalCheck -like 'PASS:*') 'Actual distributed installer CheckOnly retains physical receipt/payload under a local shadowed drive'
         $dependency = ([xml]$manifest).Package.Dependencies.PackageDependency
         $physicalFramework = Find-DevFrameworkPackage $dependency $frameworks $architecture
         Check ($physicalFramework -ceq [IO.Path]::Combine($frameworks, 'framework.appx')) 'Actual framework package enumeration returns the same native physical package under a shadowed drive'
-        Check (![IO.File]::Exists([IO.Path]::Combine($root, 'enable-called.txt')) -and
-            ![IO.File]::Exists([IO.Path]::Combine($root, 'register-called.txt'))) 'Shadowed-drive CheckOnly never crosses the real deployment boundaries'
+        Check (![IO.File]::Exists([IO.Path]::Combine($EvidenceRoot, 'enable-called.txt')) -and
+            ![IO.File]::Exists([IO.Path]::Combine($EvidenceRoot, 'register-called.txt'))) 'Shadowed-drive CheckOnly never crosses the real deployment boundaries'
     }
     finally {
-        if ($created) { Remove-PSDrive -Name C -Scope Local -Force }
+        if ($created) { Remove-PSDrive -Name $driveName -Scope Local -Force }
         Set-Location -LiteralPath $oldLocation.Path
     }
 }
@@ -148,8 +255,8 @@ try {
     Check ($providerResult -like 'PASS:*' -and (Get-Location).Path -ceq $installerProvider) 'Distributed validation works from Registry and restores caller provider'
 }
 finally { Pop-Location }
-Check (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $root 'enable-called.txt'))) -and
-    !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $root 'register-called.txt')))) 'CheckOnly never enables Developer Mode or registers a package'
+Check (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'enable-called.txt'))) -and
+    !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'register-called.txt')))) 'CheckOnly never enables Developer Mode or registers a package'
 $savedFiles = $info.Files
 $info.Files = @($info.Files | Where-Object Path -ne 'DevBuildTools.ps1')
 $info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'bundle.json')) -Encoding utf8
@@ -163,6 +270,11 @@ try {
 finally { [IO.File]::SetAttributes($helperPath, $helperAttributes) }
 $info.Files = $savedFiles
 Write-Receipt
+[IO.File]::Delete($exe)
+Write-Receipt
+Reject 'CheckOnly rejects a missing main executable even with a rebuilt receipt' '*Missing required*Notepads.exe*'
+[IO.File]::WriteAllText($exe, 'inert executable')
+Write-Receipt
 [IO.File]::WriteAllText($exe, 'damaged')
 Reject 'Corrupt payload is rejected before any OS boundary' '*incomplete or damaged*'
 [IO.File]::WriteAllText($exe, 'inert executable')
@@ -171,9 +283,27 @@ $info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ('FileSystem::' + (Jo
 Reject 'Escaping receipt path is rejected' '*incomplete or damaged*'
 $info.Platforms = @('unsupported')
 Write-Receipt
-Reject 'Unsupported host architecture is rejected' '*does not include*'
+Reject 'Unsupported host architecture is rejected' '*Invalid offline bundle metadata*'
+$info.Platforms = @($true)
+Write-Receipt
+Reject 'Architecture names must be strings' '*Invalid offline bundle metadata*'
 $info.Platforms = @($architecture)
-if ($architecture -eq 'ARM64' -and [Environment]::OSVersion.Version.Build -ge 22000) {
+& {
+    & {
+        . (Join-Path $repo 'scripts/OfflineDeployment.ps1')
+        $all = @('x86','x64','ARM64')
+        Check ((Select-OfflinePlatform ARM64 22000 @('x86','x64') '') -eq 'x64') 'ARM64 prefers x64 emulation on Windows 11'
+        Check ((Select-OfflinePlatform ARM64 21999 @('x86','x64') '') -eq 'x86') 'Older ARM64 hosts do not select x64 emulation'
+        Check ((Select-OfflinePlatform ARM64 22000 $all 'x64') -eq 'x64') 'ARM64 keeps the registered x64 architecture'
+        Check ((Select-OfflinePlatform ARM64 22000 $all '') -eq 'ARM64') 'ARM64 prefers native when no registration exists'
+        Check ((Select-OfflinePlatform x64 22000 $all 'x86') -eq 'x86') 'x64 keeps the registered x86 architecture'
+        Check ((Select-OfflinePlatform x64 22000 @('ARM64') '') -eq 'x64') 'Incompatible ZIPs still report the missing platform'
+    }
+    if ($architecture -ne 'ARM64' -or [Environment]::OSVersion.Version.Build -lt 22000) { return }
+    $original = $root
+    $root = Join-Path $EvidenceRoot 'multi-architecture'
+    Copy-Item -LiteralPath $original -Destination $root -Recurse
+    $info = @{} + $info
     foreach ($fallback in @('x86', 'x64')) {
         $fallbackLayout = Join-Path $root ("App/$fallback")
         $fallbackFrameworks = Join-Path $root ("Dependencies/$fallback")
@@ -181,20 +311,21 @@ if ($architecture -eq 'ARM64' -and [Environment]::OSVersion.Version.Build -ge 22
         [void][IO.Directory]::CreateDirectory($fallbackFrameworks)
         [IO.File]::WriteAllText((Join-Path $fallbackLayout 'AppxManifest.xml'), $manifest.Replace('ProcessorArchitecture="ARM64"', "ProcessorArchitecture=`"$fallback`""))
         [IO.File]::WriteAllText((Join-Path $fallbackLayout 'Notepads.exe'), 'inert fallback executable')
-        $fallbackZip = [IO.Compression.ZipFile]::Open((Join-Path $fallbackFrameworks 'framework.appx'), 'Create')
-        try {
-            $fallbackWriter = [IO.StreamWriter]::new($fallbackZip.CreateEntry('AppxManifest.xml').Open())
-            try { $fallbackWriter.Write("<Package><Identity Name=`"Framework.Test`" Publisher=`"CN=Microsoft`" Version=`"1.0.0.0`" ProcessorArchitecture=`"$fallback`" /></Package>") }
-            finally { $fallbackWriter.Dispose() }
-        }
-        finally { $fallbackZip.Dispose() }
+        New-OfflineTestFramework (Join-Path $fallbackFrameworks 'framework.appx') $fallback
     }
     $info.Platforms = @('x86', 'x64')
     Write-Receipt
     $autoResult = & (Join-Path $root 'Install.ps1') -CheckOnly *>&1
     Check (($autoResult | Out-String) -like '* / x64 / source fixture*') 'ARM64 Windows11 prefers supported x64 over x86 when native payload is absent'
-    $info.Platforms = @($architecture)
-    Write-Receipt
+    & {
+        $EvidenceRoot = [IO.Path]::Combine($EvidenceRoot, 'emulated')
+        [void][IO.Directory]::CreateDirectory($EvidenceRoot)
+        & (Join-Path $root 'Install.ps1') -NoLaunch -Platform x64
+        $info.Platforms = @('x86','x64','ARM64')
+        Write-Receipt
+        $result = & (Join-Path $root 'Install.ps1') -NoLaunch *>&1
+        Check (($result | Out-String) -like '* / x64 / source fixture*') 'Auto preserves a previous x64 registration when ARM64 is added to the ZIP'
+    }
 }
 $newerWindows = "10.0.$([Environment]::OSVersion.Version.Build + 1).0"
 [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest.Replace($minimumWindows, $newerWindows))
@@ -216,19 +347,440 @@ Write-Receipt
 Reject 'Receipt version must match the payload' '*version or display name*'
 [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest)
 Write-Receipt
-Check (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $root 'enable-called.txt'))) -and
-    !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $root 'register-called.txt')))) 'Every rejected payload leaves system mutation boundaries untouched'
+Check (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'enable-called.txt'))) -and
+    !(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'register-called.txt')))) 'Every rejected payload leaves system mutation boundaries untouched'
+$managed = Join-Path $EvidenceRoot 'managed'
+$activeRecord = Join-Path $EvidenceRoot 'register-called.txt'
+$frameworkRecord = Join-Path $EvidenceRoot 'framework-called.txt'
+function Reject-OfflineInstall([string] $Expected) {
+    $failure = $null
+    try { & (Join-Path $root 'Install.ps1') -NoLaunch }
+    catch { $failure = $_ }
+    Check ($null -ne $failure -and $failure.Exception.Message -like $Expected) "Expected $Expected but got $failure"
+}
+Check (![IO.Directory]::Exists($managed)) 'CheckOnly never creates installation state'
+$fixtureStore = $true
+Reject-OfflineInstall '*Store, signed or unknown*'
+$fixtureStore = $false
+Check (![IO.File]::Exists($frameworkRecord)) 'Store protection precedes deployment'
 & (Join-Path $root 'Install.ps1') -NoLaunch
-Check ((Get-Content -LiteralPath ('FileSystem::' + (Join-Path $root 'register-called.txt')) -Raw) -eq (Join-Path $layout 'AppxManifest.xml')) 'NoLaunch registers the validated local layout without launching a process'
-Check (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $root 'enable-called.txt'))) 'Installation checks/enables Developer Mode before registration'
-Check (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $root 'framework-called.txt'))) 'A clean-machine install deploys the bundled signed framework before loose registration'
+$first = Join-Path $managed "versions/2.0.0.0-$architecture/App/AppxManifest.xml"
+Check ([IO.File]::ReadAllText($activeRecord) -eq $first) 'NoLaunch registers the independent copy without launching'
+Check (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'enable-called.txt'))) 'Installation checks/enables Developer Mode before registration'
+Check (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $EvidenceRoot 'framework-called.txt'))) 'A clean-machine install deploys the bundled signed framework before loose registration'
+$fixtureFailFramework = $true
+$fixtureFailRegistration = $true
+& (Join-Path $root 'Install.ps1') -NoLaunch
+$fixtureFailRegistration = $false
+& {
+    $fixtureRace = @{ Armed = $true; Event = 'Changed' }
+    Reject-OfflineInstall '*registration changed*'
+}
+Check ([IO.File]::ReadAllLines((Join-Path $EvidenceRoot 'registrations.txt')).Length -eq 1) 'Same version never registers twice'
+$fixtureStatus = 'DependencyIssue, Modified'
+Reject-OfflineInstall '*unhealthy*Modified*'
+$fixtureStatus = 'DependencyIssue'
+Reject-OfflineInstall '*simulated framework failure*'
+& {
+    $fixtureFrameworkInstalled = $true
+    Reject-OfflineInstall '*unhealthy*DependencyIssue*'
+}
+$firstReceipt = Join-Path $managed "versions/2.0.0.0-$architecture/offline-install.json"
+$pendingReceipt = Join-Path $managed "versions/2.0.0.0-$architecture/offline-cleanup.json"
+[IO.File]::Move($firstReceipt, $pendingReceipt)
+Reject-OfflineInstall '*unfinished*maintenance*'
+[IO.File]::Move($pendingReceipt, $firstReceipt)
+$firstReceiptBytes = [IO.File]::ReadAllBytes($firstReceipt)
+[IO.File]::Delete($firstReceipt)
+Reject-OfflineInstall '*missing or invalid installation receipt*'
+[IO.File]::WriteAllBytes($firstReceipt, $firstReceiptBytes)
+Check ([IO.File]::ReadAllText($activeRecord) -eq $first) 'Same version and files are idempotent'
+[IO.File]::WriteAllText($exe, 'different build')
+Write-Receipt
+Reject-OfflineInstall '*different or damaged*'
+$fixtureStatus = $null
+[IO.File]::WriteAllText($exe, 'inert executable')
+function Set-OfflineFixtureVersion([string] $Value) {
+    $info.Version = $Value
+    [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest.Replace('2.0.0.0', $Value))
+    Write-Receipt
+}
+Set-OfflineFixtureVersion '1.9.0.0'
+& {
+    $stage = $EvidenceRoot # Deliberately shadow the installer's local staging variable.
+    $failure = $null
+    $captured = @()
+    try { & (Join-Path $root 'Install.ps1') -NoLaunch -WarningVariable captured -WarningAction SilentlyContinue }
+    catch { $failure = $_ }
+    Check ($failure -like '*downgrades*' -and !$captured) 'Preflight retains the downgrade error without referring to an unrelated staging folder'
+}
+Set-OfflineFixtureVersion '2.0.1.0'
+[IO.File]::Delete($firstReceipt)
+Reject-OfflineInstall '*missing or invalid installation receipt*'
+[IO.File]::WriteAllBytes($firstReceipt, $firstReceiptBytes)
+$fixtureBusy = $true
+Reject-OfflineInstall '*close all*'
+$fixtureBusy = $false
+Reject-OfflineInstall '*simulated framework failure*'
+$stagedReceipt = Join-Path $managed "versions/2.0.1.0-$architecture/offline-install.json"
+$stagedBytes = [IO.File]::ReadAllBytes($stagedReceipt)
+[IO.File]::WriteAllText($exe, 'same version rebuilt')
+Write-Receipt
+Reject-OfflineInstall '*exact original ZIP*higher version*'
+Check ([IO.File]::ReadAllText($activeRecord) -eq $first -and
+    [IO.File]::ReadAllText((Join-Path $managed "versions/2.0.1.0-$architecture/App/Notepads.exe")) -ceq 'inert executable') 'Conflicting retry preserves both the current registration and the interrupted copy'
+[IO.File]::WriteAllText($exe, 'inert executable')
+Write-Receipt
+[IO.File]::WriteAllBytes($stagedReceipt, $firstReceiptBytes)
+Reject-OfflineInstall '*missing or invalid installation receipt*'
+foreach ($field in 'Version','Format','Publisher','Platform') {
+    $invalid = [Text.Encoding]::UTF8.GetString($stagedBytes) | ConvertFrom-Json
+    $invalid.$field = $true
+    [IO.File]::WriteAllText($stagedReceipt, ($invalid | ConvertTo-Json -Depth 5))
+    Reject-OfflineInstall '*missing or invalid installation receipt*'
+}
+[IO.File]::WriteAllBytes($stagedReceipt, $stagedBytes)
+$fixtureFailFramework = $false
+& {
+    $fixtureRace = @{ Armed = $false; Event = 'Reopened' }
+    Reject-OfflineInstall '*close all*'
+    $fixtureRace = @{ Armed = $false; Event = 'Changed' }
+    Reject-OfflineInstall '*installed Notepads changed*'
+    Check ([IO.File]::ReadAllLines((Join-Path $EvidenceRoot 'registrations.txt')).Length -eq 1) 'Reopening or a registration change during final verification stops before Add-AppxPackage -Register'
+}
+$fixtureFailRegistration = $true
+Reject-OfflineInstall '*simulated registration failure*'
+$fixtureFailRegistration = $false
+Check ([IO.File]::ReadAllText($activeRecord) -eq $first -and [IO.File]::Exists($first)) 'Failed deployments keep the old registration and its files'
+[IO.File]::Delete($frameworkRecord)
+$second = Join-Path $managed "versions/2.0.1.0-$architecture/App/AppxManifest.xml"
+$fixtureStatus = 'DependencyIssue'
+Reject-OfflineInstall '*unhealthy*DependencyIssue*'
+Check ([IO.File]::ReadAllText($activeRecord) -eq $second -and [IO.File]::Exists($second) -and [IO.File]::Exists($first)) 'A failed post-registration health check keeps both copies even if Windows already switched'
+$attemptsFile = Join-Path $EvidenceRoot 'registrations.txt'
+$attempts = [IO.File]::ReadAllLines($attemptsFile).Length
+Check ([IO.File]::Exists($frameworkRecord)) 'A retry deploys missing dependencies before registration'
+$enableRecord = Join-Path $EvidenceRoot 'enable-called.txt'
+[IO.File]::Delete($enableRecord)
+[IO.File]::Delete($frameworkRecord)
+& (Join-Path $root 'Install.ps1') -CheckOnly | Out-Null
+$failure = $null
+try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $failure = $_ }
+Check ($failure -like '*unhealthy*DependencyIssue*' -and [IO.File]::Exists($first)) 'Maintenance refuses dependency repair'
+& {
+    $fixtureRace = @{ Armed = $true; Event = 'Reopened' }
+    Reject-OfflineInstall '*close all*'
+    $fixtureRace = @{ Armed = $true; Event = 'Changed' }
+    Reject-OfflineInstall '*registration changed*'
+}
+Check (![IO.File]::Exists($frameworkRecord)) 'Checks, maintenance and changed or busy registrations never deploy repair frameworks'
+Reject-OfflineInstall '*unhealthy*DependencyIssue*'
+Check ([IO.File]::Exists($frameworkRecord) -and [IO.File]::Exists($first) -and [IO.File]::Exists($second)) 'An unsuccessful framework repair checks health and preserves both copies'
+[IO.File]::Delete($frameworkRecord)
+& {
+    $fixtureRepair = @{ Deployed = $false }
+    & (Join-Path $root 'Install.ps1') -NoLaunch
+    Check ($fixtureRepair.Deployed -and [IO.File]::ReadAllLines($frameworkRecord).Length -eq 1) 'The same ZIP can restore a missing framework after registration switched'
+}
+Check (![IO.File]::Exists($enableRecord) -and [IO.File]::ReadAllLines($attemptsFile).Length -eq $attempts) 'Dependency repairs neither enable Developer Mode nor register the app'
+$fixtureStatus = $null
+& (Join-Path $root 'Install.ps1') -NoLaunch
+Check ([IO.File]::ReadAllText($activeRecord) -eq $second -and [IO.File]::ReadAllLines($attemptsFile).Length -eq $attempts) 'A healthy retry validates the new registration without registering again'
+Set-OfflineFixtureVersion '2.0.2.0'
+$legacy = Join-Path $managed 'legacy'
+[IO.Directory]::CreateDirectory((Join-Path $legacy "App/$architecture")) | Out-Null
+$legacyPath = Join-Path $legacy "App/$architecture/AppxManifest.xml"
+[IO.File]::Copy($first, $legacyPath)
+$legacyReceipt = Join-Path $legacy 'bundle.json'
+$legacyExe = Join-Path $legacy "App/$architecture/Notepads.exe"
+[IO.File]::Copy((Join-Path ([IO.Path]::GetDirectoryName($first)) 'Notepads.exe'), $legacyExe)
+$legacyMetadata = @{Format=1; Version='2.0.0.0'; Platforms=@($architecture)}
+[IO.File]::WriteAllText($legacyReceipt, ($legacyMetadata | ConvertTo-Json))
+[IO.File]::WriteAllText($activeRecord, $legacyPath)
+$fixtureInstallRoot = $legacy
+Reject-OfflineInstall '*overlaps*'
+Check (![IO.File]::Exists((Join-Path $legacy 'install.lock'))) 'An overlapping legacy ZIP stays byte-for-byte untouched'
+$fixtureInstallRoot = $null
+Reject-OfflineInstall '*does not match its receipt*'
+$legacyMetadata.Files = @(foreach ($path in $legacyPath, $legacyExe) {
+    @{Path="App/$architecture/$([IO.Path]::GetFileName($path))"; Sha256=(Get-FileHash -LiteralPath $path).Hash}
+})
+$validLegacy = $legacyMetadata | ConvertTo-Json -Depth 4
+[IO.File]::Delete($legacyReceipt)
+Reject-OfflineInstall '*Missing legacy bundle.json*Restore*'
+[IO.File]::WriteAllText($legacyReceipt, '{"Format":1,"Version":"2.0.0.0","Platforms":[true]}')
+Reject-OfflineInstall '*does not match its receipt*'
+[IO.File]::WriteAllText($legacyReceipt, $validLegacy)
+foreach ($path in $legacyPath, $legacyExe) {
+    $original = [IO.File]::ReadAllBytes($path)
+    [IO.File]::AppendAllText($path, ' ')
+    Reject-OfflineInstall '*does not match its receipt*'
+    [IO.File]::WriteAllBytes($path, $original)
+}
+Check ([IO.File]::ReadAllText($activeRecord) -eq $legacyPath) 'A mismatched legacy receipt must leave the original registration in place'
+Reject-OfflineInstall '*requires confirmation*'
+[IO.File]::Delete($frameworkRecord)
+& (Join-Path $root 'Install.ps1') -NoLaunch -MigrateLegacy
+Check ([IO.File]::Exists($legacyPath) -and [IO.File]::ReadAllText($activeRecord) -eq (Join-Path $managed "versions/2.0.2.0-$architecture/App/AppxManifest.xml")) 'Confirmed migration preserves the original extraction'
+& {
+    # Exercise the distributed batch entry point in Windows PowerShell 5.1.
+    # Only fixture files are reachable through the deployment and launch stubs.
+    $parent = Join-Path $EvidenceRoot 'launcher'
+    $source = $root
+    $root = Join-Path $parent 'ZIP [2]'
+    $other = Join-Path $parent 'ZIP 2'
+    [void][IO.Directory]::CreateDirectory($other)
+    Copy-Item -LiteralPath $source -Destination $root -Recurse
+    foreach ($name in 'DevBuildTools.ps1', 'OfflineDeployment.ps1') {
+        [IO.File]::WriteAllText((Join-Path $other $name), "throw 'Wrong helper directory'")
+    }
+    $script = Join-Path $repo 'scripts/New-OfflinePackage.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+    $launcher = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $n.Left.Extent.Text -ceq '$launcher' }, $true).Right.Expression.Value
+    [IO.File]::WriteAllText((Join-Path $root 'Start.cmd'), ($launcher -replace '\r?\n', "`r`n"), [Text.Encoding]::ASCII)
+    $stubs = @'
+$EvidenceRoot = [IO.Path]::GetDirectoryName($PSScriptRoot)
+if ($PSVersionTable.PSVersion.Major -ne 5 -or !$Interactive) { throw 'Expected Windows PowerShell and interactive migration' }
+if ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess) { throw 'Expected native Windows PowerShell' }
+function Start-Process { [IO.File]::WriteAllText((Join-Path $EvidenceRoot 'launch.txt'), 'inert') }
+'@
+    [IO.File]::AppendAllText((Join-Path $root 'DevBuildTools.ps1'), [Environment]::NewLine + $stubs)
+    $info = @{} + $info
+    Write-Receipt
+    $record = Join-Path $parent 'register-called.txt'
+    [IO.File]::WriteAllText($record, $legacyPath)
+    foreach ($answer in 'NO', 'YES') {
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = Join-Path $env:SystemRoot 'System32/cmd.exe'
+        $wow = Join-Path $env:SystemRoot 'SysWOW64/cmd.exe'
+        if ($answer -eq 'YES' -and [IO.File]::Exists($wow)) { $start.FileName = $wow }
+        $start.Arguments = '/d /c Start.cmd'
+        $start.WorkingDirectory = $root
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $process.StandardInput.WriteLine($answer)
+            $process.StandardInput.Close()
+            if (!$process.WaitForExit(30000)) {
+                if ($PSVersionTable.PSVersion.Major -ge 7) { $process.Kill($true) } else { $process.Kill() }
+                throw 'Start.cmd timed out.'
+            }
+            $log = $stdout.Result + $stderr.Result
+            $launched = [IO.File]::Exists((Join-Path $parent 'launch.txt'))
+            if ($answer -eq 'NO') {
+                $ok = $process.ExitCode -ne 0 -and $log.Contains('Legacy Notepads folder') -and !$launched -and
+                    [IO.File]::ReadAllText($record) -eq $legacyPath
+                $label = 'Start.cmd preserves registration on refusal'
+            } else {
+                $ok = $process.ExitCode -eq 0 -and $launched -and [IO.File]::ReadAllText($record) -eq
+                    (Join-Path $parent "managed/versions/2.0.2.0-$architecture/App/AppxManifest.xml")
+                $label = 'Start.cmd migrates with explicit consent'
+            }
+            if (!$ok) { throw "$label. $log" }
+            Check $ok $label
+        } finally { $process.Dispose() }
+    }
+}
+$fixtureStatus = 'DependencyIssue'
+$failure = $null
+try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $failure = $_ }
+Check ($failure -like '*unhealthy*' -and [IO.File]::Exists($second) -and [IO.File]::Exists($first)) 'An unhealthy active package blocks maintenance'
+$fixtureStatus = $null
+$backup = Join-Path $managed "versions/02.0.0.0-$architecture"
+Copy-Item -LiteralPath (Join-Path $managed "versions/2.0.0.0-$architecture") -Destination $backup -Recurse
+$stray = Join-Path $managed "versions/1.2.3.4-$architecture"
+[void][IO.Directory]::CreateDirectory((Join-Path $managed "versions/3000000000.0.0.0-$architecture"))
+[void][IO.Directory]::CreateDirectory($stray)
+[IO.File]::WriteAllText((Join-Path $stray 'user.txt'), 'keep')
+$extra = Join-Path ([IO.Path]::GetDirectoryName($first)) 'unowned.txt'
+[IO.File]::WriteAllText($extra, 'keep')
+$broken = Join-Path $managed "versions/1.0.1.0-$architecture"
+[void][IO.Directory]::CreateDirectory($broken)
+$brokenReceipt = Join-Path $broken 'offline-install.json'
+[IO.File]::WriteAllText($brokenReceipt, '{')
+$invalidPending = Join-Path $managed "versions/1.0.2.0-$architecture/offline-cleanup.json"
+[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($invalidPending))
+[IO.File]::WriteAllText($invalidPending, '{}')
+$blocked = $null
+try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $blocked = $_ }
+Check ($blocked -like '*Different or damaged files*' -and [IO.File]::Exists($first) -and [IO.File]::Exists($extra)) 'Maintenance never removes an old layout containing unexpected files'
+Check ($blocked.Exception.Message.Contains($broken) -and [IO.File]::Exists($brokenReceipt) -and ![IO.File]::Exists($second)) 'Bad old directories are reported individually and do not block verified cleanup'
+Check ($blocked.Exception.Message.Contains([IO.Path]::GetDirectoryName($invalidPending)) -and
+    [IO.File]::ReadAllText($invalidPending) -ceq '{}') 'A parseable but incomplete maintenance receipt is reported and preserved'
+[IO.File]::Delete($invalidPending)
+[IO.File]::Delete($brokenReceipt)
+[IO.File]::Delete($extra)
+# Windows can leave this hidden directory in a previously registered loose layout.
+$metadata = Join-Path ([IO.Path]::GetDirectoryName($first)) 'microsoft.system.package.metadata'
+[void][IO.Directory]::CreateDirectory($metadata)
+[IO.File]::SetAttributes($metadata, [IO.FileAttributes]::Hidden)
+$foreignFile = Join-Path $metadata 'keep.txt'
+[IO.File]::WriteAllText($foreignFile, 'must stay')
+$blocked = $null
+try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $blocked = $_ }
+Check ($blocked -like '*Different or damaged files*' -and [IO.File]::Exists($foreignFile) -and
+    [IO.File]::Exists($firstReceipt)) 'Metadata directories with unlisted contents block cleanup'
+[IO.File]::Delete($foreignFile)
+$unknown = Join-Path ([IO.Path]::GetDirectoryName($first)) 'other.metadata'
+[void][IO.Directory]::CreateDirectory($unknown)
+$blocked = $null
+try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $blocked = $_ }
+Check ($blocked -like '*Unexpected directory*other.metadata*' -and [IO.Directory]::Exists($unknown) -and
+    [IO.File]::Exists($firstReceipt)) 'Unknown empty directories still block cleanup'
+[IO.Directory]::Delete($unknown, $false)
+# Switch the simulated registration as the final pre-delete hash finishes.
+& {
+    $current = [IO.File]::ReadAllText($activeRecord)
+    $pending = Join-Path $managed "versions/2.0.0.0-$architecture/offline-cleanup.json"
+    $originalHash = Get-Command Get-FileHash
+    function Get-FileHash {
+        param($LiteralPath, $Algorithm = 'SHA256')
+        $hash = & $originalHash -LiteralPath $LiteralPath -Algorithm $Algorithm
+        if ($LiteralPath -eq "FileSystem::$first" -and [IO.File]::Exists($pending)) {
+            [IO.File]::WriteAllText($activeRecord, $first)
+        }
+        $hash
+    }
+    $blocked = $null
+    try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $blocked = $_ }
+    finally { [IO.File]::WriteAllText($activeRecord, $current) }
+    Check ($blocked -like '*Registration changed*' -and [IO.File]::Exists($pending) -and
+        [IO.File]::Exists($first) -and [IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($first)) 'Notepads.exe'))) 'Registration change during cleanup preserves the entire old layout'
+}
+$busyFile = [IO.File]::Open($first, 'Open', 'Read', 'Read')
+try {
+    $blocked = $null
+    try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $blocked = $_ }
+    Check ($blocked -and [IO.File]::Exists($first) -and [IO.File]::Exists((Join-Path $managed "versions/2.0.0.0-$architecture/offline-cleanup.json"))) 'An interrupted cleanup retains a resumable receipt'
+} finally { $busyFile.Dispose() }
+# Once the manifest has gone, a locked payload must still be retryable.
+$oldExe = Join-Path ([IO.Path]::GetDirectoryName($first)) 'Notepads.exe'
+$busyFile = [IO.File]::Open($oldExe, 'Open', 'Read', 'Read')
+try {
+    $blocked = $null
+    try { & (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious } catch { $blocked = $_ }
+    Check ($blocked -and ![IO.File]::Exists($first) -and [IO.File]::Exists($oldExe) -and
+        [IO.File]::Exists($pendingReceipt)) 'Cleanup can resume after removing the manifest but before removing the payload'
+} finally { $busyFile.Dispose() }
+$interrupted = Join-Path $managed "versions/1.0.0.0-$architecture"
+[void][IO.Directory]::CreateDirectory($interrupted)
+$pending = Join-Path $interrupted 'offline-cleanup.json'
+$oldRecord = [Text.Encoding]::UTF8.GetString($firstReceiptBytes) | ConvertFrom-Json
+$oldRecord.Version = '1.0.0.0'
+[IO.File]::WriteAllText($pending, ($oldRecord | ConvertTo-Json -Depth 5))
+[IO.File]::WriteAllText((Join-Path $interrupted 'keep.txt'), 'keep')
+& (Join-Path $root 'Install.ps1') -NoLaunch -CleanPrevious
+Check (![IO.File]::Exists($pending) -and [IO.File]::Exists((Join-Path $interrupted 'keep.txt'))) 'Completing receipt cleanup preserves unrelated siblings'
+Check (![IO.File]::Exists($first) -and ![IO.File]::Exists($second) -and [IO.File]::Exists($legacyPath) -and
+    [IO.File]::Exists([IO.File]::ReadAllText($activeRecord)) -and [IO.File]::Exists((Join-Path $stray 'user.txt'))) 'Explicit maintenance removes only old managed copies'
+Check (![IO.Directory]::Exists((Join-Path $managed "versions/2.0.0.0-$architecture")) -and
+    ![IO.Directory]::Exists((Join-Path $managed "versions/2.0.1.0-$architecture"))) 'Completed cleanup leaves no stale receipt or managed version directory'
+Check ([IO.File]::Exists((Join-Path $backup 'App/AppxManifest.xml'))) 'Noncanonical backup directory is never cleaned'
+Set-OfflineFixtureVersion '2.0.3.0'
+$redirect = Join-Path $managed "versions/2.0.3.0-$architecture"
+$null = New-Item -ItemType Junction -Path $redirect -Target $stray
+Reject-OfflineInstall '*reparse point*'
+Check (![IO.Directory]::Exists((Join-Path $stray 'App'))) 'A linked destination cannot redirect installation'
+Set-OfflineFixtureVersion '2.0.0.0'
+
+& {
+    Set-StrictMode -Version Latest
+    $graph = Join-Path $EvidenceRoot 'graph'
+    [void][IO.Directory]::CreateDirectory($graph)
+    function Write-GraphNode([string] $Name, [string] $Child) {
+        New-OfflineTestFramework (Join-Path $graph "$Name.appx") $architecture -Name $Name -Child $Child
+    }
+    Write-GraphNode 'Framework.Test' 'Middle'
+    Write-GraphNode 'Middle' 'Leaf'
+    $missing = $null
+    try { $null = Get-OfflineFrameworks ([xml]$manifest) $graph $architecture } catch { $missing = $_ }
+    Check ($missing -like '*Missing framework package Leaf*') 'Missing transitive dependencies fail before deployment'
+    New-OfflineTestFramework (Join-Path $graph 'Leaf.appx') '' -Name 'Leaf' -FrameworkValue ' 1 '
+    $implicit = @(Get-OfflineFrameworks ([xml]$manifest) $graph $architecture)
+    Check ($implicit[0].Identity.ProcessorArchitecture -eq 'neutral') 'An omitted framework architecture resolves as neutral'
+    $order = @(Get-OfflineFrameworks ([xml]$manifest) $graph $architecture | ForEach-Object { $_.Identity.Name })
+    Check (($order -join ',') -eq 'Leaf,Middle,Framework.Test') 'All framework dependencies precede their consumers'
+    Write-GraphNode 'Cycle' 'Cycle'
+    $cycle = $null
+    try { $null = Get-OfflineFrameworks ([xml]$manifest.Replace('Framework.Test','Cycle')) $graph $architecture } catch { $cycle = $_ }
+    Check ($cycle -like '*Circular framework dependency*') 'Cyclic dependencies fail closed'
+    New-OfflineTestFramework (Join-Path $graph 'Leaf2.appx') $architecture 'Leaf' '2.0.0.0'
+    New-OfflineTestFramework (Join-Path $graph 'Unsigned.appx') $architecture 'Leaf' '3.0.0.0' -Unsigned
+    New-OfflineTestFramework (Join-Path $graph 'NotFramework.appx') $architecture 'Leaf' '4.0.0.0' -NotFramework
+    New-OfflineTestFramework (Join-Path $graph 'Resource.appx') $architecture 'Leaf' '5.0.0.0' -ResourceId 'scale'
+    $rejected = $null
+    try {
+        $null = Get-OfflineFrameworks ([xml]$manifest) '' $architecture @{ 'Framework.Test'=(Join-Path $graph 'Unsigned.appx') }
+    } catch { $rejected = $_ }
+    Check ($rejected -like '*Invalid offline framework*') 'Strict explicit graphs reject an unsigned package without accessing a null manifest'
+    Check (@(Get-DevPackageDependencies ([xml]'<Package><Dependencies><TargetDeviceFamily/></Dependencies></Package>')).Count -eq 0) 'TargetDeviceFamily alone needs no dependent frameworks'
+    $high = '<PackageDependency Name="Leaf" Publisher="CN=Microsoft" MinVersion="2.0.0.0" />'
+    foreach ($case in $manifest.Replace('</Dependencies>', $high + '</Dependencies>'), $manifest.Replace('<Dependencies>', '<Dependencies>' + $high)) {
+        $resolved = @(Get-OfflineFrameworks ([xml]$case) $graph $architecture)
+        Check ($resolved.Count -eq 3 -and $resolved[0].Identity.Version -eq '2.0.0.0') 'Select the highest compatible framework independent of declaration order'
+    }
+}
+
+& {
+    Set-StrictMode -Version Latest
+    $dir = Join-Path $EvidenceRoot 'percent-layout'
+    $archive = Join-Path $EvidenceRoot 'percent.msix'
+    # Use distinct payloads to catch a silent exchange between literal and escaped names.
+    $entries = [ordered]@{
+        'a%252520b.txt' = 'a%2520b.txt'
+        'a%2520b.txt' = 'a%20b.txt'
+        'a%20b.txt' = 'a b.txt'
+        'dir%2B/a%2Bb.txt' = 'dir+\a+b.txt'
+        'dir%252B/a%252Bb.txt' = 'dir%2B\a%2Bb.txt'
+        'v1%2Bspec/LICENSE' = 'v1+spec\LICENSE'
+        'Text%20Document.txt' = 'Text Document.txt'
+        'plain%25.txt' = 'plain%.txt'
+        'case%20a.txt' = 'case a.txt'
+        'case%2520A.txt' = 'case%20A.txt'
+        'a%2520dir.txt' = 'a%20dir.txt'
+        'a%20dir.txt/test.txt' = 'a dir.txt\test.txt'
+        'literal%2F.txt' = 'literal%2F.txt'
+    }
+    $map = '<BlockMap>' + (($entries.Values | ForEach-Object { '<File Name="' + $_ + '"/>' }) -join '') + '</BlockMap>'
+    $zip = [IO.Compression.ZipFile]::Open($archive, 'Create')
+    try {
+        foreach ($source in @($entries.Keys) + 'AppxBlockMap.xml') {
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry($source).Open())
+            try { if ($source -eq 'AppxBlockMap.xml') { $writer.Write($map) } else { $writer.Write($source) } }
+            finally { $writer.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+    Expand-DevPackageLayout $archive ($dir + '\')
+    $names = [IO.Directory]::GetFiles($dir) | ForEach-Object { [IO.Path]::GetFileName($_) }
+    Check ('case a.txt' -cin $names -and 'case%20A.txt' -cin $names) 'Physical names retain exact block map spelling'
+    $restoredArchive = Join-Path $EvidenceRoot 'restored.zip'
+    $restored = Join-Path $EvidenceRoot 'restored'
+    [IO.Compression.ZipFile]::CreateFromDirectory($dir, $restoredArchive)
+    Expand-DevPackageLayout $restoredArchive $restored
+    foreach ($source in $entries.Keys) {
+        Check ([IO.File]::ReadAllText((Join-Path $dir $entries[$source])) -ceq $source -and
+            [IO.File]::ReadAllText((Join-Path $restored $entries[$source])) -ceq $source) "Raw and restored layouts retain the content for $source"
+    }
+    Check ([IO.Directory]::GetFiles($dir, '*', 'AllDirectories').Length -eq $entries.Count + 1) 'Restoration neither drops nor adds files'
+    $zip = [IO.Compression.ZipFile]::Open($archive, 'Update')
+    try { $null = $zip.CreateEntry('a b.txt') } finally { $zip.Dispose() }
+    $conflicting = Join-Path $EvidenceRoot 'conflicting'
+    $rejected = $null
+    try { Expand-DevPackageLayout $archive $conflicting } catch { $rejected = $_ }
+    Check ($rejected -like '*conflicting MSIX*' -and ![IO.Directory]::Exists($conflicting)) 'Conflicting sources are rejected before extraction'
+}
 
 # Exercise the real CI export path against inert native-image ZIPs. Recompiling
 # is forbidden here: the payload must come from the existing upload package.
 $fixture = Join-Path $EvidenceRoot 'export'
 $scripts = Join-Path $fixture 'scripts'
 $null = New-Item -ItemType Directory -Path ('FileSystem::' + $scripts), ('FileSystem::' + (Join-Path $fixture 'src')) -Force
-foreach ($name in @('New-OfflinePackage.ps1', 'Install-Offline.ps1', 'DevBuildTools.ps1', 'TestBuildIdentity.ps1', 'Test-AppPackage.ps1')) {
+foreach ($name in @('New-OfflinePackage.ps1', 'Install-Offline.ps1', 'OfflineDeployment.ps1', 'DevBuildTools.ps1', 'TestBuildIdentity.ps1', 'Test-AppPackage.ps1')) {
     Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo "scripts/$name")) -Destination ('FileSystem::' + $scripts)
 }
 Copy-Item -LiteralPath ('FileSystem::' + (Join-Path $repo 'LICENSE.txt')) -Destination ('FileSystem::' + $fixture)
@@ -268,7 +820,8 @@ if ($LASTEXITCODE) { throw 'Private offline fixture commit failed.' }
     $created = $false
     try {
         Set-Location -LiteralPath ('FileSystem::' + [IO.Path]::GetFullPath($EvidenceRoot))
-        New-PSDrive -Name C -PSProvider FileSystem -Root $defaultShadow -Scope Local | Out-Null
+        $driveName = [IO.Path]::GetPathRoot($defaultDirectory).TrimEnd(':','\')
+        New-PSDrive -Name $driveName -PSProvider FileSystem -Root $defaultShadow -Scope Local | Out-Null
         $created = $true
         $defaultOutput = & ([scriptblock]::Create($initialization))
         Check ($defaultOutput -ceq [IO.Path]::GetFullPath($defaultDirectory)) 'Actual known-folder default output initialization stays native under a shadowed drive without writing the Desktop'
@@ -279,7 +832,7 @@ if ($LASTEXITCODE) { throw 'Private offline fixture commit failed.' }
         Check ($qualifiedOutput -ceq [IO.Path]::GetFullPath($defaultDirectory)) 'Explicit native offline output initialization stays physical under a shadowed drive without writing the Desktop'
     }
     finally {
-        if ($created) { Remove-PSDrive -Name C -Scope Local -Force }
+        if ($created) { Remove-PSDrive -Name $driveName -Scope Local -Force }
         Set-Location -LiteralPath $oldLocation.Path
     }
 }
@@ -852,16 +1405,19 @@ foreach ($case in @('complete', 'complete-relative', 'complete-registry', 'compl
     $caseRoot = Join-Path $fixture $case
     $null = New-Item -ItemType Directory -Path ('FileSystem::' + $caseRoot)
     $app = Join-Path $caseRoot 'app.msix'
-    New-TestArchive $app (New-MarkdownPackagePayload $payloadManifest $image $image)
+    $payload = New-MarkdownPackagePayload $payloadManifest $image $image
+    $payload['Resource/Text%20Document.txt'] = 'template'
+    $payload['Resource/Text%2520Document.txt'] = 'literal'
+    $payload['ThirdPartyNotices/v1%2Bspec/LICENSE'] = 'notice'
+    $payload['AppxBlockMap.xml'] = '<BlockMap><File Name="Resource\Text Document.txt"/><File Name="Resource\Text%20Document.txt"/><File Name="ThirdPartyNotices\v1+spec\LICENSE"/></BlockMap>'
+    New-TestArchive $app $payload
     $bridge = Join-Path $caseRoot 'DocumentAssets'
     $null = New-Item -ItemType Directory -Path ('FileSystem::' + $bridge)
     $otherArchitecture = if ($architecture -eq 'x64') { 'ARM64' } else { 'x64' }
     $bridgeImage = if ($case -eq 'wrong-bridge-architecture') { New-TestNativeImage $otherArchitecture } else { $image }
     [IO.File]::WriteAllBytes((Join-Path $bridge 'Notepads.DocumentAssets.exe'), $bridgeImage)
     foreach ($name in @('Microsoft.UI.Xaml.2.8', 'Microsoft.VCLibs.140.00', 'Microsoft.Services.Store.Engagement')) {
-        New-TestArchive (Join-Path $caseRoot ($name + '.appx')) @{
-            'AppxManifest.xml' = "<Package><Identity Name=`"$name`" Publisher=`"CN=Microsoft`" Version=`"1.0.0.0`" ProcessorArchitecture=`"$architecture`" /></Package>"
-        }
+        New-OfflineTestFramework (Join-Path $caseRoot ($name + '.appx')) $architecture -Name $name
     }
     $bundleManifest = "<Bundle><Packages><Package Type=`"application`" Architecture=`"$architecture`" FileName=`"app.msix`" />{0}</Packages></Bundle>"
     if ($case -eq 'wrong-architecture') { $bundleManifest = $bundleManifest.Replace($architecture, 'unknown') }
@@ -890,7 +1446,12 @@ foreach ($case in @('complete', 'complete-relative', 'complete-registry', 'compl
     try {
         if ($case -eq 'complete-relative') {
             Push-Location -LiteralPath ('FileSystem::' + $caseRoot)
-            try { $export = & (Join-Path $scripts 'New-OfflinePackage.ps1') -PackageRoot '.' -Platform $architecture -OutputDirectory 'download' -AsDirectory }
+            try {
+                $export = & {
+                    Set-StrictMode -Version Latest
+                    & (Join-Path $scripts 'New-OfflinePackage.ps1') -PackageRoot '.' -Platform $architecture -OutputDirectory 'download' -AsDirectory
+                }
+            }
             finally { Pop-Location }
         }
         elseif ($case -eq 'complete-registry') {
@@ -907,9 +1468,17 @@ foreach ($case in @('complete', 'complete-relative', 'complete-registry', 'compl
     finally { [IO.File]::WriteAllBytes($sourceReceiptPath, $sourceReceiptBytes) }
     if ($case -like 'complete*') {
         Check (!$failure -and [IO.Path]::GetFullPath($export).TrimEnd('\', '/') -ceq [IO.Path]::GetFullPath($destination).TrimEnd('\', '/') -and (Test-Path -LiteralPath ('FileSystem::' + (Join-Path $destination 'Start.cmd')))) "CI export creates a ready-to-extract installer without rebuilding ($failure)"
+        $testedLauncher = Join-Path $EvidenceRoot 'launcher/ZIP [2]/Start.cmd'
+        Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $destination 'Start.cmd'))) -ceq
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($testedLauncher))) 'Exported Start.cmd matches the byte stream exercised by cmd.exe'
         Check ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $destination "App/$architecture/Notepads.exe"))) -ceq
             [Convert]::ToBase64String($image)) 'CI export preserves the native application payload bytes'
         $offlineApp = Join-Path $destination "App/$architecture"
+        $listed = ([IO.File]::ReadAllText((Join-Path $destination 'bundle.json')) | ConvertFrom-Json).Files.Path
+        foreach ($item in @{'Resource/Text Document.txt'='template'; 'Resource/Text%20Document.txt'='literal'; 'ThirdPartyNotices/v1+spec/LICENSE'='notice'}.GetEnumerator()) {
+            Check ([IO.File]::ReadAllText((Join-Path $offlineApp $item.Key)) -ceq $item.Value -and
+                "App/$architecture/$($item.Key)" -cin $listed) "CI export and receipt agree on the physical path $($item.Key)"
+        }
         [xml]$offlineManifest = Get-Content -LiteralPath ('FileSystem::' + (Join-Path $offlineApp 'AppxManifest.xml')) -Raw
         Check ((Test-Path -LiteralPath ('FileSystem::' + (Join-Path $offlineApp 'Notepads.DocumentAssets.exe'))) -and
             @($offlineManifest.Package.Capabilities.ChildNodes | Where-Object Name -eq 'runFullTrust').Count -eq 1 -and
@@ -929,7 +1498,8 @@ foreach ($case in @('complete', 'complete-relative', 'complete-registry', 'compl
                 $created = $false
                 try {
                     Set-Location -LiteralPath ('FileSystem::' + $caseRoot)
-                    New-PSDrive -Name C -PSProvider FileSystem -Root $physicalShadow -Scope Local | Out-Null
+                    $driveName = [IO.Path]::GetPathRoot($caseRoot).TrimEnd(':','\')
+                    New-PSDrive -Name $driveName -PSProvider FileSystem -Root $physicalShadow -Scope Local | Out-Null
                     $created = $true
                     Add-DevDocumentAssetBroker $brokerLayout $brokerExecutable
                     [xml]$nativeBrokerManifest = [IO.File]::ReadAllText([IO.Path]::Combine($brokerLayout, 'AppxManifest.xml'))
@@ -943,7 +1513,7 @@ foreach ($case in @('complete', 'complete-relative', 'complete-registry', 'compl
                     Check ($nativeInstallCheck -like 'PASS:*') 'Freshly exported installer CheckOnly validates the exact physical output under a shadowed drive'
                 }
                 finally {
-                    if ($created) { Remove-PSDrive -Name C -Scope Local -Force }
+                    if ($created) { Remove-PSDrive -Name $driveName -Scope Local -Force }
                     Set-Location -LiteralPath $oldLocation.Path
                 }
             }

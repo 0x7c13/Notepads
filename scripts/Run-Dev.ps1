@@ -85,7 +85,7 @@ try {
     if ($app.Count -ne 1) { throw "Expected one fresh $packageName package; found $($app.Count). See $packages" }
     Assert-DevManifest (Read-DevPackageManifest $app[0].FullName) $Platform $packageName
     $layout = Join-Path $run 'app'
-    Expand-DevArchive $app[0].FullName $layout
+    Expand-DevPackageLayout $app[0].FullName $layout
     if ($Configuration -eq 'Production') {
         $bridge = Build-DevDocumentAssetBroker $build.Path $repo $Platform (Join-Path $run 'desktop-bridge')
         Add-DevDocumentAssetBroker $layout $bridge

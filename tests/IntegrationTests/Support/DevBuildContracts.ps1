@@ -1348,6 +1348,31 @@ if ($omitToolArchitecture) { $properties.Remove('VCToolArchitecture') }
         $setupCalls[0][2] -eq $fakeInstallation) 'Compatible Build Tools are augmented in place without a separate engine update'
     $fixtureInstances[1].isRebootRequired = $true
     Reject 'Reboot requirement survives multi-instance JSON discovery' '*requires a Windows restart*' { Install-DevBuildTools $toolRoot x64 }
+
+    # Exercise only the installer discovery command, with the inert tools above.
+    $installer = Join-Path $repo 'scripts/Build-OfflineInstaller.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$null)
+    $call = $ast.Find({ param($node) $node -is [Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -eq 'Find-DevMSBuild' }, $true)
+    $discover = [scriptblock]::Create($call.Extent.Text)
+    $fixtureInstances = @($fixtureInstances[1])
+    $hostPlatform = 'x64'
+    $arch = 'x86'
+    [switch]$Preview = $false
+    $selectedQueries.Clear()
+    $requestedCompilers.Clear()
+    Check ($null -eq (Find-DevMSBuild $repo $arch $hostPlatform) -and $null -eq (& $discover) -and
+        !$selectedQueries.Count) 'Run-Dev and signed installer builds skip an instance pending restart'
+    $Preview = $true
+    $fixtureInstances[0].isComplete = $false
+    Check ($null -eq (& $discover) -and !$selectedQueries.Count) 'Preview discovery still skips incomplete instances'
+    $fixtureInstances[0].isComplete = $true
+    foreach ($arch in 'x86', 'x64', 'ARM64') {
+        Check ($null -ne (& $discover)) "Preview can use verified $arch tools pending restart"
+    }
+    Check ($selectedQueries.Count -eq 3 -and ($requestedCompilers -join ',') -ceq 'x64/x86,x64/x64,x64/arm64') 'Preview probes each target on the selected compiler host after a restart request'
+    $compilerHosts = @('arm64')
+    Check ($null -eq (& $discover) -and $selectedQueries.Count -eq 4) 'Preview rejects missing cross-compilers even after a restart request'
 }
 
 # Drive the actual preflight entry point against inert VS/MSBuild commands.
@@ -1895,22 +1920,30 @@ try {
 }
 
 $publisher = 'CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804'
+$reader = (Get-Command Get-DevRegistrationSetting -CommandType Function).Definition
+Check ($reader.Contains("OpenBaseKey('LocalMachine', 'Registry64')") -and
+    $reader.Contains("OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock')") -and
+    $reader.Contains("GetValue('AllowDevelopmentWithoutDevLicense')")) 'Developer Mode reads the native registry view even from a 32-bit shell'
 & {
     $mode = @{ Value = $null; Elevations = 0; EnableSucceeds = $true }
-    function Get-ItemProperty { param($LiteralPath, $ErrorAction); return $mode.Value }
+    function Get-DevRegistrationSetting { return $mode.Value }
     function Invoke-DevElevatedProcess {
         param($Executable, $Arguments)
         $mode.Elevations++
-        if ($mode.EnableSucceeds) { $mode.Value = [pscustomobject]@{ AllowDevelopmentWithoutDevLicense = 1 } }
+        $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Arguments[-1]))
+        Check ($command.Contains("OpenBaseKey('LocalMachine', 'Registry64')") -and
+            $command.Contains("CreateSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock')") -and
+            $command.Contains("SetValue('AllowDevelopmentWithoutDevLicense', 1, 'DWord')")) 'Developer Mode updates one value in the native registry view'
+        if ($mode.EnableSucceeds) { $mode.Value = 1 }
     }
     Check (!(Test-DevRegistrationEnabled)) 'Missing Developer Mode registry value is detected'
-    $mode.Value = [pscustomobject]@{ AllowDevelopmentWithoutDevLicense = 0 }
+    $mode.Value = 0
     Check (!(Test-DevRegistrationEnabled)) 'Disabled Developer Mode is detected'
     Enable-DevRegistration
     Check ((Test-DevRegistrationEnabled) -and $mode.Elevations -eq 1) 'Disabled Developer Mode requests elevation and rechecks the setting'
     Enable-DevRegistration
     Check ($mode.Elevations -eq 1) 'Enabled Developer Mode does not request elevation again'
-    $mode.Value.AllowDevelopmentWithoutDevLicense = 0
+    $mode.Value = 0
     $mode.EnableSucceeds = $false
     Reject 'Blocked Developer Mode fails before registration' '*registration is still disabled*' { Enable-DevRegistration }
 }
@@ -1931,13 +1964,17 @@ foreach ($mutation in @(
     $null = New-Item -ItemType Directory -Path ('FileSystem::' + $layout), ('FileSystem::' + $packages) -Force
     [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $appManifest)
     [IO.File]::WriteAllText((Join-Path $layout 'Notepads.exe'), 'inert executable')
+    function New-DevTestFramework([string] $Path, [string] $Xml) {
+        $properties = '<Properties><Framework>true</Framework></Properties>'
+        New-Archive $Path @{ 'AppxManifest.xml' = $Xml.Replace('</Package>', $properties + '</Package>'); 'AppxSignature.p7x' = 'fixture' }
+    }
     foreach ($framework in @(
         @{ File = 'wrong-publisher'; Publisher = 'CN=Other'; Arch = 'arm64'; Version = '9.0.0.0' },
         @{ File = 'wrong-arch'; Publisher = 'CN=Microsoft'; Arch = 'x64'; Version = '9.0.0.0' },
         @{ File = 'too-old'; Publisher = 'CN=Microsoft'; Arch = 'arm64'; Version = '0.9.0.0' },
         @{ File = 'matching'; Publisher = 'CN=Microsoft'; Arch = 'arm64'; Version = '1.0.0.0' })) {
         $xml = '<Package><Identity Name="Framework.Test" Publisher="{0}" ProcessorArchitecture="{1}" Version="{2}" /></Package>' -f $framework.Publisher, $framework.Arch, $framework.Version
-        New-Archive (Join-Path $packages ($framework.File + '.appx')) @{ 'AppxManifest.xml' = $xml }
+        New-DevTestFramework (Join-Path $packages ($framework.File + '.appx')) $xml
     }
     $calls = [Collections.Generic.List[object]]::new()
     $state = @{ Enabled = $false; Registered = $false; Installed = $false }
@@ -1966,7 +2003,7 @@ foreach ($mutation in @(
     function Get-AppxPackage {
         param($Name)
         if ($Name -eq 'Framework.Test' -and $state.Installed) {
-            return [pscustomobject]@{ Publisher = 'CN=Microsoft'; Architecture = 'Arm64'; Version = '1.0.0.0' }
+            return [pscustomobject]@{ Publisher = 'CN=Microsoft'; Architecture = 'Arm64'; Version = '1.0.0.0'; Status = 'Ok' }
         }
         if ($Name -eq 'Notepads-Dev' -and $state.Registered) {
             return [pscustomobject]@{ Publisher = $publisher; Architecture = 'Arm64'; InstallLocation = $layout; PackageFamilyName = 'fixture' }
@@ -1981,7 +2018,7 @@ foreach ($mutation in @(
     Check ($calls.Count -eq 3 -and !$calls[2].Path -and $calls[2].Dependencies.Count -eq 0) 'An installed compatible framework is reused'
     $state.Installed = $false
     $second = Join-Path $packages 'second.appx'
-    New-Archive $second @{ 'AppxManifest.xml' = '<Package><Identity Name="Framework.Second" Publisher="CN=Microsoft" ProcessorArchitecture="arm64" Version="1.0.0.0" /></Package>' }
+    New-DevTestFramework $second '<Package><Identity Name="Framework.Second" Publisher="CN=Microsoft" ProcessorArchitecture="arm64" Version="1.0.0.0" /></Package>'
     [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'),
         $appManifest.Replace('</Dependencies>', '<PackageDependency Name="Framework.Second" Publisher="CN=Microsoft" MinVersion="1.0.0.0" /></Dependencies>'))
     $null = Register-DevLayout $layout $packages ARM64
@@ -1990,7 +2027,7 @@ foreach ($mutation in @(
         $calls[5].Manifest -and $calls[5].Dependencies.Count -eq 0) 'Independent frameworks are installed without unrelated sibling packages'
     $dependent = '<Package><Identity Name="Framework.Test" Publisher="CN=Microsoft" ProcessorArchitecture="arm64" Version="1.0.0.0" /><Dependencies><PackageDependency Name="Framework.Second" Publisher="CN=Microsoft" MinVersion="1.0.0.0" /></Dependencies></Package>'
     Remove-Item -Force -LiteralPath ('FileSystem::' + (Join-Path $packages 'matching.appx'))
-    New-Archive (Join-Path $packages 'matching.appx') @{ 'AppxManifest.xml' = $dependent }
+    New-DevTestFramework (Join-Path $packages 'matching.appx') $dependent
     $null = Register-DevLayout $layout $packages ARM64
     Check ($calls.Count -eq 9 -and $calls[6].Dependencies.Count -eq 1 -and $calls[6].Dependencies[0] -eq $second -and
         $calls[7].Dependencies.Count -eq 0 -and $calls[8].Manifest) 'A declared framework dependency is supplied without creating a reverse dependency'
@@ -2017,6 +2054,18 @@ function Find-DevMSBuild { if (!$env:NOTEPADS_CONTRACT_MISSING) { [pscustomobjec
 function Test-DevRegistrationEnabled { $false }
 function Install-DevDotnet { throw 'UNEXPECTED installation' }
 function Install-DevBuildTools { throw 'UNEXPECTED installation' }
+function Register-DevLayout { throw 'UNEXPECTED registration' }
+function Invoke-DevNativeLogged($Executable, $Arguments, $Log) {
+    if ($Arguments -contains '/t:Publish') {
+        $packageDir = ($Arguments | Where-Object { $_ -like '/p:AppxPackageDir=*' }).Substring('/p:AppxPackageDir='.Length)
+        New-Archive (Join-Path $packageDir 'dev.msix') @{
+            'AppxManifest.xml' = $appManifest
+            'AppxBlockMap.xml' = '<BlockMap><File Name="Resource\Text Document.txt"/></BlockMap>'
+            'Resource/Text%20Document.txt' = 'template'
+        }
+    }
+    return 0
+}
 '@
     [IO.File]::WriteAllText((Join-Path $scripts 'DevBuildTools.ps1'), $stubs)
     [IO.File]::WriteAllText((Join-Path $scripts 'Initialize-RustToolchain.ps1'), @'
@@ -2051,6 +2100,10 @@ Write-Output 'Verified fixture Rust toolchain.'
             Reject 'Concurrent invocation cannot take over the checkout' '*Another Run-Dev invocation*' { & (Join-Path $scripts 'Run-Dev.ps1') -NoInstall -BuildOnly }
         } finally { $held.Dispose() }
         Check (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $fixture 'artifacts')))) 'Failed tool discovery never starts a build'
+        $env:NOTEPADS_CONTRACT_MISSING = $null
+        $built = & (Join-Path $scripts 'Run-Dev.ps1') -NoInstall -BuildOnly -PassThru
+        Check ([IO.File]::ReadAllText((Join-Path $built.Layout 'Resource/Text Document.txt')) -ceq 'template' -and
+            ![IO.File]::Exists((Join-Path $built.Layout 'Resource/Text%20Document.txt'))) 'Run-Dev restores the ShellNew template name in the loose layout'
     } finally {
         $env:MSBuildSDKsPath = $oldPin
         $env:NOTEPADS_CONTRACT_MISSING = $oldMissing

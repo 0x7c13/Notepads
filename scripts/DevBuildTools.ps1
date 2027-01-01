@@ -324,18 +324,79 @@ function Save-DevDownload([string] $Uri, [string] $Path) {
     }
 }
 
-function Expand-DevArchive([string] $Archive, [string] $Destination) {
+function Expand-DevArchive([string] $Archive, [string] $Destination, [switch] $PackageLayout) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $root = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
     $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
     try {
+        if ($PackageLayout) {
+            $renames = Get-DevPackageNameMap $zip
+            $targets = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        }
         foreach ($entry in $zip.Entries) {
-            if ([IO.Path]::IsPathRooted($entry.FullName) -or $entry.FullName.Contains(':')) { throw 'Archive entry escapes its destination.' }
-            $target = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $entry.FullName))
+            $name = $entry.FullName.Replace('/', '\')
+            if ([IO.Path]::IsPathRooted($name) -or $name.Contains(':')) { throw 'Archive entry escapes its destination.' }
+            if ($PackageLayout -and $renames.ContainsKey($name)) { $name = $renames[$name] }
+            $target = [IO.Path]::GetFullPath([IO.Path]::Combine($root, $name))
             if (!$target.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw 'Archive entry escapes its destination.' }
+            if ($PackageLayout -and !$name.EndsWith('\')) { $targets.Add($target, $entry) }
+        }
+        if ($PackageLayout) {
+            # Write only the final paths. An encoded directory can otherwise
+            # occupy the path of a file with a literal percent sign.
+            foreach ($target in $targets.Keys) {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($targets[$target], $target)
+            }
+            return
         }
     } finally { $zip.Dispose() }
     [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $Destination)
+}
+
+# ZIP entries in an MSIX use URI-escaped names. A loose layout needs the
+# physical names from the block map, including the Explorer ShellNew template.
+function Get-DevPackageNameMap($Zip) {
+    $map = $Zip.GetEntry('AppxBlockMap.xml')
+    if (!$map) { return @{} }
+    $reader = [IO.StreamReader]::new($map.Open())
+    try { $blockMap = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+    # ZIP and block map names have exact spelling. The extraction target
+    # dictionary separately rejects paths that would alias on Windows.
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($item in $blockMap.BlockMap.File) { [void]$names.Add($item.Name.Replace('/', '\')) }
+    $files = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $Zip.Entries) {
+        $name = $entry.FullName.Replace('/', '\')
+        if (!$name.EndsWith('\')) { [void]$files.Add($name) }
+    }
+    # A literal percent escape can itself be a declared name. Only a name
+    # outside the map forces a rename. Follow occupied destinations, e.g.
+    # a%2520b -> a%20b -> a b, decoding each source exactly once.
+    $moves = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($relative in $files) {
+        if (!$relative.Contains('%') -or $names.Contains($relative)) { continue }
+        $source = $relative
+        while ($files.Contains($source)) {
+            $parts = foreach ($segment in $source.Split('\')) {
+                $part = [Uri]::UnescapeDataString($segment)
+                if (!$part -or $part -match '[\\/:]|[. ]$') { throw 'Invalid MSIX file name.' }
+                $part
+            }
+            $physical = $parts -join '\'
+            if ($physical -ceq $source -or !$names.Contains($physical) -or !$targets.Add($physical)) {
+                throw "Invalid or conflicting MSIX file name: $source"
+            }
+            $moves.Add($source, $physical)
+            $source = $physical
+        }
+    }
+    return $moves
+}
+
+function Expand-DevPackageLayout([string] $Archive, [string] $Destination) {
+    Expand-DevArchive $Archive $Destination -PackageLayout
 }
 
 function Get-DevSdkDownload($Metadata, [version] $Required, [string] $Platform) {
@@ -441,9 +502,11 @@ function Get-DevVSInstances {
     return @($instances)
 }
 
-function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatform) {
-    foreach ($instance in Get-DevVSInstances | Where-Object { $_.isComplete -and !$_.isRebootRequired } |
-        Sort-Object { $_.productId -ne 'Microsoft.VisualStudio.Product.BuildTools' }) {
+function Find-DevMSBuild([string] $Repo, [string] $Platform, [string] $HostPlatform, [switch] $ProbePendingReboot) {
+    # Preview builds may recheck a complete instance after Setup returned 3010.
+    # Prefer ready instances and apply the same tool and SDK checks to every candidate.
+    foreach ($instance in Get-DevVSInstances | Where-Object { $_.isComplete -and (!$_.isRebootRequired -or $ProbePendingReboot) } |
+        Sort-Object { [bool]$_.isRebootRequired }, { $_.productId -ne 'Microsoft.VisualStudio.Product.BuildTools' }) {
         $root = $instance.installationPath
         $hostFolder = if ($HostPlatform -eq 'ARM64') { 'arm64/' } else { '' }
         $msbuild = Join-Path $root "MSBuild/Current/Bin/${hostFolder}MSBuild.exe"
@@ -507,14 +570,26 @@ function Install-DevBuildTools([string] $ToolsRoot, [string] $Platform) {
     Invoke-DevElevatedProcess $bootstrapper $arguments
 }
 
-function Read-DevPackageManifest([string] $Package) {
+function Read-DevPackageManifest([string] $Package, [switch] $FrameworkOnly) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($Package)
     try {
         $entry = $zip.GetEntry('AppxManifest.xml')
         if (!$entry) { throw "Missing package manifest: $Package" }
         $reader = [IO.StreamReader]::new($entry.Open())
-        try { return [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+        try { $manifest = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+        # Structural preflight only. Windows checks signature trust during deployment.
+        if ($FrameworkOnly) {
+            $identity = $manifest.DocumentElement.SelectSingleNode("*[local-name()='Identity']")
+            $framework = $manifest.DocumentElement.SelectSingleNode("*[local-name()='Properties']/*[local-name()='Framework']")
+            $signature = $zip.GetEntry('AppxSignature.p7x')
+            if (!$identity -or !$framework -or $framework.InnerText.Trim() -notin @('true', '1') -or
+                $identity.GetAttribute('ResourceId') -or !$signature -or !$signature.Length) { return }
+            if (!$identity.HasAttribute('ProcessorArchitecture')) {
+                $identity.SetAttribute('ProcessorArchitecture', 'neutral')
+            }
+        }
+        return $manifest
     } finally { $zip.Dispose() }
 }
 
@@ -620,10 +695,20 @@ function Add-DevDocumentAssetBroker([string] $Layout, [string] $Executable) {
     $manifest.Save($manifestPath)
 }
 
+function Get-DevRegistrationSetting {
+    # Windows checks the native view even when the caller is a 32-bit shell.
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $key = $machine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock')
+        if ($key) {
+            try { return $key.GetValue('AllowDevelopmentWithoutDevLicense') }
+            finally { $key.Dispose() }
+        }
+    } finally { $machine.Dispose() }
+}
+
 function Test-DevRegistrationEnabled {
-    $path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
-    $settings = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
-    return $settings -and $settings.AllowDevelopmentWithoutDevLicense -eq 1
+    return (Get-DevRegistrationSetting) -eq 1
 }
 
 function Enable-DevRegistration {
@@ -632,9 +717,13 @@ function Enable-DevRegistration {
     $command = @'
 $ErrorActionPreference = 'Stop'
 try {
-    $path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
-    $null = New-Item -Path $path -Force
-    $null = New-ItemProperty -Path $path -Name AllowDevelopmentWithoutDevLicense -Value 1 -PropertyType DWord -Force
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        # Open an existing key without replacing its other settings.
+        $key = $machine.CreateSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock')
+        try { $key.SetValue('AllowDevelopmentWithoutDevLicense', 1, 'DWord') }
+        finally { $key.Dispose() }
+    } finally { $machine.Dispose() }
 } catch { Write-Error $_; exit 1 }
 '@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
@@ -644,31 +733,109 @@ try {
     }
 }
 
-function Find-DevFrameworkPackage($Dependency, [string] $PackageRoot, [string] $Platform) {
+# Frameworks may omit the entire Dependencies element, or only declare
+# TargetDeviceFamily. Query the optional children without relying on null member access.
+function Get-DevPackageDependencies([xml] $Manifest) {
+    $Manifest.DocumentElement.SelectNodes("*[local-name()='Dependencies']/*[local-name()='PackageDependency']")
+}
+
+function Find-DevFrameworkPackage($Dependency, [string] $PackageRoot, [string] $Platform, [switch] $Highest) {
+    $best = $null
     foreach ($file in Get-ChildItem -LiteralPath ('FileSystem::' + $PackageRoot) -Recurse -File -Force -Filter '*.appx') {
-        $identity = (Read-DevPackageManifest $file.FullName).Package.Identity
+        $candidate = Read-DevPackageManifest $file.FullName -FrameworkOnly
+        if (!$candidate) { continue }
+        $identity = $candidate.Package.Identity
         if ($identity.Name -eq $Dependency.Name -and $identity.Publisher -eq $Dependency.Publisher -and
             $identity.ProcessorArchitecture -in @($Platform, 'neutral') -and
-            [version]$identity.Version -ge [version]$Dependency.MinVersion) { return $file.FullName }
+            [version]$identity.Version -ge [version]$Dependency.MinVersion) {
+            if (!$Highest) { return $file.FullName }
+            if (!$best -or [version]$identity.Version -gt $bestVersion) {
+                $best = $file.FullName
+                $bestVersion = [version]$identity.Version
+            }
+        }
     }
+    if ($best) { return $best }
     throw "Missing framework package $($Dependency.Name). See $PackageRoot."
 }
 
+function Get-OfflineInstallRoot {
+    $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (!$local) { throw 'The current user has no LocalAppData folder.' }
+    [IO.Path]::Combine($local, 'Programs\Notepads')
+}
+
+# Offline ZIPs must contain the entire framework graph even on a provisioned host.
+# Resolve it at export and again before deployment. Never add unrelated siblings.
+function Get-OfflineFrameworks($Manifest, [string] $PackageRoot, [string] $Platform, [hashtable] $Included) {
+    $selected = @{}
+    $visiting = @{}
+    function Resolve-OfflineDependency($Dependency) {
+        $name = $Dependency.Name
+        if (!$name -or !$Dependency.Publisher) { throw 'Incomplete framework identity.' }
+        if ($visiting[$name]) { throw "Circular framework dependency: $name" }
+        if ($selected[$name]) {
+            $identity = $selected[$name]
+            if ($identity.Publisher -ne $Dependency.Publisher -or [version]$identity.Version -lt [version]$Dependency.MinVersion) {
+                throw "Conflicting framework requirements: $name"
+            }
+            return
+        }
+        $visiting[$name] = $true
+        if ($null -ne $Included) {
+            $path = $Included[$name]
+            if (!$path) { throw "Missing $Platform installer dependency: $name" }
+        } else {
+            $path = Find-DevFrameworkPackage $Dependency $PackageRoot $Platform -Highest
+        }
+        $candidate = Read-DevPackageManifest $path -FrameworkOnly
+        if (!$candidate) { throw "Invalid offline framework: $path" }
+        $identity = $candidate.Package.Identity
+        if ($identity.Name -ine $name -or $identity.Publisher -ine $Dependency.Publisher -or
+            $identity.ProcessorArchitecture -notin @($Platform, 'neutral') -or
+            [version]$identity.Version -lt [version]$Dependency.MinVersion) { throw "Invalid offline framework: $path" }
+        foreach ($child in Get-DevPackageDependencies $candidate) { Resolve-OfflineDependency $child }
+        $visiting[$name] = $false
+        $selected[$name] = $identity
+        [pscustomobject]@{ Path = $path; Identity = $identity }
+    }
+    foreach ($item in Get-DevPackageDependencies $Manifest) { Resolve-OfflineDependency $item }
+}
+
+function Get-MissingOfflineFrameworkPaths($Manifest, [string] $PackageRoot, [string] $Platform) {
+    foreach ($framework in Get-OfflineFrameworks $Manifest $PackageRoot $Platform) {
+        $id = $framework.Identity
+        $installed = @(Get-AppxPackage -Name $id.Name -ErrorAction Stop | Where-Object {
+            $_.Publisher -eq $id.Publisher -and $_.Architecture -in @($Platform, 'Neutral') -and
+            [version]$_.Version -ge [version]$id.Version -and [string]$_.Status -eq 'Ok'
+        })
+        if (!$installed.Count) { $framework.Path }
+    }
+}
+
 function Register-DevLayout([string] $Layout, [string] $PackageRoot, [string] $Platform,
-    [ValidateSet('Notepads-Dev', '19282JackieLiu.Notepads-Beta')][string] $Name = 'Notepads-Dev') {
+    [ValidateSet('Notepads-Dev', '19282JackieLiu.Notepads-Beta')][string] $Name = 'Notepads-Dev',
+    [scriptblock] $BeforeRegister) {
     $manifestPath = Join-Path $Layout 'AppxManifest.xml'
     [xml]$manifest = Get-Content -LiteralPath ('FileSystem::' + $manifestPath) -Raw
     Assert-DevManifest $manifest $Platform $Name
     if (!(Test-Path -LiteralPath ('FileSystem::' + (Join-Path $Layout 'Notepads.exe')) -PathType Leaf)) { throw 'The development layout is missing Notepads.exe.' }
     $dependencyPaths = @()
-    foreach ($dependency in $manifest.Package.Dependencies.PackageDependency) {
-        $installed = @(Get-AppxPackage -Name $dependency.Name | Where-Object {
-            $_.Publisher -eq $dependency.Publisher -and $_.Architecture -in @($Platform, 'Neutral') -and
-            [version]$_.Version -ge [version]$dependency.MinVersion
-        })
-        if ($installed.Count) { continue }
-        $dependencyPaths += Find-DevFrameworkPackage $dependency $PackageRoot $Platform
+    $offline = $Name -eq '19282JackieLiu.Notepads-Beta'
+    if ($offline) {
+        $dependencyPaths = @(Get-MissingOfflineFrameworkPaths $manifest $PackageRoot $Platform)
     }
+    else {
+        foreach ($dependency in Get-DevPackageDependencies $manifest) {
+            $installed = @(Get-AppxPackage -Name $dependency.Name | Where-Object {
+                $_.Publisher -eq $dependency.Publisher -and $_.Architecture -in @($Platform, 'Neutral') -and
+                [version]$_.Version -ge [version]$dependency.MinVersion -and [string]$_.Status -eq 'Ok'
+            })
+            if ($installed.Count) { continue }
+            $dependencyPaths += Find-DevFrameworkPackage $dependency $PackageRoot $Platform
+        }
+    }
+    if ($BeforeRegister) { & $BeforeRegister }
     Enable-DevRegistration
     # Never uninstall a package, force-close an app, or reset its application data.
     # Packaged, signed frameworks use normal deployment. DependencyPath on a
@@ -676,13 +843,17 @@ function Register-DevLayout([string] $Layout, [string] $PackageRoot, [string] $P
     # our loose development layout. AppX rejects unrelated sibling frameworks:
     # only supply packages that this framework actually declares as dependencies.
     foreach ($path in $dependencyPaths) {
-        $required = @((Read-DevPackageManifest $path).Package.Dependencies.PackageDependency | ForEach-Object Name)
-        $siblings = @($dependencyPaths | Where-Object {
-            $_ -ne $path -and (Read-DevPackageManifest $_).Package.Identity.Name -in $required
-        })
+        $siblings = @()
+        if (!$offline) {
+            $required = @(Get-DevPackageDependencies (Read-DevPackageManifest $path) | ForEach-Object Name)
+            $siblings = @($dependencyPaths | Where-Object {
+                $_ -ne $path -and (Read-DevPackageManifest $_).Package.Identity.Name -in $required
+            })
+        }
         if ($siblings.Count) { Add-AppxPackage -Path (ConvertTo-DevAppxPath $path) -DependencyPath @($siblings | ForEach-Object { ConvertTo-DevAppxPath $_ }) }
         else { Add-AppxPackage -Path (ConvertTo-DevAppxPath $path) }
     }
+    if ($BeforeRegister) { & $BeforeRegister }
     Add-AppxPackage -Register (ConvertTo-DevAppxPath $manifestPath)
     $registered = Get-AppxPackage -Name $Name | Where-Object {
         $_.Publisher -eq $manifest.Package.Identity.Publisher -and $_.Architecture -ieq $Platform -and
