@@ -260,6 +260,7 @@ function Wait-PeerTargetReady($Points, [bool] $Copy) {
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     $timeline = Event-Path 'peer' 'events.tsv'
     $expectedEffect = if ($Copy) { 1 } else { 2 }
+    $movedInside = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         Assert-DragAlive
         $script:inputDriver.RequireCursorAt([uint32]$Points.TargetPid, $Points.Target.X, $Points.Target.Y)
@@ -288,13 +289,24 @@ function Wait-PeerTargetReady($Points, [bool] $Copy) {
             if ((State-Bool $target.targetHovering) -and [int]$target.targetProvisional -eq $expectedEffect -and
                 (([int]$target.targetAllowed -band $expectedEffect) -ne 0)) {
                 if ([DateTime]::UtcNow -ge $deadline) { break }
-                Write-DragTrace 'peer-target-ready-before-release' $target
-                return
+                # DragEnter can precede the source seeing an accepted effect. Require
+                # a real DragOver with the button down before allowing mouse-up.
+                if (State-Bool $target.targetOverHeld) {
+                    Write-DragTrace 'peer-target-ready-before-release' $target
+                    return
+                }
+                if (!$movedInside) {
+                    $movedInside = $true
+                    $x = $Points.Target.X + 6
+                    $script:inputDriver.RequirePoint($x, $Points.Target.Y, [uint32]$Points.TargetPid)
+                    $script:inputDriver.MoveTo($x, $Points.Target.Y, 2)
+                    $script:inputDriver.MoveTo($Points.Target.X, $Points.Target.Y, 2)
+                }
             }
         }
         Start-Sleep -Milliseconds 20
     }
-    throw 'Desktop receiver did not acknowledge and provisionally accept the held drag within five seconds; no mouse-up was issued.'
+    throw 'Desktop receiver did not acknowledge a held DragOver with the expected effect within five seconds; no mouse-up was issued.'
 }
 function Focus-OwnedDragEditor([switch] $InitialActivation) {
     if ($InitialActivation -and $script:activeCase) {

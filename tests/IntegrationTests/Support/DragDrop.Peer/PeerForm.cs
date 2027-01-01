@@ -41,6 +41,7 @@ internal sealed class PeerForm : Form
     private bool sourceActive;
     private bool targetDropped;
     private bool targetHovering;
+    private bool targetOverHeld;
     private bool targetActive;
     private Point? mouseDown;
     private int nextCommand = 1;
@@ -251,6 +252,7 @@ internal sealed class PeerForm : Form
         }
 
         targetHovering = true;
+        targetOverHeld = false;
         targetAllowed = args.AllowedEffect;
         targetKeyState = args.KeyState;
         bool unicodeAvailable = args.Data?.GetDataPresent(DataFormats.UnicodeText, false) == true;
@@ -270,6 +272,7 @@ internal sealed class PeerForm : Form
 
         targetAllowed = args.AllowedEffect;
         targetKeyState = args.KeyState;
+        targetOverHeld = (args.KeyState & 1) != 0;
         targetProvisional = effect;
         args.Effect = effect;
     }
@@ -355,6 +358,7 @@ internal sealed class PeerForm : Form
         Add("sourceActive", sourceActive ? 1 : 0);
         Add("targetDropped", targetDropped ? 1 : 0);
         Add("targetHovering", targetHovering ? 1 : 0);
+        Add("targetOverHeld", targetOverHeld ? 1 : 0);
         Add("targetActive", targetActive ? 1 : 0);
         Add("allowed", (int)allowed);
         Add("targetAllowed", (int)targetAllowed);
