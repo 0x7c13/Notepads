@@ -13,9 +13,9 @@ on:
         description: Action to run
         type: choice
         default: plan
-        options: [plan, wack, upload-draft-60]
+        options: [plan, wack, manual-draft-60, upload-draft-60]
       confirmation:
-        description: Only for upload-draft-60. Type UPLOAD-60-2.0.0.0 to request approval.
+        description: Type MANUAL-60 for publication mode only or UPLOAD-60-2.0.0.0 for package upload.
         type: string
         required: false
       ci_run_id:
@@ -73,6 +73,37 @@ jobs:
           path: wack-report.xml
           retention-days: 14
           if-no-files-found: error
+
+  manual:
+    name: Change draft 60 from Immediate to Manual only
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'manual-draft-60' &&
+      inputs.confirmation == 'MANUAL-60' && github.run_attempt == 1 &&
+      github.actor == '0x7c13' && github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/v2' && needs.plan.outputs.inputs_sha256 != ''
+    environment: store-production
+    concurrency:
+      group: store-9NHL4NSC67WM
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/store_packages.py
+            /scripts/store_audit.py
+            /scripts/store_manual.py
+      - name: Update publication mode and verify unchanged listings, packages and images
+        env:
+          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
+        run: python3 -B scripts/store_manual.py
 
   upload:
     name: Approve upload to draft 60 only (2.0.0.0)

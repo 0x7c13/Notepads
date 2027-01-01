@@ -20,7 +20,7 @@ IDENTITY = {"Name": "19282JackieLiu.Notepads-Beta", "Publisher": "CN=40E66D07-5A
 # Only plan plumbing can differ from the successful CI source for this rehearsal.
 PLAN_FILES = {
     "scripts/Test-StoreWack.ps1", "scripts/store_audit.py", "scripts/store_upload.py",
-    ".github/tests/test_store_upload.py",
+    ".github/tests/test_store_upload.py", "scripts/store_manual.py", ".github/tests/test_store_manual.py",
     ".github/store-plan.json", ".github/workflows/store-release.yml", "scripts/store_plan.py",
     ".github/tests/test_store_plan.py", ".github/tests/test_store_packages.py",
     ".github/workflows/store-screenshots.yml", ".github/workflows/store-draft-check.yml",
@@ -329,6 +329,9 @@ def main():
                     "Draft 60 only accepts 2.0.0.0")
             summary += ["", "**Approval requested for draft 60 only.** Add V2, keep 1.5.6.0 and four screenshots.",
                         "The upload job verifies these inputs again. No submission or publication."]
+        if os.environ.get("PLAN_MODE") == "manual-draft-60":
+            summary += ["", "**Approval requested for draft 60 publication mode only.** Immediate to Manual.",
+                        "No package upload, certification request or publication."]
         if args.wack:
             wack(candidate, paths["native-aot-x64"])
     if os.environ.get("GITHUB_OUTPUT"):
