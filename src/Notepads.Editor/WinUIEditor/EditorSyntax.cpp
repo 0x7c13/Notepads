@@ -1,0 +1,27 @@
+// ---------------------------------------------------------------------------------------------
+//  Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
+//  See LICENSE.txt in the project root for license information.
+// ---------------------------------------------------------------------------------------------
+
+#include "pch.h"
+#include "EditorBaseControl.h"
+#include "EditorWrapper.h"
+
+namespace winrt::WinUIEditor::implementation
+{
+	void Editor::SetLexerLanguage(hstring const &name, array_view<hstring const> keywords,
+		array_view<hstring const> propertyNames, array_view<hstring const> propertyValues)
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
+		if (_regexJob || DocumentReplacementPending()) winrt::throw_hresult(E_ILLEGAL_METHOD_CALL);
+		view->SetSyntaxLexer(name, keywords, propertyNames, propertyValues);
+	}
+
+	WinUIEditor::EditorSyntaxPauseReason Editor::SyntaxHighlightingPauseReason()
+	{
+		auto view = GetLiveEditor();
+		if (!view->Dispatcher().HasThreadAccess()) winrt::throw_hresult(RPC_E_WRONG_THREAD);
+		return view->SyntaxHighlightingPauseReason();
+	}
+}

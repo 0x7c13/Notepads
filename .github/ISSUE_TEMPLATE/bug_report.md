@@ -20,8 +20,8 @@ A clear and concise description of what you expected to happen.
 If applicable, add screenshots to help explain your problem.
 
 **Desktop (please complete the following information):**
- - OS: [e.g. Windows 10 1809 17763.593]
- - Version [e.g. v0.9.3.0]
+ - OS: [e.g. Windows 11 21H2 22000.318]
+ - Notepads version [e.g. 2.0.0.0]
 
 **Additional context**
 Add any other context about the problem here.

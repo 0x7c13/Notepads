@@ -1,0 +1,139 @@
+name: Store release
+run-name: Store ${{ inputs.mode || 'plan' }} · ${{ inputs.ci_run_id || 'reviewed request' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Action to run
+        type: choice
+        default: plan
+        options: [plan, wack, manual-draft-60, upload-draft-60, replace-draft-60]
+      confirmation:
+        description: Type MANUAL-60, UPLOAD-60-2.0.0.0 or REPLACE-60-2.0.0.0 for the selected draft operation.
+        type: string
+        required: false
+      ci_run_id:
+        description: Successful master push CI run ID (first attempt)
+        type: string
+        required: true
+      ci_sha:
+        description: Full CI source commit SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/master'
+    name: Plan and verify x86, x64 and ARM64
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    outputs:
+      inputs_sha256: ${{ steps.bundle.outputs.inputs_sha256 }}
+    steps:
+      - name: Validate upload intent
+        if: >-
+          (inputs.mode == 'upload-draft-60' || inputs.mode == 'replace-draft-60') &&
+          (github.actor != '0x7c13' || github.run_attempt != 1 ||
+          (inputs.mode == 'upload-draft-60' && inputs.confirmation != 'UPLOAD-60-2.0.0.0') ||
+          (inputs.mode == 'replace-draft-60' && inputs.confirmation != 'REPLACE-60-2.0.0.0'))
+        shell: pwsh
+        run: throw 'Start a new, explicitly confirmed owner dispatch for draft 60.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test Store plan contracts
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s .github/tests -p "test_store_*.py" -v
+      - name: Verify CI evidence and build a temporary Store bundle
+        id: bundle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN: ${{ inputs.ci_run_id }}
+          PLAN_SHA: ${{ inputs.ci_sha }}
+          PLAN_MODE: ${{ inputs.mode }}
+        run: |
+          if ($env:PLAN_MODE -eq 'wack') { python -B scripts/store_plan.py --wack }
+          else { python -B scripts/store_plan.py }
+      - name: Preserve only the WACK report
+        if: always() && inputs.mode == 'wack'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wack-x64
+          path: wack-report.xml
+          retention-days: 14
+          if-no-files-found: error
+
+  manual:
+    name: Change draft 60 from Immediate to Manual only
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'manual-draft-60' &&
+      inputs.confirmation == 'MANUAL-60' && github.run_attempt == 1 &&
+      github.actor == '0x7c13' && github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/master' && needs.plan.outputs.inputs_sha256 != ''
+    environment: store-production
+    concurrency:
+      group: store-9NHL4NSC67WM
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/store_packages.py
+            /scripts/store_audit.py
+            /scripts/store_manual.py
+      - name: Update publication mode and verify unchanged listings, packages and images
+        env:
+          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
+        run: python3 -B scripts/store_manual.py
+
+  upload:
+    name: Approve ${{ inputs.mode }} only (2.0.0.0)
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+      ((inputs.mode == 'upload-draft-60' && inputs.confirmation == 'UPLOAD-60-2.0.0.0') ||
+       (inputs.mode == 'replace-draft-60' && inputs.confirmation == 'REPLACE-60-2.0.0.0')) &&
+      github.actor == '0x7c13' && github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/master' && needs.plan.outputs.inputs_sha256 != ''
+    environment: store-production
+    concurrency:
+      group: store-9NHL4NSC67WM
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rebuild verified candidate, stage V2, verify draft and stop
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN: ${{ inputs.ci_run_id }}
+          PLAN_SHA: ${{ inputs.ci_sha }}
+          STORE_MODE: ${{ inputs.mode }}
+          STORE_CONFIRM: ${{ inputs.confirmation }}
+          APPROVED_INPUTS: ${{ needs.plan.outputs.inputs_sha256 }}
+          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
+        run: python -B scripts/store_upload.py

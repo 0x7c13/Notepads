@@ -1,0 +1,65 @@
+{
+  "schema": "notepads.markdown.current-fork-notices.v1",
+  "scope": "Current source-fork and modification-notice supplement for fancy-regex and syntect. This is not a complete target closure or platform qualification. The historical dependency-notices.json registry identities, captured features, lock hash and original notice hashes remain unchanged.",
+  "source_ledger": "vendor/forks.json",
+  "packages": [
+    {
+      "name": "fancy-regex",
+      "version": "0.16.2",
+      "license": "MIT",
+      "source": "vendor/fancy-regex-0.16.2",
+      "original_archive_sha256": "998B056554FBE42E03AE0E152895CD1A7E1002AEC800FDC6635D20270260C46F",
+      "published_vcs": {
+        "git": {
+          "sha1": "68d300b2853cfb390a99020719114c22254878e5"
+        },
+        "path_in_vcs": ""
+      },
+      "active_manifest": "vendor/syntect/Cargo.toml",
+      "opt_in_feature": "notepads-low-memory",
+      "feature_scope": "Default-disabled in the source fork; explicitly enabled by syntect. Cargo features unify for this package identity. The separate registry fancy-regex 0.14.0 dependency is unchanged.",
+      "notices": [
+        {
+          "path": "third-party-notices/MarkdownCore/fancy-regex-0.16.2/LICENSE",
+          "origin": "LICENSE",
+          "bytes": 1081,
+          "sha256": "3BC70E239E91272782006C638FC0452A714D384224F11F0923036B7BE07CF9B5"
+        },
+        {
+          "path": "third-party-notices/MarkdownCore/fancy-regex-0.16.2/NOTEPADS-PATCH.md",
+          "origin": "NOTEPADS-PATCH.md",
+          "bytes": 3220,
+          "sha256": "7EF51BCB09DFD215C7AA79CAE3F62CD03C37792D7D6EBF74D4B3505A2E7F8B0A"
+        }
+      ]
+    },
+    {
+      "name": "syntect",
+      "version": "5.3.0",
+      "license": "MIT",
+      "source": "vendor/syntect",
+      "original_archive_sha256": "656B45C05D95A5704399AEEF6BD0DDEC7B2B3531B7C9E900ABBF7C4D2190C925",
+      "published_vcs": {
+        "git": {
+          "sha1": "e4670846ecf16d8832db6c43d531bec466214e27"
+        },
+        "path_in_vcs": ""
+      },
+      "active_manifest": "vendor/syntect/Cargo.toml",
+      "notices": [
+        {
+          "path": "third-party-notices/MarkdownCore/syntect-5.3.0/LICENSE.txt",
+          "origin": "LICENSE.txt",
+          "bytes": 1116,
+          "sha256": "C695A20D7FEB2463ECC9F0A966C88ED1581E364E1E22796E0DED020B571FA43B"
+        },
+        {
+          "path": "third-party-notices/MarkdownCore/syntect-5.3.0/NOTEPADS-CURRENT-PATCH.md",
+          "origin": "NOTEPADS-PATCH.md",
+          "bytes": 5748,
+          "sha256": "45C10FFDD07379FA203BB0CA93ED6A9F54A37A3205B2CCC52C5B79D18EB24AF1"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+// ---------------------------------------------------------------------------------------------
+//  Copyright (c) 2026, Jiaqi (0x7c13) Liu. All rights reserved.
+//  See LICENSE.txt in the project root for license information.
+// ---------------------------------------------------------------------------------------------
+
+namespace WinUIEditor
+{
+	enum EditorSearchStatus
+	{
+		Found = 0,
+		NotFound = 1,
+		InvalidPattern = 2,
+		InvalidReplacement = 3,
+		TimedOut = 4,
+		ResourceLimit = 5,
+		ReadOnly = 6,
+		Stale = 7,
+		Canceled = 8,
+		Failed = 9
+	};
+	struct EditorCopyRange
+	{
+		Int64 Start;
+		Int64 End;
+		Boolean AppendSeparator;
+	};
+	interface IEditorSelectionCopy requires Windows.Foundation.IClosable
+	{
+		EditorCopyRange[] Next();
+	};
+	struct EditorSearchResult
+	{
+		EditorSearchStatus Status;
+		Int64 Start;
+		Int64 End;
+		UInt64 MatchCount;
+		UInt64 Revision;
+		Int32 ErrorOffset;
+		UInt64 SelectionRevision;
+		UInt64 SelectionBeforeEdit;
+	};
+	interface IEditorLiteralSearch requires Windows.Foundation.IClosable
+	{
+		EditorSearchResult Next(Int64 start, Boolean singleSlice);
+	};
+}
