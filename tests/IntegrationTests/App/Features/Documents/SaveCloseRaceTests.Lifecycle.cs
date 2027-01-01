@@ -984,21 +984,28 @@ internal static partial class SaveCloseRaceTests
             var release = Signal();
             var held = scanning ? Task.CompletedTask : editor.TestHoldDocumentOperationAsync(() => release.Task);
             Task<bool> edit = null, save = null;
+            var scanYielded = Signal();
             var resumedHidden = false;
             core.SearchStageObserver = stage =>
             {
-                if (stage == "resume" && !editor.CanExecuteSourceCommand) resumedHidden = true;
+                if (stage is "yield" or "low") scanYielded.TrySetResult();
+                if (stage != "resume" || resumedHidden || editor.CanExecuteSourceCommand || !core.HasPendingReplacement) return;
+                // Move the caret before the resumed scan rechecks its origin.
+                // A move while still queued can cancel the edit without ever scanning.
+                if (scenario == "scan-selection") native.SetSel(4, 4);
+                resumedHidden = true;
             };
             try
             {
                 edit = editor.TestSourceFindAsync(new SearchContext("cat", matchCase: true, useRegex: scenario == "regex"),
                     mode: FindAndReplaceMode.Replace, replacement: "dog");
                 if (scenario != "unsaved") save = host.Page.TestSaveDocumentAsync(editor, ignoreUnmodified: true);
+                if (scanning) await scanYielded.Task.WaitAsync(deadline);
                 Check(!edit.IsCompleted && core.HasPendingReplacement && save?.IsCompleted != true,
                     "Switch before the single edit writes: " + scenario);
                 host.Core.SwitchTo(other);
                 await UntilAsync(() => !editor.CanExecuteSourceCommand, "The original editing surface must be hidden.");
-                if (scenario is "selection" or "scan-selection") native.SetSel(4, 4);
+                if (scenario == "selection") native.SetSel(4, 4);
                 if (scenario == "disabled")
                 {
                     editor.IsEnabled = false;
@@ -1014,9 +1021,11 @@ internal static partial class SaveCloseRaceTests
             }
             var commit = scenario is "queued" or "scanning";
             var expected = prefix + (commit ? "dog cat" : "cat cat");
-            Check(await edit == commit && (save == null || await save == commit) && !editor.IsModified &&
-                !core.HasPendingReplacement && editor.GetText() == expected && (!scanning || resumedHidden),
-                "Only an unchanged, saved literal replacement can finish offscreen: " + scenario);
+            if (scanning) Check(resumedHidden, "The pending scan must resume in the hidden tab: " + scenario);
+            Check(await edit == commit, "Only an unchanged, saved literal replacement can finish offscreen: " + scenario);
+            Check(save == null || await save == commit, "Save must follow the single replacement result: " + scenario);
+            Check(!editor.IsModified && !core.HasPendingReplacement && editor.GetText() == expected,
+                "The single replacement must leave the expected clean document: " + scenario);
             Check(ReferenceEquals(host.Core.GetSelectedReadyEditor(), other) && other.GetText() == "other" &&
                 (!commit || (native.CurrentPos == prefix.Length + 3 && native.Anchor == native.CurrentPos)),
                 "No follow-up Find or tab activation after the save: " + scenario);
