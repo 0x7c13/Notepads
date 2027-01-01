@@ -14,8 +14,8 @@ PR/ref. There are no path filters that could leave a required check pending.
 
 | Job | What must pass |
 | --- | --- |
-| Managed Tests | actionlint; source/project/package version consistency; release-evidence contracts; all pure unit tests; runner/header/localization checks; real-storage recovery tests; isolated metrics-failure processes; architecture guard negative fixtures |
-| Native Tests | Release x64 NativeDiff, NativeBidi and RegexText C++ executables, all x64 Markdown Rust layers and x86 Markdown ABI tests |
+| Managed Tests | actionlint, source/project/package version consistency, release evidence, Python offline package and update feed tests, all pure unit tests, runner/header/localization checks, real-storage recovery tests, isolated metrics-failure processes and architecture guard negative fixtures |
+| Native Tests | Release x64 NativeDiff, NativeBidi and RegexText C++ executables, all x64 Markdown Rust layers, x86 Markdown ABI tests and x86/x64/ARM64 Preview installer compilation against inert fixtures |
 | Native AOT / x86, x64, ARM64 | Production AOT publish; architecture/package guards; self-contained offline artifact and installer validation; x64 also installs and exercises the Production package |
 | E2E Tests | x64 Release AOT App tests, external UI Automation and cross-process drag tests on a hosted interactive desktop |
 | Resilience Tests | Dedicated Debug host: optional style/lexer allocation failures, editing/undo recovery and journal integrity |
@@ -87,16 +87,11 @@ Artifacts are retained for 14 days, including available diagnostics after failur
 - `native-aot-<architecture>`: logs, publish binlog, source fingerprints,
   `results.json`, unsigned bundle/upload package and publishing symbols under
   `artifacts/ci/<architecture>/<run-id>`.
-- `notepads-offline-<architecture>`: Production AOT test build from
-  that job's exact build, including framework dependencies. Download from the run's
-  Artifacts, extract the whole ZIP to a permanent folder, then run `Start.cmd`.
-  No Visual Studio, .NET installation, certificate import or network download is
-  needed. Developer Mode is checked and, if disabled, enabling it requires UAC.
-  The display name is Notepads; the Production package identity is
-  `19282JackieLiu.Notepads-Beta`. It can update that identity and reuse its data.
-  Save/back up work first; the installer never uninstalls apps or resets data.
-  Offline output is part of every normal package job, with no second AOT build;
-  its failure fails CI Gate. `Install.ps1 -CheckOnly` validates without deployment.
+- `notepads-offline-<architecture>` contains the same Production Native AOT build
+  and its framework dependencies. Each package job runs `Install.ps1 -CheckOnly`
+  without deployment. Failure blocks CI Gate. Only run installers from a
+  successful, trusted `v2` push in `0x7c13/Notepads`. PR artifacts can have the
+  same filenames. See [offline installation and upgrades](docs/offline-updates.md).
 - `desktop-<architecture>-<attempt>`: desktop group reports, phase results,
   input-driver evidence, lease/peer protocol diagnostics (including crash reports),
   and package/data preservation reports. Copied application `layout/` directories
@@ -221,7 +216,7 @@ runner access to personal files, production credentials or other repositories.
 
 Runner setup:
 
-1. Install PowerShell 7.4+, Git, the .NET 10 LTS SDK from `global.json` (10.0.404 baseline), Visual Studio 2026 18.0+ with
+1. Install PowerShell 7.4+, Python 3.11+ on PATH, Git, the .NET 10 LTS SDK from `global.json` (10.0.404 baseline), Visual Studio 2026 18.0+ with
    .NET UWP tools, Windows SDK 10.0.26100.0, and v145 native/UWP tools. Run
    `./scripts/Initialize-BuildTools.ps1` to verify the native toolchain. Install
    rustup, then run `./scripts/Initialize-RustToolchain.ps1 -InstallMissing` to
@@ -258,6 +253,8 @@ Run from the repository root in PowerShell 7.4+:
 ./scripts/Test-Workflows.ps1
 ./scripts/Test-AppVersion.ps1
 ./scripts/Test-CIReleaseEvidence.ps1
+python -B -m unittest discover -s .github/tests -p "test_offline_*.py"
+python -B .github/tests/compile_offline_installer.py
 ./scripts/Test.ps1 -Suite All -Configuration Release -Group Runner,Headers,Localization,Storage,MetricsInitialization,MetricsCounter,MetricsDuration,ArchitectureSelfTest
 ./scripts/Test.ps1 -Suite Integration -Configuration Release -Group NativeDiff,NativeBidi,RegexText -Platform x64
 ./src/Notepads.Markdown/scripts/Test-Rust.ps1 -Layer All -Target x86_64-pc-windows-msvc

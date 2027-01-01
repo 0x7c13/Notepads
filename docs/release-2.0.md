@@ -33,8 +33,8 @@ targets. Windows 10 devices should stay on a compatible V1 release.
 2. Install V2 as an update to the existing Notepads installation so Windows can
    retain its app data. Keep V1 installed until you can update it. Builds with
    a different package identity, such as `Notepads-Dev`, have separate data.
-   Offline CI builds use the production identity and can replace your existing
-   installation.
+   Offline CI test builds use the production identity. Their installer refuses
+   to replace a Store installation. Keep using the original update channel.
 3. On the first V2 launch, check that your tabs and pending edits appear if you
    used session snapshots. Check the encoding and line endings before saving
    important files. If a previously opened file is unavailable, reconnect its

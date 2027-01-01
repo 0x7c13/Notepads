@@ -106,21 +106,14 @@ imports cannot pin a previous compiler patch. If a build reports
 then reopen the solution. No global NuGet-cache deletion or runtime version pin is
 needed. `_buildUwp` contains native C++ outputs, not the managed NuGet restore graph.
 
-For offline testers, open a CI run's **Artifacts** and download
-`notepads-offline-x64`, `notepads-offline-ARM64` or `notepads-offline-x86` for the target
-machine. These are regular CI outputs, not a separate manual workflow.
-Alternatively, run `.\scripts\New-OfflinePackage.ps1` in Windows PowerShell.
-This builds Production Native AOT for x64/ARM64 and writes
-a ZIP plus SHA-256 receipt to your desktop. It contains the app, matching framework
-packages, a PowerShell 5.1 installer and instructions; testers extract it to a
-permanent folder and double-click `Start.cmd`. No toolchain or network download is
-needed on the target. `Install.ps1 -CheckOnly` verifies files/dependencies without
-changing settings or registration. These builds display **Notepads**, with no Dev
-label. They use the Production identity `19282JackieLiu.Notepads-Beta` and can update
-an existing package with that identity and reuse its data; other identities remain
-separate. Back up your work before installing an offline build. The installer
-never uninstalls apps, resets data or force-closes processes. Keep the extracted
-folder after installation.
+For [offline installation and upgrades](docs/offline-updates.md), use
+`notepads-offline-<architecture>` from a successful `v2` push in the official
+`0x7c13/Notepads` repository. Never run installers from PR artifacts.
+
+To build locally, run `.\scripts\New-OfflinePackage.ps1` in Windows PowerShell.
+It writes a Production Native AOT test ZIP for x64 and ARM64 and a SHA-256
+receipt to your desktop. The ZIP shares the Store identity and refuses to
+replace a Store installation. Use the Dev build for side-by-side development.
 
 New installations enable session snapshots and use four spaces for Tab by default.
 Existing saved preferences and detected file indentation are preserved.
