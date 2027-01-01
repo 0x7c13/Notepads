@@ -79,7 +79,8 @@ is SHA-256 verified before execution. The PR workflow does not use
 
 ## Artifacts and package checks
 
-Artifacts are retained for 14 days, including available diagnostics after failure:
+Most artifacts are retained for 14 days, including available diagnostics after failure.
+On master pushes the offline ZIPs and release evidence are retained for 90 days.
 
 - `test-results` and `native-test-results`: structured group results, timings,
   test logs and unit TRX results under `artifacts/test-runs`.
@@ -320,7 +321,44 @@ Keep the private export and signed URLs out of the repository.
 Submission sends one commit request and polls ingestion. If interrupted or
 unconfirmed, inspect the status before taking any further action. A successful
 request does not mean certification passed. Publishing is a separate manual
-decision. No workflow publishes the app.
+decision. No workflow publishes to the Microsoft Store.
+
+## GitHub releases after Store publication
+
+Run [GitHub release](.github/workflows/github-release.yml) on `master` as the
+repository owner. For every operation use the **original CI run ID** from the
+successful master push that built the Store version. The workflow reads the
+version from that commit and requires it to be an ancestor of the checkout.
+It does not require Partner Center access. Use a fresh dispatch for each operation.
+
+| Mode | Result |
+| --- | --- |
+| `plan` | Read-only. Verify the four downloads and preview the generated notes in the summary. For an already released version also check the published tag and asset hashes. |
+| `draft` | Create a draft at the CI commit or resume missing uploads to a matching draft. No tag or publication. Review the notes on GitHub and edit as needed, keeping the SHA-256 lines intact. |
+| `publish` | Rebuild the verification results and inspect the existing draft. Review the exact notes, commit and four hashes in the summary before approving `store-production`. Only the approved job may publish as Latest. |
+
+The Store catalog and Windows Update retail metadata must agree on a single
+public bundle. Distribution can lag in the US market. If the exact version is
+unavailable, wait and run a new plan. Microsoft can return HTTP download links.
+The workflow checks bytes against both HTTPS digests before opening the file,
+verifies the timestamped Store signatures on the bundle and all three MSIX files,
+and compares their binaries against the CI ZIPs. It also checks every ZIP receipt
+entry and the dependency graph. No installer runs. The catalog and delivery
+interfaces can change, so failures stop the release without an unsigned fallback.
+
+For curated highlights, include a Markdown fragment at
+`docs/releases/<four-part-version>.md` on master. Otherwise the workflow uses
+the **What's new** section of an exact-version `docs/release-<major>.<minor>.md`
+guide or up to 20 first-parent product commit titles since the prior stable release.
+The [template](.github/release-notes.md) adds system requirements, download and
+upgrade instructions, a comparison link and checksums.
+
+Use all three modes before the original CI ZIPs expire. If a draft changes
+after review, start a new publish dispatch. An existing tag, an older version,
+unexpected assets or mismatched checksums stop writes. Inspect incomplete uploads
+on GitHub before retrying. The workflow never deletes an asset or moves a tag.
+The GitHub publication job reuses the existing required reviewer on
+`store-production` without requesting an OIDC token or changing the Store.
 
 ## Maintenance and rollout
 

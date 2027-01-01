@@ -8,11 +8,13 @@ The ZIP installer refuses to replace a Store installation.
 | Microsoft Store | Use Store updates. V2 requires Windows 11 build 22000 or later. Windows 10 stays on a compatible V1 release. |
 | Offline test ZIP | Run `Start.cmd` from a newer ZIP. Updates are manual. |
 
-## CI test ZIP
+## Offline ZIP
 
-1. **Get the ZIP.** Use a successful `master` push in the official
-   `0x7c13/Notepads` repository. Choose `notepads-offline-<architecture>`
-   for your Windows 11 PC. For an upgrade, keep the same architecture and check that
+1. **Get the ZIP.** Choose `Notepads_<version>_<architecture>_Offline.zip`
+   from [GitHub Releases](https://github.com/0x7c13/Notepads/releases).
+   For testing a development build, use `notepads-offline-<architecture>`
+   from a successful `master` push in the official `0x7c13/Notepads` repository.
+   For an upgrade, keep the same architecture and check that
    the four-part version in `README.txt` is higher. A newer run can have the same version.
    Pull requests can produce identical filenames. Never run their installers, even with `-CheckOnly`.
 2. **Install or update.** Save important work and close every Notepads window.
@@ -23,7 +25,7 @@ The ZIP installer refuses to replace a Store installation.
 3. **Verify.** Reopen Notepads and check drafts and settings. Windows now
    runs a copy under `%LOCALAPPDATA%\Programs\Notepads\versions`. You can
    delete the new extraction. Keep the ZIP for retries and optional cleanup.
-   CI downloads expire after 14 days.
+   CI downloads expire. Release assets remain available independently.
 
 ### If an update fails
 

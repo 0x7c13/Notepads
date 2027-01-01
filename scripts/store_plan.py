@@ -94,12 +94,12 @@ def cached_zip(cache, run, name, item):
     return path
 
 
-def artifacts(run, commit, cache):
+def artifacts(run, commit, cache, *, prefix="native-aot-"):
     verify_run(api(f"runs/{run}"), run, commit)
     items = api(f"runs/{run}/artifacts?per_page=100")
     require(items["total_count"] == len(items["artifacts"]), "Artifact catalog incomplete")
     result = {}
-    for name in ["release-evidence"] + [f"native-aot-{a}" for a in ARCHES]:
+    for name in ["release-evidence"] + [prefix + a for a in ARCHES]:
         matches = [it for it in items["artifacts"] if it["name"] == name]
         require(len(matches) == 1, f"Expected exactly one artifact: {name}")
         item = matches[0]

@@ -51,16 +51,24 @@ def authorize(*allowed):
     mode = intent()
     require(mode in allowed, "Wrong operation for this job.")
     workflow = "store-submit" if mode in ("submit", "status") else "store-release"
+    owner_dispatch(workflow)
+    require_approval()
+    verify_head()
+    return mode
+
+
+def owner_dispatch(workflow):
     expected = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF": REF, "GITHUB_ACTOR": "0x7c13",
                 "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ATTEMPT": "1",
                 "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/{workflow}.yml@{REF}"}
     require(all(os.environ.get(k) == v for k, v in expected.items()), "Not an owner dispatch from master.")
+
+
+def require_approval():
     reviews = github(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
     require(any(r.get("state") == "approved" and r["user"]["login"] == "0x7c13"
                 and any(e.get("id") == ENVIRONMENT_ID and e.get("name") == "store-production"
                         for e in r["environments"]) for r in reviews), "Missing store-production approval.")
-    verify_head()
-    return mode
 
 
 if __name__ == "__main__":

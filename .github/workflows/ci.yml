@@ -137,7 +137,8 @@ jobs:
           path: ${{ steps.build.outputs.offline-path }}
           # The bundle manifest includes third-party notices under .licenses directories.
           include-hidden-files: true
-          retention-days: 14
+          # Keep master release inputs as long as the CI evidence manifest.
+          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
           if-no-files-found: error
       - name: Preserve build and package evidence
         if: always()

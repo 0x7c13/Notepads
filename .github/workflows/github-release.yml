@@ -1,0 +1,93 @@
+name: GitHub release
+run-name: GitHub release / ${{ inputs.mode }} / CI ${{ inputs.ci_run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Plan only, create or resume a draft, or request approval to publish it
+        type: choice
+        options: [plan, draft, publish]
+        required: true
+        default: plan
+      ci_run_id:
+        description: Original successful master push CI run used for the public Store version
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: notepads-github-release
+  cancel-in-progress: false
+
+env:
+  PLAN_RUN: ${{ inputs.ci_run_id }}
+  RELEASE_MODE: ${{ inputs.mode }}
+
+jobs:
+  plan:
+    if: >-
+      inputs.mode == 'plan' && github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/master' && github.actor == '0x7c13' && github.run_attempt == 1
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify public Store download and original CI packages without writing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/github_release.py plan
+
+  review:
+    if: >-
+      (inputs.mode == 'draft' || inputs.mode == 'publish') && github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/master' && github.actor == '0x7c13' && github.run_attempt == 1
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    # GitHub only exposes unpublished drafts to users with push access.
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      review_id: ${{ steps.review.outputs.review_id }}
+      review_hash: ${{ steps.review.outputs.review_hash }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test release contracts
+        run: python -B -m unittest discover -s .github/tests -p "test_github_release.py"
+      - name: Verify packages and stage or inspect the draft
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/github_release.py review
+
+  publish:
+    name: Approve publishing the reviewed GitHub draft as Latest
+    needs: review
+    if: inputs.mode == 'publish' && needs.review.outputs.review_hash != ''
+    environment: store-production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check this run's approval and draft fingerprint before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_ID: ${{ needs.review.outputs.review_id }}
+          REVIEW_HASH: ${{ needs.review.outputs.review_hash }}
+        run: python3 -B scripts/github_release.py publish

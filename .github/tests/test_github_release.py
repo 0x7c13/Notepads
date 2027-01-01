@@ -1,0 +1,170 @@
+"""No network, credentials, installation or release needed."""
+import base64
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import github_release as release
+import release_packages as packages
+import store_download as store
+from store_plan import sha
+
+
+class Retail(unittest.TestCase):
+    def setUp(self):
+        self.digest = base64.b64encode(bytes(32)).decode()
+        self.full = store.IDENTITY["Name"] + "_3.2.1.0_neutral_~_echhpq9pdbte8"
+        self.item = dict(PackageFullName=self.full, PackageFormat="MsixBundle", HashAlgorithm="SHA256",
+                         Hash=self.digest, MaxDownloadSizeInBytes=128,
+                         FulfillmentData=dict(ProductId=store.product, WuCategoryId="cat"))
+
+    def test_retail_sku_dedup_and_exact_version(self):
+        items = [self.item, dict(self.item), dict(self.item, PackageFullName="older")]
+        doc = {"Product": {"DisplaySkuAvailabilities": [{"Sku": {"Properties": {"Packages": items}}}]}}
+        self.assertEqual(store.catalog_item(doc, "3.2.1.0"), (self.full, "cat", self.digest, 128))
+        with self.assertRaises(ValueError):
+            store.catalog_item(doc, "3.3.0.0")
+        items[1]["MaxDownloadSizeInBytes"] += 1
+        with self.assertRaises(ValueError):
+            store.catalog_item(doc, "3.2.1.0")
+
+    def test_only_matching_update_on_microsoft_cdn(self):
+        updates = ET.Element("Updates")
+        for xml in ('<UpdateIdentity UpdateID="abc" RevisionNumber="1"/>',
+                    f'<File InstallerSpecificIdentifier="{self.full}" FileName="x.msixbundle" '
+                    f'Size="128" Digest="key"><AdditionalDigest>{self.digest}</AdditionalDigest></File>'):
+            section = ET.SubElement(updates, "Section")
+            ET.SubElement(section, "ID").text = "123"
+            ET.SubElement(section, "Xml").text = xml
+        location = ET.fromstring("<Root><FileLocation><FileDigest>key</FileDigest>"
+                                 "<Url>http://tlu.dl.delivery.mp.microsoft.com/data</Url></FileLocation></Root>")
+        with patch.object(store, "query", return_value=location):
+            self.assertTrue(store.resolve(updates, self.full, self.digest, 128).endswith("/data"))
+            with self.assertRaises(ValueError):
+                store.resolve(updates, self.full, "wrong", 128)
+            location.find(".//Url").text = "https://delivery.mp.microsoft.com.example.org/file"
+            with self.assertRaises(ValueError):
+                store.resolve(updates, self.full, self.digest, 128)
+
+    def test_offline_receipt_and_every_file(self):
+        entries = {name: name.encode() for name in ("Start.cmd", "Install.ps1", "README.txt", "DevBuildTools.ps1",
+                                                    "OfflineDeployment.ps1", "App/x86/Notepads.exe")}
+        receipt = dict(Format=1, Commit="abcdef0", Version="3.2.1.0", Platforms=["x86"],
+                       Files=[dict(Path=k, Sha256=sha(v)) for k, v in entries.items()])
+
+        def check():
+            with ZipFile(io.BytesIO(), "w") as archive:
+                archive.writestr("bundle.json", json.dumps(receipt))
+                for key, value in entries.items():
+                    archive.writestr(key, value)
+                return packages.offline_files(archive, "abcdef0" + "1" * 33, "3.2.1.0", "x86")
+
+        self.assertEqual(check(), [])
+        for key, value in (("Platforms", ["x64"]), ("Commit", "1234567"), ("Version", "3.0.0.0")):
+            with patch.dict(receipt, {key: value}), self.assertRaises(ValueError):
+                check()
+        entries["Start.cmd"] = b"corrupted"
+        with self.assertRaises(ValueError):
+            check()
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        self.version = "3.2.1.0"
+        self.commit = "a" * 40
+        self.hashes = {name: sha(name.encode()) for name in ("app.msixbundle", "x64.zip", "arm64.zip", "x86.zip")}
+        self.body = "\n".join(f"{v}  {k}" for k, v in self.hashes.items())
+        assets = [dict(name=k, id=i, state="uploaded", size=1, label=None, digest="sha256:" + v)
+                  for i, (k, v) in enumerate(self.hashes.items())]
+        self.record = dict(tag_name="v" + self.version, name="Notepads v" + self.version, id=42, draft=True,
+                           target_commitish=self.commit, body=self.body, assets=assets, prerelease=False,
+                           published_at=None, html_url="https://example.org")
+        self.env = {"REVIEW_ID": "42", "REVIEW_HASH": release.fingerprint(self.record)}
+        self.enterContext(patch.dict(os.environ, self.env))
+        self.write = self.enterContext(patch.object(release, "mutate"))
+        self.upload = self.enterContext(patch.object(release.subprocess, "run"))
+        self.get = self.enterContext(patch.object(release.guard, "github", return_value=self.record))
+        self.enterContext(patch.object(release, "summary"))
+
+    def stage(self, record):
+        return release.stage(record, self.version, self.commit, self.body, dict.fromkeys(self.hashes, Path("file")),
+                             self.hashes)
+
+    def test_create_only_as_draft_and_resume_without_editing(self):
+        self.write.return_value = dict(self.record, assets=[])
+        self.stage(None)
+        self.assertTrue(self.write.call_args.kwargs["draft"])
+        self.assertEqual(self.write.call_args.kwargs["target_commitish"], self.commit)
+        self.assertEqual(self.upload.call_count, 4)
+        self.write.reset_mock()
+        self.upload.reset_mock()
+        self.stage(dict(self.record, assets=self.record["assets"][:-1]))
+        self.assertEqual(self.upload.call_count, 1)
+        self.stage(self.record)
+        self.assertEqual(self.upload.call_count, 1)
+        self.write.assert_not_called()
+
+    def test_conflicting_draft_never_overwritten(self):
+        for modified in (dict(draft=False), dict(target_commitish="b" * 40), dict(body="no checksums"),
+                         dict(assets=[dict(self.record["assets"][0], digest="wrong")]),
+                         dict(assets=self.record["assets"] * 2)):
+            with self.assertRaises(ValueError):
+                self.stage(dict(self.record, **modified))
+        self.write.assert_not_called()
+        self.upload.assert_not_called()
+
+    def test_publish_requires_approval_and_exact_snapshot(self):
+        with patch.object(release.guard, "require_approval", side_effect=SystemExit), self.assertRaises(SystemExit):
+            release.publish()
+        with patch.object(release.guard, "require_approval"), patch.object(release, "writable"):
+            for key in ("body", "target_commitish", "name", "assets"):
+                changed = copy.deepcopy(self.record)
+                if key == "assets":
+                    changed[key][0]["id"] += 123
+                else:
+                    changed[key] += "x"
+                self.get.return_value = changed
+                with self.assertRaises(ValueError):
+                    release.publish()
+        self.write.assert_not_called()
+
+    def test_publish_only_reviewed_id_and_read_back(self):
+        public = dict(self.record, draft=False, published_at="today")
+        self.write.return_value = public
+        self.get.side_effect = [self.record, self.record, public, {"sha": self.commit}, public]
+        with patch.object(release.guard, "require_approval") as approval, patch.object(release, "writable"):
+            release.publish()
+        approval.assert_called_once()
+        self.write.assert_called_once_with("PATCH", "/42", tag_name="v3.2.1.0", target_commitish=self.commit,
+                                           draft=False, prerelease=False, make_latest="true")
+
+    def test_collision_and_older_version_stop(self):
+        with patch.object(release.guard, "verify_head"):
+            self.get.side_effect = [{"tag_name": "v3.2.1.0"}, {"tag_name": "v3.1.0.0"},
+                                    [{"ref": "refs/tags/v3.2.1.0"}]]
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    release.writable(self.version)
+
+    def test_read_only_plan_for_already_published_version(self):
+        public = dict(self.record, draft=False, published_at="today")
+        prior = dict(public, tag_name="v3.1.0.0")
+        self.get.return_value = {"sha": self.commit}
+        with patch.object(release, "source", return_value=(self.commit, self.version)), \
+             patch.object(release, "prepare", return_value=({}, self.hashes, "10.0.22000.0")), \
+             patch.object(release, "releases", return_value=[public, prior]), \
+             patch.object(release.subprocess, "check_output", return_value="abcdef0 A product change"):
+            release.review("plan", "123", None)
+            preview = release.summary.call_args.args[0]
+            for expected in ("v3.1.0.0...v3.2.1.0", "A product change", "Offline updates are manual", self.body):
+                self.assertIn(expected, preview)
+        self.write.assert_not_called()
+        self.upload.assert_not_called()
