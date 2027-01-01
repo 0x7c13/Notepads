@@ -355,10 +355,31 @@ upgrade instructions, a comparison link and checksums.
 
 Use all three modes before the original CI ZIPs expire. If a draft changes
 after review, start a new publish dispatch. An existing tag, an older version,
-unexpected assets or mismatched checksums stop writes. Inspect incomplete uploads
-on GitHub before retrying. The workflow never deletes an asset or moves a tag.
+unexpected assets or mismatched checksums stop writes. If GitHub resets a
+draft's tag to `untagged-*`, check its ID and CI commit, restore the intended
+tag **on that draft** and save as a draft before retrying. A conflicting title
+or target stops creation. Retrying `draft` preserves edited notes and completed
+uploads. Only an expected zero-byte `starter` placeholder with no digest can be
+removed and retried after the draft is rechecked. Avoid concurrent edits.
 The GitHub publication job reuses the existing required reviewer on
 `store-production` without requesting an OIDC token or changing the Store.
+
+### Historical CI commits
+
+The [GitHub Releases API](https://docs.github.com/en/rest/releases/releases#create-a-release)
+requires workflow write access if the CI commit adds or modifies workflow files
+relative to current master. Plan lists the affected files. The original SHA
+remains the tag target. Normal releases use only the built-in token.
+
+For that exceptional case, an owner must separately authorize a fine-grained
+token limited to this repository with **Contents** and **Workflows** read/write.
+Only if needed, configure it as the `RELEASE_WORKFLOW_TOKEN` environment secret
+in `store-production`. Do not put it in repository secrets or dispatch inputs.
+Creating a new historical draft requires approval of the proposed notes and
+hashes, then revalidates them before writing. Publication always requires a
+separate dispatch and approval. Only the historical release POST or PATCH uses
+the extra credential. Missing authorization stops that operation. Read-only Plan
+and resuming missing uploads never require this token.
 
 ## Maintenance and rollout
 

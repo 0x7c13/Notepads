@@ -56,8 +56,10 @@ jobs:
       actions: read
       contents: write
     outputs:
+      draft_hash: ${{ steps.review.outputs.draft_hash }}
       review_id: ${{ steps.review.outputs.review_id }}
       review_hash: ${{ steps.review.outputs.review_hash }}
+      historical: ${{ steps.review.outputs.historical }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,10 +73,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -B scripts/github_release.py review
 
+  historical-draft:
+    name: Approve the historical workflow target for draft creation only
+    needs: review
+    if: inputs.mode == 'draft' && needs.review.outputs.draft_hash != '' && github.run_attempt == 1
+    environment: store-production
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Recheck the approved CI packages and create only the reviewed draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_HASH: ${{ needs.review.outputs.draft_hash }}
+          RELEASE_WORKFLOW_TOKEN: ${{ secrets.RELEASE_WORKFLOW_TOKEN }}
+        run: python -B scripts/github_release.py historical-draft
+
   publish:
     name: Approve publishing the reviewed GitHub draft as Latest
     needs: review
-    if: inputs.mode == 'publish' && needs.review.outputs.review_hash != ''
+    if: inputs.mode == 'publish' && needs.review.outputs.review_hash != '' && github.run_attempt == 1
     environment: store-production
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -85,9 +109,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Check this run's approval and draft fingerprint before publishing
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_ID: ${{ needs.review.outputs.review_id }}
           REVIEW_HASH: ${{ needs.review.outputs.review_hash }}
+          RELEASE_WORKFLOW_TOKEN: ${{ needs.review.outputs.historical == '1' && secrets.RELEASE_WORKFLOW_TOKEN || '' }}
         run: python3 -B scripts/github_release.py publish

@@ -21,10 +21,34 @@ def summary(text):
         print(text, file=out)
 
 
-def mutate(method, endpoint, **values):
+def mutate(method, endpoint, *, workflow_token=None, **values):
+    # Only the approved historical POST/PATCH may use the optional credential.
+    env = {**os.environ, "GH_TOKEN": workflow_token} if workflow_token else None
     return json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{REPO}/releases{endpoint}", "--method", method, "--input", "-"],
-        input=json.dumps(values).encode(), timeout=60))
+        input=json.dumps(values).encode(), timeout=60, env=env))
+
+
+def workflow_changes(commit):
+    # Direction matters. GitHub checks additions/modifications in the target
+    # relative to the default branch. Count renames as delete + add.
+    require(re.fullmatch("[a-f0-9]{40}", commit), "Expected a full CI commit")
+    paths = subprocess.check_output(["git", "-C", str(ROOT), "diff", "--no-renames", "--name-only",
+                                     "--diff-filter=AMT", "HEAD", commit, "--", ".github/workflows/"],
+                                    encoding="utf8")
+    return paths.splitlines()
+
+
+def select_release(items, version, commit):
+    tag = "v" + version
+    matches = [r for r in items if r["tag_name"] == tag]
+    require(len(matches) <= 1, "Ambiguous release")
+    for item in items:
+        if (item["draft"] and item["tag_name"] != tag
+                and (item.get("name") == "Notepads " + tag or item.get("target_commitish") == commit)):
+            raise ValueError(f"Conflicting draft #{item['id']}. Check its target and restore tag {tag} "
+                             "on the original draft before retrying. No new draft was created.")
+    return matches[0] if matches else None
 
 
 def releases():
@@ -73,6 +97,11 @@ def notes(version, previous, commit, floor, hashes):
         checksums="\n".join(f"{digest}  {name}" for name, digest in hashes.items())).strip()
 
 
+def empty_starter(asset):
+    return (asset["state"] == "starter" and asset["size"] == 0 and asset.get("digest") is None
+            and type(asset["id"]) is int and asset["id"] > 0)
+
+
 def check_release(record, version, commit, hashes, *, draft, partial=False):
     require(record["draft"] is draft and not record["prerelease"] and bool(record["published_at"]) != draft
             and record["tag_name"] == "v" + version and record["target_commitish"] == commit
@@ -85,8 +114,10 @@ def check_release(record, version, commit, hashes, *, draft, partial=False):
     require(len(assets) == len(names) and (names <= hashes.keys() if partial else names == hashes.keys()),
             "Unexpected, duplicate or missing release assets")
     for asset in assets:
+        if draft and partial and empty_starter(asset):
+            continue
         require(asset["state"] == "uploaded" and asset["size"] > 0
-                and asset["digest"] == "sha256:" + hashes[asset["name"]], "Uploaded asset mismatch")
+                and asset["digest"] == "sha256:" + hashes[asset["name"]], f"Asset mismatch: {asset['name']}")
     return names
 
 
@@ -95,7 +126,7 @@ def fingerprint(record):
     # same bytes, invalidates the approval.
     fields = ("id", "tag_name", "target_commitish", "name", "body", "draft", "prerelease", "published_at")
     snapshot = {key: record[key] for key in fields}
-    snapshot["assets"] = sorted((a["id"], a["name"], a["label"], a["state"], a["size"], a["digest"])
+    snapshot["assets"] = sorted((a["id"], a["name"], a["label"], a["state"], a["size"], a.get("digest"))
                                 for a in record["assets"])
     return sha(json.dumps(snapshot, sort_keys=True).encode())
 
@@ -110,13 +141,26 @@ def writable(version):
     require(all(r["ref"] != "refs/tags/" + tag for r in refs), "Tag already exists")
 
 
-def stage(record, version, commit, body, files, hashes):
+def stage(record, version, commit, body, files, hashes, *, workflow_token=None):
     if record is None:
         record = mutate("POST", "", tag_name="v" + version, target_commitish=commit,
-                        name="Notepads v" + version, draft=True, prerelease=False, body=body)
-    # Resume missing uploads only. Never overwrite notes, remove a file or clobber a release.
+                        name="Notepads v" + version, draft=True, prerelease=False, body=body,
+                        workflow_token=workflow_token)
     have = check_release(record, version, commit, hashes, draft=True, partial=True)
     rid = record["id"]
+    # A failed GitHub upload can reserve the filename with an empty starter.
+    # Reconfirm the whole draft before removing only that exact placeholder.
+    for asset in record["assets"]:
+        if not empty_starter(asset):
+            continue
+        fresh = guard.github(f"releases/{rid}")
+        require(fingerprint(fresh) == fingerprint(record), "Draft changed before upload recovery. Retry.")
+        subprocess.run(["gh", "api", "--method", "DELETE", f"repos/{REPO}/releases/assets/{asset['id']}"],
+                       check=True, timeout=60)
+        expected = dict(record, assets=[a for a in record["assets"] if a["id"] != asset["id"]])
+        record = guard.github(f"releases/{rid}")
+        require(fingerprint(record) == fingerprint(expected), "Draft changed during upload recovery. Retry.")
+        have = check_release(record, version, commit, hashes, draft=True, partial=True)
     for name, path in files.items():
         if name not in have:
             url = f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets?name={name}"
@@ -129,7 +173,7 @@ def stage(record, version, commit, body, files, hashes):
     return result
 
 
-def publish():
+def publish(workflow_token=None):
     guard.require_approval()
     rid = os.environ["REVIEW_ID"]
     require(re.fullmatch("[1-9][0-9]*", rid), "Missing reviewed draft ID")
@@ -141,8 +185,11 @@ def publish():
     require(record["draft"] and not record["prerelease"] and record["tag_name"] == "v" + version
             and fingerprint(record) == os.environ["REVIEW_HASH"], "Draft changed after review. Dispatch again.")
     # GitHub may substitute an untagged name if tag_name is omitted on PATCH.
+    historical = workflow_changes(record["target_commitish"])
+    require(not historical or workflow_token, "Historical publication requires the approved RELEASE_WORKFLOW_TOKEN.")
     result = mutate("PATCH", "/" + rid, tag_name=record["tag_name"], target_commitish=record["target_commitish"],
-                    draft=False, prerelease=False, make_latest="true")
+                    draft=False, prerelease=False, make_latest="true",
+                    workflow_token=workflow_token if historical else None)
     require(str(result["id"]) == rid, "Unexpected publication result")
     public = guard.github("releases/tags/v" + version)
     hashes = {a["name"]: a["digest"].removeprefix("sha256:") for a in record["assets"]}
@@ -153,15 +200,18 @@ def publish():
     summary(f"Published [{record['name']}]({public['html_url']}).")
 
 
-def review(mode, run, work):
+def review(mode, run, work, *, approved_draft=False, workflow_token=None):
     commit, version = source(run)
+    changes = workflow_changes(commit)
+    if changes:
+        summary("### Historical workflow changes\n\nCreating or publishing this release requires a "
+                "separate approval and a repository-scoped token with Contents and Workflows write access. "
+                "Plan needs neither.\n\n" + "\n".join(f"- `{path}`" for path in changes))
     files, hashes, floor = prepare(run, commit, version, work)
     items = releases()
     previous = previous_tag(items, version)
     body = notes(version, previous, commit, floor, hashes)
-    matches = [r for r in items if r["tag_name"] == "v" + version]
-    require(len(matches) <= 1, "Ambiguous release")
-    record = matches[0] if matches else None
+    record = select_release(items, version, commit)
     summary(f"## GitHub {mode} · v{version}\n\n[CI {run}]({WEB}/actions/runs/{run}) · `{commit}` · "
             f"Store signatures and all three offline ZIPs verified.\n")
     if mode == "plan":
@@ -173,7 +223,19 @@ def review(mode, run, work):
         return
     writable(version)
     if mode == "draft":
-        record = stage(record, version, commit, body, files, hashes)
+        # Existing drafts only need asset operations with the standard token.
+        if changes and record is None:
+            digest = sha(json.dumps([version, commit, body, hashes], sort_keys=True).encode())
+            if not approved_draft:
+                summary("Approval creates a historical draft only. No publication.\n\n" + body)
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
+                    print(f"draft_hash={digest}", file=out)
+                return
+            require(workflow_token and digest == os.environ["DRAFT_HASH"],
+                    "Historical draft credentials missing or reviewed inputs changed. Dispatch again.")
+        else:
+            require(not approved_draft, "Draft state changed. Start a new dispatch.")
+        record = stage(record, version, commit, body, files, hashes, workflow_token=workflow_token)
         summary(f"[Review the draft]({record['html_url']}). Nothing was published.")
         return
     require(mode == "publish" and record, "Create a draft before requesting publication")
@@ -182,23 +244,30 @@ def review(mode, run, work):
     summary(f"Approval publishes [this draft]({record['html_url']}) as Latest. "
             f"Fingerprint `{digest}`\n\n" + record["body"])
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as out:
-        print(f"review_id={record['id']}\nreview_hash={digest}", file=out)
+        print(f"review_id={record['id']}\nreview_hash={digest}\nhistorical={int(bool(changes))}", file=out)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("plan", "review", "publish"))
+    parser.add_argument("step", choices=("plan", "review", "historical-draft", "publish"))
     step = parser.parse_args().step
+    workflow_token = os.environ.pop("RELEASE_WORKFLOW_TOKEN", None)
     guard.owner_dispatch("github-release")
     verify_source(os.environ["GITHUB_SHA"])
     mode = os.environ["RELEASE_MODE"]
-    require((mode, step) in {("plan", "plan"), ("draft", "review"), ("publish", "review"), ("publish", "publish")},
+    require((mode, step) in {("plan", "plan"), ("draft", "review"), ("draft", "historical-draft"),
+                             ("publish", "review"), ("publish", "publish")},
             "Unexpected operation")
     if step == "publish":
-        publish()
+        publish(workflow_token)
     else:
+        approved = step == "historical-draft"
+        if approved:
+            guard.require_approval()
+            require(workflow_token, "Historical draft requires RELEASE_WORKFLOW_TOKEN in store-production.")
         with tempfile.TemporaryDirectory(prefix="notepads-release-") as work:
-            review(mode, os.environ["PLAN_RUN"], Path(work))
+            review(mode, os.environ["PLAN_RUN"], Path(work), approved_draft=approved,
+                   workflow_token=workflow_token if approved else None)
 
 
 if __name__ == "__main__":
