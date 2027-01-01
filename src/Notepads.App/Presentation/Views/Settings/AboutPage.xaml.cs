@@ -17,7 +17,9 @@ namespace Notepads.Presentation.Views.Settings;
 
 public sealed partial class AboutPage : Page
 {
-    public string AppName => _context?.ApplicationName ?? string.Empty;
+    public string AppName => Package.Current.Id.Name == "Notepads.GitHub"
+        ? Package.Current.DisplayName
+        : _context?.ApplicationName ?? string.Empty;
 
     public string AppVersion => $"v{GetAppVersion()}";
 

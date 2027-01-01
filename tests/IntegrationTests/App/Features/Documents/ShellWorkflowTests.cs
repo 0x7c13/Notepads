@@ -44,15 +44,51 @@ internal static class ShellWorkflowTests
     {
         await using var host = await FeatureTestHost.CreateAsync();
         var simple = await host.Folder.CreateFileAsync("simple.txt");
+        var wideSpace = await host.Folder.CreateFileAsync("simple.txt\u3000copy name.txt");
+        var leadingSpace = await host.Folder.CreateFileAsync("\u00a0simple.txt");
         var spaced = await host.Folder.CreateFileAsync("space name.txt");
+        var executablePrefix = await host.Folder.CreateFileAsync("Notepads.exe notes.txt");
+        var prefixed = await host.Folder.CreateFileAsync("Notepads notes.txt");
+        var extensionless = await host.Folder.CreateFileAsync("Notepads");
         await FileIO.WriteTextAsync(simple, "simple");
         await FileIO.WriteTextAsync(spaced, "space");
         var child = await host.Folder.CreateFolderAsync("nested");
+        await child.CreateFileAsync("notes.txt"); // A wrong alias split would silently open this file.
+        await host.Folder.CreateFileAsync("child.txt"); // Must not win when the alias argument resolves under nested.
         var nested = await child.CreateFileAsync("child.txt");
+        var prefixedDirectory = await host.Folder.CreateFolderAsync("Notepads.exe nested");
+        var literalChild = await prefixedDirectory.CreateFileAsync("child.txt");
         await FileIO.WriteTextAsync(nested, "child");
         var cases = new[]
         {
             (host.Folder.Path, "notepads simple.txt", simple),
+            (host.Folder.Path, "notepads simple.txt\u3000\"copy name\".txt", wideSpace),
+            (host.Folder.Path, "notepads\t\u00a0simple.txt", leadingSpace),
+            (host.Folder.Path, "\"space name.txt\"", spaced),
+            (child.Path, "\"" + executablePrefix.Path + "\"", executablePrefix),
+            (host.Folder.Path, @".\Notepads", extensionless),
+            (host.Folder.Path, "\".\\Notepads\"", extensionless),
+            (host.Folder.Path, "\".\\Notepads\" simple.txt", simple),
+            (host.Folder.Path, @".\Notepads simple.txt", simple),
+            (host.Folder.Path, "notepads \"nested\"\\child.txt", nested),
+            (host.Folder.Path, "notepads .\\\"space name\".txt simple.txt", spaced),
+            (host.Folder.Path, "\"C:\\Program Files\\Notepads-GitHub\" \"space name.txt\"", spaced),
+            (host.Folder.Path, @".\Notepads notes.txt", prefixed),
+            (child.Path, prefixed.Path, prefixed),
+            (host.Folder.Path, @".\Notepads.exe notes.txt", executablePrefix),
+            (child.Path, executablePrefix.Path, executablePrefix),
+            (host.Folder.Path, @".\Notepads.exe nested\child.txt", literalChild),
+            (host.Folder.Path, @".\Notepads.exe nested\drafts\..\child.txt", literalChild),
+            (host.Folder.Path, @".\Notepads-GitHub.exe nested\child.txt", nested),
+            (child.Path, @"..\Notepads-GitHub.exe nested\..\child.txt", nested),
+            (child.Path, @"..\Notepads-GitHub.exe ./nested/../child.txt", nested),
+            (host.Folder.Path, "\"C:\\Program Files\"\\Notepads-GitHub.exe \"nested\"\\child.txt", nested),
+            (host.Folder.Path, "Notepads-Dev.exe simple.txt", simple),
+            (host.Folder.Path, "Notepads-GitHub simple.txt", simple),
+            (host.Folder.Path, @"C:\Tools\Notepads-GitHub.exe simple.txt", simple),
+            (host.Folder.Path, @".\Notepads-GitHub.exe simple.txt", simple),
+            (host.Folder.Path, "NOTEPADS-GITHUB.EXE \"space name.txt\"", spaced),
+            (host.Folder.Path, "\"Notepads-GitHub.exe\" simple.txt", simple),
             (host.Folder.Path, "NOTEPADS.EXE \".\\space name.txt\"", spaced),
             (host.Folder.Path, "\"C:\\Program Files\\Notepads\\Notepads.exe\" \"space name.txt\"", spaced),
             (host.Folder.Path, "notepads .\\nested/child.txt", nested),
@@ -72,6 +108,9 @@ internal static class ShellWorkflowTests
             var resolved = await CommandLineFiles.OpenFileFromCommandLineAsync(child.Path,
                 "notepads \"%" + variable + "%\\space name.txt\"", "Notepads");
             Check(resolved?.IsEqual(spaced) == true, "Command-line opening must expand process environment variables before resolving a quoted path.");
+            resolved = await CommandLineFiles.OpenFileFromCommandLineAsync(host.Folder.Path,
+                "\"%" + variable + "%\"\\Notepads-GitHub.exe \"space name.txt\"", "Notepads");
+            Check(resolved?.IsEqual(spaced) == true, "Quoting just the alias directory must still select the document argument.");
         }
         finally { Environment.SetEnvironmentVariable(variable, previous); }
         foreach (var command in new[] { "", "notepads", "notepads \"unterminated", "notepads missing.txt" })
@@ -79,6 +118,13 @@ internal static class ShellWorkflowTests
                 "Missing or malformed command-line input must not produce a file: " + command);
         Check(CommandLineFiles.IsFullPath(simple.Path) && !CommandLineFiles.IsFullPath("simple.txt") &&
             !CommandLineFiles.IsFullPath("\\simple.txt"), "Command-line full-path recognition must distinguish absolute, relative and root-relative paths.");
+        Check(!CommandLineFiles.IsFullPath(@"C:relative.txt") &&
+            CommandLineFiles.GetAbsolutePath(@"C:\Docs", @"C:relative.txt") == @"C:\Docs\relative.txt" &&
+            CommandLineFiles.GetAbsolutePath(@"C:\Docs", @"\root.txt") == @"C:\root.txt" &&
+            CommandLineFiles.GetAbsolutePath(@"C:\Docs", "//host/share/file.txt") == @"\\host\share\file.txt" &&
+            CommandLineFiles.GetAbsolutePath(@"\\wsl$\Ubuntu\src", "/etc/hosts") == @"\\wsl$\Ubuntu\etc\hosts" &&
+            CommandLineFiles.GetAbsolutePath(@"\\wsl.localhost\Ubuntu\src", "/etc/hosts") == @"\\wsl.localhost\Ubuntu\etc\hosts",
+            "Rooted paths must resolve against the shell's drive or share.");
         var selected = await CommandLineFiles.OpenFileFromCommandLineAsync(host.Folder.Path, "notepads simple.txt", "Notepads");
         Check(await host.Page.OpenFileAsync(selected) && host.Core.GetSelectedReadyEditor().GetText() == "simple",
             "A command-line resolved StorageFile must open through actual MainPage/Core admission.");
@@ -87,13 +133,22 @@ internal static class ShellWorkflowTests
             "Reopening the same command-line file must reuse its existing tab.");
         log.AppendLine("PASS: shell/command-line resolves real quoted, relative, absolute and environment paths; malformed/missing input and duplicate admission are preserved.");
 
+        var githubScheme = NotepadsProtocolService.SchemeForPackage("Notepads.GitHub");
+        Check(githubScheme == "notepads-github" &&
+            NotepadsProtocolService.SchemeForPackage("19282JackieLiu.Notepads-Beta") == "notepads" &&
+            NotepadsProtocolService.GetOperationProtocol(new Uri("notepads-github://newinstance"), githubScheme) == NotepadsOperationProtocol.OpenNewInstance &&
+            NotepadsProtocolService.GetOperationProtocol(new Uri("notepads://newinstance"), githubScheme) == NotepadsOperationProtocol.Unrecognized,
+            "The GitHub channel must route its own protocol without intercepting Store launches.");
+        var scheme = NotepadsProtocolService.CurrentScheme;
+        var otherScheme = scheme == githubScheme ? "notepads" : githubScheme;
         foreach (var (uri, expected) in new[]
         {
-            ("notepads://newinstance", NotepadsOperationProtocol.OpenNewInstance),
-            ("NOTEPADS://NEWINSTANCE/", NotepadsOperationProtocol.OpenNewInstance),
-            ("notepads://other", NotepadsOperationProtocol.Unrecognized),
-            ("notepads://newinstance/extra", NotepadsOperationProtocol.Unrecognized),
-            ("notepads://newinstance?payload=1", NotepadsOperationProtocol.Unrecognized),
+            ($"{scheme}://newinstance", NotepadsOperationProtocol.OpenNewInstance),
+            ($"{otherScheme}://newinstance", NotepadsOperationProtocol.Unrecognized),
+            ($"{scheme.ToUpperInvariant()}://NEWINSTANCE/", NotepadsOperationProtocol.OpenNewInstance),
+            ($"{scheme}://other", NotepadsOperationProtocol.Unrecognized),
+            ($"{scheme}://newinstance/extra", NotepadsOperationProtocol.Unrecognized),
+            ($"{scheme}://newinstance?payload=1", NotepadsOperationProtocol.Unrecognized),
             ("https://newinstance/", NotepadsOperationProtocol.Unrecognized)
         })
             Check(NotepadsProtocolService.GetOperationProtocol(new Uri(uri)) == expected,
@@ -106,7 +161,7 @@ internal static class ShellWorkflowTests
             Check(await NotepadsProtocolService.LaunchProtocolAsync(NotepadsOperationProtocol.OpenNewInstance),
                 "Supported protocol launch must return the launcher result.");
             var request = TestLauncher.Requests.Single();
-            Check(request.Uri.Scheme == "notepads" && request.Uri.Host == "newinstance" &&
+            Check(request.Uri.Scheme == scheme && request.Uri.Host == "newinstance" &&
                 request.Options.TargetApplicationPackageFamilyName == Package.Current.Id.FamilyName,
                 "New-instance launch must target the current test package family and carry only its operation URI.");
             TestLauncher.Result = false;

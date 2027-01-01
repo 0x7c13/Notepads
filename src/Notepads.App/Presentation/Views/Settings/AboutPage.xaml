@@ -25,21 +25,27 @@
             VerticalScrollBarVisibility="Auto"
             VerticalScrollMode="Auto">
             <StackPanel HorizontalAlignment="Left" Margin="0,0,0,40">
-                <StackPanel Orientation="Horizontal" Margin="0,15,0,0">
+                <Grid Margin="0,15,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
                     <Image x:Name="AppIconImage" Width="90" Margin="-6,0,0,0" Source="/Assets/appicon_ws.png"/>
-                    <StackPanel Margin="10,0,0,0">
+                    <StackPanel Grid.Column="1" Margin="10,0,0,0">
                         <TextBlock
                             Margin="0,5,0,0"
                             FontWeight="Normal"
                             FontSize="25"
+                            TextWrapping="Wrap"
                             Text="{x:Bind AppName, Mode=OneTime}" />
                         <TextBlock
                             Margin="2,5,0,5"
                             FontWeight="Normal"
                             FontSize="20"
+                            TextWrapping="Wrap"
                             Text="{x:Bind AppVersion, Mode=OneTime}" />
                     </StackPanel>
-                </StackPanel>
+                </Grid>
                 <RichTextBlock MaxWidth="600" Margin="0,15,0,0" IsTextSelectionEnabled="False">
                     <Paragraph>
                         <Run x:Uid="/Settings/AboutPage_NotepadsShortDescription"/>

@@ -14,38 +14,14 @@ namespace Notepads.Presentation.Workspace.Activation;
 
 public static class CommandLineFiles
 {
-    private const string WslRootPath = "\\\\wsl$\\";
-    private static readonly char[] InvalidPathCharacters = Path.GetInvalidPathChars();
-    public static bool IsFullPath(string path)
-    {
-        return !String.IsNullOrWhiteSpace(path)
-               && path.AsSpan().IndexOfAny(InvalidPathCharacters) == -1
-               && Path.IsPathRooted(path)
-               && !Path.GetPathRoot(path).Equals(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal);
-    }
+    public static bool IsFullPath(string path) =>
+        !string.IsNullOrWhiteSpace(path) && path.IndexOfAny(Path.GetInvalidPathChars()) < 0 &&
+        Path.IsPathFullyQualified(path);
 
-    public static String GetAbsolutePath(String basePath, String path)
-    {
-        String finalPath;
-        if (!Path.IsPathRooted(path) || "\\".Equals(Path.GetPathRoot(path)))
-        {
-            if (path.StartsWith(Path.DirectorySeparatorChar.ToString()))
-            {
-                finalPath = Path.Combine(Path.GetPathRoot(basePath), path.TrimStart(Path.DirectorySeparatorChar));
-            }
-            else
-            {
-                finalPath = Path.Combine(basePath, path);
-            }
-        }
-        else
-        {
-            finalPath = path;
-        }
-
-        // Resolves any internal "..\" to get the true full path.
-        return Path.GetFullPath(finalPath);
-    }
+    // Resolve against the activating shell, including drive roots, UNC shares
+    // and both WSL share names. The receiving process may have another cwd.
+    public static string GetAbsolutePath(string basePath, string path) =>
+        Path.IsPathFullyQualified(path) ? Path.GetFullPath(path) : Path.GetFullPath(path, basePath);
 
     public static async Task<StorageFile> OpenFileFromCommandLineAsync(string dir, string args, string applicationName)
     {
@@ -53,8 +29,23 @@ public static class CommandLineFiles
 
         try
         {
-            args = ReplaceEnvironmentVariables(args);
-            path = GetAbsolutePathFromCommandLine(dir, args, applicationName);
+            args = ReplaceEnvironmentVariables(args).Trim(' ', '\t');
+            var first = ReadToken(args, out int end);
+            if (first == null) return null;
+            var argument = args.Contains('"') ? first : args;
+            if (IsAlias(first, applicationName, end < args.Length))
+            {
+                argument = args[end..].TrimStart(' ', '\t');
+                // A qualified prefix may belong to a literal file like .\Notepads.exe notes.txt.
+                if (!args.Contains('"') && Path.GetFileName(first).Length != first.Length &&
+                    CanProbeLiteral(argument))
+                {
+                    var literal = await FileStorage.GetFileAsync(GetAbsolutePath(dir, args));
+                    if (literal != null) return literal;
+                }
+                if (argument.Contains('"')) argument = ReadToken(argument, out _);
+            }
+            if (!string.IsNullOrWhiteSpace(argument)) path = GetAbsolutePath(dir, argument);
         }
         catch (Exception ex)
         {
@@ -75,9 +66,9 @@ public static class CommandLineFiles
     {
         if (args.Contains("%homepath%", StringComparison.OrdinalIgnoreCase))
         {
-            args = args.Replace("%homepath%",
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                StringComparison.OrdinalIgnoreCase);
+            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            args = args.Replace("%homedrive%%homepath%", profile, StringComparison.OrdinalIgnoreCase)
+                .Replace("%homepath%", profile, StringComparison.OrdinalIgnoreCase);
         }
 
         if (args.Contains("%localappdata%", StringComparison.OrdinalIgnoreCase))
@@ -100,7 +91,7 @@ public static class CommandLineFiles
         {
             args = args.Replace("%tmp%",
                 (string)Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Environment",
-                "TEMP",
+                "TMP",
                 Environment.GetEnvironmentVariable("tmp")),
                 StringComparison.OrdinalIgnoreCase);
         }
@@ -108,113 +99,51 @@ public static class CommandLineFiles
         return Environment.ExpandEnvironmentVariables(args);
     }
 
-    private static string GetAbsolutePathFromCommandLine(string dir, string args, string appName)
+    // Either path may have quotes around just one segment, e.g. "C:\Program Files"\Notepads.exe.
+    private static string ReadToken(string args, out int end)
     {
-        if (string.IsNullOrEmpty(args)) return null;
-
-        args = args.Trim();
-
-        args = RemoveExecutableNameOrPathFromCommandLineArgs(args, appName);
-
-        if (string.IsNullOrEmpty(args))
+        bool quoted = false;
+        for (end = 0; end < args.Length; end++)
         {
-            return null;
+            if (args[end] == '"') quoted = !quoted;
+            // Other Unicode spaces can be part of the filename.
+            else if (!quoted && args[end] is ' ' or '\t') break;
         }
-
-        string path = args;
-
-        // Get first quoted string if any
-        if (path.StartsWith("\"") && path.Length > 1)
-        {
-            var index = path.IndexOf('\"', 1);
-            if (index == -1) return null;
-            path = args.Substring(1, index - 1);
-        }
-
-        if (dir.StartsWith(WslRootPath))
-        {
-            if (path.StartsWith('/'))
-            {
-                var distroRootPath = dir.Substring(0, dir.IndexOf('\\', WslRootPath.Length) + 1);
-                var fullPath = distroRootPath + path.Trim('/').Replace('/', Path.DirectorySeparatorChar);
-                if (IsFullPath(fullPath)) return fullPath;
-            }
-        }
-
-        // Replace all forward slash with platform supported directory separator
-        path = path.Trim('/').Replace('/', Path.DirectorySeparatorChar);
-
-        if (IsFullPath(path))
-        {
-            return path;
-        }
-
-        if (path.StartsWith(".\\"))
-        {
-            path = dir + Path.DirectorySeparatorChar + path.Substring(2, path.Length - 2);
-        }
-        else if (path.StartsWith("..\\"))
-        {
-            path = GetAbsolutePath(dir, path);
-        }
-        else
-        {
-            path = dir + Path.DirectorySeparatorChar + path;
-        }
-
-        return path;
+        return quoted ? null : args[..end].Replace("\"", string.Empty);
     }
 
-    private static string RemoveExecutableNameOrPathFromCommandLineArgs(string args, string appName)
+    private static bool CanProbeLiteral(ReadOnlySpan<char> argument)
     {
-        if (!args.StartsWith('\"'))
+        if (argument.IsEmpty || Path.IsPathRooted(argument)) return false;
+        // The first segment is attached to the alias. Only reject ".." if it
+        // would erase that segment and select a file beside the executable.
+        int depth = 0;
+        foreach (var range in argument.SplitAny("\\/"))
         {
-            // From Windows Command Line
-            // notepads <file> ...
-            // notepads.exe <file>
-
-            if (args.StartsWith($"{appName}-Dev.exe",
-                StringComparison.OrdinalIgnoreCase))
+            var part = argument[range];
+            if (range.Start.Value == 0)
             {
-                args = args.Substring($"{appName}-Dev.exe".Length);
+                if (part.SequenceEqual(".") || part.SequenceEqual("..")) return false;
+                continue;
             }
-
-            if (args.StartsWith($"{appName}.exe",
-                StringComparison.OrdinalIgnoreCase))
+            if (part.IsEmpty || part.SequenceEqual(".")) continue;
+            if (part.SequenceEqual(".."))
             {
-                args = args.Substring($"{appName}.exe".Length);
+                if (--depth < 0) return false;
             }
-
-            if (args.StartsWith($"{appName}-Dev",
-                StringComparison.OrdinalIgnoreCase))
-            {
-                args = args.Substring($"{appName}-Dev".Length);
-            }
-
-            if (args.StartsWith(appName,
-                StringComparison.OrdinalIgnoreCase))
-            {
-                args = args.Substring(appName.Length);
-            }
+            else depth++;
         }
-        else if (args.StartsWith('\"') && args.Length > 1)
-        {
-            // From PowerShell or run
-            // "notepads" <file>
-            // "notepads.exe" <file>
-            // "<app-install-path><app-name>.exe"  <file> ...
-            var index = args.IndexOf('\"', 1);
-            if (index == -1) return null;
-            if (args.Length == index + 1) return null;
-            args = args.Substring(index + 1);
-        }
-        else
-        {
-            return null;
-        }
-
-        args = args.Trim();
-        return args;
+        return true;
     }
 
+    private static bool IsAlias(ReadOnlySpan<char> first, string appName, bool hasArgument)
+    {
+        var token = Path.GetFileName(first);
+        if (token.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) token = token[..^4];
+        // Keep a standalone path like .\Notepads as a document.
+        else if (token.Length != first.Length && !hasArgument) return false;
+        return token.Equals(appName, StringComparison.OrdinalIgnoreCase) ||
+               token.Equals($"{appName}-Dev", StringComparison.OrdinalIgnoreCase) ||
+               token.Equals($"{appName}-GitHub", StringComparison.OrdinalIgnoreCase);
+    }
 }

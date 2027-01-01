@@ -9,6 +9,7 @@ using Notepads.Composition;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Storage;
 using Notepads.Infrastructure.Threading;
+using Notepads.Presentation.Workspace.Activation;
 
 namespace Notepads;
 
@@ -21,7 +22,7 @@ public static class Program
         Task.Run(() => LoggingService.InitializeAsync(new FileLogSink()));
 #endif
 
-        new InstanceRouter(StartApplication).Activate();
+        new InstanceRouter(StartApplication, NotepadsProtocolService.CurrentScheme).Activate();
     }
 
     private static void StartApplication(BootstrapContext bootstrap)

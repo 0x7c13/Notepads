@@ -21,18 +21,26 @@ public static class NotepadsProtocolService
 {
     private const string NewInstanceProtocolStr = "newinstance";
 
-    public static NotepadsOperationProtocol GetOperationProtocol(Uri uri)
+    internal static string SchemeForPackage(string name) =>
+        name == "Notepads.GitHub" ? "notepads-github" : "notepads";
+
+    internal static string CurrentScheme => SchemeForPackage(Package.Current.Id.Name);
+
+    public static NotepadsOperationProtocol GetOperationProtocol(Uri uri) => GetOperationProtocol(uri, CurrentScheme);
+
+    internal static NotepadsOperationProtocol GetOperationProtocol(Uri uri, string scheme)
     {
         try
         {
             var uriStr = uri.ToString().Trim();
 
-            if (string.IsNullOrEmpty(uriStr) || !uriStr.StartsWith("notepads://", StringComparison.OrdinalIgnoreCase))
+            var prefix = scheme + "://";
+            if (!uriStr.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
                 return NotepadsOperationProtocol.Unrecognized;
             }
 
-            var operation = uriStr.AsSpan("notepads://".Length);
+            var operation = uriStr.AsSpan(prefix.Length);
 
             if (operation.EndsWith("/", StringComparison.Ordinal))
             {
@@ -63,9 +71,9 @@ public static class NotepadsProtocolService
             }
             else if (operation == NotepadsOperationProtocol.OpenNewInstance)
             {
-                var uriToLaunch = $"notepads://{NewInstanceProtocolStr}";
+                var uriToLaunch = new Uri($"{CurrentScheme}://{NewInstanceProtocolStr}");
                 var launchOptions = new LauncherOptions { TargetApplicationPackageFamilyName = Package.Current.Id.FamilyName };
-                return await Launcher.LaunchUriAsync(new Uri(uriToLaunch.ToLower()), launchOptions);
+                return await Launcher.LaunchUriAsync(uriToLaunch, launchOptions);
             }
             else
             {
