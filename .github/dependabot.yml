@@ -2,7 +2,7 @@ version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
-    target-branch: "v2"
+    target-branch: "master"
     schedule:
       interval: "weekly"
     commit-message:
@@ -21,7 +21,7 @@ updates:
       - "/tests/UnitTests"
       - "/tests/IntegrationTests"
       - "/tests/IntegrationTests/Support/DragDrop.Peer"
-    target-branch: "v2"
+    target-branch: "master"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5

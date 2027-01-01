@@ -1,18 +1,14 @@
 name: Verify Microsoft Store access
 
-# Dispatch becomes available when this workflow is on the default branch.
 on:
   workflow_dispatch:
-  push:
-    branches: [v2]
-    paths: ['.github/workflows/store-verify.yml']
 
 permissions: {}
 
 jobs:
   verify:
     name: Check OIDC and Store reads
-    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/v2'
+    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/master'
     environment: store-production
     permissions:
       id-token: write

@@ -14,7 +14,7 @@ jobs:
     name: Read-only checks for draft 60 and published 59
     if: >-
       github.repository == '0x7c13/Notepads' &&
-      github.ref == 'refs/heads/v2' &&
+      github.ref == 'refs/heads/master' &&
       github.actor == '0x7c13' &&
       github.event_name == 'workflow_dispatch' &&
       github.run_attempt == '1'

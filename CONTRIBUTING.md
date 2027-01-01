@@ -28,10 +28,10 @@ must also support its persisted formats and settings. Intermediate V2 builds
 do not define the release format. See [upgrade compatibility and fixture retention](docs/v2-upgrade-compatibility.md).
 
 On Windows x64 or ARM64, install Git and rustup. For a fresh checkout, open
-Windows PowerShell and clone the `v2` branch to get the build scripts.
+Windows PowerShell and clone the `master` branch to get the build scripts.
 
 ```powershell
-git clone --branch v2 https://github.com/0x7c13/Notepads.git
+git clone --branch master https://github.com/0x7c13/Notepads.git
 Set-Location Notepads
 ```
 
@@ -107,7 +107,7 @@ then reopen the solution. No global NuGet-cache deletion or runtime version pin 
 needed. `_buildUwp` contains native C++ outputs, not the managed NuGet restore graph.
 
 For [offline installation and upgrades](docs/offline-updates.md), use
-`notepads-offline-<architecture>` from a successful `v2` push in the official
+`notepads-offline-<architecture>` from a successful `master` push in the official
 `0x7c13/Notepads` repository. Never run installers from PR artifacts.
 
 To build locally, run `.\scripts\New-OfflinePackage.ps1` in Windows PowerShell.

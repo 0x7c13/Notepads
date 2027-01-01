@@ -25,7 +25,7 @@ jobs:
   desktop:
     if: >-
       github.repository == '0x7c13/Notepads' &&
-      (github.ref == 'refs/heads/v2' || github.ref == 'refs/heads/master')
+      github.ref == 'refs/heads/master'
     environment: desktop-tests
     runs-on: [self-hosted, Windows, "${{ inputs.platform }}", notepads-desktop]
     timeout-minutes: 120

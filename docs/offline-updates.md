@@ -10,7 +10,7 @@ The ZIP installer refuses to replace a Store installation.
 
 ## CI test ZIP
 
-1. **Get the ZIP.** Use a successful `v2` push in the official
+1. **Get the ZIP.** Use a successful `master` push in the official
    `0x7c13/Notepads` repository. Choose `notepads-offline-<architecture>`
    for your Windows 11 PC. For an upgrade, keep the same architecture and check that
    the four-part version in `README.txt` is higher. A newer run can have the same version.
@@ -90,7 +90,7 @@ This tooling runs manually on Windows with Python 3.11+, the GitHub CLI, Windows
 SDK 10.0.26100.0 and the repository's VS 2026 C++ build tools. It does not alter
 the Store submission or deploy to a website.
 
-1. Use the run ID and full commit SHA of a successful first-attempt `v2` push
+1. Use the run ID and full commit SHA of a successful first-attempt `master` push
    CI. Choose new output directories. For the native installer build, avoid
    percent escapes such as `%20` anywhere in the output path. The linker can
    decode them again, so the build script rejects these paths before writing.

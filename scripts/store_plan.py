@@ -23,7 +23,7 @@ PLAN_FILES = {
     ".github/tests/test_store_upload.py", "scripts/store_manual.py", ".github/tests/test_store_manual.py",
     ".github/store-plan.json", ".github/workflows/store-release.yml", "scripts/store_plan.py",
     ".github/tests/test_store_plan.py", ".github/tests/test_store_packages.py",
-    ".github/workflows/store-screenshots.yml", ".github/workflows/store-draft-check.yml",
+    ".github/workflows/store-screenshots.yml",
     ".github/workflows/store-verify.yml", "scripts/store_packages.py",
 }
 
@@ -65,9 +65,9 @@ def api(path, output=None):
 def verify_run(info, run, commit):
     require(str(info["id"]) == run and info["run_attempt"] == 1 and info["path"] == ".github/workflows/ci.yml"
             and info["repository"]["full_name"] == info["head_repository"]["full_name"] == REPO
-            and info["event"] == "push" and info["head_branch"] == "v2" and info["head_sha"] == commit
+            and info["event"] == "push" and info["head_branch"] == "master" and info["head_sha"] == commit
             and info["status"] == "completed" and info["conclusion"] == "success",
-            "Expected a successful, first-attempt v2 push CI on the specified source")
+            "Expected a successful, first-attempt master push CI on the specified source")
 
 
 def verify_source(commit):
@@ -324,10 +324,11 @@ def main():
             "", "| Architecture | Source .msixupload SHA-256 | Preserved MSIX SHA-256 |", "| --- | --- | --- |",
             *[f"| {a} | {records[a]['Sha256']} | {msix_hashes[a]} |" for a in ARCHES],
         ]
-        if os.environ.get("PLAN_MODE") == "upload-draft-60":
+        if os.environ.get("PLAN_MODE") in ("upload-draft-60", "replace-draft-60"):
             require(candidate.name == "Notepads.App_2.0.0.0_x86_x64_arm64_Production.msixupload",
                     "Draft 60 only accepts 2.0.0.0")
-            summary += ["", "**Approval requested for draft 60 only.** Add V2, keep 1.5.6.0 and four screenshots.",
+            action = "Replace pending" if os.environ["PLAN_MODE"] == "replace-draft-60" else "Add"
+            summary += ["", f"**Approval requested for draft 60 only.** {action} V2, keep 1.5.6.0 and four screenshots.",
                         "The upload job verifies these inputs again. No submission or publication."]
         if os.environ.get("PLAN_MODE") == "manual-draft-60":
             summary += ["", "**Approval requested for draft 60 publication mode only.** Immediate to Manual.",

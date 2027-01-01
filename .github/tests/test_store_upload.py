@@ -27,7 +27,7 @@ class DraftUpload(unittest.TestCase):
         self.package = folder / store.candidate_name
         self.package.write_bytes(b"candidate")
         self.draft = {
-            "status": "PendingCommit", "id": "60", "targetPublishMode": "Immediate",
+            "status": "PendingCommit", "id": "60", "targetPublishMode": "Manual",
             "listings": {"en-us": {"baseListing": {"title": "Notepads", "images": [
                 {"fileName": name, "fileStatus": "PendingUpload"} for name in store.images]}}},
             "fileUploadUrl": "https://test.blob.core.windows.net/example/staging?sig=mock",
@@ -47,8 +47,8 @@ class DraftUpload(unittest.TestCase):
         upload.stage("test-access", self.before, self.package, "sha")
 
     def test_manual_gate(self):
-        env = dict(GITHUB_REPOSITORY=upload.plan.REPO, GITHUB_REF="refs/heads/v2",
-                   GITHUB_WORKFLOW_REF=upload.plan.REPO + "/.github/workflows/store-release.yml@refs/heads/v2",
+        env = dict(GITHUB_REPOSITORY=upload.plan.REPO, GITHUB_REF="refs/heads/master",
+                   GITHUB_WORKFLOW_REF=upload.plan.REPO + "/.github/workflows/store-release.yml@refs/heads/master",
                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="0x7c13",
                    STORE_MODE="upload-draft-60", STORE_CONFIRM="UPLOAD-60-2.0.0.0")
         with patch.dict(os.environ, env):
@@ -56,6 +56,56 @@ class DraftUpload(unittest.TestCase):
             for key in env:
                 with self.subTest(key=key), patch.dict(os.environ, {key: "other"}), self.assertRaises(SystemExit):
                     upload.authorize()
+
+        with patch.dict(os.environ, env, STORE_MODE="replace-draft-60"):
+            with self.assertRaises(SystemExit):
+                upload.authorize()
+            with patch.dict(os.environ, STORE_CONFIRM="REPLACE-60-2.0.0.0"):
+                self.assertTrue(upload.authorize())
+
+    def replacement(self):
+        original, archive = upload.prepare(self.before, self.package)
+        self.before = store.Audit(original, archive, '"pending"', True, 116)
+        self.get.return_value = original
+        self.enterContext(patch.object(upload, "ORIGINAL_ZIP", store.digest(archive)))
+        self.package.write_bytes(b"master-build")
+
+    def replace(self):
+        upload.stage("test-access", self.before, self.package, "sha", replace=True)
+
+    def test_replacement_writes_only_conditional_zip_and_checks_metadata(self):
+        self.replacement()
+        def replace_blob(req, label, status):
+            self.assertEqual((req.method, req.full_url, status), ("PUT", self.draft["fileUploadUrl"], 201))
+            self.assertIsNone(req.get_header("Authorization"))
+            self.assertEqual(req.get_header("If-match"), '"pending"')
+            with ZipFile(io.BytesIO(req.data)) as z:
+                self.assertEqual(z.read(store.candidate_name), b"master-build")
+                for name in store.images:
+                    self.assertEqual(z.read(name), name.encode())
+            self.readback.return_value = store.Audit(copy.deepcopy(self.before.draft), req.data, "new", True, 116)
+        self.put.side_effect = replace_blob
+        self.replace()
+        self.put.assert_called_once()
+        self.readback.assert_called_once()
+
+    def test_replacement_rejects_drift(self):
+        with self.assertRaises(SystemExit):
+            self.replace()
+        self.replacement()
+        for item, key, value in ((self.before.draft, "targetPublishMode", "Immediate"),
+                                 (self.before.draft["applicationPackages"][1], "fileStatus", "Uploaded"),
+                                 (self.before.draft["applicationPackages"][1], "fileName", "other")):
+            with patch.dict(item, {key: value}), self.assertRaises(SystemExit):
+                self.replace()
+        with patch.object(self.before, "archive", b"unreviewed"), self.assertRaises(SystemExit):
+            self.replace()
+        self.put.assert_not_called()
+        self.readback.return_value = store.Audit(dict(self.before.draft, notesForCertification="drift"),
+                                                 b"", "new", True, 116)
+        with self.assertRaisesRegex(SystemExit, "metadata change"):
+            self.replace()
+        self.put.assert_called_once()
 
     def test_only_pinned_draft_and_conditional_blob_writes(self):
         original = copy.deepcopy(self.draft)
@@ -93,7 +143,7 @@ class DraftUpload(unittest.TestCase):
         for key, value in (("etag", None), ("pending_images", 115), ("has_v2", True), ("archive", b"bad")):
             with self.subTest(key=key), patch.object(self.before, key, value), self.assertRaises(BadZipFile if key == "archive" else SystemExit):
                 self.run_stage()
-        self.get.return_value = dict(self.draft, targetPublishMode="Manual")
+        self.get.return_value = dict(self.draft, targetPublishMode="Immediate")
         with self.assertRaises(SystemExit):
             self.run_stage()
         self.put.assert_not_called()

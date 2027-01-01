@@ -69,7 +69,7 @@ class OfflinePlan(unittest.TestCase):
         repo = {"full_name": "0x7c13/Notepads"}
         run = {"id": 12, "run_attempt": 1, "path": ".github/workflows/ci.yml",
                "repository": repo, "head_repository": repo, "event": "push",
-               "head_branch": "v2", "head_sha": commit, "status": "completed", "conclusion": "success"}
+               "head_branch": "master", "head_sha": commit, "status": "completed", "conclusion": "success"}
         artifacts = [{"name": "notepads-offline-" + arch, "expired": False, "workflow_run": run}
                      for arch in plan.ARCHES]
         with tempfile.TemporaryDirectory() as td:

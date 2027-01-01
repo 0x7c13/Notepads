@@ -1,25 +1,20 @@
 name: Store release
 run-name: Store ${{ inputs.mode || 'plan' }} · ${{ inputs.ci_run_id || 'reviewed request' }}
 
-# v2 is not the default branch. A reviewed request file can launch the plan
-# without changing master, granting deployment rights or creating a release.
 on:
-  push:
-    branches: [v2]
-    paths: ['.github/store-plan.json']
   workflow_dispatch:
     inputs:
       mode:
         description: Action to run
         type: choice
         default: plan
-        options: [plan, wack, manual-draft-60, upload-draft-60]
+        options: [plan, wack, manual-draft-60, upload-draft-60, replace-draft-60]
       confirmation:
-        description: Type MANUAL-60 for publication mode only or UPLOAD-60-2.0.0.0 for package upload.
+        description: Type MANUAL-60, UPLOAD-60-2.0.0.0 or REPLACE-60-2.0.0.0 for the selected draft operation.
         type: string
         required: false
       ci_run_id:
-        description: Successful v2 push CI run ID (first attempt)
+        description: Successful master push CI run ID (first attempt)
         type: string
         required: true
       ci_sha:
@@ -33,7 +28,7 @@ permissions:
 
 jobs:
   plan:
-    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/v2'
+    if: github.repository == '0x7c13/Notepads' && github.ref == 'refs/heads/master'
     name: Plan and verify x86, x64 and ARM64
     runs-on: windows-2025-vs2026
     timeout-minutes: 45
@@ -41,7 +36,11 @@ jobs:
       inputs_sha256: ${{ steps.bundle.outputs.inputs_sha256 }}
     steps:
       - name: Validate upload intent
-        if: inputs.mode == 'upload-draft-60' && (inputs.confirmation != 'UPLOAD-60-2.0.0.0' || github.actor != '0x7c13' || github.run_attempt != 1)
+        if: >-
+          (inputs.mode == 'upload-draft-60' || inputs.mode == 'replace-draft-60') &&
+          (github.actor != '0x7c13' || github.run_attempt != 1 ||
+          (inputs.mode == 'upload-draft-60' && inputs.confirmation != 'UPLOAD-60-2.0.0.0') ||
+          (inputs.mode == 'replace-draft-60' && inputs.confirmation != 'REPLACE-60-2.0.0.0'))
         shell: pwsh
         run: throw 'Start a new, explicitly confirmed owner dispatch for draft 60.'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,8 +53,6 @@ jobs:
           python -B -m unittest discover -s .github/tests -p "test_store_*.py" -v
       - name: Verify CI evidence and build a temporary Store bundle
         id: bundle
-        # Removing the request file retires this plan. Manual runs use explicit inputs.
-        if: github.event_name == 'workflow_dispatch' || hashFiles('.github/store-plan.json') != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,7 +78,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && inputs.mode == 'manual-draft-60' &&
       inputs.confirmation == 'MANUAL-60' && github.run_attempt == 1 &&
       github.actor == '0x7c13' && github.repository == '0x7c13/Notepads' &&
-      github.ref == 'refs/heads/v2' && needs.plan.outputs.inputs_sha256 != ''
+      github.ref == 'refs/heads/master' && needs.plan.outputs.inputs_sha256 != ''
     environment: store-production
     concurrency:
       group: store-9NHL4NSC67WM
@@ -106,13 +103,14 @@ jobs:
         run: python3 -B scripts/store_manual.py
 
   upload:
-    name: Approve upload to draft 60 only (2.0.0.0)
+    name: Approve ${{ inputs.mode }} only (2.0.0.0)
     needs: plan
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.mode == 'upload-draft-60' &&
-      inputs.confirmation == 'UPLOAD-60-2.0.0.0' && github.run_attempt == 1 &&
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+      ((inputs.mode == 'upload-draft-60' && inputs.confirmation == 'UPLOAD-60-2.0.0.0') ||
+       (inputs.mode == 'replace-draft-60' && inputs.confirmation == 'REPLACE-60-2.0.0.0')) &&
       github.actor == '0x7c13' && github.repository == '0x7c13/Notepads' &&
-      github.ref == 'refs/heads/v2' && needs.plan.outputs.inputs_sha256 != ''
+      github.ref == 'refs/heads/master' && needs.plan.outputs.inputs_sha256 != ''
     environment: store-production
     concurrency:
       group: store-9NHL4NSC67WM
@@ -128,7 +126,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Rebuild verified candidate, append V2, verify draft and stop
+      - name: Rebuild verified candidate, stage V2, verify draft and stop
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

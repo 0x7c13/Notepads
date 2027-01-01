@@ -7,8 +7,7 @@ a temporary certificate on a disposable VM. CI uses no publishing credentials.
 
 ## Automatic checks
 
-[ci.yml](.github/workflows/ci.yml) runs on pull request updates, pushes to `master`
-and `v2`, merge queues and manual dispatch. Other feature branch pushes are checked through their
+[ci.yml](.github/workflows/ci.yml) runs on pull request updates, pushes to `master`, merge queues and manual dispatch. Other feature branch pushes are checked through their
 PR instead of starting a duplicate run. New runs cancel superseded runs on the same
 PR/ref. There are no path filters that could leave a required check pending.
 
@@ -90,7 +89,7 @@ Artifacts are retained for 14 days, including available diagnostics after failur
 - `notepads-offline-<architecture>` contains the same Production Native AOT build
   and its framework dependencies. Each package job runs `Install.ps1 -CheckOnly`
   without deployment. Failure blocks CI Gate. Only run installers from a
-  successful, trusted `v2` push in `0x7c13/Notepads`. PR artifacts can have the
+  successful, trusted `master` push in `0x7c13/Notepads`. PR artifacts can have the
   same filenames. See [offline installation and upgrades](docs/offline-updates.md).
 - `desktop-<architecture>-<attempt>`: desktop group reports, phase results,
   input-driver evidence, lease/peer protocol diagnostics (including crash reports),
@@ -210,7 +209,7 @@ Store activation and other OS boundaries still need targeted release QA; see the
 [desktop.yml](.github/workflows/desktop.yml) additionally provides a **manual**
 workflow for a dedicated Windows desktop, including native ARM64 runtime testing.
 It is restricted to this repository's
-`v2` and `master` refs and uses the `desktop-tests` environment. It is intentionally
+`master` branch and uses the `desktop-tests` environment. It is intentionally
 not triggered by pull requests. Only dispatch reviewed commits; do not give this
 runner access to personal files, production credentials or other repositories.
 
@@ -229,7 +228,7 @@ Runner setup:
    `x64`) and `notepads-desktop`. Run the current Actions runner interactively in
    the logged-in user session, not as a Windows service. Keep that desktop
    unlocked and exclusive while tests run.
-4. Create the `desktop-tests` environment with allowed branches `v2`/`master` and
+4. Create the `desktop-tests` environment with allowed branch `master` and
    required reviewer protection. Restrict the runner to trusted workflows where
    runner-group controls are available. Environment rules and branch protections
    are repository settings, not created automatically by this change.
@@ -277,7 +276,7 @@ from checks that never ran.
 
 ## Maintenance and rollout
 
-Dependabot proposes weekly GitHub Actions and NuGet updates targeting `v2`.
+Dependabot proposes weekly GitHub Actions and NuGet updates targeting `master`.
 The NuGet scan explicitly includes the root, product solution and standalone
 test/tool project directories. The solution includes native `packages.config`,
 and project imports include central versions. Action updates are grouped;
@@ -285,11 +284,10 @@ NuGet updates remain separate for focused AOT compatibility review. There is
 no automatic merge. Update actionlint's version and both checksum constants
 together after verifying the upstream release.
 
-The repository's default branch is currently `master`. GitHub requires the
-manual workflow and Dependabot configuration on the default branch before those
-features are enabled. Shipping these files only to `v2` enables CI for its PR,
-but does not complete that repository setup. When V2 becomes the default branch,
-revisit Dependabot's explicit target and the allowed branch lists.
+Run Store plans manually on `master` with the run ID and full SHA of a
+successful first-attempt push CI. Keep the `store-production` environment
+restricted to `master` with required reviewers. Replacing the pending V2
+package in draft 60 requires separate approval and does not submit for review.
 
 After changes to runner images or dependencies, verify all three package jobs and
 the UI job's actual test reports. Set the required check after it appears.

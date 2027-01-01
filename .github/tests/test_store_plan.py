@@ -149,13 +149,13 @@ class StorePlan(unittest.TestCase):
                     self.assertEqual(plan.unpack(*args), (app, plan.sha(payload), sym["Name"], symbols))
                     self.assertEqual((Path(root) / app).read_bytes(), payload)
 
-    def test_only_first_successful_v2_push(self):
+    def test_only_first_successful_master_push(self):
         repo = {"full_name": plan.REPO}
         run = dict(id=42, run_attempt=1, path=".github/workflows/ci.yml", repository=repo,
-                   head_repository=repo, head_sha="a" * 40, head_branch="v2", event="push",
+                   head_repository=repo, head_sha="a" * 40, head_branch="master", event="push",
                    status="completed", conclusion="success")
         plan.verify_run(run, "42", "a" * 40)
-        for key, value in dict(id=41, run_attempt=2, head_branch="master", event="pull_request",
+        for key, value in dict(id=41, run_attempt=2, head_branch="feature", event="pull_request",
                                path="another.yml", head_sha="b" * 40, conclusion="failure",
                                head_repository={"full_name": "fork/Notepads"}).items():
             with self.subTest(key=key), self.assertRaises(ValueError):
