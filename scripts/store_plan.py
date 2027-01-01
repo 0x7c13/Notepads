@@ -1,4 +1,4 @@
-"""Read-only Store plan. Nothing from the CI artifacts is installed or executed."""
+"""Read-only Store plan. Optional WACK installs a test copy only on a disposable runner."""
 import argparse
 import hashlib
 import io
@@ -19,6 +19,7 @@ PDBS = {"Notepads.pdb", "WinUIEditor.pdb", "Notepads.Markdown.pdb"}
 IDENTITY = {"Name": "19282JackieLiu.Notepads-Beta", "Publisher": "CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804"}
 # Only plan plumbing can differ from the successful CI source for this rehearsal.
 PLAN_FILES = {
+    "scripts/Test-StoreWack.ps1",
     ".github/store-plan.json", ".github/workflows/store-release.yml", "scripts/store_plan.py",
     ".github/tests/test_store_plan.py", ".github/tests/test_store_packages.py",
     ".github/workflows/store-screenshots.yml", ".github/workflows/store-draft-check.yml",
@@ -277,9 +278,25 @@ def source_version(source):
     return version
 
 
+def wack(candidate, artifact):
+    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
+            os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "WACK needs a disposable runner")
+    frameworks = candidate.parent / "frameworks"
+    frameworks.mkdir()
+    with ZipFile(artifact) as z:
+        for name in ("Microsoft.Services.Store.Engagement.x64.10.0.appx", "Microsoft.UI.Xaml.2.8.appx",
+                     "Microsoft.VCLibs.x64.14.00.appx"):
+            entry, = [n for n in z.namelist() if n.endswith("/packages/Dependencies/x64/" + name)]
+            (frameworks / name).write_bytes(z.read(entry))
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", "scripts/Test-StoreWack.ps1",
+                    "-Bundle", candidate.with_suffix(".msixbundle"), "-Frameworks", frameworks],
+                   cwd=ROOT, check=True, env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, help="CI ZIP cache outside the source tree. Digests are always verified.")
+    parser.add_argument("--wack", action="store_true", help="Test a signed copy on a hosted Windows runner")
     args = parser.parse_args()
     run, commit = request()
     head, dirty = verify_source(commit)
@@ -301,6 +318,8 @@ def main():
             "", "| Architecture | Source .msixupload SHA-256 | Preserved MSIX SHA-256 |", "| --- | --- | --- |",
             *[f"| {a} | {records[a]['Sha256']} | {msix_hashes[a]} |" for a in ARCHES],
         ]
+        if args.wack:
+            wack(candidate, paths["native-aot-x64"])
     report = "\n".join(summary) + "\n"
     print(report)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
