@@ -1,4 +1,5 @@
-name: Store release plan
+name: Store release
+run-name: Store ${{ inputs.mode || 'plan' }} · ${{ inputs.ci_run_id || 'reviewed request' }}
 
 # v2 is not the default branch. A reviewed request file can launch the plan
 # without changing master, granting deployment rights or creating a release.
@@ -12,7 +13,11 @@ on:
         description: Action to run
         type: choice
         default: plan
-        options: [plan, wack]
+        options: [plan, wack, upload-draft-60]
+      confirmation:
+        description: Only for upload-draft-60. Type UPLOAD-60-2.0.0.0 to request approval.
+        type: string
+        required: false
       ci_run_id:
         description: Successful v2 push CI run ID (first attempt)
         type: string
@@ -32,7 +37,13 @@ jobs:
     name: Plan and verify x86, x64 and ARM64
     runs-on: windows-2025-vs2026
     timeout-minutes: 45
+    outputs:
+      inputs_sha256: ${{ steps.bundle.outputs.inputs_sha256 }}
     steps:
+      - name: Validate upload intent
+        if: inputs.mode == 'upload-draft-60' && (inputs.confirmation != 'UPLOAD-60-2.0.0.0' || github.actor != '0x7c13' || github.run_attempt != 1)
+        shell: pwsh
+        run: throw 'Start a new, explicitly confirmed owner dispatch for draft 60.'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -42,6 +53,7 @@ jobs:
         run: |
           python -B -m unittest discover -s .github/tests -p "test_store_*.py" -v
       - name: Verify CI evidence and build a temporary Store bundle
+        id: bundle
         # Removing the request file retires this plan. Manual runs use explicit inputs.
         if: github.event_name == 'workflow_dispatch' || hashFiles('.github/store-plan.json') != ''
         shell: pwsh
@@ -61,3 +73,38 @@ jobs:
           path: wack-report.xml
           retention-days: 14
           if-no-files-found: error
+
+  upload:
+    name: Approve upload to draft 60 only (2.0.0.0)
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'upload-draft-60' &&
+      inputs.confirmation == 'UPLOAD-60-2.0.0.0' && github.run_attempt == 1 &&
+      github.actor == '0x7c13' && github.repository == '0x7c13/Notepads' &&
+      github.ref == 'refs/heads/v2' && needs.plan.outputs.inputs_sha256 != ''
+    environment: store-production
+    concurrency:
+      group: store-9NHL4NSC67WM
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rebuild verified candidate, append V2, verify draft and stop
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RUN: ${{ inputs.ci_run_id }}
+          PLAN_SHA: ${{ inputs.ci_sha }}
+          STORE_MODE: ${{ inputs.mode }}
+          STORE_CONFIRM: ${{ inputs.confirmation }}
+          APPROVED_INPUTS: ${{ needs.plan.outputs.inputs_sha256 }}
+          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
+        run: python -B scripts/store_upload.py

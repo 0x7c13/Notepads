@@ -19,7 +19,8 @@ PDBS = {"Notepads.pdb", "WinUIEditor.pdb", "Notepads.Markdown.pdb"}
 IDENTITY = {"Name": "19282JackieLiu.Notepads-Beta", "Publisher": "CN=40E66D07-5A3A-4954-9CA3-A1EB15ED0804"}
 # Only plan plumbing can differ from the successful CI source for this rehearsal.
 PLAN_FILES = {
-    "scripts/Test-StoreWack.ps1",
+    "scripts/Test-StoreWack.ps1", "scripts/store_audit.py", "scripts/store_upload.py",
+    ".github/tests/test_store_upload.py",
     ".github/store-plan.json", ".github/workflows/store-release.yml", "scripts/store_plan.py",
     ".github/tests/test_store_plan.py", ".github/tests/test_store_packages.py",
     ".github/workflows/store-screenshots.yml", ".github/workflows/store-draft-check.yml",
@@ -293,6 +294,11 @@ def wack(candidate, artifact):
                    cwd=ROOT, check=True, env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"})
 
 
+def input_digest(records):
+    # Bind the approved plan to all three uploads (including their symbol archives).
+    return sha("".join(records[a]["Sha256"].lower() for a in ARCHES).encode())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, help="CI ZIP cache outside the source tree. Digests are always verified.")
@@ -318,8 +324,16 @@ def main():
             "", "| Architecture | Source .msixupload SHA-256 | Preserved MSIX SHA-256 |", "| --- | --- | --- |",
             *[f"| {a} | {records[a]['Sha256']} | {msix_hashes[a]} |" for a in ARCHES],
         ]
+        if os.environ.get("PLAN_MODE") == "upload-draft-60":
+            require(candidate.name == "Notepads.App_2.0.0.0_x86_x64_arm64_Production.msixupload",
+                    "Draft 60 only accepts 2.0.0.0")
+            summary += ["", "**Approval requested for draft 60 only.** Add V2, keep 1.5.6.0 and four screenshots.",
+                        "The upload job verifies these inputs again. No submission or publication."]
         if args.wack:
             wack(candidate, paths["native-aot-x64"])
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("inputs_sha256=" + input_digest(records), file=output)
     report = "\n".join(summary) + "\n"
     print(report)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
