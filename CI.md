@@ -274,6 +274,34 @@ checkouts. Do not substitute an earlier package or `-NoBuild` output for a faile
 build. Use the workflow logs and structured reports to distinguish failed checks
 from checks that never ran.
 
+## Store certification
+
+[Store certification](.github/workflows/store-submit.yml) is a manual workflow.
+It never runs on a push, PR, tag or successful build. The repository owner
+dispatches it on the current `master` and reviews the summary before approving
+the `store-production` environment. Each run checks its own approval history.
+
+- `status` is the default. Leave confirmation empty to read the submission state.
+- `submit` sends a real certification request. Only after deciding to submit,
+  enter `SUBMIT-<submission>-<version>` using the reviewed values in
+  [store-candidate.json](.github/store-candidate.json). Review the linked upload
+  and hashes before approval. Leave Partner Center unchanged during the run.
+
+The candidate records the Store readback after upload. Use the exact staging
+ZIP and package digests from that run, as a rebuilt bundle can differ. The
+display number is for human confirmation. The existing Store audit separately
+pins the product and actual pending and published submission IDs, the reviewed
+listing export, screenshot hashes and package requirements. Review those pins
+as well as the candidate record before selecting a different release.
+
+The job only accepts a pending submission with manual publication, no mandatory
+update and no staged rollout. It rechecks the candidate and sends one commit
+request. It cannot upload, change metadata or publish. A successful commit
+means ingestion started. It does not mean certification passed. If the request
+times out, is interrupted or returns an error, use `status` and inspect Partner
+Center before taking further action. Do not rerun the submission to check it.
+Publication requires a separate decision in Partner Center.
+
 ## Maintenance and rollout
 
 Dependabot proposes weekly GitHub Actions and NuGet updates targeting `master`.

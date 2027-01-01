@@ -1,0 +1,73 @@
+name: Store certification
+run-name: Store certification / ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Read status or submit the verified submission for certification
+        type: choice
+        options: [status, submit]
+        default: status
+        required: true
+      confirmation:
+        description: Leave empty for status. For submit use SUBMIT-<submission>-<version> from .github/store-candidate.json
+        type: string
+        required: false
+
+permissions: {}
+
+jobs:
+  review:
+    name: Validate request without Store access
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require a fresh owner dispatch from master
+        if: >-
+          github.repository != '0x7c13/Notepads' || github.ref != 'refs/heads/master' ||
+          github.actor != '0x7c13' || github.run_attempt != 1
+        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline submission tests and describe approval scope
+        env:
+          STORE_MODE: ${{ inputs.mode }}
+          STORE_CONFIRM: ${{ inputs.confirmation }}
+        run: |
+          python3 -B -m unittest discover -s .github/tests -p 'test_store_submit.py' -v
+          python3 -B scripts/store_submit.py --summary
+
+  certification:
+    name: ${{ inputs.mode == 'submit' && 'Submit for certification only' || 'Read submission status only' }}
+    needs: review
+    environment: store-production
+    concurrency:
+      group: store-9NHL4NSC67WM
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/store-candidate.json
+            /scripts/store_audit.py
+            /scripts/store_packages.py
+            /scripts/store_submit.py
+      - name: Verify environment approval and execute the selected operation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STORE_MODE: ${{ inputs.mode }}
+          STORE_CONFIRM: ${{ inputs.confirmation }}
+          LISTING_DELTA: ${{ secrets.NOTEPADS_LISTINGS_60_0DECC3E0 }}
+        run: python3 -B scripts/store_submit.py
