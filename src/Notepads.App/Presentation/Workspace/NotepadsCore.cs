@@ -814,10 +814,16 @@ public sealed partial class NotepadsCore : INotepadsCore
         var deferral = args.GetDeferral();
         try
         {
-            bool transfer = args.DataView.Contains(TextEditorTransfer.DataFormat);
-            bool files = !transfer && args.DataView.Contains(StandardDataFormats.StorageItems) &&
-                (await args.DataView.GetStorageItemsAsync()).Any(item => item is StorageFile);
-            if (!transfer && !files) return;
+            var kind = TextEditorTransfer.ClassifyDrop(args.DataView);
+            if (kind == WorkspaceDropKind.Ignore) return;
+            if (kind == WorkspaceDropKind.Reject)
+            {
+                args.Handled = true;
+                args.AcceptedOperation = DataPackageOperation.None;
+                return;
+            }
+            bool transfer = kind == WorkspaceDropKind.Tab;
+            if (!transfer && !(await args.DataView.GetStorageItemsAsync()).Any(item => item is StorageFile)) return;
             args.Handled = true;
             args.AcceptedOperation = transfer ? DataPackageOperation.Move : DataPackageOperation.Link;
             if (args.DragUIOverride != null)
@@ -910,20 +916,22 @@ public sealed partial class NotepadsCore : INotepadsCore
     private async Task DropAsync(SetsView sets, DragEventArgs args)
     {
         var deferral = args.GetDeferral();
+        var receivingTab = false;
         IDisposable sourcePin = null;
         try
         {
-            if (!args.DataView.Contains(TextEditorTransfer.DataFormat))
+            var kind = TextEditorTransfer.ClassifyDrop(args.DataView);
+            if (kind == WorkspaceDropKind.Ignore) return;
+            if (kind == WorkspaceDropKind.StorageItems)
             {
-                if (args.DataView.Contains(StandardDataFormats.StorageItems))
-                {
-                    var items = await args.DataView.GetStorageItemsAsync();
-                    if (!_disposed && !IsClosing) StorageItemsDropped?.Invoke(this, items);
-                }
+                var items = await args.DataView.GetStorageItemsAsync();
+                if (!_disposed && !IsClosing) StorageItemsDropped?.Invoke(this, items);
                 return;
             }
             args.Handled = true;
             args.AcceptedOperation = DataPackageOperation.None;
+            if (kind != WorkspaceDropKind.Tab) return;
+            receivingTab = true;
             using var lifetime = CaptureFileOperation();
             var expectedTarget = _context.Sessions.CurrentStamp;
             var serialized = await args.DataView.GetDataAsync(TextEditorTransfer.DataFormat) as string;
@@ -944,19 +952,7 @@ public sealed partial class NotepadsCore : INotepadsCore
                 sourcePin = SessionScopeLease.AcquireReader(token.SourceOwnerId);
                 data = await TransferRootReader.ReadSourceTransferAsync(token);
             }
-            StorageFile editingFile = null;
-            if (data.StateMetaData.HasEditingFile)
-            {
-                var items = await args.DataView.GetStorageItemsAsync();
-                if (items.Count != 1 || items[0] is not StorageFile file) throw new InvalidOperationException("Missing transferred file permission.");
-                if (!string.Equals(file.Path, data.EditingFilePath, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(file.Name, data.EditingFileName, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException("The transferred file permission does not match its source descriptor.");
-                }
-
-                editingFile = file;
-            }
+            var editingFile = await ResolveTransferFileAsync(data);
             var result = await OpenTransferredFileAsync(editingFile,
                 () => PrepareTransferredEditorAsync(data, editingFile),
                 editor => ProtectTransferredEditorAsync(editor, token, expectedTarget, data),
@@ -975,7 +971,12 @@ public sealed partial class NotepadsCore : INotepadsCore
             }
             AnalyticsService.TrackEvent("OnSetDropped");
         }
-        catch (Exception ex) { LoggingService.LogException(ex); }
+        catch (Exception ex)
+        {
+            LoggingService.LogException(ex);
+            if (receivingTab && args.AcceptedOperation == DataPackageOperation.None && !_disposed && !IsClosing)
+                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("WorkspaceTab_LoadFailed"), 5000);
+        }
         finally
         {
             try { sourcePin?.Dispose(); }

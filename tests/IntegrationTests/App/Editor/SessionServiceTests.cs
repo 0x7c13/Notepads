@@ -38,6 +38,7 @@ internal static class SessionServiceTests
         await CheckCheckpointOnlyCloseAsync();
         await CheckArchiveUnclaimedAsync();
         await CheckResetFileBindingAsync();
+        await CheckFileGrantRetryAsync();
         await CheckRenamedFileBindingAsync();
         await CheckBoundedHistoryAndFallbackAsync();
         await CheckLegacyConsumptionAsync();
@@ -218,6 +219,54 @@ internal static class SessionServiceTests
         }
         finally
         {
+            await service.DisposeAsync(); await SessionTestProtocol.CleanupAsync(owner);
+            await file.DeleteAsync(StorageDeleteOption.PermanentDelete);
+        }
+    }
+
+    private static async Task CheckFileGrantRetryAsync()
+    {
+        var owner = Guid.NewGuid();
+        var id = Guid.NewGuid();
+        var faults = new CheckpointFailure();
+        var service = SessionTestProtocol.CreateService(owner, new RecoveryRecordStore(RecoveryRootStore.CreateStore().Paths.RootPath, faults));
+        var file = await ApplicationData.Current.TemporaryFolder.CreateFileAsync($"{id:N}.txt");
+        try
+        {
+            await service.InitializeAuthorityAsync();
+            await using var document = await SessionTestDocument.CreateAsync(owner, "before renewal");
+            document.Metadata.HasEditingFile = true;
+            document.Metadata.RequiresSaveAs = false;
+            async Task<SessionSaveResult> SaveAsync()
+            {
+                using var capture = document.Capture(id, service.CurrentStamp);
+                var row = capture.Documents.Single();
+                row.EditingFile = file;
+                row.EditingFileName = file.Name;
+                row.EditingFilePath = file.Path;
+                return await service.SaveAsync(capture, CancellationToken.None);
+            }
+
+            var initial = await SaveAsync();
+            SessionTestProtocol.Check(initial.Succeeded, "Could not save the initial file grant.");
+            var oldToken = initial.Descriptors[id].EditingFileFutureAccessToken;
+            StorageApplicationPermissions.FutureAccessList.Remove(oldToken);
+            document.Editor.InsertText(0, "renew ");
+            faults.Enabled = true;
+            SessionTestProtocol.Check(!(await SaveAsync()).Succeeded, "Checkpoint failure after rescue was ignored.");
+            faults.Enabled = false;
+            document.Editor.InsertText(0, "retry ");
+            SessionDocumentStore.TestDeniedFileAccessEditor = id;
+            var saved = await SaveAsync();
+            SessionTestProtocol.Check(saved.Succeeded, "Checkpoint retry failed.");
+            var token = saved.Descriptors[id].EditingFileFutureAccessToken;
+            SessionTestProtocol.Check(token != null && token != oldToken &&
+                (await StorageApplicationPermissions.FutureAccessList.GetFileAsync(token)).IsEqual(file),
+                "A retry without spare quota must keep the renewed grant from the committed rescue.");
+        }
+        finally
+        {
+            SessionDocumentStore.TestDeniedFileAccessEditor = null;
             await service.DisposeAsync(); await SessionTestProtocol.CleanupAsync(owner);
             await file.DeleteAsync(StorageDeleteOption.PermanentDelete);
         }

@@ -350,6 +350,13 @@ internal static class WorkspaceCommandFeatureTests
         var operation = Guid.NewGuid();
         var admission = core.TestBeginTabTransfer(operation, tab);
         Check(!admission.Cancel, "Unverified move fixture admits its transfer.");
+        Check(TextEditorTransfer.ClassifyDrop(admission.Data.GetView()) == WorkspaceDropKind.Tab, "Transfers identify their recovery package.");
+        var foreign = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        foreign.SetData(TextEditorTransfer.DataFormat, "foreign");
+        foreign.SetStorageItems(new[] { await host.Folder.CreateFileAsync("foreign-drop.txt") }, readOnly: false);
+        Check(TextEditorTransfer.ClassifyDrop(foreign.GetView()) == WorkspaceDropKind.Reject, "Unidentified transfers cannot move a tab.");
+        foreign.Properties.Add(TextEditorTransfer.PackageFamilyProperty, "Notepads.OtherChannel");
+        Check(TextEditorTransfer.ClassifyDrop(foreign.GetView()) == WorkspaceDropKind.Reject, "Other channels cannot access this recovery store.");
         var serialized = (string)await admission.Data.GetView().GetDataAsync(TextEditorTransfer.DataFormat);
         var token = JsonSerializer.Deserialize(serialized, SessionJsonContext.Default.TransferToken);
         core.TestEndTabTransfer(operation, tab, Windows.ApplicationModel.DataTransfer.DataPackageOperation.Move);

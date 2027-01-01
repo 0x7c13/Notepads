@@ -15,6 +15,19 @@ using Windows.Storage;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 
+namespace Notepads.Features.Sessions.Storage
+{
+    internal static partial class SessionDocumentStore
+    {
+        internal static Guid? TestDeniedFileAccessEditor;
+        static partial void OnRegisterFileAccess(Guid editorId)
+        {
+            if (TestDeniedFileAccessEditor == editorId)
+                throw new UnauthorizedAccessException("Simulated file grant refusal.");
+        }
+    }
+}
+
 namespace Notepads.Features.Documents.IO
 {
     internal static partial class DocumentFileWriter

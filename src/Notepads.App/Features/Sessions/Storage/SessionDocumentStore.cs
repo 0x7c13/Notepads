@@ -19,8 +19,10 @@ using Windows.Storage.AccessCache;
 namespace Notepads.Features.Sessions.Storage;
 
 /// <summary>Resolve validated owned recovery identities; never reopen the mutable user file as a baseline.</summary>
-internal static class SessionDocumentStore
+internal static partial class SessionDocumentStore
 {
+    static partial void OnRegisterFileAccess(Guid editorId);
+
     public static string GetFutureAccessTokenPrefix(Guid ownerId)
     {
         if (ownerId == Guid.Empty) throw new ArgumentException("A file permission requires an owned scope.", nameof(ownerId));
@@ -38,7 +40,11 @@ internal static class SessionDocumentStore
         ArgumentNullException.ThrowIfNull(draft);
         var token = GetFutureAccessTokenPrefix(ownerId) + editorId.ToString("N") + "-" + Guid.NewGuid().ToString("N");
         draft.RegisterAccessToken(token);
-        try { StorageApplicationPermissions.FutureAccessList.AddOrReplace(token, file); }
+        try
+        {
+            OnRegisterFileAccess(editorId);
+            StorageApplicationPermissions.FutureAccessList.AddOrReplace(token, file);
+        }
         catch (Exception ex)
         {
             LoggingService.LogError($"[{nameof(SessionDocumentStore)}] The editing file grant was refused: {ex.Message}");

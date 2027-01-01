@@ -33,7 +33,8 @@ internal sealed partial class SessionService
     private readonly RecoveryRecordStore _recordStore;
     private readonly HashSet<string> _acceptedLegacySources = new(StringComparer.OrdinalIgnoreCase);
     // The grant last made or verified for each editing file instance an editor holds.
-    private readonly ConditionalWeakTable<StorageFile, string> _fileGrants = new();
+    private sealed record FileGrant(Guid EditorId, string Name, string Path, string Token, RecoveryStamp RescueStamp = null);
+    private readonly ConditionalWeakTable<StorageFile, FileGrant> _fileGrants = new();
     private NotepadsSessionDataV2 _committedSessionData;
     private RecoveryStamp _currentStamp;
     private IDisposable _writerLease;
@@ -100,25 +101,69 @@ internal sealed partial class SessionService
         }
     }
 
-    private async Task<string> GetFileAccessTokenAsync(Guid editorId, TextEditorSessionDataV2 committed,
-        StorageFile file, SessionGenerationDraft draft)
+    // Called under recovery admission. Repeated drags must not allocate a new
+    // permission for the same live file. A rename or a new editor needs its own grant.
+    internal string GetTransferFileGrant(TextEditorSessionDataV2 editor, StorageFile file, Guid ownerId,
+        SessionGenerationDraft draft)
     {
+        if (ownerId != _sessionScope.OwnerId) throw new InvalidDataException("Transfer belongs to another recovery scope.");
+        if (_fileGrants.TryGetValue(file, out var grant) && grant.EditorId == editor.Id &&
+            grant.Name == editor.EditingFileName && grant.Path == editor.EditingFilePath &&
+            Windows.Storage.AccessCache.StorageApplicationPermissions.FutureAccessList.ContainsItem(grant.Token))
+            return grant.Token;
+
+        var token = SessionDocumentStore.TryRegisterFileAccess(editor.Id, file, ownerId, draft);
+        // A receiver can go offline before its first checkpoint. Cache the exact
+        // object now so that the checkpoint can reuse its committed receipt.
+        if (token != null)
+            _fileGrants.AddOrUpdate(file, new FileGrant(editor.Id, editor.EditingFileName, editor.EditingFilePath, token));
+        return token;
+    }
+
+    // A missing entry can be renewed from the live file. If the broker is
+    // unavailable, preserve the published token so an offline save still works.
+    private string RetainFileGrant(SessionDocumentCapture document, string token, SessionGenerationDraft draft)
+    {
+        try
+        {
+            if (Windows.Storage.AccessCache.StorageApplicationPermissions.FutureAccessList.ContainsItem(token))
+                return token;
+        }
+        catch (Exception ex)
+        {
+            LoggingService.LogError($"[{nameof(SessionService)}] Failed to check file permission: {ex.Message}");
+            return token;
+        }
+        var replacement = SessionDocumentStore.TryRegisterFileAccess(document.Id, document.EditingFile, _sessionScope.OwnerId, draft);
+        if (replacement != null) RememberFileGrant(document, replacement);
+        return replacement ?? token;
+    }
+
+    private async Task<string> GetFileAccessTokenAsync(SessionDocumentCapture document, TextEditorSessionDataV2 committed,
+        SessionGenerationDraft draft)
+    {
+        var file = document.EditingFile;
         var token = committed?.EditingFileFutureAccessToken;
         if (token != null)
         {
             // The captured location still matches. Keep the grant even if the file went offline.
-            if (_fileGrants.TryGetValue(file, out var granted) && granted == token) return token;
+            if (_fileGrants.TryGetValue(file, out var granted) && granted.Token == token)
+                return RetainFileGrant(document, token, draft);
             var committedFile = await FutureAccessListUtility.GetFileFromFutureAccessListAsync(token);
             if (await DocumentSaveTarget.MatchesFileHintAsync(file, committedFile))
             {
-                _fileGrants.AddOrUpdate(file, token);
+                RememberFileGrant(document, token);
                 return token;
             }
         }
-        token = SessionDocumentStore.TryRegisterFileAccess(editorId, file, _sessionScope.OwnerId, draft);
-        if (token != null) _fileGrants.AddOrUpdate(file, token);
+        token = SessionDocumentStore.TryRegisterFileAccess(document.Id, file, _sessionScope.OwnerId, draft);
+        if (token != null) RememberFileGrant(document, token);
         return token;
     }
+
+    private void RememberFileGrant(SessionDocumentCapture document, string token, RecoveryStamp rescueStamp = null) =>
+        _fileGrants.AddOrUpdate(document.EditingFile,
+            new FileGrant(document.Id, document.EditingFileName, document.EditingFilePath, token, rescueStamp));
 
     public async Task<SessionSaveResult> SaveAsync(SessionCapture capture, CancellationToken cancellation)
     {
@@ -177,7 +222,7 @@ internal sealed partial class SessionService
                     var data = sessionEditors[document.Id];
                     committedEditors.TryGetValue(document.Id, out var committed);
                     if (document.EditingFile != null)
-                        data.EditingFileFutureAccessToken = await GetCapturedFileAccessTokenAsync(document, committed, draft);
+                        data.EditingFileFutureAccessToken = await GetCapturedFileAccessTokenAsync(document, committed, draft, authority);
                     RetainCaptureRevision(data, committed);
                 }
                 var json = JsonSerializer.Serialize(session, SessionJsonContext.Default.NotepadsSessionDataV2);
@@ -206,6 +251,10 @@ internal sealed partial class SessionService
                         Kind = RecoveryRecordKind.Rescue,
                         Stamp = store.CreatePublicationStamp(area, expected), Editor = editor
                     }, cancellation));
+                    // A checkpoint may fail after this editor's rescue was committed.
+                    // Keep its verified grant available to a retry in this epoch.
+                    if (!document.IsRetained && document.EditingFile != null && editor.EditingFileFutureAccessToken != null)
+                        RememberFileGrant(document, editor.EditingFileFutureAccessToken, expected);
                 }
                 var checkpointArea = store.GetScopeArea(expected.ScopeId, RecoveryAreaKind.Checkpoints);
                 RecoveryRootStore.RequireCommitted(await store.PublishAsync(checkpointArea, new RecoveryRecord
@@ -245,7 +294,7 @@ internal sealed partial class SessionService
     }
 
     private Task<string> GetCapturedFileAccessTokenAsync(SessionDocumentCapture document,
-        TextEditorSessionDataV2 committed, SessionGenerationDraft draft)
+        TextEditorSessionDataV2 committed, SessionGenerationDraft draft, RecoveryScopeSnapshot authority = null)
     {
         // RenameAsync mutates the same StorageFile. A grant from before an extension change
         // can stop resolving, so compare the frozen locations before either reuse path.
@@ -254,6 +303,21 @@ internal sealed partial class SessionService
 
         if (committed != null && !SameLocation(committed.EditingFileName, committed.EditingFilePath))
             committed = null;
+
+        // A rescue or transfer may own the last available grant, even when an
+        // older checkpoint still references an expired one. Require publication
+        // in this epoch before reusing a cached grant on a retry.
+        if (authority != null && _fileGrants.TryGetValue(document.EditingFile, out var cached) &&
+            cached.EditorId == document.Id && cached.Token != committed?.EditingFileFutureAccessToken &&
+            SameLocation(cached.Name, cached.Path) &&
+            (SessionRecoveryAuthority.SameEpoch(cached.RescueStamp, authority.Stamp) ||
+             authority.GlobalRecords.Any(read =>
+                 read.State == RecoveryReadState.Valid &&
+                 read.Record.Kind is RecoveryRecordKind.TransferOffer or RecoveryRecordKind.TransferReceipt &&
+                 read.Record.Editor.Id == document.Id && read.Record.Editor.EditingFileFutureAccessToken == cached.Token &&
+                 SessionRecoveryAuthority.SameEpoch(read.Record.Kind == RecoveryRecordKind.TransferOffer
+                     ? read.Record.SourceStamp : read.Record.TargetStamp, authority.Stamp))))
+            return Task.FromResult(RetainFileGrant(document, cached.Token, draft));
 
         var binding = document.FileAccessBinding;
         var prefix = SessionDocumentStore.GetFutureAccessTokenPrefix(_sessionScope.OwnerId) + document.Id.ToString("N") + "-";
@@ -264,10 +328,10 @@ internal sealed partial class SessionService
             binding.Token.Length == prefix.Length + 32 && Guid.TryParseExact(binding.Token.AsSpan(prefix.Length), "N", out var grant) &&
             grant != Guid.Empty)
         {
-            _fileGrants.AddOrUpdate(document.EditingFile, binding.Token);
-            return Task.FromResult(binding.Token);
+            RememberFileGrant(document, binding.Token);
+            return Task.FromResult(RetainFileGrant(document, binding.Token, draft));
         }
-        return GetFileAccessTokenAsync(document.Id, committed, document.EditingFile, draft);
+        return GetFileAccessTokenAsync(document, committed, draft);
     }
 
     /// <summary>The adoption decision itself contains durable independently owned content. No fallible write follows it.</summary>

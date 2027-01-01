@@ -16,12 +16,14 @@ using Notepads.Features.Sessions.Transfer;
 using Notepads.Infrastructure.Diagnostics;
 using Notepads.Infrastructure.Threading;
 using Notepads.Presentation.Controls.TextEditor;
+using Windows.ApplicationModel;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
 
 namespace Notepads.Presentation.Workspace;
 
-/// <summary>Owns a captured recovery prefix until its receiving window acknowledges the move.</summary>
+internal enum WorkspaceDropKind { Ignore, StorageItems, Tab, Reject }
+
 internal enum TextEditorTransferResult
 {
     Cancelled,
@@ -29,11 +31,15 @@ internal enum TextEditorTransferResult
     Received,
 }
 
+/// <summary>Owns a captured recovery prefix until its receiving window acknowledges the move.</summary>
 [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable",
     Justification = "CompleteAsync retires captured assets. Gate/CTS use no wait handles or timers and remain valid for late OS data-provider callbacks to observe completion.")]
 internal sealed class TextEditorTransfer
 {
-    public const string DataFormat = "Notepads.DocumentTransfer.v5";
+    public const string DataFormat = "Notepads.DocumentTransfer.v6";
+    private const string LegacyDataFormat = "Notepads.DocumentTransfer.v5";
+
+    public const string PackageFamilyProperty = "NotepadsPackageFamily";
     public const string InstanceProperty = "NotepadsInstanceId";
     public const string TransferProperty = "NotepadsTransferId";
 
@@ -84,7 +90,7 @@ internal sealed class TextEditorTransfer
                 var descriptor = SessionDocumentStore.CaptureEditor(Editor.Id, _recovery, _fileName, _filePath);
                 _recovery.PreserveForRecovery();
                 _token = await TransferRecoveryStore.CreateSourceTransferAsync(Id, _context.InstanceId,
-                    _nonce, descriptor, _editingFile, _expectedStamp, linked.Token);
+                    _nonce, descriptor, _editingFile, _expectedStamp, linked.Token, _context.Sessions);
                 _serializedData = JsonSerializer.Serialize(_token, SessionJsonContext.Default.TransferToken);
             }
             return _token.Clone();
@@ -92,14 +98,33 @@ internal sealed class TextEditorTransfer
         finally { _gate.Release(); }
     }
 
+    // A tab can also advertise a saved file. Never substitute that file
+    // for a draft whose recovery data belongs to another version or channel.
+    internal static WorkspaceDropKind ClassifyDrop(DataPackageView data)
+    {
+        if (data.Contains(DataFormat))
+        {
+            return data.Properties.TryGetValue(PackageFamilyProperty, out var family) &&
+                string.Equals(family as string, Package.Current.Id.FamilyName, StringComparison.OrdinalIgnoreCase)
+                ? WorkspaceDropKind.Tab : WorkspaceDropKind.Reject;
+        }
+        // Store V1 used custom properties alongside the saved file, without a transfer format.
+        if (data.Contains(LegacyDataFormat) || data.Properties.ContainsKey("NotepadsTextEditorMetaData") ||
+            data.Properties.ContainsKey(InstanceProperty) || data.Properties.ContainsKey(TransferProperty))
+            return WorkspaceDropKind.Reject;
+        return data.Contains(StandardDataFormats.StorageItems) ? WorkspaceDropKind.StorageItems : WorkspaceDropKind.Ignore;
+    }
+
     public void Populate(DataPackage package)
     {
         ArgumentNullException.ThrowIfNull(package);
         package.RequestedOperation = DataPackageOperation.Move;
         package.Properties.ApplicationName = _context.ApplicationName;
+        package.Properties.Add(PackageFamilyProperty, Package.Current.Id.FamilyName);
         package.Properties.Add(InstanceProperty, _context.InstanceId.ToString());
         package.Properties.Add(TransferProperty, Id.ToString());
-        if (_editingFile != null) package.SetStorageItems(new[] { _editingFile }, readOnly: false);
+        // A v5 receiver would open a StorageItems fallback as a regular file,
+        // losing sight of unsaved edits. The offer already carries a package-local grant.
         package.SetDataProvider(DataFormat, ProvideData);
     }
 

@@ -126,6 +126,19 @@ public sealed partial class NotepadsCore
         catch (Exception error) { LoggingService.LogException(error); }
     }
 
+    internal static async Task<StorageFile> ResolveTransferFileAsync(TextEditorSessionDataV2 data)
+    {
+        StorageFile file = null;
+        if (data.StateMetaData.HasEditingFile)
+        {
+            if (string.IsNullOrEmpty(data.EditingFileFutureAccessToken)) throw new IOException("The source file permission is unavailable.");
+            file = await StorageApplicationPermissions.FutureAccessList.GetFileAsync(data.EditingFileFutureAccessToken);
+            if (!string.Equals(file.Path, data.EditingFilePath, StringComparison.OrdinalIgnoreCase) || file.Name != data.EditingFileName)
+                throw new InvalidDataException("The source file permission no longer identifies the transferred file.");
+        }
+        return file;
+    }
+
     internal async Task ReceiveWindowMoveAsync(TransferToken token, CancellationToken cancellation)
     {
         if (_context.WindowMove == null || !_context.WindowMove.Matches(token) || GetTabCount() != 0)
@@ -141,14 +154,7 @@ public sealed partial class NotepadsCore
                 request = await WindowMoveStore.ReadPendingAsync(token, cancellation);
                 data = await TransferRootReader.ReadSourceTransferAsync(token, cancellation);
             }
-            StorageFile file = null;
-            if (data.StateMetaData.HasEditingFile)
-            {
-                if (string.IsNullOrEmpty(data.EditingFileFutureAccessToken)) throw new IOException("The source file permission is unavailable.");
-                file = await StorageApplicationPermissions.FutureAccessList.GetFileAsync(data.EditingFileFutureAccessToken);
-                if (!string.Equals(file.Path, data.EditingFilePath, StringComparison.OrdinalIgnoreCase) || file.Name != data.EditingFileName)
-                    throw new InvalidDataException("The source file permission no longer identifies the transferred file.");
-            }
+            var file = await ResolveTransferFileAsync(data);
             var expected = _context.Sessions.CurrentStamp;
             var result = await OpenTransferredFileAsync(file, async () =>
             {
